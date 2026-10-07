@@ -16,8 +16,8 @@ canonical event drafts when the project configuration enables promotion.
   function snapshots. The importer preserves exact instruction bytes and
   explicitly skips unsupported address spaces or missing evidence.
 - [`analysis_coordinator.cppm`](analysis_coordinator.cppm) owns run markers,
-  snapshot construction, native scheduler execution, legacy result aggregation,
-  and durable event commit callbacks.
+  snapshot construction, native scheduler execution, typed hypothesis and
+  legacy result aggregation, and durable event commit callbacks.
 - Parent project package: [`runtime/project`](../README.md).
 - Project lifecycle and serialized event commit lane:
   [`project_session.cppm`](../project_session.cppm).
@@ -33,13 +33,21 @@ canonical event drafts when the project configuration enables promotion.
 `LegacyAnalysisAdapter` owns the temporary `AnalysisContext` and manager only
 for the duration of `run`. It never appends to the event log or updates a
 projection. `AnalysisCoordinator` owns run-marker ordering and merges the
-legacy analyzer identities with the native scheduler report. It commits drafts
-through a callback into the session's serialized commit lane. `ProjectSession`
+legacy analyzer identities, scheduler commands, and scheduler hypothesis
+proposals. It commits drafts through a callback into the session's serialized
+commit lane. `ProjectSession`
 retains lifecycle locking and service ownership. A user-selected option
 profile bypasses the complete-default-profile count check; the default profile
 must still execute 34 unique analyzers. Provider-bounded one-byte PE bodies are
 rebuilt only when canonical promotion is enabled. The event IDs, `ram` address
 space, block edge mapping, and `legacy-analyzer` provenance remain stable.
+Before scheduler execution, `AnalysisCoordinator` captures one immutable
+`IProjectQuery` snapshot and verifies its revision against the lifecycle
+revision. Native analyzers and the legacy adapter then read functions,
+instructions, semantic authority, and hypotheses from that same projected
+revision. Memory and decoder providers remain shared mutable service objects;
+the session mutation lock stays held until those providers have equivalent
+snapshot semantics.
 When promotion is enabled, pre-carving proposals are published in the same
 commit batch as compatibility facts. Candidate body identity omits the
 discovered name and producer; separate name hypotheses require their exact body
@@ -97,6 +105,13 @@ remain legacy; other command/RPC writers and shadow retirement are still
 pending. The focused command test covers history shape and reopen replay, but
 loader/analyzer after-cut execution and all external RPC write paths do not yet
 have dedicated after-cut integration tests.
+
+Successful scheduler results contribute typed hypothesis events to the same
+mixed project batch as compatibility facts and any completed legacy candidate
+publication set. The coordinator consumes only a successful report:
+cooperative cancellation, analyzer failure, a thrown task exception, or a
+result revision mismatch returns before accumulated result proposals are
+published. The start marker remains a separate lifecycle event.
 
 ## Dependencies and validation
 

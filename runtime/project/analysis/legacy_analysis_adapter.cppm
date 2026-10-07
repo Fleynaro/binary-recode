@@ -24,6 +24,8 @@ struct LegacyAnalysisOutput final {
     std::vector<std::string> executed_analyzers;
     /// Legacy analysis mutations converted into durable events.
     std::vector<core::events::EventDraft> promoted_mutations;
+    /// Typed hypothesis records, recipes, and any complete output replacement produced by this run.
+    std::vector<core::events::HypothesisEvent> hypothesis_events;
     /// Unique analyzer count recorded for this legacy analysis output.
     std::size_t unique_analyzer_count{};
 };
@@ -86,10 +88,12 @@ public:
     /// @param correlation Correlation identity shared by the enclosing analysis run and promoted events.
     /// @param span Active analysis span used for failure reporting and bounded provider-repair attributes.
     /// @param hypothesis_body_authority Whether function-body writes must use candidate hypotheses for this resource.
+    /// @param hypothesis_view Pinned hypothesis state used to retain live output tags from the prior complete run.
     /// @return Executed analyzer identities and promoted events, or a diagnostic when loading or execution fails.
     [[nodiscard]] static core::Result<LegacyAnalysisOutput>
     run(const ProjectConfig& config, std::optional<legacy::AnalysisOptions> selected_options,
-        const core::CorrelationId& correlation, telemetry::Span& span, bool hypothesis_body_authority = false) {
+        const core::CorrelationId& correlation, telemetry::Span& span,
+        const core::contracts::IHypothesisQuery& hypothesis_view, bool hypothesis_body_authority = false) {
         auto legacy_image = pe::PeLoader::load_file(config.primary_artifact.locator);
         if (!legacy_image) {
             span.fail("Legacy analyzer profile could not load the PE image");
@@ -98,6 +102,7 @@ public:
                                                          legacy_image.error().message));
         }
         legacy::AnalysisContext legacy_context(std::move(*legacy_image), config.sleigh_specification.string());
+        const bool complete_profile = !selected_options.has_value();
         if (selected_options)
             legacy_context.options() = std::move(*selected_options);
         else
@@ -154,6 +159,7 @@ public:
             }
         }
         std::vector<core::events::EventDraft> promoted_mutations;
+        std::vector<core::events::HypothesisEvent> hypothesis_events;
         if (config.promote_legacy_analysis) {
             // Preserve legacy Listing/Function semantics by translating them into the durable event model.
             promoted_mutations.reserve(legacy_context.functions().size() + legacy_context.instructions().size());
@@ -219,17 +225,108 @@ public:
                 promoted_mutations.push_back(core::events::listing_state_changed(config.id, instruction, correlation));
             }
             const auto proposals = candidate_proposals(legacy_context);
-            auto candidate_mutations = candidate_hypothesis_mutations(config, proposals, correlation);
-            if (!candidate_mutations) {
-                span.fail("Legacy function candidates could not be encoded for shadow publication");
-                return std::unexpected(candidate_mutations.error());
+            if (complete_profile) {
+                // A complete profile can retire omitted prior candidates; selected profiles cannot make that claim.
+                std::string read_set_material = artifact_key_for(config) + "\n" + legacy_context.decoder_identity() +
+                                                "\nlegacy-complete-profile-34.v1";
+                for (const auto& analyzer_id : unique_legacy_analyzers)
+                    read_set_material += "\n" + analyzer_id;
+                const auto read_set_fingerprint =
+                    "legacy-analysis-readset-sha256-v1:" + core::hypothesis_digest_hex(read_set_material);
+                const auto producer_version =
+                    "legacy-candidate-profile.v1:" + core::hypothesis_digest_hex(legacy_context.decoder_identity());
+                auto candidate_publication = make_complete_candidate_publication(
+                    config, proposals, hypothesis_view, correlation, producer_version, read_set_fingerprint);
+                if (!candidate_publication) {
+                    span.fail("Completed legacy candidate publication could not be encoded");
+                    return std::unexpected(candidate_publication.error());
+                }
+                hypothesis_events = std::move(*candidate_publication);
+                const auto publication = std::ranges::find_if(hypothesis_events, [](const auto& event) {
+                    return std::holds_alternative<core::events::HypothesisProducerPublicationSet>(event);
+                });
+                span.attribute("recode.analysis.producer_publication_set_count",
+                               static_cast<std::int64_t>(publication == hypothesis_events.end() ? 0U : 1U));
+                if (publication != hypothesis_events.end())
+                    span.attribute(
+                        "recode.analysis.producer_output_activation_count",
+                        static_cast<std::int64_t>(
+                            std::get<core::events::HypothesisProducerPublicationSet>(*publication).activations.size()));
+            } else {
+                auto candidate_mutations = candidate_hypothesis_mutations(config, proposals, correlation);
+                if (!candidate_mutations) {
+                    span.fail("Legacy function candidates could not be encoded for shadow publication");
+                    return std::unexpected(candidate_mutations.error());
+                }
+                promoted_mutations.insert(promoted_mutations.end(),
+                                          std::make_move_iterator(candidate_mutations->begin()),
+                                          std::make_move_iterator(candidate_mutations->end()));
             }
             span.attribute("recode.analysis.function_candidate_count", static_cast<std::int64_t>(proposals.size()));
-            promoted_mutations.insert(promoted_mutations.end(), std::make_move_iterator(candidate_mutations->begin()),
-                                      std::make_move_iterator(candidate_mutations->end()));
         }
         return LegacyAnalysisOutput{legacy_result.executed_analyzers, std::move(promoted_mutations),
-                                    unique_legacy_analyzers.size()};
+                                    std::move(hypothesis_events), unique_legacy_analyzers.size()};
+    }
+
+    /// Builds a typed completed candidate set while retaining activation IDs for outputs still owned by its producer.
+    /// @param config Project and artifact identity that scopes every candidate proposition.
+    /// @param proposals Complete candidate observations from the successful legacy profile.
+    /// @param hypothesis_view Pinned registry view containing the prior complete output set, if any.
+    /// @param correlation Operation identity used to mint fresh tags for newly observed output.
+    /// @param producer_version Semantic version of candidate construction and decoder behavior.
+    /// @param read_set_fingerprint Stable fingerprint of the binary, decoder, and completed profile input set.
+    /// @return Ordered records, recipes, and exactly one producer/scope replacement set.
+    [[nodiscard]] static core::Result<std::vector<core::events::HypothesisEvent>> make_complete_candidate_publication(
+        const ProjectConfig& config, std::span<const legacy::FunctionCandidateProposal> proposals,
+        const core::contracts::IHypothesisQuery& hypothesis_view, const core::CorrelationId& correlation,
+        std::string producer_version, std::string read_set_fingerprint) {
+        if (producer_version.empty() || read_set_fingerprint.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A completed candidate publication requires a version and a pinned input fingerprint"));
+
+        const auto candidate_drafts = candidate_hypothesis_mutations(config, proposals, correlation);
+        if (!candidate_drafts)
+            return std::unexpected(candidate_drafts.error());
+
+        constexpr std::string_view producer_id{"legacy.function-candidate-profile"};
+        const core::ScopeRef scope{"resource:" + artifact_key_for(config)};
+        const auto prior_outputs = hypothesis_view.producer_publication_activations(producer_id, scope);
+        std::map<core::DerivationId, core::SupportActivationId> prior_tags;
+        for (const auto& [derivation, activation] : prior_outputs)
+            prior_tags.emplace(derivation, activation);
+
+        std::vector<core::events::HypothesisEvent> result;
+        result.reserve(candidate_drafts->size());
+        std::vector<core::events::HypothesisSupportActivation> output_activations;
+        for (const auto& draft : *candidate_drafts) {
+            auto event =
+                core::events::decode_hypothesis_event_payload(draft.event_type, draft.schema_version, draft.payload);
+            if (!event)
+                return std::unexpected(event.error());
+            const auto* activation = std::get_if<core::events::HypothesisSupportActivation>(&*event);
+            if (activation == nullptr) {
+                result.push_back(std::move(*event));
+                continue;
+            }
+
+            // The publication-set reducer itself installs fresh tags, so individual activation events are omitted.
+            const auto prior = prior_tags.find(activation->derivation_id);
+            if (prior != prior_tags.end()) {
+                output_activations.push_back({activation->derivation_id, prior->second});
+            } else {
+                const auto tag_material = correlation.value() + ":" + std::to_string(hypothesis_view.revision().value) +
+                                          ":" + activation->derivation_id.value();
+                const core::SupportActivationId fresh_tag{
+                    std::string{producer_id} + ":activation:v1:" + core::hypothesis_digest_hex(tag_material)};
+                output_activations.push_back({activation->derivation_id, fresh_tag});
+            }
+        }
+
+        result.emplace_back(core::events::HypothesisProducerPublicationSet{
+            std::string{producer_id}, std::move(producer_version), scope, std::move(read_set_fingerprint),
+            std::move(output_activations)});
+        return result;
     }
 
     /// Converts already captured analyzer proposals without loading a binary or running the lossy selected map.
@@ -241,6 +338,14 @@ public:
     candidate_events(const ProjectConfig& config, std::span<const legacy::FunctionCandidateProposal> proposals,
                      const core::CorrelationId& correlation) {
         return candidate_hypothesis_mutations(config, proposals, correlation);
+    }
+
+    /// Returns the stable resource key shared by candidate subjects, scopes, and analysis read fingerprints.
+    /// @param config Project identity and primary artifact metadata captured at open time.
+    /// @return Artifact content digest when available, otherwise the stable project/artifact identity pair.
+    [[nodiscard]] static std::string artifact_key_for(const ProjectConfig& config) {
+        return config.primary_artifact.sha256.empty() ? config.id.value() + ":" + config.primary_artifact.id.value()
+                                                      : config.primary_artifact.sha256;
     }
 
     /// Imports only the latest current legacy function snapshots, preserving exact decoded-byte evidence.

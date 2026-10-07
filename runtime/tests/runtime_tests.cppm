@@ -1,6 +1,7 @@
 // Module purpose: This module verifies worker context propagation, event commit and replay, retained-payload closure,
-// event-backed hypothesis support and scoped SameType snapshot queries, projection persistence, torn-tail recovery
-// after injected write faults and abrupt child-process termination, and trigger coalescing across runtime boundaries.
+// event-backed hypothesis support and scoped SameType snapshot queries, exact project-model read currentness,
+// projection persistence, torn-tail recovery after injected write faults and abrupt child-process termination, and
+// trigger coalescing across runtime boundaries.
 module;
 
 #include <gtest/gtest.h>
@@ -21,10 +22,12 @@ import recode.runtime.event_store.codec;
 import recode.runtime.analysis.coalescer;
 import recode.runtime.analysis.registry;
 import recode.runtime.analysis.scheduler;
+import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.hypotheses.store;
 import recode.runtime.hypotheses.resolver;
 import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
+import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.retained_blob_store;
@@ -47,6 +50,32 @@ namespace {
     return core::HypothesisRecord::create(
         core::HypothesisIdentity{std::move(kind), core::SubjectRef{std::move(subject)}, std::move(payload_key),
                                  core::ScopeRef{std::move(scope)}, std::move(required_references)});
+}
+
+/// Commits one test event to a projection with deterministic sequence, checksum, and caller-owned event identity.
+/// @param draft Valid state change created by the production event factory.
+/// @param sequence Monotonic project sequence assigned to this fixture event.
+/// @param event_id Unique stable event identity used by the projection's idempotency guard.
+/// @return Complete event envelope ready for a direct projection apply call.
+[[nodiscard]] core::events::EventEnvelope make_projection_test_envelope(core::events::EventDraft draft,
+                                                                        std::uint64_t sequence, std::string event_id) {
+    core::events::EventEnvelope event;
+    event.event_id = core::EventId{std::move(event_id)};
+    event.global_sequence = sequence;
+    event.project = std::move(draft.project);
+    event.aggregate_kind = std::move(draft.aggregate_kind);
+    event.aggregate_id = std::move(draft.aggregate_id);
+    event.event_type = std::move(draft.event_type);
+    event.schema_version = draft.schema_version;
+    event.created_at = sequence;
+    event.correlation = std::move(draft.correlation);
+    event.causation = std::move(draft.causation);
+    event.source_service = std::move(draft.source_service);
+    event.idempotency_key = std::move(draft.idempotency_key);
+    event.payload_length = draft.payload.size();
+    event.checksum = core::events::checksum(draft.payload);
+    event.payload = std::move(draft.payload);
+    return event;
 }
 
 /// Adds and activates one empty-premise recipe so a test proposition has independent root evidence.
@@ -2694,6 +2723,60 @@ TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies one captured project query keeps model rows and its hypothesis revision fixed across later commits.
+TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevision) {
+    const auto directory = temporary_project_path("project-query-snapshot");
+    const core::ProjectId project{"project-query-snapshot-project"};
+    const core::CorrelationId correlation{"project-query-snapshot-correlation"};
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+
+    core::Instruction first;
+    first.key = core::InstructionKey{core::EntityId{"snapshot-instruction-1"}, {core::AddressSpaceId{"ram"}, 0x1000}};
+    first.length = 1;
+    first.mnemonic = "nop";
+    first.assembly = "nop";
+    first.provenance = "test";
+    const auto first_draft = core::events::listing_state_changed(project, first, correlation);
+    const auto first_commit = coordinator.commit(project, std::span{&first_draft, 1});
+    ASSERT_TRUE(first_commit);
+
+    const auto pinned = projection->pinned_snapshot();
+    ASSERT_EQ(pinned->current_revision(), first_commit->committed_revision);
+    EXPECT_EQ(pinned->hypothesis_query()->revision(), first_commit->committed_revision);
+    ASSERT_EQ(pinned->instructions().size(), 1U);
+
+    // The second commit changes the live projection while the captured query must retain its first row set.
+    core::Instruction later;
+    later.key = core::InstructionKey{core::EntityId{"snapshot-instruction-2"}, {core::AddressSpaceId{"ram"}, 0x1001}};
+    later.length = 1;
+    later.mnemonic = "ret";
+    later.assembly = "ret";
+    later.provenance = "test";
+    const auto later_draft = core::events::listing_state_changed(project, later, correlation);
+    const auto later_hypothesis = make_hypothesis("TestHypothesis:v1", "snapshot:later", "later");
+    const auto later_hypothesis_draft = core::events::hypothesis_recorded(project, later_hypothesis, correlation);
+    ASSERT_TRUE(later_hypothesis_draft);
+    const std::array later_drafts{later_draft, *later_hypothesis_draft};
+    const auto later_commit = coordinator.commit(project, later_drafts);
+    ASSERT_TRUE(later_commit);
+
+    EXPECT_EQ(pinned->current_revision(), first_commit->committed_revision);
+    EXPECT_EQ(pinned->instructions().size(), 1U);
+    EXPECT_FALSE(pinned->instruction_at(later.key.address));
+    EXPECT_FALSE(pinned->hypothesis_query()->hypothesis(later_hypothesis.id));
+    EXPECT_EQ(projection->current_revision(), later_commit->committed_revision);
+    EXPECT_EQ(projection->instructions().size(), 2U);
+    EXPECT_TRUE(projection->hypothesis_query()->hypothesis(later_hypothesis.id));
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 /// Verifies durable hypothesis events publish complete registry batches, withdraw exact support, and replay
 /// identically.
 TEST(HypothesisEventProjection, CommitWithdrawalReplayAndAtomicFailure) {
@@ -4302,10 +4385,1851 @@ TEST(RuntimeInfrastructureTest, EventLogRejectsChecksumFailure) {
     std::filesystem::remove_all(directory, error);
 }
 
-/// Verifies duplicate registration and prerequisite cycles are rejected before scheduler execution.
+/// Supplies a deterministic analyzer result so scheduler contracts can be tested without a service implementation.
+class FixedResultAnalyzer final : public core::contracts::IAnalyzer {
+public:
+    /// Creates an analyzer with fixed metadata and a prebuilt asynchronous result.
+    /// @param descriptor Stable trigger, priority, and scope metadata used by the registry.
+    /// @param result Typed result or error returned when the scheduler requests analysis.
+    /// @param cancel_during_analysis Whether to cancel the parent operation immediately before returning the result.
+    /// @param return_invalid_task Whether to return a default task instead of a valid shared future.
+    /// @param throw_from_task Whether to set an exception on the shared future before returning it.
+    /// @param throw_before_task Whether to throw synchronously before returning any task.
+    FixedResultAnalyzer(core::contracts::AnalyzerDescriptor descriptor,
+                        core::Result<core::contracts::AnalyzerResult> result, bool cancel_during_analysis = false,
+                        bool return_invalid_task = false, bool throw_from_task = false, bool throw_before_task = false)
+        : descriptor_(std::move(descriptor)), result_(std::move(result)),
+          cancel_during_analysis_(cancel_during_analysis), return_invalid_task_(return_invalid_task),
+          throw_from_task_(throw_from_task), throw_before_task_(throw_before_task) {}
+
+    /// Returns the exact descriptor registered for this fixture analyzer.
+    /// @return Immutable scheduling metadata for this test double.
+    [[nodiscard]] core::contracts::AnalyzerDescriptor descriptor() const override {
+        return descriptor_;
+    }
+
+    /// Replaces the live descriptor after registration to verify scheduling uses its captured declaration.
+    /// @param descriptor Mutated metadata that must not change the registered producer ownership contract.
+    void replace_descriptor_for_test(core::contracts::AnalyzerDescriptor descriptor) {
+        descriptor_ = std::move(descriptor);
+    }
+
+    /// Returns the configured result through a ready shared task, optionally cancelling its parent first.
+    /// @param snapshot Pinned project view supplied to the analyzer; its revision is already captured in the result.
+    /// @param event_batch Trigger batch supplied by the scheduler; this fixture does not inspect its payloads.
+    /// @param context Parent operation used to exercise scheduler cancellation handling.
+    /// @return Ready task containing the configured typed result or error.
+    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
+    analyze(const core::contracts::AnalysisSnapshot& snapshot, core::events::EventBatch event_batch,
+            core::contracts::OperationContext context) override {
+        static_cast<void>(snapshot);
+        static_cast<void>(event_batch);
+        if (throw_before_task_)
+            throw std::runtime_error("fixture analyzer entry exception");
+        if (cancel_during_analysis_ && context.operation)
+            context.operation->request_cancel();
+        // These controlled task shapes exercise runtime boundary failures without throwing from fixture setup.
+        if (return_invalid_task_)
+            return {};
+        auto promise = std::make_shared<std::promise<core::Result<core::contracts::AnalyzerResult>>>();
+        auto future = promise->get_future().share();
+        if (throw_from_task_)
+            promise->set_exception(std::make_exception_ptr(std::runtime_error("fixture task exception")));
+        else
+            promise->set_value(result_);
+        return core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>{std::move(future),
+                                                                                    std::move(context.operation)};
+    }
+
+private:
+    /// Descriptor whose stable ID and priority determine this fixture's registry slot.
+    core::contracts::AnalyzerDescriptor descriptor_;
+    /// Result returned for every scheduler invocation of this deterministic analyzer.
+    core::Result<core::contracts::AnalyzerResult> result_;
+    /// Test switch for cancellation after the work has produced a candidate result.
+    bool cancel_during_analysis_{};
+    /// Test switch that returns a task with no future or operation control.
+    bool return_invalid_task_{};
+    /// Test switch that makes the ready future rethrow when the scheduler reads it.
+    bool throw_from_task_{};
+    /// Test switch that throws synchronously from the analyzer service boundary.
+    bool throw_before_task_{};
+};
+
+/// Creates one complete typed partition token for a scheduler contract test.
+/// @param stable_key Stable fixture partition identity used for deterministic fingerprinting.
+/// @return A single-partition read set with a repeatable content digest.
+[[nodiscard]] core::contracts::AnalyzerReadSet make_scheduler_test_read_set(std::string stable_key) {
+    const auto content_fingerprint = core::hypothesis_digest_hex("scheduler-test-partition.v1:" + stable_key);
+    core::contracts::AnalyzerReadSet read_set;
+    read_set.partitions.push_back(core::contracts::AnalyzerPartitionRead{
+        core::contracts::AnalyzerPartitionKind::hypothesis_subject, std::move(stable_key), content_fingerprint, true});
+    return read_set;
+}
+
+/// Binds one scheduler fixture result to its deterministic typed input partition.
+/// @param result Analyzer result whose read-set contract is being populated.
+/// @param stable_key Stable fixture partition identity used for deterministic fingerprinting.
+/// @return Canonical aggregate fingerprint, or the validation diagnostic for an invalid test partition.
+[[nodiscard]] core::Result<std::string> bind_scheduler_test_read_set(core::contracts::AnalyzerResult& result,
+                                                                     std::string stable_key) {
+    result.input_read_set = make_scheduler_test_read_set(std::move(stable_key));
+    return core::contracts::analyzer_read_set_fingerprint(result.input_read_set);
+}
+
+/// Runs one incomplete analyzer result and checks that its commands and completed-set proposal are discarded.
+/// @param status Partial or budget-incomplete state to exercise at the scheduler boundary.
+/// @param suffix Unique stable suffix used to identify this independent test execution.
+void expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerCompletionStatus status, std::string suffix) {
+    const core::Revision revision{7U};
+    const auto stable_id = "test.scheduler.incomplete." + suffix;
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "incomplete:" + suffix);
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.completion_status = status;
+    analyzer_result.commands.push_back(
+        core::contracts::MutationCommand{"test.changed", "test.aggregate", suffix, "test.scheduler", "{}"});
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        stable_id, "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = stable_id;
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    descriptor.producer_namespace = stable_id;
+    descriptor.producer_version = "rule.v1";
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-incomplete-" + suffix};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-incomplete-operation-" + suffix}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_TRUE(report) << (report ? "" : report.error().message);
+    ASSERT_EQ(report->executed_analyzers.size(), 1U);
+    EXPECT_TRUE(report->commands.empty());
+    EXPECT_TRUE(report->hypothesis_events.empty());
+    ASSERT_EQ(report->diagnostics.size(), 1U);
+    EXPECT_EQ(report->diagnostics.front().code, core::DiagnosticCode::resource_unavailable);
+    workers->shutdown();
+}
+
+/// Verifies partial and budget-incomplete runs cannot replace a producer's last completed output.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerDiscardsIncompleteProducerOutputs) {
+    expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerCompletionStatus::partial, "partial");
+    expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerCompletionStatus::budget_incomplete, "budget");
+}
+
+/// Verifies read-set hashing is order-independent and rejects duplicate or incomplete partition declarations.
+TEST(RuntimeInfrastructureTest, AnalyzerReadSetFingerprintIsCanonicalAndComplete) {
+    auto first = make_scheduler_test_read_set("resource:one");
+    auto second = make_scheduler_test_read_set("resource:two");
+    core::contracts::AnalyzerReadSet forward;
+    forward.partitions = {first.partitions.front(), second.partitions.front()};
+    core::contracts::AnalyzerReadSet reversed;
+    reversed.partitions = {second.partitions.front(), first.partitions.front()};
+    const auto forward_fingerprint = core::contracts::analyzer_read_set_fingerprint(forward);
+    const auto reversed_fingerprint = core::contracts::analyzer_read_set_fingerprint(reversed);
+    ASSERT_TRUE(forward_fingerprint);
+    ASSERT_TRUE(reversed_fingerprint);
+    EXPECT_EQ(*forward_fingerprint, *reversed_fingerprint);
+
+    reversed.partitions.front().content_fingerprint = core::hypothesis_digest_hex("changed-partition-content");
+    const auto changed_fingerprint = core::contracts::analyzer_read_set_fingerprint(reversed);
+    ASSERT_TRUE(changed_fingerprint);
+    EXPECT_NE(*changed_fingerprint, *forward_fingerprint);
+
+    core::contracts::AnalyzerReadSet exact_hypothesis_reads;
+    exact_hypothesis_reads.hypotheses = {core::HypothesisId{"hypothesis:second"},
+                                         core::HypothesisId{"hypothesis:first"}};
+    const auto exact_reads_fingerprint = core::contracts::analyzer_read_set_fingerprint(exact_hypothesis_reads);
+    ASSERT_TRUE(exact_reads_fingerprint);
+    std::ranges::reverse(exact_hypothesis_reads.hypotheses);
+    const auto reordered_exact_reads_fingerprint =
+        core::contracts::analyzer_read_set_fingerprint(exact_hypothesis_reads);
+    ASSERT_TRUE(reordered_exact_reads_fingerprint);
+    EXPECT_EQ(*exact_reads_fingerprint, *reordered_exact_reads_fingerprint);
+    exact_hypothesis_reads.hypotheses.push_back(exact_hypothesis_reads.hypotheses.front());
+    EXPECT_FALSE(core::contracts::analyzer_read_set_fingerprint(exact_hypothesis_reads));
+
+    forward.partitions.push_back(first.partitions.front());
+    EXPECT_FALSE(core::contracts::analyzer_read_set_fingerprint(forward));
+    forward.partitions.pop_back();
+    forward.partitions.front().complete = false;
+    EXPECT_FALSE(core::contracts::analyzer_read_set_fingerprint(forward));
+}
+
+/// Verifies subject partitions become stale when a proposition is added or its grounded support changes.
+TEST(RuntimeInfrastructureTest, AnalyzerSubjectPartitionCurrentnessTracksMembershipAndEligibility) {
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"read-set-currentness"});
+    const core::SubjectRef subject{"read-set:subject"};
+    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::hypothesis_subject,
+                                                     subject.value(), "placeholder", true};
+    const auto empty_query = projection->hypothesis_query();
+    const auto empty_token = analysis::current_analyzer_partition_fingerprint(partition, *empty_query);
+    ASSERT_TRUE(empty_token) << (empty_token ? "" : empty_token.error().message);
+    partition.content_fingerprint = *empty_token;
+    core::contracts::AnalyzerReadSet read_set;
+    read_set.partitions.push_back(partition);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *empty_query));
+
+    const auto first = make_hypothesis("ReadSetCandidate.v1", subject.value(), "candidate:first");
+    const auto first_only_events = std::array{core::events::HypothesisEvent{first}};
+    const auto first_only_query = projection->preview_hypothesis_events(first_only_events);
+    ASSERT_TRUE(first_only_query) << (first_only_query ? "" : first_only_query.error().message);
+    EXPECT_FALSE(analysis::validate_analyzer_read_set_currentness(read_set, **first_only_query));
+
+    const auto with_first_token = analysis::current_analyzer_partition_fingerprint(partition, **first_only_query);
+    ASSERT_TRUE(with_first_token) << (with_first_token ? "" : with_first_token.error().message);
+    read_set.partitions.front().content_fingerprint = *with_first_token;
+    read_set.hypotheses = {first.id};
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, **first_only_query));
+
+    // Exact identities are stricter than a subject scan: a removed direct read must stale the whole result.
+    read_set.hypotheses = {core::HypothesisId{"hypothesis:missing"}};
+    const auto stale_exact_identity = analysis::validate_analyzer_read_set_currentness(read_set, **first_only_query);
+    ASSERT_FALSE(stale_exact_identity);
+    EXPECT_EQ(stale_exact_identity.error().code, core::DiagnosticCode::conflict);
+    read_set.hypotheses = {first.id};
+
+    const auto second = make_hypothesis("ReadSetCandidate.v1", subject.value(), "candidate:second");
+    const auto two_candidate_events =
+        std::array{core::events::HypothesisEvent{first}, core::events::HypothesisEvent{second}};
+    const auto two_candidate_query = projection->preview_hypothesis_events(two_candidate_events);
+    ASSERT_TRUE(two_candidate_query) << (two_candidate_query ? "" : two_candidate_query.error().message);
+    const auto stale_membership = analysis::validate_analyzer_read_set_currentness(read_set, **two_candidate_query);
+    ASSERT_FALSE(stale_membership);
+    EXPECT_EQ(stale_membership.error().code, core::DiagnosticCode::conflict);
+
+    const auto recipe = core::DerivationRecord::create(first.id, "read-set:test-root", {});
+    const auto supported_events =
+        std::array{core::events::HypothesisEvent{first}, core::events::HypothesisEvent{recipe},
+                   core::events::HypothesisEvent{core::events::HypothesisSupportActivation{
+                       recipe.id, core::SupportActivationId{"read-set:test-support"}}}};
+    const auto supported_query = projection->preview_hypothesis_events(supported_events);
+    ASSERT_TRUE(supported_query) << (supported_query ? "" : supported_query.error().message);
+    const auto stale_eligibility = analysis::validate_analyzer_read_set_currentness(read_set, **supported_query);
+    ASSERT_FALSE(stale_eligibility);
+    EXPECT_EQ(stale_eligibility.error().code, core::DiagnosticCode::conflict);
+}
+
+/// Verifies a function-candidate partition changes when another body interpretation appears at the same entry.
+TEST(RuntimeInfrastructureTest, FunctionCandidatePartitionCurrentnessTracksCandidateMembership) {
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"body-read-currentness"});
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x4400U};
+    const auto subject = core::function_body_subject("body-read-currentness", entry);
+    const core::ScopeRef scope{"resource:body-read-currentness"};
+    // Builds one valid body interpretation so the test varies only candidate-set membership.
+    const auto make_body_record = [&](std::uint64_t end_exclusive,
+                                      std::vector<std::uint8_t> bytes) -> core::Result<core::HypothesisRecord> {
+        const core::FunctionBodyHypothesisPayload payload{
+            entry, {{entry.offset, end_exclusive}}, {entry.offset}, {{entry.offset, std::move(bytes)}}};
+        const auto encoded = core::encode_function_body_hypothesis_payload(payload);
+        if (!encoded)
+            return core::Result<core::HypothesisRecord>{std::unexpected(encoded.error())};
+        return core::HypothesisRecord::create(
+            core::HypothesisIdentity{"FunctionBodyHypothesis.v1", subject, *encoded, scope, {}});
+    };
+    const auto first = make_body_record(entry.offset + 1U, {0x90U});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    const auto first_events = std::array{core::events::HypothesisEvent{*first}};
+    const auto first_query = projection->preview_hypothesis_events(first_events);
+    ASSERT_TRUE(first_query) << (first_query ? "" : first_query.error().message);
+
+    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::function_candidate_set,
+                                                     subject.value(), "placeholder", true};
+    const auto first_token = analysis::current_analyzer_partition_fingerprint(partition, **first_query);
+    ASSERT_TRUE(first_token) << (first_token ? "" : first_token.error().message);
+    partition.content_fingerprint = *first_token;
+    core::contracts::AnalyzerReadSet read_set;
+    read_set.partitions.push_back(partition);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, **first_query));
+
+    const auto second = make_body_record(entry.offset + 2U, {0x90U, 0xc3U});
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    const auto two_body_events =
+        std::array{core::events::HypothesisEvent{*first}, core::events::HypothesisEvent{*second}};
+    const auto two_body_query = projection->preview_hypothesis_events(two_body_events);
+    ASSERT_TRUE(two_body_query) << (two_body_query ? "" : two_body_query.error().message);
+
+    const auto stale = analysis::validate_analyzer_read_set_currentness(read_set, **two_body_query);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error().code, core::DiagnosticCode::conflict);
+}
+
+/// Verifies exact function rows detect absence and content changes without staling after unrelated model commits.
+TEST(RuntimeInfrastructureTest, ProjectModelFunctionPartitionTracksExactRowAndIgnoresUnrelatedRows) {
+    const core::ProjectId project_id{"model-row-currentness"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x5100U};
+    const core::contracts::ProjectModelPartition scope{core::contracts::ProjectModelPartitionKind::function_entry,
+                                                       entry};
+    const auto encoded_scope = core::contracts::encode_project_model_partition_key(scope);
+    ASSERT_TRUE(encoded_scope) << (encoded_scope ? "" : encoded_scope.error().message);
+    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::project_model,
+                                                     *encoded_scope, "placeholder", true};
+
+    const auto empty_view = projection->pinned_snapshot();
+    const auto absent_token = analysis::current_analyzer_partition_fingerprint(partition, *empty_view);
+    ASSERT_TRUE(absent_token) << (absent_token ? "" : absent_token.error().message);
+    partition.content_fingerprint = *absent_token;
+    core::contracts::AnalyzerReadSet read_set;
+    read_set.partitions.push_back(partition);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *empty_view));
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"test-function-5100"}, entry};
+    function.name = "FUN_5100";
+    function.analysis_status = "decoded";
+    function.body.add(core::AddressRange{entry, core::Address{entry.space, entry.offset + 1U}});
+    const auto function_event = core::events::function_state_changed(
+        project_id, function, core::CorrelationId{"model-row-currentness"}, "test");
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(function_event, 1U, "function-row-one")));
+    const auto function_view = projection->pinned_snapshot();
+    const auto stale_absent = analysis::validate_analyzer_read_set_currentness(read_set, *function_view);
+    ASSERT_FALSE(stale_absent);
+    EXPECT_EQ(stale_absent.error().code, core::DiagnosticCode::conflict);
+
+    const auto present_token = analysis::current_analyzer_partition_fingerprint(partition, *function_view);
+    ASSERT_TRUE(present_token) << (present_token ? "" : present_token.error().message);
+    read_set.partitions.front().content_fingerprint = *present_token;
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *function_view));
+
+    core::Instruction unrelated_instruction;
+    unrelated_instruction.key =
+        core::InstructionKey{core::EntityId{"instruction-5200"}, core::Address{entry.space, entry.offset + 0x100U}};
+    unrelated_instruction.length = 1U;
+    unrelated_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    unrelated_instruction.mnemonic = "nop";
+    unrelated_instruction.assembly = "nop";
+    const auto unrelated_event = core::events::listing_state_changed(project_id, unrelated_instruction,
+                                                                     core::CorrelationId{"model-row-currentness"});
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(unrelated_event, 2U, "unrelated-row-two")));
+    const auto unrelated_view = projection->pinned_snapshot();
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *unrelated_view));
+    // Pinned snapshots retain the original absence even after the live projection gains the row.
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(
+        core::contracts::AnalyzerReadSet{
+            {},
+            {core::contracts::AnalyzerPartitionRead{core::contracts::AnalyzerPartitionKind::project_model,
+                                                    *encoded_scope, *absent_token, true}}},
+        *empty_view));
+
+    function.name = "FUN_5100_renamed";
+    const auto changed_event = core::events::function_state_changed(
+        project_id, function, core::CorrelationId{"model-row-currentness"}, "test");
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(changed_event, 3U, "function-row-three")));
+    const auto changed_view = projection->pinned_snapshot();
+    const auto stale_content = analysis::validate_analyzer_read_set_currentness(read_set, *changed_view);
+    ASSERT_FALSE(stale_content);
+    EXPECT_EQ(stale_content.error().code, core::DiagnosticCode::conflict);
+}
+
+/// Verifies exact instruction rows distinguish absence, bytes, and semantics while ignoring other addresses.
+TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionTracksExactRowContent) {
+    const core::ProjectId project_id{"instruction-row-currentness"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const core::Address address{core::AddressSpaceId{"ram"}, 0x6200U};
+    const core::contracts::ProjectModelPartition scope{core::contracts::ProjectModelPartitionKind::instruction_address,
+                                                       address};
+    const auto encoded_scope = core::contracts::encode_project_model_partition_key(scope);
+    ASSERT_TRUE(encoded_scope) << (encoded_scope ? "" : encoded_scope.error().message);
+    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::project_model,
+                                                     *encoded_scope, "placeholder", true};
+    const auto empty_view = projection->pinned_snapshot();
+    const auto absent_token = analysis::current_analyzer_partition_fingerprint(partition, *empty_view);
+    ASSERT_TRUE(absent_token) << (absent_token ? "" : absent_token.error().message);
+    partition.content_fingerprint = *absent_token;
+    core::contracts::AnalyzerReadSet read_set;
+    read_set.partitions.push_back(partition);
+
+    core::Instruction other;
+    other.key =
+        core::InstructionKey{core::EntityId{"instruction-6300"}, core::Address{address.space, address.offset + 0x100U}};
+    other.length = 1U;
+    other.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    other.mnemonic = "nop";
+    other.assembly = "nop";
+    const auto other_event =
+        core::events::listing_state_changed(project_id, other, core::CorrelationId{"instruction-row-currentness"});
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(other_event, 1U, "other-instruction-one")));
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *projection->pinned_snapshot()));
+
+    core::Instruction target = other;
+    target.key = core::InstructionKey{core::EntityId{"instruction-6200"}, address};
+    target.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x89U}};
+    target.length = 2U;
+    target.mnemonic = "mov";
+    target.assembly = "mov rax, rbx";
+    const auto target_event =
+        core::events::listing_state_changed(project_id, target, core::CorrelationId{"instruction-row-currentness"});
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(target_event, 2U, "target-instruction-two")));
+    const auto target_view = projection->pinned_snapshot();
+    const auto stale_absent = analysis::validate_analyzer_read_set_currentness(read_set, *target_view);
+    ASSERT_FALSE(stale_absent);
+    EXPECT_EQ(stale_absent.error().code, core::DiagnosticCode::conflict);
+
+    const auto present_token = analysis::current_analyzer_partition_fingerprint(partition, *target_view);
+    ASSERT_TRUE(present_token) << (present_token ? "" : present_token.error().message);
+    read_set.partitions.front().content_fingerprint = *present_token;
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *target_view));
+    target.assembly = "mov rax, rcx";
+    const auto changed_event =
+        core::events::listing_state_changed(project_id, target, core::CorrelationId{"instruction-row-currentness"});
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(changed_event, 3U, "target-instruction-three")));
+    const auto changed_view = projection->pinned_snapshot();
+    const auto stale_content = analysis::validate_analyzer_read_set_currentness(read_set, *changed_view);
+    ASSERT_FALSE(stale_content);
+    EXPECT_EQ(stale_content.error().code, core::DiagnosticCode::conflict);
+}
+
+/// Verifies project-model scope keys round-trip exactly and reject malformed or non-canonical address spellings.
+TEST(RuntimeInfrastructureTest, ProjectModelPartitionKeysAreVersionedAndCanonical) {
+    const core::contracts::ProjectModelPartition scope{core::contracts::ProjectModelPartitionKind::instruction_address,
+                                                       core::Address{core::AddressSpaceId{"overlay:ram"}, 0xA123U}};
+    const auto encoded = core::contracts::encode_project_model_partition_key(scope);
+    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+    const auto decoded = core::contracts::decode_project_model_partition_key(*encoded);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    EXPECT_EQ(*decoded, scope);
+    EXPECT_FALSE(core::contracts::decode_project_model_partition_key("project-model-partition.v1"));
+    EXPECT_FALSE(core::contracts::decode_project_model_partition_key("project-model-partition.v1"
+                                                                     "19:instruction-address3:ram04:4123"));
+    EXPECT_FALSE(core::contracts::decode_project_model_partition_key("project-model-partition.v1"
+                                                                     "19:instruction-address3:ram5:04123"));
+}
+
+/// Verifies range sets, including an empty range set, and reference sources have distinct canonical project-model keys
+/// with exact address scope.
+TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionKeysRoundTripAndRejectAliases) {
+    const core::contracts::ProjectModelPartition empty_range_scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range, core::Address{}, {}};
+    const auto empty_range_key = core::contracts::encode_project_model_partition_key(empty_range_scope);
+    ASSERT_TRUE(empty_range_key) << (empty_range_key ? "" : empty_range_key.error().message);
+    const auto decoded_empty_range = core::contracts::decode_project_model_partition_key(*empty_range_key);
+    ASSERT_TRUE(decoded_empty_range) << (decoded_empty_range ? "" : decoded_empty_range.error().message);
+    EXPECT_EQ(*decoded_empty_range, empty_range_scope);
+
+    core::AddressRangeSet ranges;
+    ranges.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x7000U},
+                                  core::Address{core::AddressSpaceId{"ram"}, 0x700fU}});
+    ranges.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x7020U},
+                                  core::Address{core::AddressSpaceId{"ram"}, 0x702fU}});
+    const core::contracts::ProjectModelPartition range_scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range, core::Address{}, ranges.ranges()};
+    const auto range_key = core::contracts::encode_project_model_partition_key(range_scope);
+    ASSERT_TRUE(range_key) << (range_key ? "" : range_key.error().message);
+    const auto decoded_range = core::contracts::decode_project_model_partition_key(*range_key);
+    ASSERT_TRUE(decoded_range) << (decoded_range ? "" : decoded_range.error().message);
+    EXPECT_EQ(*decoded_range, range_scope);
+
+    const core::contracts::ProjectModelPartition reference_scope{
+        core::contracts::ProjectModelPartitionKind::references_from,
+        core::Address{core::AddressSpaceId{"ram"}, 0x7008U}};
+    const auto reference_key = core::contracts::encode_project_model_partition_key(reference_scope);
+    ASSERT_TRUE(reference_key) << (reference_key ? "" : reference_key.error().message);
+    const auto decoded_reference = core::contracts::decode_project_model_partition_key(*reference_key);
+    ASSERT_TRUE(decoded_reference) << (decoded_reference ? "" : decoded_reference.error().message);
+    EXPECT_EQ(*decoded_reference, reference_scope);
+    EXPECT_NE(*range_key, *reference_key);
+
+    auto non_normalized = range_scope;
+    non_normalized.ranges.push_back(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x7008U},
+                                                       core::Address{core::AddressSpaceId{"ram"}, 0x7010U}});
+    EXPECT_FALSE(core::contracts::encode_project_model_partition_key(non_normalized));
+    EXPECT_FALSE(core::contracts::decode_project_model_partition_key(*range_key + "x"));
+}
+
+/// Verifies instruction-range currentness tracks membership and content while ignoring instructions outside its ranges.
+TEST(RuntimeInfrastructureTest, ProjectModelInstructionRangeTracksMembershipContentAndIsolation) {
+    const core::ProjectId project_id{"instruction-range-currentness"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const core::AddressRange range{core::Address{core::AddressSpaceId{"ram"}, 0x7000U},
+                                   core::Address{core::AddressSpaceId{"ram"}, 0x70ffU}};
+    const core::contracts::ProjectModelPartition scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range, core::Address{}, {range}};
+    const auto encoded_scope = core::contracts::encode_project_model_partition_key(scope);
+    ASSERT_TRUE(encoded_scope) << (encoded_scope ? "" : encoded_scope.error().message);
+    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::project_model,
+                                                     *encoded_scope, "placeholder", true};
+    const auto empty_view = projection->pinned_snapshot();
+    const auto absent_token = analysis::current_analyzer_partition_fingerprint(partition, *empty_view);
+    ASSERT_TRUE(absent_token) << (absent_token ? "" : absent_token.error().message);
+    core::contracts::AnalyzerReadSet read_set{{}, {partition}};
+    read_set.partitions.front().content_fingerprint = *absent_token;
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *empty_view));
+
+    // Empty range sets are valid negative reads, so their page and fingerprint remain empty even when unrelated
+    // instructions are later added.
+    const core::contracts::ProjectModelPartition empty_scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range, core::Address{}, {}};
+    const auto empty_page = empty_view->project_model_partition_page(empty_scope, 0U, 64U);
+    ASSERT_TRUE(empty_page) << (empty_page ? "" : empty_page.error().message);
+    EXPECT_EQ(empty_page->total_count, 0U);
+    EXPECT_TRUE(std::holds_alternative<std::vector<core::Instruction>>(empty_page->rows));
+    const auto empty_scope_key = core::contracts::encode_project_model_partition_key(empty_scope);
+    ASSERT_TRUE(empty_scope_key) << (empty_scope_key ? "" : empty_scope_key.error().message);
+    const core::contracts::AnalyzerPartitionRead empty_partition{core::contracts::AnalyzerPartitionKind::project_model,
+                                                                 *empty_scope_key, "placeholder", true};
+    const auto empty_scope_token = analysis::current_analyzer_partition_fingerprint(empty_partition, *empty_view);
+    ASSERT_TRUE(empty_scope_token) << (empty_scope_token ? "" : empty_scope_token.error().message);
+
+    core::Instruction unrelated;
+    unrelated.key = core::InstructionKey{core::EntityId{"instruction-outside-range"},
+                                         core::Address{range.start.space, range.end.offset + 1U}};
+    unrelated.length = 1U;
+    unrelated.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    unrelated.mnemonic = "nop";
+    unrelated.assembly = "nop";
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::listing_state_changed(project_id, unrelated, core::CorrelationId{"range-currentness"}), 1U,
+        "range-unrelated-instruction")));
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *projection->pinned_snapshot()));
+    const core::contracts::AnalyzerReadSet empty_range_read{
+        {}, {{empty_partition.kind, *empty_scope_key, *empty_scope_token, true}}};
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(empty_range_read, *projection->pinned_snapshot()));
+
+    core::Instruction target = unrelated;
+    target.key = core::InstructionKey{core::EntityId{"instruction-in-range"},
+                                      core::Address{range.start.space, range.start.offset + 4U}};
+    target.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x89U}};
+    target.length = 2U;
+    target.mnemonic = "mov";
+    target.assembly = "mov rax, rbx";
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::listing_state_changed(project_id, target, core::CorrelationId{"range-currentness"}), 2U,
+        "range-target-instruction")));
+    const auto target_view = projection->pinned_snapshot();
+    const auto stale_membership = analysis::validate_analyzer_read_set_currentness(read_set, *target_view);
+    ASSERT_FALSE(stale_membership);
+    EXPECT_EQ(stale_membership.error().code, core::DiagnosticCode::conflict);
+
+    const auto target_token = analysis::current_analyzer_partition_fingerprint(partition, *target_view);
+    ASSERT_TRUE(target_token) << (target_token ? "" : target_token.error().message);
+    read_set.partitions.front().content_fingerprint = *target_token;
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *target_view));
+    target.assembly = "mov rax, rcx";
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::listing_state_changed(project_id, target, core::CorrelationId{"range-currentness"}), 3U,
+        "range-edited-instruction")));
+    const auto stale_content =
+        analysis::validate_analyzer_read_set_currentness(read_set, *projection->pinned_snapshot());
+    ASSERT_FALSE(stale_content);
+    EXPECT_EQ(stale_content.error().code, core::DiagnosticCode::conflict);
+    const core::contracts::AnalyzerReadSet original_read{{}, {{partition.kind, *encoded_scope, *absent_token, true}}};
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(original_read, *empty_view));
+}
+
+/// Verifies range pages stay bounded across the 64-row boundary and reject inconsistent provider page shapes.
+TEST(RuntimeInfrastructureTest, ProjectModelInstructionRangePagesAreBoundedAndValidated) {
+    constexpr std::size_t instruction_count{70U};
+    const core::ProjectId project_id{"instruction-range-pages"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(instruction_count);
+    for (std::size_t index = 0U; index < instruction_count; ++index) {
+        core::Instruction instruction;
+        const auto offset = 0x8000U + index;
+        instruction.key = core::InstructionKey{core::EntityId{"range-page-" + std::to_string(index)},
+                                               core::Address{core::AddressSpaceId{"ram"}, offset}};
+        instruction.length = 1U;
+        instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+        instruction.mnemonic = "nop";
+        instruction.assembly = "nop";
+        events.push_back(make_projection_test_envelope(
+            core::events::listing_state_changed(project_id, instruction, core::CorrelationId{"range-pages"}),
+            index + 1U, "range-page-event-" + std::to_string(index)));
+    }
+    ASSERT_TRUE(projection->apply_batch(events));
+    const core::contracts::ProjectModelPartition scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range,
+        core::Address{},
+        {core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x8000U},
+                            core::Address{core::AddressSpaceId{"ram"}, 0x80ffU}}}};
+    const auto query = projection->pinned_snapshot();
+    const auto first_page = query->project_model_partition_page(scope, 0U, 64U);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    EXPECT_EQ(first_page->total_count, instruction_count);
+    EXPECT_EQ(std::get<std::vector<core::Instruction>>(first_page->rows).size(), 64U);
+    ASSERT_TRUE(core::contracts::validate_project_model_partition_page(*first_page, scope.kind, 0U, 64U));
+    const auto second_page = query->project_model_partition_page(scope, 64U, 64U);
+    ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
+    EXPECT_EQ(std::get<std::vector<core::Instruction>>(second_page->rows).size(), 6U);
+    ASSERT_TRUE(
+        core::contracts::validate_project_model_partition_page(*second_page, scope.kind, 64U, 64U, instruction_count));
+    auto malformed = *second_page;
+    malformed.total_count += 1U;
+    EXPECT_FALSE(
+        core::contracts::validate_project_model_partition_page(malformed, scope.kind, 64U, 64U, instruction_count));
+
+    const auto encoded_scope = core::contracts::encode_project_model_partition_key(scope);
+    ASSERT_TRUE(encoded_scope);
+    const core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::project_model,
+                                                           *encoded_scope, "placeholder", true};
+    const auto token = analysis::current_analyzer_partition_fingerprint(partition, *query);
+    EXPECT_TRUE(token) << (token ? "" : token.error().message);
+}
+
+/// Verifies range and source-address providers reject oversized scopes before copying a partial page.
+TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionPagesRejectOversizedQueries) {
+    constexpr std::size_t oversized_count{core::contracts::maximum_project_model_partition_rows + 1U};
+    std::shared_mutex mutex;
+    core::Revision revision{};
+    std::map<std::string, std::uint64_t> modified_at;
+    std::map<core::Address, core::Instruction> instructions;
+    std::map<core::Address, core::FunctionSnapshot> functions;
+    std::map<core::EntityId, core::MemoryRegion> regions;
+    std::map<core::EntityId, core::Symbol> symbols;
+    std::vector<core::Reference> references;
+    const core::Address source{core::AddressSpaceId{"ram"}, 0xA000U};
+    for (std::size_t index = 0U; index < oversized_count; ++index) {
+        const auto address = core::Address{source.space, source.offset + index};
+        core::Instruction instruction;
+        instruction.key =
+            core::InstructionKey{core::EntityId{"over-limit-instruction-" + std::to_string(index)}, address};
+        instructions.emplace(address, std::move(instruction));
+        core::Reference reference;
+        reference.id = core::EntityId{"over-limit-reference-" + std::to_string(index)};
+        reference.source = source;
+        references.push_back(std::move(reference));
+    }
+    std::map<std::string, core::DataTypeDescriptor> types;
+    std::map<std::string, core::DataTypeFileBinding> type_files;
+    const projections::software_model::query::QueryContext context{
+        mutex, revision, modified_at, instructions, functions, regions, symbols, references, types, type_files};
+    const core::contracts::ProjectModelPartition instruction_scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range,
+        core::Address{},
+        {core::AddressRange{source, core::Address{source.space, source.offset + oversized_count - 1U}}}};
+    const auto instruction_page = projections::software_model::query::SoftwareModelQuery::partition_page(
+        context, instruction_scope, 0U, core::contracts::maximum_project_model_enumeration_page_size);
+    ASSERT_FALSE(instruction_page);
+    EXPECT_EQ(instruction_page.error().code, core::DiagnosticCode::resource_unavailable);
+
+    const core::contracts::ProjectModelPartition reference_scope{
+        core::contracts::ProjectModelPartitionKind::references_from, source};
+    const auto reference_page = projections::software_model::query::SoftwareModelQuery::partition_page(
+        context, reference_scope, 0U, core::contracts::maximum_project_model_enumeration_page_size);
+    ASSERT_FALSE(reference_page);
+    EXPECT_EQ(reference_page.error().code, core::DiagnosticCode::resource_unavailable);
+}
+
+/// Verifies references-from keys and empty negative reads are isolated to the exact source address.
+TEST(RuntimeInfrastructureTest, ProjectModelReferencesFromCurrentnessIsAddressScoped) {
+    const core::ProjectId project_id{"references-from-currentness"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const core::Address source{core::AddressSpaceId{"ram"}, 0x9100U};
+    const core::contracts::ProjectModelPartition scope{core::contracts::ProjectModelPartitionKind::references_from,
+                                                       source};
+    const auto encoded_scope = core::contracts::encode_project_model_partition_key(scope);
+    ASSERT_TRUE(encoded_scope) << (encoded_scope ? "" : encoded_scope.error().message);
+    const core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::project_model,
+                                                           *encoded_scope, "placeholder", true};
+    const auto initial_view = projection->pinned_snapshot();
+    const auto empty_token = analysis::current_analyzer_partition_fingerprint(partition, *initial_view);
+    ASSERT_TRUE(empty_token) << (empty_token ? "" : empty_token.error().message);
+    const core::contracts::AnalyzerReadSet read_set{{}, {{partition.kind, partition.stable_key, *empty_token, true}}};
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *initial_view));
+    const auto empty_page = initial_view->project_model_partition_page(scope, 0U, 64U);
+    ASSERT_TRUE(empty_page) << (empty_page ? "" : empty_page.error().message);
+    EXPECT_EQ(empty_page->total_count, 0U);
+    ASSERT_TRUE(core::contracts::validate_project_model_partition_page(*empty_page, scope.kind, 0U, 64U));
+
+    core::Instruction unrelated;
+    unrelated.key = core::InstructionKey{core::EntityId{"references-unrelated-instruction"},
+                                         core::Address{source.space, source.offset + 1U}};
+    unrelated.length = 1U;
+    unrelated.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    unrelated.mnemonic = "nop";
+    unrelated.assembly = "nop";
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::listing_state_changed(project_id, unrelated, core::CorrelationId{"reference-source"}), 1U,
+        "references-unrelated-event")));
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *projection->pinned_snapshot()));
+    const auto other_source_key = core::contracts::encode_project_model_partition_key(
+        core::contracts::ProjectModelPartition{core::contracts::ProjectModelPartitionKind::references_from,
+                                               core::Address{source.space, source.offset + 1U}});
+    ASSERT_TRUE(other_source_key);
+    EXPECT_NE(*encoded_scope, *other_source_key);
+
+    // This projection currently has no reference-state event, so a synthetic query context verifies page behavior
+    // for populated sources without claiming that production event replay can publish those rows yet.
+    std::shared_mutex mutex;
+    core::Revision revision{};
+    std::map<std::string, std::uint64_t> modified_at;
+    std::map<core::Address, core::Instruction> instructions;
+    std::map<core::Address, core::FunctionSnapshot> functions;
+    std::map<core::EntityId, core::MemoryRegion> regions;
+    std::map<core::EntityId, core::Symbol> symbols;
+    std::vector<core::Reference> references;
+    core::Reference first;
+    first.id = core::EntityId{"source-reference-one"};
+    first.source = source;
+    first.target = core::Address{source.space, source.offset + 0x20U};
+    first.provenance = "operand 0";
+    references.push_back(first);
+    core::Reference second = first;
+    second.id = core::EntityId{"source-reference-two"};
+    second.target = core::Address{source.space, source.offset + 0x40U};
+    references.push_back(second);
+    core::Reference other_source = first;
+    other_source.id = core::EntityId{"other-source-reference"};
+    other_source.source = core::Address{source.space, source.offset + 1U};
+    references.push_back(other_source);
+    std::map<std::string, core::DataTypeDescriptor> types;
+    std::map<std::string, core::DataTypeFileBinding> type_files;
+    const projections::software_model::query::QueryContext context{
+        mutex, revision, modified_at, instructions, functions, regions, symbols, references, types, type_files};
+    const auto first_reference_page =
+        projections::software_model::query::SoftwareModelQuery::partition_page(context, scope, 0U, 1U);
+    ASSERT_TRUE(first_reference_page) << (first_reference_page ? "" : first_reference_page.error().message);
+    EXPECT_EQ(first_reference_page->total_count, 2U);
+    const auto first_reference_rows = std::get<std::vector<core::Reference>>(first_reference_page->rows);
+    ASSERT_EQ(first_reference_rows.size(), 1U);
+    EXPECT_EQ(first_reference_rows.front().id, first.id);
+    const auto second_reference_page =
+        projections::software_model::query::SoftwareModelQuery::partition_page(context, scope, 1U, 1U);
+    ASSERT_TRUE(second_reference_page) << (second_reference_page ? "" : second_reference_page.error().message);
+    const auto second_reference_rows = std::get<std::vector<core::Reference>>(second_reference_page->rows);
+    ASSERT_EQ(second_reference_rows.size(), 1U);
+    EXPECT_EQ(second_reference_rows.front().id, second.id);
+
+    core::contracts::ProjectModelPartitionPage wrong_family{core::contracts::ProjectModelPartitionKind::references_from,
+                                                            0U, 1U, std::vector<core::Instruction>{}};
+    EXPECT_FALSE(core::contracts::validate_project_model_partition_page(
+        wrong_family, core::contracts::ProjectModelPartitionKind::references_from, 0U, 1U));
+}
+
+/// Verifies whole-collection partition keys round-trip and reject non-canonical or unsupported scopes.
+TEST(RuntimeInfrastructureTest, ProjectModelEnumerationKeysAreVersionedAndCanonical) {
+    const std::vector<core::contracts::ProjectModelEnumerationKind> kinds{
+        core::contracts::ProjectModelEnumerationKind::functions,
+        core::contracts::ProjectModelEnumerationKind::instructions,
+        core::contracts::ProjectModelEnumerationKind::data_objects,
+        core::contracts::ProjectModelEnumerationKind::symbols,
+        core::contracts::ProjectModelEnumerationKind::memory_regions,
+        core::contracts::ProjectModelEnumerationKind::data_types,
+        core::contracts::ProjectModelEnumerationKind::data_type_files};
+    for (const auto kind : kinds) {
+        const core::contracts::ProjectModelEnumeration enumeration{kind};
+        const auto encoded = core::contracts::encode_project_model_enumeration_key(enumeration);
+        ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+        const auto decoded = core::contracts::decode_project_model_enumeration_key(*encoded);
+        ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+        EXPECT_EQ(*decoded, enumeration);
+    }
+    EXPECT_FALSE(core::contracts::decode_project_model_enumeration_key("project-model-enumeration.v1"));
+    EXPECT_FALSE(core::contracts::decode_project_model_enumeration_key("project-model-enumeration.v101:functions"));
+    EXPECT_FALSE(core::contracts::decode_project_model_enumeration_key("project-model-enumeration.v18:functionsx"));
+    EXPECT_FALSE(core::contracts::decode_project_model_enumeration_key("project-model-enumeration.v18:unknowns"));
+}
+
+/// Verifies page providers copy stable bounded slices and the fingerprint consumes every row across page boundaries.
+TEST(RuntimeInfrastructureTest, ProjectModelEnumerationPagesAreStableAndBounded) {
+    constexpr std::size_t row_count{130U};
+    const core::ProjectId project_id{"model-enumeration-pages"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(row_count);
+    for (std::size_t index = 0U; index < row_count; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"page-symbol-" + std::to_string(index)};
+        symbol.name = "symbol-" + std::to_string(index);
+        events.push_back(make_projection_test_envelope(
+            core::events::symbol_state_changed(project_id, symbol, core::CorrelationId{"model-enumeration-pages"}),
+            index + 1U, "page-symbol-event-" + std::to_string(index)));
+    }
+    ASSERT_TRUE(projection->apply_batch(events));
+    const auto query = projection->pinned_snapshot();
+    const core::contracts::ProjectModelEnumeration enumeration{core::contracts::ProjectModelEnumerationKind::symbols};
+    std::size_t offset{};
+    std::vector<std::string> observed_ids;
+    while (true) {
+        auto page = query->project_model_enumeration_page(enumeration, offset,
+                                                          core::contracts::maximum_project_model_enumeration_page_size);
+        ASSERT_TRUE(page) << (page ? "" : page.error().message);
+        ASSERT_TRUE(core::contracts::validate_project_model_enumeration_page(
+            *page, enumeration.kind, offset, core::contracts::maximum_project_model_enumeration_page_size,
+            offset == 0U ? std::nullopt : std::optional<std::size_t>{row_count}));
+        ASSERT_EQ(page->total_count, row_count);
+        const auto* symbols = std::get_if<std::vector<core::Symbol>>(&page->rows);
+        ASSERT_NE(symbols, nullptr);
+        EXPECT_LE(symbols->size(), core::contracts::maximum_project_model_enumeration_page_size);
+        for (const auto& symbol : *symbols)
+            observed_ids.push_back(symbol.id.value());
+        offset += symbols->size();
+        if (offset == row_count)
+            break;
+        ASSERT_FALSE(symbols->empty());
+    }
+    ASSERT_EQ(observed_ids.size(), row_count);
+    EXPECT_TRUE(std::ranges::is_sorted(observed_ids));
+
+    const auto key = core::contracts::encode_project_model_enumeration_key(enumeration);
+    ASSERT_TRUE(key) << (key ? "" : key.error().message);
+    const core::contracts::AnalyzerPartitionRead read{core::contracts::AnalyzerPartitionKind::project_model, *key, "",
+                                                      true};
+    const auto fingerprint = analysis::current_analyzer_partition_fingerprint(read, *query);
+    ASSERT_TRUE(fingerprint) << (fingerprint ? "" : fingerprint.error().message);
+}
+
+/// Verifies malformed page identity, counts, row variants, and limits fail closed before a fingerprint is trusted.
+TEST(RuntimeInfrastructureTest, ProjectModelEnumerationPageValidatorRejectsMalformedResponses) {
+    using Kind = core::contracts::ProjectModelEnumerationKind;
+    using Page = core::contracts::ProjectModelEnumerationPage;
+    constexpr std::size_t limit{2U};
+    /// Builds the canonical two-symbol response used as the valid reference shape for malformed cases.
+    const auto valid_page = [] {
+        core::Symbol first;
+        first.id = core::EntityId{"a"};
+        core::Symbol second;
+        second.id = core::EntityId{"b"};
+        return Page{Kind::symbols, 0U, 2U, std::vector<core::Symbol>{first, second}};
+    };
+    const auto valid = valid_page();
+    EXPECT_TRUE(core::contracts::validate_project_model_enumeration_page(valid, Kind::symbols, 0U, limit));
+
+    auto wrong_kind = valid;
+    wrong_kind.kind = Kind::functions;
+    EXPECT_FALSE(core::contracts::validate_project_model_enumeration_page(wrong_kind, Kind::symbols, 0U, limit));
+    EXPECT_FALSE(core::contracts::validate_project_model_enumeration_page(valid, Kind::symbols, 1U, limit));
+    EXPECT_FALSE(core::contracts::validate_project_model_enumeration_page(valid, Kind::symbols, 0U, limit, 3U));
+
+    auto wrong_variant = valid;
+    wrong_variant.rows = std::vector<core::Instruction>{};
+    EXPECT_FALSE(core::contracts::validate_project_model_enumeration_page(wrong_variant, Kind::symbols, 0U, limit));
+    auto short_page = valid;
+    std::get<std::vector<core::Symbol>>(short_page.rows).pop_back();
+    EXPECT_FALSE(core::contracts::validate_project_model_enumeration_page(short_page, Kind::symbols, 0U, limit));
+    EXPECT_FALSE(core::contracts::validate_project_model_enumeration_page(
+        valid, Kind::symbols, 0U, core::contracts::maximum_project_model_enumeration_page_size + 1U));
+}
+
+/// Verifies collection membership/content currentness is scoped per model family and remains stable across unrelated
+/// commits.
+TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScopedRowChanges) {
+    const core::ProjectId project_id{"model-enumeration-currentness"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const auto empty_view = projection->pinned_snapshot();
+    const std::vector<core::contracts::ProjectModelEnumerationKind> kinds{
+        core::contracts::ProjectModelEnumerationKind::functions,
+        core::contracts::ProjectModelEnumerationKind::instructions,
+        core::contracts::ProjectModelEnumerationKind::data_objects,
+        core::contracts::ProjectModelEnumerationKind::symbols,
+        core::contracts::ProjectModelEnumerationKind::memory_regions,
+        core::contracts::ProjectModelEnumerationKind::data_types,
+        core::contracts::ProjectModelEnumerationKind::data_type_files};
+    std::map<core::contracts::ProjectModelEnumerationKind, core::contracts::AnalyzerPartitionRead> reads;
+    for (const auto kind : kinds) {
+        const auto key = core::contracts::encode_project_model_enumeration_key({kind});
+        ASSERT_TRUE(key) << (key ? "" : key.error().message);
+        core::contracts::AnalyzerPartitionRead read{core::contracts::AnalyzerPartitionKind::project_model, *key, "",
+                                                    true};
+        const auto token = analysis::current_analyzer_partition_fingerprint(read, *empty_view);
+        ASSERT_TRUE(token) << (token ? "" : token.error().message);
+        read.content_fingerprint = *token;
+        reads.emplace(kind, std::move(read));
+    }
+
+    // This helper validates a single collection so one stale family cannot hide another family's result.
+    const auto is_current = [&](core::contracts::ProjectModelEnumerationKind kind,
+                                const core::contracts::IProjectQuery& query) {
+        core::contracts::AnalyzerReadSet read_set{{}, {reads.at(kind)}};
+        return analysis::validate_analyzer_read_set_currentness(read_set, query).has_value();
+    };
+    core::FunctionSnapshot function;
+    function.key =
+        core::FunctionKey{core::EntityId{"enum-function"}, core::Address{core::AddressSpaceId{"ram"}, 0x8100U}};
+    function.name = "FUN_8100";
+    function.analysis_status = "decoded";
+    function.body.add(core::AddressRange{function.key.entry,
+                                         core::Address{function.key.entry.space, function.key.entry.offset + 1U}});
+    core::Instruction instruction;
+    instruction.key =
+        core::InstructionKey{core::EntityId{"enum-instruction"}, core::Address{core::AddressSpaceId{"ram"}, 0x8200U}};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.assembly = "nop";
+    core::Symbol symbol;
+    symbol.id = core::EntityId{"enum-symbol"};
+    symbol.address = function.key.entry;
+    symbol.name = "initial-name";
+    core::MemoryRegion region;
+    region.id = core::EntityId{"enum-region"};
+    region.range = core::AddressRange{function.key.entry,
+                                      core::Address{function.key.entry.space, function.key.entry.offset + 0x20U}};
+    region.name = "image-region";
+    region.permissions.readable = true;
+    core::DataTypeDescriptor type;
+    type.id = "enum-type";
+    type.name = "EnumType";
+    type.kind = core::DataTypeKind::structure;
+    type.size = 4U;
+    type.alignment = 4U;
+    core::DataTypeFileBinding type_file;
+    type_file.id = "enum-type-file";
+    type_file.relative_path = "types/enum-type.h";
+    type_file.type_ids = {type.id};
+    std::vector<core::events::EventEnvelope> events;
+    events.push_back(make_projection_test_envelope(
+        core::events::function_state_changed(project_id, function, core::CorrelationId{"enum-currentness"}, "test"), 1U,
+        "enum-function-one"));
+    events.push_back(make_projection_test_envelope(
+        core::events::listing_state_changed(project_id, instruction, core::CorrelationId{"enum-currentness"}), 2U,
+        "enum-instruction-two"));
+    events.push_back(make_projection_test_envelope(
+        core::events::symbol_state_changed(project_id, symbol, core::CorrelationId{"enum-currentness"}), 3U,
+        "enum-symbol-three"));
+    events.push_back(make_projection_test_envelope(
+        core::events::memory_state_changed(project_id, region, core::CorrelationId{"enum-currentness"}), 4U,
+        "enum-region-four"));
+    events.push_back(make_projection_test_envelope(
+        core::events::type_state_changed(project_id, type, core::CorrelationId{"enum-currentness"}), 5U,
+        "enum-type-five"));
+    events.push_back(make_projection_test_envelope(
+        core::events::type_file_state_changed(project_id, type_file, core::CorrelationId{"enum-currentness"}), 6U,
+        "enum-type-file-six"));
+    ASSERT_TRUE(projection->apply_batch(events));
+    const auto populated_view = projection->pinned_snapshot();
+    for (const auto kind : kinds)
+        EXPECT_EQ(is_current(kind, *populated_view), kind == core::contracts::ProjectModelEnumerationKind::data_objects)
+            << "Collection membership changed unexpectedly for kind " << std::to_underlying(kind);
+    // The original empty snapshot must remain an immutable view even after all live collections were populated.
+    for (const auto kind : kinds)
+        EXPECT_TRUE(is_current(kind, *empty_view));
+
+    // Capture new complete tokens before changing one row at a time so each assertion isolates collection scope.
+    for (auto& [kind, read] : reads) {
+        const auto token = analysis::current_analyzer_partition_fingerprint(read, *populated_view);
+        ASSERT_TRUE(token) << (token ? "" : token.error().message);
+        read.content_fingerprint = *token;
+    }
+    function.name = "FUN_8100_renamed";
+    const auto renamed_function = core::events::function_state_changed(
+        project_id, function, core::CorrelationId{"enum-currentness"}, "test", "function-rename-7");
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(renamed_function, 7U, "enum-function-seven")));
+    const auto renamed_view = projection->pinned_snapshot();
+    for (const auto kind : kinds)
+        EXPECT_EQ(is_current(kind, *renamed_view), kind != core::contracts::ProjectModelEnumerationKind::functions);
+
+    // A symbol update is visible only to the symbol enumeration, despite advancing the global project revision.
+    symbol.name = "renamed-symbol";
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::symbol_state_changed(project_id, symbol, core::CorrelationId{"enum-currentness"}), 8U,
+        "enum-symbol-eight")));
+    const auto renamed_symbol_view = projection->pinned_snapshot();
+    for (const auto kind : kinds)
+        EXPECT_EQ(is_current(kind, *renamed_symbol_view),
+                  kind != core::contracts::ProjectModelEnumerationKind::functions &&
+                      kind != core::contracts::ProjectModelEnumerationKind::symbols);
+
+    // Removing a type also removes its generated-file membership, so both corresponding enumeration reads stale.
+    for (auto& [kind, read] : reads) {
+        const auto token = analysis::current_analyzer_partition_fingerprint(read, *renamed_symbol_view);
+        ASSERT_TRUE(token) << (token ? "" : token.error().message);
+        read.content_fingerprint = *token;
+    }
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::type_removed(project_id, type.id, core::CorrelationId{"enum-currentness"}), 9U,
+        "enum-type-removed-nine")));
+    const auto removed_type_view = projection->pinned_snapshot();
+    for (const auto kind : kinds)
+        EXPECT_EQ(is_current(kind, *removed_type_view),
+                  kind != core::contracts::ProjectModelEnumerationKind::data_types &&
+                      kind != core::contracts::ProjectModelEnumerationKind::data_type_files);
+}
+
+/// Verifies complete collection fingerprints fail closed at both row-count and individual-row byte limits.
+TEST(RuntimeInfrastructureTest, ProjectModelEnumerationRejectsOverBudgetCollectionsAndRows) {
+    constexpr std::size_t row_limit_plus_one{4097U};
+    const core::ProjectId project_id{"model-enumeration-budget"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(row_limit_plus_one);
+    for (std::size_t index = 0; index < row_limit_plus_one; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"budget-symbol-" + std::to_string(index)};
+        symbol.name = "symbol-" + std::to_string(index);
+        events.push_back(make_projection_test_envelope(
+            core::events::symbol_state_changed(project_id, symbol, core::CorrelationId{"model-enumeration-budget"}),
+            index + 1U, "budget-symbol-event-" + std::to_string(index)));
+    }
+    ASSERT_TRUE(projection->apply_batch(events));
+    const auto oversized_page_query = projection->pinned_snapshot();
+    auto first_bounded_page = oversized_page_query->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::symbols}, 0U,
+        core::contracts::maximum_project_model_enumeration_page_size);
+    ASSERT_TRUE(first_bounded_page) << (first_bounded_page ? "" : first_bounded_page.error().message);
+    ASSERT_EQ(first_bounded_page->total_count, row_limit_plus_one);
+    ASSERT_EQ(std::get<std::vector<core::Symbol>>(first_bounded_page->rows).size(),
+              core::contracts::maximum_project_model_enumeration_page_size);
+    const auto symbols_key =
+        core::contracts::encode_project_model_enumeration_key({core::contracts::ProjectModelEnumerationKind::symbols});
+    ASSERT_TRUE(symbols_key) << (symbols_key ? "" : symbols_key.error().message);
+    core::contracts::AnalyzerPartitionRead symbols_read{core::contracts::AnalyzerPartitionKind::project_model,
+                                                        *symbols_key, "", true};
+    const auto too_many = analysis::current_analyzer_partition_fingerprint(symbols_read, *oversized_page_query);
+    ASSERT_FALSE(too_many);
+    EXPECT_EQ(too_many.error().code, core::DiagnosticCode::resource_unavailable);
+
+    auto oversized_projection =
+        std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"model-enumeration-row-budget"});
+    core::Symbol oversized_symbol;
+    oversized_symbol.id = core::EntityId{"oversized-symbol"};
+    oversized_symbol.name = std::string(256U * 1024U, 'x');
+    ASSERT_TRUE(oversized_projection->apply(make_projection_test_envelope(
+        core::events::symbol_state_changed(core::ProjectId{"model-enumeration-row-budget"}, oversized_symbol,
+                                           core::CorrelationId{"model-enumeration-row-budget"}),
+        1U, "oversized-symbol-one")));
+    const auto too_large =
+        analysis::current_analyzer_partition_fingerprint(symbols_read, *oversized_projection->pinned_snapshot());
+    ASSERT_FALSE(too_large);
+    EXPECT_EQ(too_large.error().code, core::DiagnosticCode::resource_unavailable);
+
+    // Keep each row below its individual cap while forcing the combined canonical collection over 16 MiB.
+    constexpr std::size_t aggregate_limit_row_count{66U};
+    const core::ProjectId aggregate_project{"model-enumeration-aggregate-budget"};
+    auto aggregate_projection = std::make_shared<projections::SoftwareModelProjection>(aggregate_project);
+    std::vector<core::events::EventEnvelope> aggregate_events;
+    aggregate_events.reserve(aggregate_limit_row_count);
+    for (std::size_t index = 0; index < aggregate_limit_row_count; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"aggregate-budget-symbol-" + std::to_string(index)};
+        symbol.name = std::string(252U * 1024U, static_cast<char>('a' + (index % 26U)));
+        aggregate_events.push_back(make_projection_test_envelope(
+            core::events::symbol_state_changed(aggregate_project, symbol,
+                                               core::CorrelationId{"model-enumeration-aggregate-budget"}),
+            index + 1U, "aggregate-budget-event-" + std::to_string(index)));
+    }
+    ASSERT_TRUE(aggregate_projection->apply_batch(aggregate_events));
+    const auto aggregate_limit =
+        analysis::current_analyzer_partition_fingerprint(symbols_read, *aggregate_projection->pinned_snapshot());
+    ASSERT_FALSE(aggregate_limit);
+    EXPECT_EQ(aggregate_limit.error().code, core::DiagnosticCode::resource_unavailable);
+}
+
+/// Verifies field-query partition keys preserve semantic inputs while ignoring page-only pagination details.
+TEST(RuntimeInfrastructureTest, StructFieldPartitionKeysRoundTripTargetsAndIgnorePagination) {
+    core::StructFieldQueryOptions options;
+    options.scope = core::ScopeRef{"resource:field-partition"};
+    options.condition_context = core::ConditionContextRef{"call-context:entry"};
+    options.maximum_type_states = 2048U;
+    options.maximum_routes_per_type = 12U;
+    options.maximum_context_roots = 16U;
+    options.allow_context_composition = true;
+    const std::vector<core::StructFieldQueryTarget> targets{
+        core::TypeOccurrenceRef{core::SubjectRef{"type:partition"}, core::TypeInterpretationLevel::pointee},
+        core::HypothesisId{"hypothesis:abi-endpoint"}, core::NodeRef{core::HypothesisId{"hypothesis:dfg"}, 0x42U}};
+
+    for (const auto& target : targets) {
+        options.offset = 7U;
+        options.limit = 9U;
+        const core::contracts::StructFieldQueryPartition partition{target, options};
+        const auto encoded = core::contracts::encode_struct_field_query_partition_key(partition);
+        ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+        const auto decoded = core::contracts::decode_struct_field_query_partition_key(*encoded);
+        ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+        EXPECT_EQ(decoded->target, target);
+        EXPECT_EQ(decoded->options.scope, options.scope);
+        EXPECT_EQ(decoded->options.condition_context, options.condition_context);
+        EXPECT_EQ(decoded->options.maximum_type_states, options.maximum_type_states);
+        EXPECT_EQ(decoded->options.maximum_routes_per_type, options.maximum_routes_per_type);
+        EXPECT_EQ(decoded->options.maximum_context_roots, options.maximum_context_roots);
+        EXPECT_EQ(decoded->options.allow_context_composition, options.allow_context_composition);
+        EXPECT_EQ(decoded->options.offset, 0U);
+        EXPECT_EQ(decoded->options.limit, 1U);
+
+        auto first_page_options = options;
+        first_page_options.offset = 0U;
+        first_page_options.limit = 1U;
+        const auto first_page_key = core::contracts::encode_struct_field_query_partition_key(
+            core::contracts::StructFieldQueryPartition{target, first_page_options});
+        ASSERT_TRUE(first_page_key) << (first_page_key ? "" : first_page_key.error().message);
+        EXPECT_EQ(*encoded, *first_page_key);
+        EXPECT_FALSE(core::contracts::decode_struct_field_query_partition_key(*encoded + "trailing"));
+    }
+}
+
+/// Verifies membership tokens ignore support-only changes while evidence tokens and both tokens track added fields.
+TEST(RuntimeInfrastructureTest, StructFieldPartitionCurrentnessTracksMembershipAndProofChanges) {
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"field-currentness"});
+    const core::ScopeRef scope{"resource:field-currentness"};
+    const core::SubjectRef type_subject{"type:field-currentness"};
+    const core::TypeOccurrenceRef target{type_subject, core::TypeInterpretationLevel::pointee};
+    core::StructFieldQueryOptions options;
+    options.scope = scope;
+    const auto key = core::contracts::encode_struct_field_query_partition_key(
+        core::contracts::StructFieldQueryPartition{target, options});
+    ASSERT_TRUE(key) << (key ? "" : key.error().message);
+
+    const auto field_a = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            type_subject, 0x10U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(field_a) << (field_a ? "" : field_a.error().message);
+    const auto first_recipe = core::DerivationRecord::create(field_a->id, "field-currentness:first", {}, scope);
+    const core::events::HypothesisSupportActivation first_activation{
+        first_recipe.id, core::SupportActivationId{"field-currentness:first-active"}};
+    const core::SubjectRef related_subject{"type:field-currentness-related"};
+    const core::TypeOccurrenceRef related_type{related_subject, core::TypeInterpretationLevel::pointee};
+    const auto related_field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            related_subject, 0x30U, 8U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(related_field) << (related_field ? "" : related_field.error().message);
+    const auto related_field_recipe =
+        core::DerivationRecord::create(related_field->id, "field-currentness:related-field", {}, scope);
+    const auto relation = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{target, related_type, std::nullopt, core::GuardPrecision::exact, {}}, scope);
+    ASSERT_TRUE(relation) << (relation ? "" : relation.error().message);
+    const auto route_recipe = core::DerivationRecord::create(relation->id, "field-currentness:route", {}, scope);
+    std::vector<core::events::HypothesisEvent> first_events{
+        *field_a,
+        first_recipe,
+        first_activation,
+        *related_field,
+        related_field_recipe,
+        core::events::HypothesisSupportActivation{related_field_recipe.id,
+                                                  core::SupportActivationId{"field-currentness:related-field-active"}},
+        *relation,
+        route_recipe,
+        core::events::HypothesisSupportActivation{route_recipe.id,
+                                                  core::SupportActivationId{"field-currentness:route-active"}}};
+    const auto first_query = projection->preview_hypothesis_events(first_events);
+    ASSERT_TRUE(first_query) << (first_query ? "" : first_query.error().message);
+
+    core::contracts::AnalyzerPartitionRead membership_partition{
+        core::contracts::AnalyzerPartitionKind::struct_field_enumeration, *key, "placeholder", true};
+    core::contracts::AnalyzerPartitionRead evidence_partition{
+        core::contracts::AnalyzerPartitionKind::struct_field_query, *key, "placeholder", true};
+    const auto membership_token = analysis::current_analyzer_partition_fingerprint(membership_partition, **first_query);
+    const auto evidence_token = analysis::current_analyzer_partition_fingerprint(evidence_partition, **first_query);
+    ASSERT_TRUE(membership_token) << (membership_token ? "" : membership_token.error().message);
+    ASSERT_TRUE(evidence_token) << (evidence_token ? "" : evidence_token.error().message);
+    EXPECT_TRUE(membership_token->starts_with("struct-fields-enumeration-sha256-v1-"));
+    EXPECT_TRUE(evidence_token->starts_with("struct-fields-readset-sha256-v1-"));
+    membership_partition.content_fingerprint = *membership_token;
+    evidence_partition.content_fingerprint = *evidence_token;
+    core::contracts::AnalyzerReadSet membership_read_set;
+    membership_read_set.partitions.push_back(membership_partition);
+    core::contracts::AnalyzerReadSet evidence_read_set;
+    evidence_read_set.partitions.push_back(evidence_partition);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(membership_read_set, **first_query));
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(evidence_read_set, **first_query));
+
+    const auto alternate_recipe =
+        core::DerivationRecord::create(relation->id, "field-currentness:alternate-route-proof", {}, scope);
+    first_events.emplace_back(alternate_recipe);
+    first_events.emplace_back(core::events::HypothesisSupportActivation{
+        alternate_recipe.id, core::SupportActivationId{"field-currentness:alternate-active"}});
+    const auto support_changed_query = projection->preview_hypothesis_events(first_events);
+    ASSERT_TRUE(support_changed_query) << (support_changed_query ? "" : support_changed_query.error().message);
+    const auto same_membership_token =
+        analysis::current_analyzer_partition_fingerprint(membership_partition, **support_changed_query);
+    const auto changed_evidence_token =
+        analysis::current_analyzer_partition_fingerprint(evidence_partition, **support_changed_query);
+    ASSERT_TRUE(same_membership_token) << (same_membership_token ? "" : same_membership_token.error().message);
+    ASSERT_TRUE(changed_evidence_token) << (changed_evidence_token ? "" : changed_evidence_token.error().message);
+    EXPECT_EQ(*same_membership_token, *membership_token);
+    EXPECT_NE(*changed_evidence_token, *evidence_token);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(membership_read_set, **support_changed_query));
+    const auto stale_evidence =
+        analysis::validate_analyzer_read_set_currentness(evidence_read_set, **support_changed_query);
+    ASSERT_FALSE(stale_evidence);
+    EXPECT_EQ(stale_evidence.error().code, core::DiagnosticCode::conflict);
+
+    const core::StructFieldHypothesisPayload second_payload{
+        type_subject, 0x20U, 8U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}};
+    const auto field_b = core::create_struct_field_hypothesis_record(second_payload, scope);
+    ASSERT_TRUE(field_b) << (field_b ? "" : field_b.error().message);
+    const auto second_recipe = core::DerivationRecord::create(field_b->id, "field-currentness:second", {}, scope);
+    first_events.emplace_back(*field_b);
+    first_events.emplace_back(second_recipe);
+    first_events.emplace_back(core::events::HypothesisSupportActivation{
+        second_recipe.id, core::SupportActivationId{"field-currentness:second-active"}});
+    const auto membership_changed_query = projection->preview_hypothesis_events(first_events);
+    ASSERT_TRUE(membership_changed_query) << (membership_changed_query ? "" : membership_changed_query.error().message);
+    const auto stale_membership =
+        analysis::validate_analyzer_read_set_currentness(membership_read_set, **membership_changed_query);
+    ASSERT_FALSE(stale_membership);
+    EXPECT_EQ(stale_membership.error().code, core::DiagnosticCode::conflict);
+}
+
+/// Verifies bounded SameType traversal cannot claim StructField currentness without a complete token.
+TEST(RuntimeInfrastructureTest, StructFieldPartitionCurrentnessRejectsIncompleteTraversal) {
+    auto projection =
+        std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"field-budget-currentness"});
+    const core::ScopeRef scope{"resource:field-budget-currentness"};
+    const core::TypeOccurrenceRef source{core::SubjectRef{"type:field-budget-source"},
+                                         core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef related{core::SubjectRef{"type:field-budget-related"},
+                                          core::TypeInterpretationLevel::pointee};
+    const auto field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            related.subject, 0x18U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(field) << (field ? "" : field.error().message);
+    const auto field_recipe = core::DerivationRecord::create(field->id, "field-budget:field", {}, scope);
+    const auto relation = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{source, related, std::nullopt, core::GuardPrecision::exact, {}}, scope);
+    ASSERT_TRUE(relation) << (relation ? "" : relation.error().message);
+    const auto relation_recipe = core::DerivationRecord::create(relation->id, "field-budget:relation", {}, scope);
+    const std::vector<core::events::HypothesisEvent> events{
+        *field,
+        field_recipe,
+        core::events::HypothesisSupportActivation{field_recipe.id,
+                                                  core::SupportActivationId{"field-budget:field-active"}},
+        *relation,
+        relation_recipe,
+        core::events::HypothesisSupportActivation{relation_recipe.id,
+                                                  core::SupportActivationId{"field-budget:relation-active"}}};
+    const auto query = projection->preview_hypothesis_events(events);
+    ASSERT_TRUE(query) << (query ? "" : query.error().message);
+
+    core::StructFieldQueryOptions options;
+    options.scope = scope;
+    options.maximum_type_states = 1U;
+    const auto key = core::contracts::encode_struct_field_query_partition_key(
+        core::contracts::StructFieldQueryPartition{source, options});
+    ASSERT_TRUE(key) << (key ? "" : key.error().message);
+    const core::contracts::AnalyzerPartitionRead partition{
+        core::contracts::AnalyzerPartitionKind::struct_field_enumeration, *key, "placeholder", true};
+    const auto result = analysis::current_analyzer_partition_fingerprint(partition, **query);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::resource_unavailable);
+}
+
+/// Verifies SameType partition identity retains the exact occurrence and every query option while rejecting aliases.
+TEST(RuntimeInfrastructureTest, SameTypePartitionKeysRoundTripExactQueryInputs) {
+    core::SameTypeQueryOptions options;
+    options.scope = core::ScopeRef{"resource:same-type-partition"};
+    options.condition_context = core::ConditionContextRef{"call-context:callee"};
+    options.maximum_states = 2048U;
+    options.maximum_routes_per_target = 17U;
+    options.allow_context_composition = true;
+    const core::contracts::SameTypeQueryPartition partition{
+        core::TypeOccurrenceRef{core::SubjectRef{"type:partition:source"},
+                                core::TypeInterpretationLevel::qualified_storage},
+        options};
+
+    const auto encoded = core::contracts::encode_same_type_query_partition_key(partition);
+    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+    const auto decoded = core::contracts::decode_same_type_query_partition_key(*encoded);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    EXPECT_EQ(decoded->source, partition.source);
+    EXPECT_EQ(decoded->options.scope, options.scope);
+    EXPECT_EQ(decoded->options.condition_context, options.condition_context);
+    EXPECT_EQ(decoded->options.maximum_states, options.maximum_states);
+    EXPECT_EQ(decoded->options.maximum_routes_per_target, options.maximum_routes_per_target);
+    EXPECT_EQ(decoded->options.allow_context_composition, options.allow_context_composition);
+
+    auto changed_context = options;
+    changed_context.condition_context = core::ConditionContextRef{"call-context:caller"};
+    const auto changed_context_key = core::contracts::encode_same_type_query_partition_key(
+        core::contracts::SameTypeQueryPartition{partition.source, changed_context});
+    ASSERT_TRUE(changed_context_key) << (changed_context_key ? "" : changed_context_key.error().message);
+    EXPECT_NE(*encoded, *changed_context_key);
+    EXPECT_FALSE(core::contracts::decode_same_type_query_partition_key(*encoded + "trailing"));
+    EXPECT_FALSE(core::contracts::decode_same_type_query_partition_key("same-type-query-partition.v1"));
+
+    auto invalid_budget = options;
+    invalid_budget.maximum_states = 0U;
+    EXPECT_FALSE(core::contracts::encode_same_type_query_partition_key(
+        core::contracts::SameTypeQueryPartition{partition.source, invalid_budget}));
+}
+
+/// Verifies SameType currentness ignores redundant support recipes but rejects newly reachable proof routes.
+TEST(RuntimeInfrastructureTest, SameTypePartitionCurrentnessTracksComponentRoutesAndSupport) {
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"same-type-currentness"});
+    const core::ScopeRef scope{"resource:same-type-currentness"};
+    const core::TypeOccurrenceRef source{core::SubjectRef{"type:same-type-currentness:A"},
+                                         core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef middle{core::SubjectRef{"type:same-type-currentness:B"},
+                                         core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef target{core::SubjectRef{"type:same-type-currentness:C"},
+                                         core::TypeInterpretationLevel::pointee};
+    const auto ab = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{source, middle, std::nullopt, core::GuardPrecision::exact, {}}, scope);
+    const auto bc = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{middle, target, std::nullopt, core::GuardPrecision::exact, {}}, scope);
+    ASSERT_TRUE(ab) << (ab ? "" : ab.error().message);
+    ASSERT_TRUE(bc) << (bc ? "" : bc.error().message);
+    const auto ab_recipe = core::DerivationRecord::create(ab->id, "same-type-currentness:ab", {}, scope);
+    const auto bc_recipe = core::DerivationRecord::create(bc->id, "same-type-currentness:bc", {}, scope);
+    std::vector<core::events::HypothesisEvent> events{
+        *ab,
+        ab_recipe,
+        core::events::HypothesisSupportActivation{ab_recipe.id,
+                                                  core::SupportActivationId{"same-type-currentness:ab-active"}},
+        *bc,
+        bc_recipe,
+        core::events::HypothesisSupportActivation{bc_recipe.id,
+                                                  core::SupportActivationId{"same-type-currentness:bc-active"}}};
+    const auto initial_query = projection->preview_hypothesis_events(events);
+    ASSERT_TRUE(initial_query) << (initial_query ? "" : initial_query.error().message);
+
+    core::SameTypeQueryOptions options;
+    options.scope = scope;
+    const auto key =
+        core::contracts::encode_same_type_query_partition_key(core::contracts::SameTypeQueryPartition{source, options});
+    ASSERT_TRUE(key) << (key ? "" : key.error().message);
+    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::same_type_component, *key,
+                                                     "placeholder", true};
+    const auto initial_token = analysis::current_analyzer_partition_fingerprint(partition, **initial_query);
+    ASSERT_TRUE(initial_token) << (initial_token ? "" : initial_token.error().message);
+    EXPECT_TRUE(initial_token->starts_with("same-type-component-sha256-v1-"));
+    partition.content_fingerprint = *initial_token;
+    core::contracts::AnalyzerReadSet read_set;
+    read_set.partitions.push_back(partition);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, **initial_query));
+
+    const auto alternate_ab_recipe =
+        core::DerivationRecord::create(ab->id, "same-type-currentness:ab-alternate", {}, scope);
+    events.emplace_back(alternate_ab_recipe);
+    events.emplace_back(core::events::HypothesisSupportActivation{
+        alternate_ab_recipe.id, core::SupportActivationId{"same-type-currentness:ab-alternate-active"}});
+    const auto support_changed_query = projection->preview_hypothesis_events(events);
+    ASSERT_TRUE(support_changed_query) << (support_changed_query ? "" : support_changed_query.error().message);
+    const auto same_component_token =
+        analysis::current_analyzer_partition_fingerprint(partition, **support_changed_query);
+    ASSERT_TRUE(same_component_token) << (same_component_token ? "" : same_component_token.error().message);
+    EXPECT_EQ(*same_component_token, *initial_token);
+    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, **support_changed_query));
+
+    const auto ac = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{source, target, std::nullopt, core::GuardPrecision::exact, {}}, scope);
+    ASSERT_TRUE(ac) << (ac ? "" : ac.error().message);
+    const auto ac_recipe = core::DerivationRecord::create(ac->id, "same-type-currentness:ac", {}, scope);
+    events.emplace_back(*ac);
+    events.emplace_back(ac_recipe);
+    events.emplace_back(core::events::HypothesisSupportActivation{
+        ac_recipe.id, core::SupportActivationId{"same-type-currentness:ac-active"}});
+    const auto route_changed_query = projection->preview_hypothesis_events(events);
+    ASSERT_TRUE(route_changed_query) << (route_changed_query ? "" : route_changed_query.error().message);
+    const auto changed_token = analysis::current_analyzer_partition_fingerprint(partition, **route_changed_query);
+    ASSERT_TRUE(changed_token) << (changed_token ? "" : changed_token.error().message);
+    EXPECT_NE(*changed_token, *initial_token);
+    const auto stale_partition = analysis::validate_analyzer_read_set_currentness(read_set, **route_changed_query);
+    ASSERT_FALSE(stale_partition);
+    EXPECT_EQ(stale_partition.error().code, core::DiagnosticCode::conflict);
+
+    events.emplace_back(
+        core::events::HypothesisSupportWithdrawal{core::SupportActivationId{"same-type-currentness:ac-active"}});
+    const auto alternate_route_query = projection->preview_hypothesis_events(events);
+    ASSERT_TRUE(alternate_route_query) << (alternate_route_query ? "" : alternate_route_query.error().message);
+    const auto alternate_route_token =
+        analysis::current_analyzer_partition_fingerprint(partition, **alternate_route_query);
+    ASSERT_TRUE(alternate_route_token) << (alternate_route_token ? "" : alternate_route_token.error().message);
+    EXPECT_NE(*alternate_route_token, *changed_token);
+
+    events.emplace_back(
+        core::events::HypothesisSupportWithdrawal{core::SupportActivationId{"same-type-currentness:bc-active"}});
+    const auto final_support_withdrawn_query = projection->preview_hypothesis_events(events);
+    ASSERT_TRUE(final_support_withdrawn_query)
+        << (final_support_withdrawn_query ? "" : final_support_withdrawn_query.error().message);
+    const auto final_support_withdrawn_token =
+        analysis::current_analyzer_partition_fingerprint(partition, **final_support_withdrawn_query);
+    ASSERT_TRUE(final_support_withdrawn_token)
+        << (final_support_withdrawn_token ? "" : final_support_withdrawn_token.error().message);
+    EXPECT_NE(*final_support_withdrawn_token, *alternate_route_token);
+}
+
+/// Verifies a state-limited SameType walk cannot mint a token that falsely claims the full component was observed.
+TEST(RuntimeInfrastructureTest, SameTypePartitionCurrentnessRejectsIncompleteTraversal) {
+    auto projection =
+        std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"same-type-budget-currentness"});
+    const core::ScopeRef scope{"resource:same-type-budget-currentness"};
+    const core::TypeOccurrenceRef source{core::SubjectRef{"type:same-type-budget-source"},
+                                         core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef target{core::SubjectRef{"type:same-type-budget-target"},
+                                         core::TypeInterpretationLevel::pointee};
+    const auto relation = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{source, target, std::nullopt, core::GuardPrecision::exact, {}}, scope);
+    ASSERT_TRUE(relation) << (relation ? "" : relation.error().message);
+    const auto recipe = core::DerivationRecord::create(relation->id, "same-type-budget:relation", {}, scope);
+    const std::vector<core::events::HypothesisEvent> events{
+        *relation, recipe,
+        core::events::HypothesisSupportActivation{recipe.id, core::SupportActivationId{"same-type-budget:active"}}};
+    const auto query = projection->preview_hypothesis_events(events);
+    ASSERT_TRUE(query) << (query ? "" : query.error().message);
+
+    core::SameTypeQueryOptions options;
+    options.scope = scope;
+    options.maximum_states = 1U;
+    const auto key =
+        core::contracts::encode_same_type_query_partition_key(core::contracts::SameTypeQueryPartition{source, options});
+    ASSERT_TRUE(key) << (key ? "" : key.error().message);
+    const core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::same_type_component,
+                                                           *key, "placeholder", true};
+    const auto result = analysis::current_analyzer_partition_fingerprint(partition, **query);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::resource_unavailable);
+}
+
+/// Verifies a call-target candidate set is identified by both the shared callsite subject and one exact scope.
+TEST(RuntimeInfrastructureTest, CallTargetPartitionKeysRoundTripExactSubjectAndScope) {
+    const core::contracts::CallTargetQueryPartition partition{
+        core::SubjectRef{"call-target.v1:subject:with:separators"}, core::ScopeRef{"resource:module:caller"}};
+    const auto encoded = core::contracts::encode_call_target_query_partition_key(partition);
+    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+    const auto decoded = core::contracts::decode_call_target_query_partition_key(*encoded);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    EXPECT_EQ(decoded->subject, partition.subject);
+    EXPECT_EQ(decoded->scope, partition.scope);
+
+    const auto other_scope = core::contracts::encode_call_target_query_partition_key(
+        core::contracts::CallTargetQueryPartition{partition.subject, core::ScopeRef{"resource:another-module"}});
+    ASSERT_TRUE(other_scope) << (other_scope ? "" : other_scope.error().message);
+    EXPECT_NE(*other_scope, *encoded);
+    EXPECT_FALSE(core::contracts::encode_call_target_query_partition_key(
+        core::contracts::CallTargetQueryPartition{partition.subject, {}}));
+    EXPECT_FALSE(core::contracts::decode_call_target_query_partition_key(*encoded + "trailing"));
+    EXPECT_FALSE(core::contracts::decode_call_target_query_partition_key("call-target-query-partition.v1"));
+}
+
+/// Verifies unsupported provider-backed partitions fail closed instead of being assumed current.
+TEST(RuntimeInfrastructureTest, AnalyzerReadSetCurrentnessRejectsUnsupportedPartitionFamily) {
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"read-set-unsupported"});
+    const auto query = projection->hypothesis_query();
+    core::contracts::AnalyzerReadSet read_set;
+    read_set.partitions.push_back(core::contracts::AnalyzerPartitionRead{
+        core::contracts::AnalyzerPartitionKind::artifact_content, "resource:binary", "opaque-token", true});
+
+    const auto result = analysis::validate_analyzer_read_set_currentness(read_set, *query);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::unsupported);
+}
+
+/// Verifies a complete analyzer cannot expose ordinary mutations without declaring the partitions it read.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsOutputWithoutTypedReadSet) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    analyzer_result.commands.push_back(
+        core::contracts::MutationCommand{"test.changed", "test.aggregate", "one", "test.scheduler", "{}"});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.missing-read-set";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-missing-read-set-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-missing-read-set-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(report.error().message, "Analyzer output must declare at least one exact input or partition read");
+    workers->shutdown();
+}
+
+/// Verifies typed producer-set proposals pass through the scheduler report unchanged for the pinned revision.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerCarriesTypedHypothesisPublication) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "publication:one");
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.producer", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.publication";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    descriptor.producer_namespace = "test.scheduler.producer";
+    descriptor.producer_version = "rule.v1";
+    auto analyzer = std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result));
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(analyzer));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-publication-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-publication-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_TRUE(report) << (report ? "" : report.error().message);
+    ASSERT_EQ(report->hypothesis_events.size(), 1U);
+    ASSERT_EQ(report->output_read_sets.size(), 1U);
+    EXPECT_EQ(report->output_read_sets.front().analyzer_id, "test.scheduler.publication");
+    ASSERT_EQ(report->output_read_sets.front().read_set.partitions.size(), 1U);
+    EXPECT_EQ(report->output_read_sets.front().read_set.partitions.front().stable_key, "publication:one");
+    const auto* publication =
+        std::get_if<core::events::HypothesisProducerPublicationSet>(&report->hypothesis_events.front());
+    ASSERT_NE(publication, nullptr);
+    EXPECT_EQ(publication->producer_id, "test.scheduler.producer");
+    EXPECT_EQ(publication->read_set_fingerprint, *read_set_fingerprint);
+    workers->shutdown();
+}
+
+/// Verifies a post-registration descriptor mutation cannot redirect a completed set to another producer namespace.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerUsesRegisteredProducerDescriptorSnapshot) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "captured:one");
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.captured", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor registered_descriptor;
+    registered_descriptor.stable_id = "test.scheduler.captured";
+    registered_descriptor.scope = core::contracts::AnalysisScope::project;
+    registered_descriptor.producer_namespace = "test.scheduler.captured";
+    registered_descriptor.producer_version = "rule.v1";
+    auto analyzer = std::make_shared<FixedResultAnalyzer>(std::move(registered_descriptor), std::move(analyzer_result));
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(analyzer));
+    core::contracts::AnalyzerDescriptor mutated_descriptor;
+    mutated_descriptor.stable_id = "test.scheduler.captured";
+    mutated_descriptor.scope = core::contracts::AnalysisScope::project;
+    mutated_descriptor.producer_namespace = "test.scheduler.stolen";
+    mutated_descriptor.producer_version = "rule.v2";
+    analyzer->replace_descriptor_for_test(std::move(mutated_descriptor));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-captured-producer-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-captured-producer-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_TRUE(report) << (report ? "" : report.error().message);
+    ASSERT_EQ(report->hypothesis_events.size(), 1U);
+    workers->shutdown();
+}
+
+/// Verifies a producer set cannot replace another analyzer namespace's output through the scheduler.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsForeignProducerPublication) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "foreign:one");
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.foreign", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.owner";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    descriptor.producer_namespace = "test.scheduler.owner";
+    descriptor.producer_version = "rule.v1";
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-foreign-producer-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-foreign-producer-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(report.error().message, "Analyzer completed producer set does not match its declared producer identity");
+    workers->shutdown();
+}
+
+/// Verifies a producer cannot change its semantic rule version inside a completed publication set.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsProducerVersionMismatch) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "version:one");
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.version", "rule.v2", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.version";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    descriptor.producer_namespace = "test.scheduler.version";
+    descriptor.producer_version = "rule.v1";
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-version-mismatch-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-version-mismatch-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(report.error().message, "Analyzer completed producer set does not match its declared producer identity");
+    workers->shutdown();
+}
+
+/// Verifies a completed set records the same input token that accompanies its result.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsUnboundProducerReadSet) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "read-set:actual");
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.read-set", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, "readset:forged", {}});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.read-set";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    descriptor.producer_namespace = "test.scheduler.read-set";
+    descriptor.producer_version = "rule.v1";
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-unbound-read-set-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-unbound-read-set-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::conflict);
+    EXPECT_EQ(report.error().message,
+              "Analyzer completed producer set does not match the canonical typed input read set");
+    workers->shutdown();
+}
+
+/// Verifies exact hypothesis IDs alone cannot authorize a completed collection whose omissions must be detected.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerRequiresPartitionForCompletedProducerSet) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    analyzer_result.input_read_set.hypotheses = {core::HypothesisId{"hypothesis:observed"}};
+    const auto read_set_fingerprint = core::contracts::analyzer_read_set_fingerprint(analyzer_result.input_read_set);
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.collection", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.collection";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    descriptor.producer_namespace = "test.scheduler.collection";
+    descriptor.producer_version = "rule.v1";
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-collection-partition-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-collection-partition-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(report.error().message, "Completed producer output must declare at least one typed partition read");
+    workers->shutdown();
+}
+
+/// Verifies the scheduler rejects results whose revision differs from the immutable input snapshot.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsStaleAnalyzerRevision) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{core::Revision{8U}};
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.stale";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-stale-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-stale-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::conflict);
+    workers->shutdown();
+}
+
+/// Verifies cancellation after an analyzer computes output prevents a successful scheduler report from escaping.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerDiscardsOutputWhenCancelled) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "cancelled:one");
+    ASSERT_TRUE(read_set_fingerprint);
+    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.cancelled", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.cancel";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    descriptor.producer_namespace = "test.scheduler.cancelled";
+    descriptor.producer_version = "rule.v1";
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result), true)));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-cancel-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-cancel-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::cancelled);
+    workers->shutdown();
+}
+
+/// Verifies an analyzer cannot bypass result validation by returning an empty task handle.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsInvalidTask) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.invalid-task";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result), false, true)));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-invalid-task-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-invalid-task-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
+    workers->shutdown();
+}
+
+/// Verifies an exception from the analyzer future becomes a stable scheduler error instead of escaping the runtime.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerContainsTaskException) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.task-exception";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result), false, false, true)));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-task-exception-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-task-exception-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::unknown);
+    EXPECT_EQ(report.error().message, "Analyzer task raised an exception");
+    workers->shutdown();
+}
+
+/// Verifies a synchronous analyzer entry-point exception becomes a stable scheduler error.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerContainsAnalyzerException) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult analyzer_result{revision};
+    core::contracts::AnalyzerDescriptor descriptor;
+    descriptor.stable_id = "test.scheduler.analyzer-exception";
+    descriptor.scope = core::contracts::AnalysisScope::project;
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
+        std::move(descriptor), std::move(analyzer_result), false, false, false, true)));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-analyzer-exception-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-analyzer-exception-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::unknown);
+    EXPECT_EQ(report.error().message, "Analyzer threw before returning its task");
+    workers->shutdown();
+}
+
+/// Verifies a later analyzer failure prevents earlier typed proposals from becoming a successful batch.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerFailureDiscardsEarlierPublicationResults) {
+    const core::Revision revision{7U};
+    core::contracts::AnalyzerResult first_result{revision};
+    const auto read_set_fingerprint = bind_scheduler_test_read_set(first_result, "first:publication");
+    ASSERT_TRUE(read_set_fingerprint);
+    first_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
+        "test.scheduler.first", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    core::contracts::AnalyzerDescriptor first_descriptor;
+    first_descriptor.stable_id = "test.scheduler.first";
+    first_descriptor.priority = 0;
+    first_descriptor.scope = core::contracts::AnalysisScope::project;
+    first_descriptor.producer_namespace = "test.scheduler.first";
+    first_descriptor.producer_version = "rule.v1";
+    core::contracts::AnalyzerDescriptor failing_descriptor;
+    failing_descriptor.stable_id = "test.scheduler.failure";
+    failing_descriptor.priority = 1;
+    failing_descriptor.scope = core::contracts::AnalysisScope::project;
+    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
+    ASSERT_TRUE(registry->register_analyzer(
+        std::make_shared<FixedResultAnalyzer>(std::move(first_descriptor), std::move(first_result))));
+    ASSERT_TRUE(registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
+        std::move(failing_descriptor), core::Result<core::contracts::AnalyzerResult>{std::unexpected(core::Error::make(
+                                           core::DiagnosticCode::io_failure, "test analyzer failure"))})));
+    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
+    analysis::AnalysisScheduler scheduler{registry, workers};
+    core::contracts::AnalysisSnapshot snapshot;
+    snapshot.project = core::ProjectId{"scheduler-failure-project"};
+    snapshot.revision = revision;
+    auto operation = std::make_shared<core::contracts::OperationControl>();
+    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+                                              core::OperationId{"scheduler-failure-operation"}};
+
+    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error().code, core::DiagnosticCode::io_failure);
+    workers->shutdown();
+}
+
+/// Verifies incomplete producer metadata and null registrations fail while an empty dependency graph remains valid.
 TEST(RuntimeInfrastructureTest, AnalyzerRegistryValidatesGraph) {
     auto registry = std::make_shared<analysis::AnalyzerRegistry>();
     EXPECT_FALSE(registry->register_analyzer(nullptr));
+    core::contracts::AnalyzerDescriptor incomplete_producer;
+    incomplete_producer.stable_id = "test.registry.incomplete-producer";
+    incomplete_producer.producer_namespace = "test.registry.producer";
+    const auto incomplete = registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
+        std::move(incomplete_producer), core::contracts::AnalyzerResult{core::Revision{1U}}));
+    ASSERT_FALSE(incomplete);
+    EXPECT_EQ(incomplete.error().code, core::DiagnosticCode::invalid_argument);
+    core::contracts::AnalyzerDescriptor version_without_namespace;
+    version_without_namespace.stable_id = "test.registry.version-without-producer";
+    version_without_namespace.producer_version = "rule.v1";
+    const auto missing_namespace = registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
+        std::move(version_without_namespace), core::contracts::AnalyzerResult{core::Revision{1U}}));
+    ASSERT_FALSE(missing_namespace);
+    EXPECT_EQ(missing_namespace.error().code, core::DiagnosticCode::invalid_argument);
     const auto ordered = registry->ordered();
     ASSERT_TRUE(ordered);
     EXPECT_TRUE(ordered->empty());

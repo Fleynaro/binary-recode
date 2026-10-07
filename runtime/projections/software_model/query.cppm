@@ -3,6 +3,7 @@
 export module recode.runtime.projections.software_model.query;
 
 import recode.core;
+import recode.core.contracts.project_query;
 import std;
 
 export namespace recode::runtime::projections::software_model::query {
@@ -143,6 +144,88 @@ public:
             if (reference.source == address)
                 result.push_back(reference);
         return result;
+    }
+
+    /// Returns a bounded page in the same order as the corresponding public range/source query.
+    /// @param context Read-only project query context held under the projection's shared lock.
+    /// @param partition Exact normalized instruction range or reference source selected by the analyzer.
+    /// @param offset Zero-based result position requested from the provider.
+    /// @param limit Maximum number of rows to copy, from one through the shared page-size cap.
+    /// @return Stable total and one exact page, or a diagnostic for invalid or over-budget scope.
+    [[nodiscard]] static core::Result<core::contracts::ProjectModelPartitionPage>
+    partition_page(const QueryContext& context, const core::contracts::ProjectModelPartition& partition,
+                   std::size_t offset, std::size_t limit) {
+        using Kind = core::contracts::ProjectModelPartitionKind;
+        using Page = core::contracts::ProjectModelPartitionPage;
+        using core::contracts::maximum_project_model_enumeration_page_size;
+        using core::contracts::maximum_project_model_partition_rows;
+        if (limit == 0U || limit > maximum_project_model_enumeration_page_size ||
+            offset > maximum_project_model_partition_rows)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Scoped project-model page is outside its supported bounds"));
+        if (const auto key = core::contracts::encode_project_model_partition_key(partition); !key)
+            return std::unexpected(key.error());
+
+        const std::shared_lock lock(context.mutex);
+        if (partition.kind == Kind::instruction_range) {
+            // Count before copying so a scope that exceeds its reviewed ceiling never returns a partial read as
+            // complete.
+            std::size_t total{};
+            for (const auto& range : partition.ranges) {
+                auto iterator = context.instructions.lower_bound(range.start);
+                while (iterator != context.instructions.end() && iterator->first.space == range.start.space &&
+                       iterator->first.offset <= range.end.offset) {
+                    if (++total > maximum_project_model_partition_rows)
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                              "Instruction-range currentness exceeds its 4,096-row limit"));
+                    ++iterator;
+                }
+            }
+            if (offset > total)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Instruction-range page offset exceeds its stable total"));
+            Page page{Kind::instruction_range, offset, total, std::vector<core::Instruction>{}};
+            auto& rows = std::get<std::vector<core::Instruction>>(page.rows);
+            rows.reserve(std::min(limit, total - offset));
+            std::size_t position{};
+            for (const auto& range : partition.ranges) {
+                auto iterator = context.instructions.lower_bound(range.start);
+                while (iterator != context.instructions.end() && iterator->first.space == range.start.space &&
+                       iterator->first.offset <= range.end.offset) {
+                    if (position >= offset && rows.size() < limit)
+                        rows.push_back(iterator->second);
+                    ++position;
+                    ++iterator;
+                }
+            }
+            return page;
+        }
+        if (partition.kind == Kind::references_from) {
+            // Preserve the public query's durable insertion order because analyzers may consume that ordering.
+            std::size_t total{};
+            for (const auto& reference : context.references)
+                if (reference.source == partition.address && ++total > maximum_project_model_partition_rows)
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                          "Reference-source currentness exceeds its 4,096-row limit"));
+            if (offset > total)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Reference-source page offset exceeds its stable total"));
+            Page page{Kind::references_from, offset, total, std::vector<core::Reference>{}};
+            auto& rows = std::get<std::vector<core::Reference>>(page.rows);
+            rows.reserve(std::min(limit, total - offset));
+            std::size_t position{};
+            for (const auto& reference : context.references)
+                if (reference.source == partition.address) {
+                    if (position >= offset && rows.size() < limit)
+                        rows.push_back(reference);
+                    ++position;
+                }
+            return page;
+        }
+        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                 "Scoped pages support instruction ranges and reference sources only"));
     }
 
     /// Returns symbols in stable entity identity order.

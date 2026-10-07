@@ -9,6 +9,26 @@ keeping the event-backed rows and synchronization owned by the parent
 - [`query.cppm`](query.cppm) implements the read-only `IProjectQuery` copy and
   range operations over a borrowed `QueryContext`. It owns no canonical rows;
   every method takes the projection's shared lock before accessing its values.
+- [`model_fingerprint.cppm`](model_fingerprint.cppm) creates bounded,
+  versioned content tokens for exact function-entry and instruction-address
+  rows, including absent rows, plus complete function, instruction, data-object,
+  symbol, memory-region, data-type, and type-file collections. It consumes
+  identity-ordered 64-row pages from the pinned query, verifies page identity,
+  offsets, totals, row variant, exact page length, and cross-page identity order,
+  then hashes every query-visible field. Duplicate/empty identities, more than
+  4,096 rows, rows over 256 KiB, or collections over 16 MiB fail closed without
+  first copying an entire collection. Function-body overlays also have a
+  4,096-item registry-work ceiling; they scan bounded entries to calculate the
+  exact total and copy only the requested output page.
+- The same provider and fingerprint module support normalized inclusive
+  instruction ranges and exact `references_from` source addresses. They use
+  stable 64-row pages, cap each logical read at 4,096 rows and 16 MiB, validate
+  every returned row's scope and ordering/identity, and include the exact query
+  key in the token. Instruction-range membership/content and unrelated-address
+  isolation have end-to-end projection tests. The projection currently has no
+  reference-state event writer, so tests cover reference-key scope, bounded page
+  validation, and negative reads; populated reference currentness awaits that
+  event path.
 - Parent projection package: [`../README.md`](../README.md).
 - Parent runtime build and C++ module file set:
   [`../../CMakeLists.txt`](../../CMakeLists.txt).
@@ -27,8 +47,12 @@ keeping the event-backed rows and synchronization owned by the parent
 references to reducer-owned maps. The caller must keep the projection alive for
 the full query call. `SoftwareModelProjection` continues to own event ordering,
 batch rollback, replay, and every mutation; the query module only returns
-immutable copies. Both source modules use the project's `ReCode::Core` API and
-the C++ standard library; the package adds no external dependency.
+immutable copies. The parent projection's `pinned_snapshot()` copies all
+query-visible rows and an independent hypothesis-registry epoch under one
+shared lock. The returned interface therefore stays at one revision across
+multiple reads even while the live projection accepts later commits. Both
+source modules use the project's `ReCode::Core` API and the C++ standard
+library; the package adds no external dependency.
 
 ## Validation
 

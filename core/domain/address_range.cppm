@@ -15,6 +15,9 @@ struct AddressRange {
     /// Exclusive ending address of the represented range.
     Address end;
 
+    /// Supports exact comparison of normalized scopes and their serialized keys.
+    friend bool operator==(const AddressRange&, const AddressRange&) = default;
+
     /// Reports whether an address belongs to this inclusive range.
     /// @param address Address tested for membership in this range.
     [[nodiscard]] bool contains(const Address& address) const noexcept {

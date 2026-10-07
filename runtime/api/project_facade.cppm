@@ -70,6 +70,19 @@ public:
         return session_->publish_hypothesis_events(events, expected);
     }
 
+    /// Publishes compatibility facts and typed hypothesis output in one prevalidated analysis commit.
+    /// @param ordinary_drafts Ordinary analysis events that must commit with the typed producer result.
+    /// @param events Typed records, derivations, assertions, withdrawals, and completed producer sets.
+    /// @param expected Expected revision used to validate the completed output against its pinned read view.
+    /// @param correlation Operation identity shared by ordinary and typed event envelopes.
+    /// @return Revision committed for the whole analysis result, or an error without appending any prefix.
+    [[nodiscard]] core::Result<core::Revision>
+    publish_analysis_batch(std::span<const core::events::EventDraft> ordinary_drafts,
+                           std::span<const core::events::HypothesisEvent> events,
+                           std::optional<core::Revision> expected, const core::CorrelationId& correlation) {
+        return session_->publish_analysis_batch(ordinary_drafts, events, expected, correlation);
+    }
+
     /// Transfers every supported unconditional field from one exact pointee subject to a stable nominated subject.
     /// @param source Exact source interpretation whose fields will be copied through equality evidence.
     /// @param nominated_subject Stable destination chosen by the caller, independent of component representatives.

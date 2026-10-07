@@ -23,6 +23,865 @@ import recode.core.struct_field;
 
 export namespace recode::core::contracts {
 
+/// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
+enum class ProjectModelPartitionKind : std::uint8_t {
+    /// One function as returned by `IProjectQuery::function_at` for its exact entry address.
+    function_entry,
+    /// One instruction as returned by `IProjectQuery::instruction_at` for its exact address.
+    instruction_address,
+    /// Every instruction returned by `IProjectQuery::instructions_in` for one normalized range set.
+    instruction_range,
+    /// Every reference returned by `IProjectQuery::references_from` for one exact source address.
+    references_from
+};
+
+/// Names one exact project-model row or bounded logical query for currentness checks.
+struct ProjectModelPartition final {
+    /// Row family whose canonical query result is read.
+    ProjectModelPartitionKind kind{ProjectModelPartitionKind::function_entry};
+    /// Exact function entry, instruction address, or reference source selected by `kind`.
+    Address address;
+    /// Normalized inclusive ranges selected by `instruction_range`; empty for all other kinds.
+    std::vector<AddressRange> ranges;
+
+    /// Supports stable equality checks for decoded and constructed partition scopes.
+    friend bool operator==(const ProjectModelPartition&, const ProjectModelPartition&) = default;
+};
+
+/// Selects one complete project-model collection whose membership and rows affect an analyzer result.
+enum class ProjectModelEnumerationKind : std::uint8_t {
+    /// Every function returned by the pinned project query.
+    functions,
+    /// Every instruction returned by the pinned project query.
+    instructions,
+    /// Every data object returned by the pinned project query.
+    data_objects,
+    /// Every symbol returned by the pinned project query.
+    symbols,
+    /// Every mapped memory region returned by the pinned project query.
+    memory_regions,
+    /// Every data-type descriptor returned by the pinned project query.
+    data_types,
+    /// Every generated type-file binding returned by the pinned project query.
+    data_type_files
+};
+
+/// Names one whole-project collection read without tying it to a global revision number.
+struct ProjectModelEnumeration final {
+    /// Collection family whose full membership and row contents were read.
+    ProjectModelEnumerationKind kind{ProjectModelEnumerationKind::functions};
+
+    /// Supports exact equality between a declared read and its decoded canonical key.
+    friend bool operator==(const ProjectModelEnumeration&, const ProjectModelEnumeration&) = default;
+};
+
+/// Maximum number of owned project rows a provider may return in one enumeration page.
+inline constexpr std::size_t maximum_project_model_enumeration_page_size{64U};
+
+/// Maximum row count a whole-collection currentness fingerprint may normalize.
+inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
+
+/// Maximum rows a scoped instruction/reference fingerprint may traverse.
+inline constexpr std::size_t maximum_project_model_partition_rows{4096U};
+
+/// Holds one bounded page from an exact range or source-address project-model query.
+struct ProjectModelPartitionPage final {
+    /// Scoped query family whose rows are returned by this page.
+    ProjectModelPartitionKind kind{ProjectModelPartitionKind::instruction_range};
+    /// Zero-based position of the first row in the complete scoped query result.
+    std::size_t offset{};
+    /// Total matching rows in the pinned query revision.
+    std::size_t total_count{};
+    /// Owned rows selected by the scoped query family.
+    std::variant<std::vector<Instruction>, std::vector<Reference>> rows{std::vector<Instruction>{}};
+};
+
+/// Validates exact page identity, family, total, and complete coverage for a scoped project-model read.
+/// @param page Provider result whose identity, offset, and row count are checked.
+/// @param expected_kind Scoped query family requested by the analyzer.
+/// @param expected_offset Zero-based page offset requested from the provider.
+/// @param requested_limit Maximum row count passed to the provider.
+/// @param expected_total Optional stable total reported by a previous page.
+/// @return Success for an exact bounded page, or a diagnostic for malformed identity or shape.
+[[nodiscard]] inline Result<void>
+validate_project_model_partition_page(const ProjectModelPartitionPage& page, ProjectModelPartitionKind expected_kind,
+                                      std::size_t expected_offset, std::size_t requested_limit,
+                                      std::optional<std::size_t> expected_total = std::nullopt) {
+    if (requested_limit == 0U || requested_limit > maximum_project_model_enumeration_page_size)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "A scoped project-model page limit must be from 1 through 64"));
+    if ((expected_kind != ProjectModelPartitionKind::instruction_range &&
+         expected_kind != ProjectModelPartitionKind::references_from) ||
+        page.kind != expected_kind || page.offset != expected_offset ||
+        (expected_total && page.total_count != *expected_total) || page.offset > page.total_count)
+        return std::unexpected(
+            Error::make(DiagnosticCode::event_corrupt, "Scoped project-model page identity or total is inconsistent"));
+    const auto row_count = std::visit(
+        [&](const auto& values) -> std::optional<std::size_t> {
+            using Rows = std::remove_cvref_t<decltype(values)>;
+            const bool matches = expected_kind == ProjectModelPartitionKind::instruction_range
+                                     ? std::is_same_v<Rows, std::vector<Instruction>>
+                                     : std::is_same_v<Rows, std::vector<Reference>>;
+            return matches ? std::optional<std::size_t>{values.size()} : std::nullopt;
+        },
+        page.rows);
+    if (!row_count)
+        return std::unexpected(
+            Error::make(DiagnosticCode::event_corrupt, "Scoped project-model page returned the wrong row family"));
+    const auto expected_count = std::min(requested_limit, page.total_count - page.offset);
+    if (*row_count != expected_count)
+        return std::unexpected(
+            Error::make(DiagnosticCode::event_corrupt, "Scoped project-model page is incomplete or exceeds its limit"));
+    return {};
+}
+
+/// Holds one bounded, identity-ordered page from a complete project-model enumeration.
+struct ProjectModelEnumerationPage final {
+    /// Collection family whose rows are returned by this page.
+    ProjectModelEnumerationKind kind{ProjectModelEnumerationKind::functions};
+    /// Zero-based position of the first row in the complete stable collection.
+    std::size_t offset{};
+    /// Total rows reported for the pinned collection; every page must agree on this value.
+    std::size_t total_count{};
+    /// Owned rows for exactly one collection family, selected by `kind`.
+    std::variant<std::vector<FunctionSnapshot>, std::vector<Instruction>, std::vector<DataObject>, std::vector<Symbol>,
+                 std::vector<MemoryRegion>, std::vector<DataTypeDescriptor>, std::vector<DataTypeFileBinding>>
+        rows{std::vector<FunctionSnapshot>{}};
+};
+
+/// Validates the shape and exact coverage of one project-model enumeration page.
+/// @param page Provider result whose identity, offset, and row count are checked.
+/// @param expected_kind Collection family requested by the caller.
+/// @param expected_offset Zero-based position requested by the caller.
+/// @param requested_limit Maximum row count passed to the provider.
+/// @param expected_total Optional total returned by an earlier page from the same pinned snapshot.
+/// @return Success for a correctly shaped complete page, or a corruption/argument diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_enumeration_page(
+    const ProjectModelEnumerationPage& page, ProjectModelEnumerationKind expected_kind, std::size_t expected_offset,
+    std::size_t requested_limit, std::optional<std::size_t> expected_total = std::nullopt) {
+    if (requested_limit == 0U || requested_limit > maximum_project_model_enumeration_page_size)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "A project-model enumeration page limit must be from 1 through 64"));
+    if (page.kind != expected_kind || page.offset != expected_offset ||
+        (expected_total && page.total_count != *expected_total) || page.offset > page.total_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model enumeration page identity or total is inconsistent"));
+
+    const auto row_count = std::visit(
+        [&](const auto& values) -> std::optional<std::size_t> {
+            using Rows = std::remove_cvref_t<decltype(values)>;
+            bool matches{};
+            switch (expected_kind) {
+                case ProjectModelEnumerationKind::functions:
+                    matches = std::is_same_v<Rows, std::vector<FunctionSnapshot>>;
+                    break;
+                case ProjectModelEnumerationKind::instructions:
+                    matches = std::is_same_v<Rows, std::vector<Instruction>>;
+                    break;
+                case ProjectModelEnumerationKind::data_objects:
+                    matches = std::is_same_v<Rows, std::vector<DataObject>>;
+                    break;
+                case ProjectModelEnumerationKind::symbols:
+                    matches = std::is_same_v<Rows, std::vector<Symbol>>;
+                    break;
+                case ProjectModelEnumerationKind::memory_regions:
+                    matches = std::is_same_v<Rows, std::vector<MemoryRegion>>;
+                    break;
+                case ProjectModelEnumerationKind::data_types:
+                    matches = std::is_same_v<Rows, std::vector<DataTypeDescriptor>>;
+                    break;
+                case ProjectModelEnumerationKind::data_type_files:
+                    matches = std::is_same_v<Rows, std::vector<DataTypeFileBinding>>;
+                    break;
+                default:
+                    break;
+            }
+            return matches ? std::optional<std::size_t>{values.size()} : std::nullopt;
+        },
+        page.rows);
+    if (!row_count)
+        return std::unexpected(
+            Error::make(DiagnosticCode::event_corrupt, "Project-model enumeration page returned the wrong row family"));
+
+    const auto expected_count = std::min(requested_limit, page.total_count - page.offset);
+    if (*row_count != expected_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model enumeration page is incomplete or exceeds its limit"));
+    return {};
+}
+
+/// Encodes one project-model collection as a stable, versioned analyzer partition key.
+/// @param enumeration Collection whose complete contents the analyzer observed.
+/// @return Canonical key, or an error for an unknown collection family.
+[[nodiscard]] inline Result<std::string>
+encode_project_model_enumeration_key(const ProjectModelEnumeration& enumeration) {
+    std::string_view collection;
+    switch (enumeration.kind) {
+        case ProjectModelEnumerationKind::functions:
+            collection = "functions";
+            break;
+        case ProjectModelEnumerationKind::instructions:
+            collection = "instructions";
+            break;
+        case ProjectModelEnumerationKind::data_objects:
+            collection = "data-objects";
+            break;
+        case ProjectModelEnumerationKind::symbols:
+            collection = "symbols";
+            break;
+        case ProjectModelEnumerationKind::memory_regions:
+            collection = "memory-regions";
+            break;
+        case ProjectModelEnumerationKind::data_types:
+            collection = "data-types";
+            break;
+        case ProjectModelEnumerationKind::data_type_files:
+            collection = "data-type-files";
+            break;
+        default:
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Project-model enumeration has an unknown collection family"));
+    }
+    return "project-model-enumeration.v1" + std::to_string(collection.size()) + ":" + std::string{collection};
+}
+
+/// Decodes a project-model collection key and rejects aliases or trailing bytes.
+/// @param key Versioned stable key supplied by an analyzer read declaration.
+/// @return Exact collection family, or a diagnostic for malformed or unsupported keys.
+[[nodiscard]] inline Result<ProjectModelEnumeration> decode_project_model_enumeration_key(std::string_view key) {
+    constexpr std::string_view prefix{"project-model-enumeration.v1"};
+    constexpr std::size_t maximum_key_bytes{128U};
+    if (key.size() > maximum_key_bytes || !key.starts_with(prefix))
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
+                        "Project-model enumeration key has an unknown version or exceeds its limit"));
+    const std::string original_key{key};
+    key.remove_prefix(prefix.size());
+    const auto separator = key.find(':');
+    if (separator == std::string_view::npos || separator == 0U)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Project-model enumeration key is malformed"));
+    const auto length_text = key.substr(0U, separator);
+    std::size_t length{};
+    const auto [end, error] = std::from_chars(length_text.data(), length_text.data() + length_text.size(), length);
+    if (error != std::errc{} || end != length_text.data() + length_text.size() ||
+        (length_text.size() > 1U && length_text.front() == '0'))
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Project-model enumeration length is not canonical"));
+    key.remove_prefix(separator + 1U);
+    if (length != key.size())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model enumeration key has trailing or missing bytes"));
+
+    ProjectModelEnumerationKind kind;
+    if (key == "functions")
+        kind = ProjectModelEnumerationKind::functions;
+    else if (key == "instructions")
+        kind = ProjectModelEnumerationKind::instructions;
+    else if (key == "data-objects")
+        kind = ProjectModelEnumerationKind::data_objects;
+    else if (key == "symbols")
+        kind = ProjectModelEnumerationKind::symbols;
+    else if (key == "memory-regions")
+        kind = ProjectModelEnumerationKind::memory_regions;
+    else if (key == "data-types")
+        kind = ProjectModelEnumerationKind::data_types;
+    else if (key == "data-type-files")
+        kind = ProjectModelEnumerationKind::data_type_files;
+    else
+        return std::unexpected(
+            Error::make(DiagnosticCode::unsupported, "Project-model enumeration collection is not supported"));
+
+    const ProjectModelEnumeration decoded{kind};
+    const auto canonical_key = encode_project_model_enumeration_key(decoded);
+    if (!canonical_key || *canonical_key != original_key)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Project-model enumeration key is not canonical"));
+    return decoded;
+}
+
+/// Encodes one exact project-model row or scoped query as a versioned, length-framed stable key.
+/// @param partition Exact row, normalized instruction range, or reference source observed by an analyzer.
+/// @return Canonical key suitable for `AnalyzerPartitionRead::stable_key`, or an error for an invalid/oversized scope.
+[[nodiscard]] inline Result<std::string> encode_project_model_partition_key(const ProjectModelPartition& partition) {
+    std::string_view kind;
+    switch (partition.kind) {
+        case ProjectModelPartitionKind::function_entry:
+            kind = "function-entry";
+            break;
+        case ProjectModelPartitionKind::instruction_address:
+            kind = "instruction-address";
+            break;
+        case ProjectModelPartitionKind::instruction_range:
+            kind = "instruction-range";
+            break;
+        case ProjectModelPartitionKind::references_from:
+            kind = "references-from";
+            break;
+        default:
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Project-model partition has an unknown row family"));
+    }
+    std::string key{"project-model-partition.v1"};
+    const auto append = [&key](std::string_view value) {
+        const auto length = std::to_string(value.size());
+        if (key.size() > 4096U || length.size() + 1U > 4096U - key.size() ||
+            value.size() > 4096U - key.size() - length.size() - 1U)
+            return false;
+        key += length;
+        key.push_back(':');
+        key.append(value);
+        return true;
+    };
+    if (!append(kind))
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_unavailable, "Project-model partition key exceeds its size limit"));
+    if (partition.kind == ProjectModelPartitionKind::instruction_range) {
+        if (!partition.address.space.empty() || partition.address.offset != 0U ||
+            partition.ranges.size() > maximum_project_model_partition_rows)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Instruction-range partition has an invalid scope"));
+        AddressRangeSet normalized;
+        for (const auto& range : partition.ranges) {
+            if (range.start.space.empty() || range.start.space.name().size() > 4096U ||
+                range.start.space != range.end.space || range.start.offset > range.end.offset)
+                return std::unexpected(
+                    Error::make(DiagnosticCode::invalid_argument, "Instruction-range partition has an invalid range"));
+            normalized.add(range);
+        }
+        if (normalized.ranges() != partition.ranges)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Instruction-range partition is not normalized"));
+        if (!append(std::to_string(partition.ranges.size())))
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Project-model partition key exceeds its size limit"));
+        for (const auto& range : partition.ranges) {
+            if (!append(range.start.space.name()) || !append(std::to_string(range.start.offset)) ||
+                !append(std::to_string(range.end.offset)))
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "Project-model partition key exceeds its size limit"));
+        }
+    } else {
+        if (!partition.ranges.empty() || partition.address.space.empty() ||
+            partition.address.space.name().size() > 4096U)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Project-model partition requires one exact address"));
+        if (!append(partition.address.space.name()) || !append(std::to_string(partition.address.offset)))
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Project-model partition key exceeds its size limit"));
+    }
+    if (key.size() > 4096U)
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_unavailable, "Project-model partition key exceeds its size limit"));
+    return key;
+}
+
+/// Decodes and validates one canonical project-model partition key without accepting alternate spellings.
+/// @param key Versioned stable key supplied by an analyzer read declaration.
+/// @return Exact project-model row scope, or an error for malformed, non-canonical, or unsupported keys.
+[[nodiscard]] inline Result<ProjectModelPartition> decode_project_model_partition_key(std::string_view key) {
+    constexpr std::string_view prefix{"project-model-partition.v1"};
+    constexpr std::size_t maximum_address_space_bytes{4096U};
+    const std::string original_key{key};
+    if (key.size() > 4096U || !key.starts_with(prefix))
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Project-model partition key has an unknown version"));
+    key.remove_prefix(prefix.size());
+    // Length framing lets adjacent components be parsed without delimiter escaping, while a hard bound limits work.
+    const auto read_component = [&key](std::size_t maximum_bytes) -> std::optional<std::string_view> {
+        const auto separator = key.find(':');
+        if (separator == std::string_view::npos || separator == 0U)
+            return std::nullopt;
+        const auto digits = key.substr(0U, separator);
+        std::size_t length{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), length);
+        if (error != std::errc{} || end != digits.data() + digits.size() ||
+            (digits.size() > 1U && digits.front() == '0') || length > maximum_bytes)
+            return std::nullopt;
+        key.remove_prefix(separator + 1U);
+        if (length > key.size())
+            return std::nullopt;
+        const auto component = key.substr(0U, length);
+        key.remove_prefix(length);
+        return component;
+    };
+    const auto kind = read_component(64U);
+    if (!kind)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Project-model partition key is malformed"));
+    ProjectModelPartitionKind partition_kind;
+    if (*kind == "function-entry")
+        partition_kind = ProjectModelPartitionKind::function_entry;
+    else if (*kind == "instruction-address")
+        partition_kind = ProjectModelPartitionKind::instruction_address;
+    else if (*kind == "instruction-range")
+        partition_kind = ProjectModelPartitionKind::instruction_range;
+    else if (*kind == "references-from")
+        partition_kind = ProjectModelPartitionKind::references_from;
+    else
+        return std::unexpected(
+            Error::make(DiagnosticCode::unsupported, "Project-model partition row family is not supported"));
+    // Reject alternate decimal spellings so decoded scopes always re-encode to the same durable key.
+    const auto parse_offset = [](std::string_view text) -> std::optional<std::uint64_t> {
+        std::uint64_t value{};
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (text.empty() || error != std::errc{} || end != text.data() + text.size() ||
+            (text.size() > 1U && text.front() == '0'))
+            return std::nullopt;
+        return value;
+    };
+    ProjectModelPartition decoded{partition_kind, Address{}, {}};
+    if (partition_kind == ProjectModelPartitionKind::instruction_range) {
+        const auto count_text = read_component(10U);
+        std::size_t count{};
+        if (!count_text || count_text->empty())
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Instruction-range partition is malformed"));
+        const auto [count_end, count_error] =
+            std::from_chars(count_text->data(), count_text->data() + count_text->size(), count);
+        if (count_error != std::errc{} || count_end != count_text->data() + count_text->size() ||
+            count > maximum_project_model_partition_rows || (count_text->size() > 1U && count_text->front() == '0'))
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Instruction-range partition count is invalid"));
+        decoded.ranges.reserve(count);
+        for (std::size_t index = 0U; index < count; ++index) {
+            const auto space = read_component(maximum_address_space_bytes);
+            const auto start_text = read_component(20U);
+            const auto end_text = read_component(20U);
+            const auto start = start_text ? parse_offset(*start_text) : std::nullopt;
+            const auto end = end_text ? parse_offset(*end_text) : std::nullopt;
+            if (!space || space->empty() || !start || !end || *start > *end)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Instruction-range partition contains an invalid range"));
+            const AddressRange range{Address{AddressSpaceId{std::string{*space}}, *start},
+                                     Address{AddressSpaceId{std::string{*space}}, *end}};
+            decoded.ranges.push_back(range);
+        }
+        if (!key.empty())
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Instruction-range partition has trailing bytes"));
+    } else {
+        const auto space = read_component(maximum_address_space_bytes);
+        const auto offset_text = read_component(20U);
+        const auto offset = offset_text ? parse_offset(*offset_text) : std::nullopt;
+        if (!space || space->empty() || !offset || !key.empty())
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "Project-model partition address is malformed"));
+        decoded.address = Address{AddressSpaceId{std::string{*space}}, *offset};
+    }
+    const auto canonical = encode_project_model_partition_key(decoded);
+    if (!canonical || *canonical != original_key)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Project-model partition key is not canonical"));
+    return decoded;
+}
+
+/// Names one logical StructField query whose membership or evidence may be an analyzer dependency.
+/// Page offset and page size are intentionally excluded from identity because both provider fingerprints describe
+/// the complete logical query independent of pagination.
+struct StructFieldQueryPartition final {
+    /// Exact stable type occurrence, ABI endpoint, or graph-local value that roots the field lookup.
+    StructFieldQueryTarget target;
+    /// Applicability filters and bounded traversal behavior used to produce a complete query result.
+    StructFieldQueryOptions options;
+};
+
+/// Encodes one logical field query as a bounded, versioned, length-framed partition key.
+/// @param partition Exact target, scope, context, and traversal budgets observed by an analyzer.
+/// @return Canonical key independent of page offset/size, or a diagnostic for invalid targets/bounds.
+[[nodiscard]] inline Result<std::string>
+encode_struct_field_query_partition_key(const StructFieldQueryPartition& partition) {
+    constexpr std::size_t maximum_key_bytes{4096U};
+    const auto& options = partition.options;
+    if (options.limit == 0U || options.limit > 256U || options.maximum_type_states == 0U ||
+        options.maximum_type_states > same_type_query_max_states || options.maximum_routes_per_type == 0U ||
+        options.maximum_routes_per_type > same_type_query_max_routes_per_target ||
+        options.maximum_context_roots == 0U || options.maximum_context_roots > maximum_struct_field_query_context_roots)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "StructField partition has invalid page or traversal bounds"));
+
+    const auto target_is_valid = std::visit(
+        [](const auto& target) {
+            using Target = std::remove_cvref_t<decltype(target)>;
+            if constexpr (std::is_same_v<Target, TypeOccurrenceRef>)
+                return !target.subject.empty() && type_interpretation_level_name(target.level) != "invalid";
+            else if constexpr (std::is_same_v<Target, HypothesisId>)
+                return !target.empty();
+            else
+                return !target.data_flow_id.empty();
+        },
+        partition.target);
+    if (!target_is_valid)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "StructField partition target is invalid"));
+
+    std::string key{"struct-field-query-partition.v1"};
+    const auto append_component = [&key](std::string_view value) {
+        const auto digits = std::to_string(value.size());
+        // Prior successful appends keep key bounded, so subtraction cannot wrap the fixed byte budget.
+        const auto remaining = maximum_key_bytes - key.size();
+        if (digits.size() + 1U > remaining || value.size() > remaining - digits.size() - 1U)
+            return false;
+        key += digits;
+        key.push_back(':');
+        key.append(value);
+        return true;
+    };
+    const auto target_encoded = std::visit(
+        [&](const auto& target) {
+            using Target = std::remove_cvref_t<decltype(target)>;
+            if constexpr (std::is_same_v<Target, TypeOccurrenceRef>) {
+                return append_component("type-occurrence") && append_component(target.subject.value()) &&
+                       append_component(type_interpretation_level_name(target.level));
+            } else if constexpr (std::is_same_v<Target, HypothesisId>) {
+                return append_component("abi-endpoint") && append_component(target.value());
+            } else {
+                return append_component("dfg-node") && append_component(target.data_flow_id.value()) &&
+                       append_component(std::to_string(target.value_id));
+            }
+        },
+        partition.target);
+    if (!target_encoded || !append_component(options.scope.value()) ||
+        !append_component(options.condition_context.value()) ||
+        !append_component(std::to_string(options.maximum_type_states)) ||
+        !append_component(std::to_string(options.maximum_routes_per_type)) ||
+        !append_component(std::to_string(options.maximum_context_roots)) ||
+        !append_component(options.allow_context_composition ? "true" : "false"))
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_unavailable, "StructField partition key exceeds the 4096-byte limit"));
+    return key;
+}
+
+/// Decodes a canonical field-query partition key and normalizes it to the first small page.
+/// @param key Versioned stable key supplied by an analyzer read declaration.
+/// @return Exact query identity, or a diagnostic for malformed, non-canonical, or unsupported keys.
+[[nodiscard]] inline Result<StructFieldQueryPartition> decode_struct_field_query_partition_key(std::string_view key) {
+    constexpr std::string_view prefix{"struct-field-query-partition.v1"};
+    constexpr std::size_t maximum_key_bytes{4096U};
+    const std::string original_key{key};
+    if (key.size() > maximum_key_bytes || !key.starts_with(prefix))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "StructField partition key has an unknown version or exceeds its limit"));
+    key.remove_prefix(prefix.size());
+    // Length framing allows delimiter characters inside identifiers while one canonical decimal size prevents aliases.
+    const auto read_component = [&key]() -> std::optional<std::string_view> {
+        const auto separator = key.find(':');
+        if (separator == std::string_view::npos || separator == 0U)
+            return std::nullopt;
+        const auto digits = key.substr(0U, separator);
+        std::size_t length{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), length);
+        if (error != std::errc{} || end != digits.data() + digits.size() ||
+            (digits.size() > 1U && digits.front() == '0'))
+            return std::nullopt;
+        key.remove_prefix(separator + 1U);
+        if (length > key.size())
+            return std::nullopt;
+        const auto value = key.substr(0U, length);
+        key.remove_prefix(length);
+        return value;
+    };
+    // Numeric fields must be decimal, bounded, and free of alternate leading-zero spellings.
+    const auto parse_number = [](std::string_view text, std::size_t maximum) -> std::optional<std::size_t> {
+        std::size_t value{};
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (text.empty() || error != std::errc{} || end != text.data() + text.size() ||
+            (text.size() > 1U && text.front() == '0') || value > maximum)
+            return std::nullopt;
+        return value;
+    };
+
+    // Explicit tags keep endpoint IDs distinct from graph IDs and type subjects even when their bytes look alike.
+    const auto target_kind = read_component();
+    if (!target_kind)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "StructField partition target is malformed"));
+    StructFieldQueryTarget target;
+    if (*target_kind == "type-occurrence") {
+        const auto subject = read_component();
+        const auto level_name = read_component();
+        if (!subject || subject->empty() || !level_name)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "StructField type-occurrence target is malformed"));
+        TypeInterpretationLevel level;
+        if (*level_name == "value")
+            level = TypeInterpretationLevel::value;
+        else if (*level_name == "pointer")
+            level = TypeInterpretationLevel::pointer;
+        else if (*level_name == "pointee")
+            level = TypeInterpretationLevel::pointee;
+        else if (*level_name == "qualified_storage")
+            level = TypeInterpretationLevel::qualified_storage;
+        else
+            return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                               "StructField target uses an unsupported type interpretation level"));
+        target = TypeOccurrenceRef{SubjectRef{std::string{*subject}}, level};
+    } else if (*target_kind == "abi-endpoint") {
+        const auto endpoint = read_component();
+        if (!endpoint || endpoint->empty())
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "StructField ABI endpoint target is malformed"));
+        target = HypothesisId{std::string{*endpoint}};
+    } else if (*target_kind == "dfg-node") {
+        const auto graph_id = read_component();
+        const auto value_text = read_component();
+        if (!graph_id || graph_id->empty() || !value_text)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "StructField DFG-node target is malformed"));
+        const auto value_id = parse_number(*value_text, std::numeric_limits<std::uint32_t>::max());
+        if (!value_id)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument, "StructField DFG-node value identity is not canonical"));
+        target = NodeRef{HypothesisId{std::string{*graph_id}}, static_cast<std::uint32_t>(*value_id)};
+    } else {
+        return std::unexpected(
+            Error::make(DiagnosticCode::unsupported, "StructField partition target family is not supported"));
+    }
+
+    const auto scope = read_component();
+    const auto context = read_component();
+    const auto maximum_type_states_text = read_component();
+    const auto maximum_routes_text = read_component();
+    const auto maximum_context_roots_text = read_component();
+    const auto composition = read_component();
+    if (!scope || !context || !maximum_type_states_text || !maximum_routes_text || !maximum_context_roots_text ||
+        !composition || !key.empty())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "StructField partition applicability or budget fields are malformed"));
+    const auto maximum_type_states = parse_number(*maximum_type_states_text, same_type_query_max_states);
+    const auto maximum_routes = parse_number(*maximum_routes_text, same_type_query_max_routes_per_target);
+    const auto maximum_context_roots =
+        parse_number(*maximum_context_roots_text, maximum_struct_field_query_context_roots);
+    if (!maximum_type_states || *maximum_type_states == 0U || !maximum_routes || *maximum_routes == 0U ||
+        !maximum_context_roots || *maximum_context_roots == 0U || (*composition != "true" && *composition != "false"))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "StructField partition contains invalid traversal bounds or flags"));
+
+    StructFieldQueryOptions options;
+    options.scope = ScopeRef{std::string{*scope}};
+    options.condition_context = ConditionContextRef{std::string{*context}};
+    // Query tokens cover every page, so currentness starts from a canonical first-page request.
+    options.offset = 0U;
+    options.limit = 1U;
+    options.maximum_type_states = *maximum_type_states;
+    options.maximum_routes_per_type = *maximum_routes;
+    options.maximum_context_roots = *maximum_context_roots;
+    options.allow_context_composition = *composition == "true";
+    StructFieldQueryPartition decoded{std::move(target), std::move(options)};
+    const auto canonical_key = encode_struct_field_query_partition_key(decoded);
+    if (!canonical_key || *canonical_key != original_key)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "StructField partition key is not canonical"));
+    return decoded;
+}
+
+/// Names one exact SameType component traversal whose reachable occurrences and proof routes affect analyzer output.
+struct SameTypeQueryPartition final {
+    /// Stable starting occurrence, including its pointer/value interpretation boundary.
+    TypeOccurrenceRef source;
+    /// Exact scope, context-composition mode, and traversal limits used by the component query.
+    SameTypeQueryOptions options;
+};
+
+/// Encodes a SameType query's full semantic inputs in a bounded canonical partition key.
+/// @param partition Exact source occurrence, scope, context, and traversal budgets observed by an analyzer.
+/// @return Canonical versioned key, or a diagnostic for an invalid source or unsupported traversal bound.
+[[nodiscard]] inline Result<std::string> encode_same_type_query_partition_key(const SameTypeQueryPartition& partition) {
+    constexpr std::size_t maximum_key_bytes{4096U};
+    const auto& options = partition.options;
+    if (partition.source.subject.empty() || !is_valid_type_interpretation_level(partition.source.level) ||
+        options.maximum_states == 0U || options.maximum_states > same_type_query_max_states ||
+        options.maximum_routes_per_target == 0U ||
+        options.maximum_routes_per_target > same_type_query_max_routes_per_target)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "SameType partition has an invalid source or traversal bound"));
+
+    std::string key{"same-type-query-partition.v1"};
+    // Length framing preserves punctuation in stable IDs while enforcing one aggregate key-size budget.
+    const auto append_component = [&key](std::string_view value) {
+        const auto digits = std::to_string(value.size());
+        const auto remaining = maximum_key_bytes - key.size();
+        if (digits.size() + 1U > remaining || value.size() > remaining - digits.size() - 1U)
+            return false;
+        key += digits;
+        key.push_back(':');
+        key.append(value);
+        return true;
+    };
+    if (!append_component(partition.source.subject.value()) ||
+        !append_component(type_interpretation_level_name(partition.source.level)) ||
+        !append_component(options.scope.value()) || !append_component(options.condition_context.value()) ||
+        !append_component(std::to_string(options.maximum_states)) ||
+        !append_component(std::to_string(options.maximum_routes_per_target)) ||
+        !append_component(options.allow_context_composition ? "true" : "false"))
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_unavailable, "SameType partition key exceeds the 4096-byte limit"));
+    return key;
+}
+
+/// Decodes and re-encodes a SameType partition key to reject malformed and alternate spellings.
+/// @param key Versioned stable key supplied by an analyzer read declaration.
+/// @return Exact query identity, or a diagnostic for malformed, non-canonical, or unsupported keys.
+[[nodiscard]] inline Result<SameTypeQueryPartition> decode_same_type_query_partition_key(std::string_view key) {
+    constexpr std::string_view prefix{"same-type-query-partition.v1"};
+    constexpr std::size_t maximum_key_bytes{4096U};
+    const std::string original_key{key};
+    if (key.size() > maximum_key_bytes || !key.starts_with(prefix))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "SameType partition key has an unknown version or exceeds its limit"));
+    key.remove_prefix(prefix.size());
+    // Length framing permits punctuation in stable IDs without ambiguous escaping or separator parsing.
+    const auto read_component = [&key]() -> std::optional<std::string_view> {
+        const auto separator = key.find(':');
+        if (separator == std::string_view::npos || separator == 0U)
+            return std::nullopt;
+        const auto digits = key.substr(0U, separator);
+        std::size_t length{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), length);
+        if (error != std::errc{} || end != digits.data() + digits.size() ||
+            (digits.size() > 1U && digits.front() == '0'))
+            return std::nullopt;
+        key.remove_prefix(separator + 1U);
+        if (length > key.size())
+            return std::nullopt;
+        const auto component = key.substr(0U, length);
+        key.remove_prefix(length);
+        return component;
+    };
+    // Numeric budget spellings are canonical decimal and cannot exceed the provider's declared hard caps.
+    const auto parse_number = [](std::string_view text, std::size_t maximum) -> std::optional<std::size_t> {
+        std::size_t value{};
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (text.empty() || error != std::errc{} || end != text.data() + text.size() ||
+            (text.size() > 1U && text.front() == '0') || value > maximum)
+            return std::nullopt;
+        return value;
+    };
+
+    const auto subject = read_component();
+    const auto level_name = read_component();
+    const auto scope = read_component();
+    const auto context = read_component();
+    const auto maximum_states_text = read_component();
+    const auto maximum_routes_text = read_component();
+    const auto composition = read_component();
+    if (!subject || subject->empty() || !level_name || !scope || !context || !maximum_states_text ||
+        !maximum_routes_text || !composition || !key.empty())
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "SameType partition source or query fields are malformed"));
+    TypeInterpretationLevel level;
+    if (*level_name == "value")
+        level = TypeInterpretationLevel::value;
+    else if (*level_name == "pointer")
+        level = TypeInterpretationLevel::pointer;
+    else if (*level_name == "pointee")
+        level = TypeInterpretationLevel::pointee;
+    else if (*level_name == "qualified_storage")
+        level = TypeInterpretationLevel::qualified_storage;
+    else
+        return std::unexpected(
+            Error::make(DiagnosticCode::unsupported, "SameType partition uses an unsupported interpretation level"));
+
+    const auto maximum_states = parse_number(*maximum_states_text, same_type_query_max_states);
+    const auto maximum_routes = parse_number(*maximum_routes_text, same_type_query_max_routes_per_target);
+    if (!maximum_states || *maximum_states == 0U || !maximum_routes || *maximum_routes == 0U ||
+        (*composition != "true" && *composition != "false"))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "SameType partition contains invalid budgets or composition mode"));
+
+    SameTypeQueryOptions options;
+    options.scope = ScopeRef{std::string{*scope}};
+    options.condition_context = ConditionContextRef{std::string{*context}};
+    options.maximum_states = *maximum_states;
+    options.maximum_routes_per_target = *maximum_routes;
+    options.allow_context_composition = *composition == "true";
+    SameTypeQueryPartition decoded{TypeOccurrenceRef{SubjectRef{std::string{*subject}}, level}, std::move(options)};
+    const auto canonical_key = encode_same_type_query_partition_key(decoded);
+    if (!canonical_key || *canonical_key != original_key)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "SameType partition key is not canonical"));
+    return decoded;
+}
+
+/// Names every supported or unsupported direct target interpretation for one callsite inside one exact scope.
+struct CallTargetQueryPartition final {
+    /// Candidate subject shared by target-body alternatives for one exact caller call operation.
+    SubjectRef subject;
+    /// Applicability scope that must match the callsite, caller graph, and target bodies.
+    ScopeRef scope;
+};
+
+/// Encodes one call-target candidate-set query as a bounded canonical partition key.
+/// @param partition Exact call-target subject and non-empty applicability scope read by an analyzer.
+/// @return Canonical versioned key, or a diagnostic for an empty or oversized query identity.
+[[nodiscard]] inline Result<std::string>
+encode_call_target_query_partition_key(const CallTargetQueryPartition& partition) {
+    constexpr std::size_t maximum_key_bytes{4096U};
+    if (partition.subject.empty() || partition.scope.empty())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Call-target partition needs a stable subject and exact non-empty scope"));
+
+    std::string key{"call-target-query-partition.v1"};
+    // Length framing permits punctuation in stable IDs while enforcing one aggregate key-size budget.
+    const auto append_component = [&key](std::string_view value) {
+        const auto digits = std::to_string(value.size());
+        const auto remaining = maximum_key_bytes - key.size();
+        if (digits.size() + 1U > remaining || value.size() > remaining - digits.size() - 1U)
+            return false;
+        key += digits;
+        key.push_back(':');
+        key.append(value);
+        return true;
+    };
+    if (!append_component(partition.subject.value()) || !append_component(partition.scope.value()))
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_unavailable, "Call-target partition key exceeds the 4096-byte limit"));
+    return key;
+}
+
+/// Decodes and re-encodes a call-target key so non-canonical aliases cannot select a different candidate set.
+/// @param key Versioned stable key supplied by an analyzer read declaration.
+/// @return Exact subject and scope, or a diagnostic for malformed, non-canonical, or unsupported keys.
+[[nodiscard]] inline Result<CallTargetQueryPartition> decode_call_target_query_partition_key(std::string_view key) {
+    constexpr std::string_view prefix{"call-target-query-partition.v1"};
+    constexpr std::size_t maximum_key_bytes{4096U};
+    const std::string original_key{key};
+    if (key.size() > maximum_key_bytes || !key.starts_with(prefix))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Call-target partition key has an unknown version or exceeds its limit"));
+    key.remove_prefix(prefix.size());
+    // Length framing permits separator bytes inside either identity without ambiguous string splitting.
+    const auto read_component = [&key]() -> std::optional<std::string_view> {
+        const auto separator = key.find(':');
+        if (separator == std::string_view::npos || separator == 0U)
+            return std::nullopt;
+        const auto digits = key.substr(0U, separator);
+        std::size_t length{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), length);
+        if (error != std::errc{} || end != digits.data() + digits.size() ||
+            (digits.size() > 1U && digits.front() == '0'))
+            return std::nullopt;
+        key.remove_prefix(separator + 1U);
+        if (length > key.size())
+            return std::nullopt;
+        const auto component = key.substr(0U, length);
+        key.remove_prefix(length);
+        return component;
+    };
+    const auto subject = read_component();
+    const auto scope = read_component();
+    if (!subject || subject->empty() || !scope || scope->empty() || !key.empty())
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Call-target partition subject or scope is malformed"));
+
+    CallTargetQueryPartition decoded{SubjectRef{std::string{*subject}}, ScopeRef{std::string{*scope}}};
+    const auto canonical_key = encode_call_target_query_partition_key(decoded);
+    if (!canonical_key || *canonical_key != original_key)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "Call-target partition key is not canonical"));
+    return decoded;
+}
+
 /// Names one independently migrated category of recovered program knowledge.
 enum class SemanticKind : std::uint8_t {
     /// Function entry, body ranges, decode boundaries, and control-flow membership.
@@ -241,6 +1100,13 @@ public:
     /// @param id Stable recipe identity whose active support tags are requested.
     [[nodiscard]] virtual std::vector<SupportActivationId> active_activations_of(const DerivationId& id) const = 0;
 
+    /// Returns live output tags in the last completed publication for one producer and exact scope.
+    /// @param producer_id Stable producer namespace recorded by the completed publication event.
+    /// @param scope Exact resource partition whose prior output is being reconciled.
+    /// @return Active derivation/tag pairs in deterministic derivation order; withdrawn historical tags are excluded.
+    [[nodiscard]] virtual std::vector<std::pair<DerivationId, SupportActivationId>>
+    producer_publication_activations(std::string_view producer_id, const ScopeRef& scope) const = 0;
+
     /// Resolves one observed assertion tag to the immutable recipe it activates.
     /// @param id Durable support tag named by an activation or withdrawal event.
     /// @return The recipe that owns the tag, or no value when the tag is unknown in this snapshot.
@@ -257,9 +1123,72 @@ public:
     /// Returns the revision represented by this query view.
     [[nodiscard]] virtual Revision current_revision() const = 0;
 
+    /// Captures an immutable query view whose project rows and hypothesis registry share one revision.
+    /// @return Shared query snapshot that remains unchanged after later projection commits.
+    [[nodiscard]] virtual std::shared_ptr<const IProjectQuery> pinned_snapshot() const = 0;
+
     /// Captures one immutable hypothesis query at the current project revision.
     /// @return Shared snapshot that remains stable after later commits publish new project state.
     [[nodiscard]] virtual std::shared_ptr<const IHypothesisQuery> hypothesis_query() const = 0;
+
+    /// Recomputes one exact row or complete scoped project-model token, including stable empty-query tokens.
+    /// @param partition Exact function/instruction row, normalized instruction range, or reference source read.
+    /// @return Versioned content token, or an unsupported/resource diagnostic when currentness cannot be proven.
+    [[nodiscard]] virtual Result<std::string>
+    project_model_partition_fingerprint(const ProjectModelPartition& partition) const {
+        static_cast<void>(partition);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot recompute exact project-model partition currentness",
+            "Keep the project mutation lock held and add a bounded provider-backed row fingerprint before publishing "
+            "the analyzer output."));
+    }
+
+    /// Returns one bounded page from an exact instruction-range or reference-source query.
+    /// @param partition Exact normalized range or source address read by the analyzer.
+    /// @param offset Zero-based result position requested from the provider.
+    /// @param limit Maximum number of rows to copy; must not exceed the shared 64-row page limit.
+    /// @return Stable total and at most `limit` query rows, or an unsupported/resource diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelPartitionPage>
+    project_model_partition_page(const ProjectModelPartition& partition, std::size_t offset, std::size_t limit) const {
+        static_cast<void>(partition);
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(
+            Error::make(DiagnosticCode::unsupported,
+                        "This project query provider cannot return bounded pages for scoped project-model reads",
+                        "Implement provider-backed paging before using range or reference currentness."));
+    }
+
+    /// Recomputes the bounded content token for a complete project-model collection.
+    /// @param enumeration Exact whole-project collection read by the analyzer.
+    /// @return Versioned token for complete membership and row contents, or an unsupported/resource diagnostic.
+    [[nodiscard]] virtual Result<std::string>
+    project_model_enumeration_fingerprint(const ProjectModelEnumeration& enumeration) const {
+        static_cast<void>(enumeration);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot recompute project-model enumeration currentness",
+            "Keep the project mutation lock held and add a bounded provider-backed collection fingerprint before "
+            "publishing analyzer output."));
+    }
+
+    /// Returns one bounded, identity-ordered page from a complete pinned project-model collection.
+    /// @param enumeration Collection family whose rows are being paged.
+    /// @param offset Zero-based row offset in the complete stable collection.
+    /// @param limit Maximum number of rows to copy; must not exceed the shared page-size cap.
+    /// @return Page identity, stable total, and at most `limit` owned rows, or an unsupported/resource diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelEnumerationPage>
+    project_model_enumeration_page(const ProjectModelEnumeration& enumeration, std::size_t offset,
+                                   std::size_t limit) const {
+        static_cast<void>(enumeration);
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(
+            Error::make(DiagnosticCode::unsupported,
+                        "This project query provider cannot return bounded project-model enumeration pages",
+                        "Implement stable provider-backed paging before using whole-collection currentness."));
+    }
 
     /// Returns which representation owns one semantic kind for a stable resource identity.
     /// @param resource_identity Stable artifact identity used by the relevant hypothesis subjects.

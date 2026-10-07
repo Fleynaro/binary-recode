@@ -7,6 +7,7 @@ export module recode.runtime.project.analysis.coordinator;
 import analyzer;
 import recode.core;
 import recode.runtime.analysis.scheduler;
+import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.event_store.log;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.config;
@@ -45,8 +46,9 @@ public:
     /// @param operation_id Correlation identity propagated to the native operation context.
     /// @param span Active project analysis span receiving errors, bounded attributes, and result state.
     /// @param commit Session callback that serializes durable event commits and advances project revision.
+    /// @param publish Session callback that atomically commits ordinary results with typed hypothesis publications.
     /// @return Completed run/revision information or the first lifecycle, scheduler, adapter, or commit diagnostic.
-    template <typename Commit>
+    template <typename Commit, typename Publish>
     [[nodiscard]] static core::Result<AnalysisSummary>
     run(const ProjectConfig& config, ProjectState& state, std::uint64_t& next_operation,
         event_store::AppendOnlyLog& log, recode::runtime::analysis::AnalysisScheduler& scheduler,
@@ -55,7 +57,7 @@ public:
         const std::shared_ptr<pe_service::PeImage>& image,
         const std::shared_ptr<sleigh_service::SleighService>& decoder,
         std::optional<legacy::AnalysisOptions> selected_options, const core::OperationId& operation_id,
-        telemetry::Span& span, Commit&& commit) {
+        telemetry::Span& span, Commit&& commit, Publish&& publish) {
         if (state.status == ProjectStatus::closed) {
             span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
@@ -83,14 +85,25 @@ public:
         }
         core::contracts::AnalysisSnapshot snapshot;
         snapshot.project = config.id;
-        snapshot.revision = state.revision;
+        // One query object supplies every projected input and the matching hypothesis epoch for this run.
+        const auto pinned_query = projection->pinned_snapshot();
+        const auto pinned_revision = pinned_query->current_revision();
+        if (pinned_revision != state.revision) {
+            // A mismatched source means lifecycle state and projected inputs cannot be treated as one snapshot.
+            span.attribute("recode.analysis.snapshot_status", "revision_mismatch");
+            span.fail("Project query snapshot does not match the analysis revision");
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::projection_failure,
+                                  "Project query snapshot revision does not match the current project revision"));
+        }
+        snapshot.revision = pinned_revision;
         snapshot.scope = core::contracts::AnalysisScope::project;
         snapshot.resources = core::ResourceSetIdentity{
             config.primary_artifact.sha256,
             {core::ResourceIdentity{"primary", config.primary_artifact.id.value(), config.primary_artifact.sha256, 0,
                                     "PE", "", true, config.primary_artifact.locator}}};
         snapshot.architecture = architecture;
-        snapshot.query = projection;
+        snapshot.query = pinned_query;
         snapshot.memory = image;
         snapshot.decoder = decoder;
         auto operation = std::make_shared<core::contracts::OperationControl>();
@@ -101,15 +114,38 @@ public:
             span.fail("Dependency-aware analysis scheduler failed");
             return std::unexpected(report.error());
         }
+        if (!report->output_read_sets.empty()) {
+            // Re-capture model rows and hypothesis state together; the session lock keeps the commit lane serialized
+            // until every external provider also has snapshot and currentness semantics.
+            const auto current_project_query = projection->pinned_snapshot();
+            if (!current_project_query || current_project_query->current_revision() != snapshot.revision) {
+                span.attribute("recode.analysis.read_set_status", "project_revision_changed");
+                span.fail("Project revision changed before analyzer output validation");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "Project state changed before analyzer output could be published",
+                    "Rerun analysis against a current pinned project snapshot."));
+            }
+            for (const auto& declaration : report->output_read_sets) {
+                if (const auto current = recode::runtime::analysis::validate_analyzer_read_set_currentness(
+                        declaration.read_set, *current_project_query);
+                    !current) {
+                    span.attribute("recode.analysis.read_set_status", "rejected");
+                    span.fail("Analyzer output read set was not current at publication");
+                    return std::unexpected(current.error());
+                }
+            }
+            span.attribute("recode.analysis.read_set_status", "current");
+        }
         const auto artifact_key = config.primary_artifact.sha256.empty()
                                       ? config.id.value() + ":" + config.primary_artifact.id.value()
                                       : config.primary_artifact.sha256;
         const bool hypothesis_body_authority =
-            projection->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
+            pinned_query->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
             core::contracts::SemanticAuthority::hypothesis;
         span.attribute("recode.semantic.function_body_authority", hypothesis_body_authority ? "hypothesis" : "legacy");
+        const auto hypothesis_view = pinned_query->hypothesis_query();
         auto legacy_analysis = LegacyAnalysisAdapter::run(config, std::move(selected_options), correlation, span,
-                                                          hypothesis_body_authority);
+                                                          *hypothesis_view, hypothesis_body_authority);
         if (!legacy_analysis)
             return std::unexpected(legacy_analysis.error());
         auto legacy_output = std::move(*legacy_analysis);
@@ -118,7 +154,13 @@ public:
         std::ranges::sort(report->executed_analyzers);
         report->executed_analyzers.erase(std::ranges::unique(report->executed_analyzers).begin(),
                                          report->executed_analyzers.end());
-        if (!report->commands.empty() || !legacy_output.promoted_mutations.empty()) {
+        std::vector<core::events::HypothesisEvent> hypothesis_events;
+        hypothesis_events.reserve(report->hypothesis_events.size() + legacy_output.hypothesis_events.size());
+        hypothesis_events.insert(hypothesis_events.end(), report->hypothesis_events.begin(),
+                                 report->hypothesis_events.end());
+        hypothesis_events.insert(hypothesis_events.end(), legacy_output.hypothesis_events.begin(),
+                                 legacy_output.hypothesis_events.end());
+        if (!report->commands.empty() || !legacy_output.promoted_mutations.empty() || !hypothesis_events.empty()) {
             std::vector<core::events::EventDraft> mutations;
             mutations.reserve(report->commands.size() + legacy_output.promoted_mutations.size());
             for (const auto& command : report->commands)
@@ -129,11 +171,15 @@ public:
                     command.payload});
             mutations.insert(mutations.end(), std::make_move_iterator(legacy_output.promoted_mutations.begin()),
                              std::make_move_iterator(legacy_output.promoted_mutations.end()));
-            if (const auto committed = commit(mutations, state.revision); !committed) {
+            // Ordinary compatibility facts and the completed set share one append boundary, so recovery cannot expose
+            // the new legacy view while leaving its old producer output active.
+            if (const auto committed = publish(mutations, hypothesis_events, state.revision, correlation); !committed) {
                 state.status = ProjectStatus::failed;
                 span.fail("Analysis result commit failed");
                 return std::unexpected(committed.error());
             }
+            span.attribute("recode.analysis.hypothesis_event_count",
+                           static_cast<std::int64_t>(hypothesis_events.size()));
         }
         const auto finished = core::events::analysis_run_state_changed(config.id, run_id, "completed", correlation);
         if (const auto committed = commit(std::span{&finished, 1}, state.revision); !committed) {

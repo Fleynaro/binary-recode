@@ -245,27 +245,61 @@ public:
         return projection_->hypothesis_query()->function_body_candidate_listing(artifact_key, entry);
     }
 
-    /// Commits an ordered group of immutable hypothesis and support operations through the project event lane.
-    /// @param input_events Typed hypothesis records, recipes, activations, and withdrawals in dependency order.
-    /// @param expected Expected current project revision for optimistic concurrency.
+    /// Commits immutable hypothesis operations through the project event lane, including complete producer-set replace.
+    /// @param input_events Typed records, recipes, activations, withdrawals, and completed producer sets in dependency
+    /// order.
+    /// @param expected Expected current project revision for optimistic concurrency; producer replacements require it.
     /// @return Revision committed for the complete batch, or an error without publishing a prefix.
     [[nodiscard]] core::Result<core::Revision>
     publish_hypothesis_events(std::span<const core::events::HypothesisEvent> input_events,
                               std::optional<core::Revision> expected = std::nullopt) {
-        telemetry::Span span{"project.hypothesis_publish", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        span.attribute("recode.event.input_count", static_cast<std::int64_t>(input_events.size()));
+        return publish_analysis_batch({}, input_events, expected);
+    }
+
+    /// Commits ordinary analysis facts and typed hypothesis publications through one validated event batch.
+    /// @param ordinary_drafts Compatibility or native event drafts that belong to the same completed analysis result.
+    /// @param input_events Typed hypothesis records, recipes, assertions, withdrawals, and completed producer sets.
+    /// @param expected Expected project revision for optimistic concurrency and producer read validation.
+    /// @return Revision committed for the whole result, or an error before any event in the batch is appended.
+    [[nodiscard]] core::Result<core::Revision>
+    publish_analysis_batch(std::span<const core::events::EventDraft> ordinary_drafts,
+                           std::span<const core::events::HypothesisEvent> input_events,
+                           std::optional<core::Revision> expected,
+                           std::optional<core::CorrelationId> correlation = std::nullopt) {
         std::scoped_lock lock(mutex_);
+        return publish_analysis_batch_locked(ordinary_drafts, input_events, expected, correlation);
+    }
+
+private:
+    /// Validates and commits one mixed analysis result while the owning session mutation lock is already held.
+    /// @param ordinary_drafts Compatibility or native event drafts that belong to the same completed analysis result.
+    /// @param input_events Typed hypothesis records, recipes, assertions, withdrawals, and completed producer sets.
+    /// @param expected Expected project revision for optimistic concurrency and producer read validation.
+    /// @param correlation Optional operation identity shared by ordinary and typed event envelopes; absent means a
+    /// fresh local publication identity is allocated.
+    /// @return Revision committed for the whole result, or an error before any event in the batch is appended.
+    /// @pre The caller owns mutex_; this avoids recursively locking when AnalysisCoordinator already owns the lane.
+    [[nodiscard]] core::Result<core::Revision>
+    publish_analysis_batch_locked(std::span<const core::events::EventDraft> ordinary_drafts,
+                                  std::span<const core::events::HypothesisEvent> input_events,
+                                  std::optional<core::Revision> expected,
+                                  std::optional<core::CorrelationId> correlation) {
+        telemetry::Span span{"project.analysis_result_publish", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));
+        span.attribute("recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size()));
         if (state_.status == ProjectStatus::closed) {
             span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
         }
         // Empty commits have no event-store meaning and would make a caller's successful result ambiguous.
-        if (input_events.empty()) {
+        if (ordinary_drafts.empty() && input_events.empty()) {
             span.result("rejected");
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A hypothesis publication batch cannot be empty"));
+                                                     "An analysis publication batch cannot be empty"));
         }
+        const auto event_correlation =
+            correlation ? *correlation : core::CorrelationId{core::make_identifier("hypothesis", next_operation_++)};
 
         // Event history is append-first: a projection validation error afterward is committed-but-pending, not a
         // rollback. Validate direct call targets and reserved contextual SameType propositions and recipes against
@@ -273,6 +307,67 @@ public:
         // poison replay history.
         const auto existing_hypothesis_view = projection_->hypothesis_query();
         std::vector<core::events::HypothesisEvent> events(input_events.begin(), input_events.end());
+        std::set<std::pair<std::string, std::string>> producer_scopes;
+        bool contains_producer_publication{};
+        for (const auto& event : events) {
+            const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
+            if (publication == nullptr)
+                continue;
+            contains_producer_publication = true;
+            const auto key = std::pair{publication->producer_id, publication->scope.value()};
+            if (publication->producer_id.empty() || publication->producer_version.empty() ||
+                publication->scope.value().empty() || publication->read_set_fingerprint.empty() ||
+                !producer_scopes.insert(key).second) {
+                span.fail("Producer publication batch has an incomplete or duplicate scope identity");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A batch may contain one complete producer publication per non-empty producer/scope key"));
+            }
+        }
+        if (contains_producer_publication && (!expected || *expected != existing_hypothesis_view->revision())) {
+            span.fail("Producer publication was not pinned to the read revision");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "A completed producer replacement must pin its commit to the revision used for publication",
+                "Rerun or revalidate the producer against the latest hypothesis snapshot, then pass that revision."));
+        }
+
+        // Mirror omitted outputs as ordinary withdrawals after each complete-set reducer runs. The reducer must see
+        // its untouched prior tags first so it can reject retained-output tag churn; the support-loss closure then
+        // consumes these idempotent withdrawal records to invalidate complete aggregates in this same commit.
+        std::size_t producer_output_withdrawal_count{};
+        if (contains_producer_publication) {
+            std::vector<core::events::HypothesisEvent> lifecycle_events;
+            lifecycle_events.reserve(events.size());
+            for (const auto& event : events) {
+                const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
+                if (publication != nullptr) {
+                    std::set<std::pair<core::DerivationId, core::SupportActivationId>> retained_outputs;
+                    for (const auto& activation : publication->activations)
+                        retained_outputs.emplace(activation.derivation_id, activation.activation_id);
+                    const auto previous_outputs = existing_hypothesis_view->producer_publication_activations(
+                        publication->producer_id, publication->scope);
+                    lifecycle_events.push_back(event);
+                    for (const auto& [derivation_id, activation_id] : previous_outputs) {
+                        if (retained_outputs.contains({derivation_id, activation_id}))
+                            continue;
+                        lifecycle_events.emplace_back(core::events::HypothesisSupportWithdrawal{activation_id});
+                        ++producer_output_withdrawal_count;
+                    }
+                    continue;
+                }
+                lifecycle_events.push_back(event);
+            }
+            events = std::move(lifecycle_events);
+            span.attribute("recode.hypothesis.producer.omitted_output_withdrawal_count",
+                           static_cast<std::int64_t>(producer_output_withdrawal_count));
+            if (producer_output_withdrawal_count > 0U)
+                telemetry::log(
+                    telemetry::Severity::info, "hypothesis",
+                    "Reconciled omitted producer outputs with support-loss lifecycle events",
+                    std::array{telemetry::Field{"recode.hypothesis.producer.omitted_output_count",
+                                                static_cast<std::int64_t>(producer_output_withdrawal_count)}});
+        }
 
         /// Adds proof recipes for newly introduced unconditional fields when an active type nomination already exists.
         /// Existing field IDs need no refresh when another access supports them because lifts depend on proposition
@@ -2003,22 +2098,35 @@ public:
             }
         }
 
-        const auto correlation = core::CorrelationId{core::make_identifier("hypothesis", next_operation_++)};
+        // Producer replacement is a complete-set operation, so validate its full registry transition against a
+        // private copy before append. An invalid result can therefore never retire the previous completed set.
+        if (contains_producer_publication) {
+            const auto preview = projection_->preview_hypothesis_events(events);
+            if (!preview) {
+                span.fail("Completed producer publication failed staged registry validation");
+                return std::unexpected(preview.error());
+            }
+        }
+
         std::vector<core::events::EventDraft> drafts;
-        drafts.reserve(events.size());
+        drafts.reserve(ordinary_drafts.size() + events.size());
+        drafts.insert(drafts.end(), ordinary_drafts.begin(), ordinary_drafts.end());
         for (const auto& event : events) {
             auto draft = std::visit(
                 [&](const auto& value) -> core::Result<core::events::EventDraft> {
                     using EventType = std::remove_cvref_t<decltype(value)>;
                     if constexpr (std::is_same_v<EventType, core::HypothesisRecord>)
-                        return core::events::hypothesis_recorded(config_.id, value, correlation);
+                        return core::events::hypothesis_recorded(config_.id, value, event_correlation);
                     else if constexpr (std::is_same_v<EventType, core::DerivationRecord>)
-                        return core::events::derivation_recorded(config_.id, value, correlation);
+                        return core::events::derivation_recorded(config_.id, value, event_correlation);
                     else if constexpr (std::is_same_v<EventType, core::events::HypothesisSupportActivation>)
                         return core::events::support_activated(config_.id, value.derivation_id, value.activation_id,
-                                                               correlation);
+                                                               event_correlation);
+                    else if constexpr (std::is_same_v<EventType, core::events::HypothesisProducerPublicationSet>)
+                        return core::events::producer_publication_set_recorded(config_.id, value, event_correlation,
+                                                                               value.producer_id);
                     else
-                        return core::events::support_withdrawn(config_.id, value.activation_id, correlation);
+                        return core::events::support_withdrawn(config_.id, value.activation_id, event_correlation);
                 },
                 event);
             // Validate every immutable payload before entering the event store so one malformed item cannot
@@ -2039,6 +2147,7 @@ public:
         return committed->committed_revision;
     }
 
+public:
     /// Copies unconditional field evidence onto an explicitly nominated stable subject through supported SameType.
     /// @param source Exact pointee interpretation whose fields are being transferred.
     /// @param nominated_subject Durable destination anchor chosen by the caller; it is not a mutable component ID.
@@ -4462,9 +4571,16 @@ public:
                                             std::optional<core::Revision> expected) {
             return commit(drafts, expected);
         };
+        // Analysis results use the typed hypothesis preflight but append alongside compatibility facts only once.
+        const auto publish_callback = [this](std::span<const core::events::EventDraft> drafts,
+                                             std::span<const core::events::HypothesisEvent> events,
+                                             std::optional<core::Revision> expected,
+                                             const core::CorrelationId& correlation) {
+            return publish_analysis_batch_locked(drafts, events, expected, correlation);
+        };
         return project_analysis::AnalysisCoordinator::run(
             config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
-            std::move(selected_options), operation_id, span, commit_callback);
+            std::move(selected_options), operation_id, span, commit_callback, publish_callback);
     }
     /// Queues native decompilation of one current function snapshot at the requested priority.
     ///

@@ -33,6 +33,13 @@ proposals through the production event codec and exact-entry candidate queries,
 checks independent producer recipes and stable IDs, and exercises owner closure
 when candidate support is withdrawn.
 
+`ProjectRuntimeTest.DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGraphBindings`
+also exercises 65 direct-call target alternatives across the 64-row page
+boundary. It verifies exact-scope currentness, replay-stable identity,
+stability under an extra support recipe, staleness when final body support is
+withdrawn, eligibility recovery under a fresh activation, and set growth after
+a newly supported same-entry body is published.
+
 The user-selection scenario seeds two body candidates with conflicting user
 preferences, a second unselected ambiguous entry, and a third entry with one
 supported candidate but no legacy function row. An explicit selection withdraws
@@ -103,3 +110,7 @@ The F10 field test performs one volatile read/write at `+0x18` and two volatile 
 `ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField` uses a second exported function that is deliberately not called in the fixture. Its formal pointer directly reaches a LOAD and STORE at `+0x18`; graph completion must still publish an unconditional `StructFieldHypothesis` with two DFG-backed recipes. The test requires both the exact ABI `NodeRef` and stable pointee `TypeOccurrenceRef` to return that field, and proves neither recipe cites a call endpoint. Its complete oracle is [`reports/f01-function-entry-field.md`](reports/f01-function-entry-field.md).
 
 The `decompile(FunctionKey)` compatibility path is also tested against the native pipeline: when one eligible body candidate has the same exact ranges as the selected compatibility function, the request uses the existing candidate completion hook so CFG/DFG hypotheses are published from that one completed decompilation. If several candidates have exact ranges, a uniquely selected body preference disambiguates them; unresolved ambiguity retains the legacy path. Graph-publication failures are returned as non-fatal diagnostics while valid C output remains usable; source-tree integration coverage asserts that `recode/functions` and the reported function files exist. Unpinned publication validates the derived batch against the latest project snapshot, so unrelated commits do not require another native decompilation.
+
+`ProjectRuntimeTest.ProducerPublicationSetReplacementIsScopedAndReplayable` verifies the completed-set event boundary. A producer's `{A,B}` set is replaced by `{A,C}` while keeping `A`'s exact activation tag, withdrawing only that producer's `B` support, and preserving user and second-producer support for `B`. A second scope for the same producer survives both replacement and empty-output completion. An invalid cross-scope result is rejected in copy-on-write preflight without revision advance; exact retransmission is idempotent; close/reopen replays the final support state. `ProjectRuntimeTest.CompleteAggregateWithdrawsAfterTransitiveOwnerLoss` replaces two producer sets in sequence: one removal preserves a complete aggregate through the alternate root proof, while removing the final root output causes the aggregate activation to be withdrawn in the same commit and after reopen. This validates durable replacement and its transitive support-loss lifecycle, not analyzer completion status, scheduler cancellation, stale partition retries, or queued work coalescing, which remain open.
+
+`ProjectRuntimeTest.CompleteCandidateProfilePublishesAndReplacesAtomically` passes legacy function-candidate proposals through the production candidate converter, commits their typed producer set with an ordinary analysis marker, and replaces `{alpha,beta}` with `{alpha,gamma}`. It checks unchanged activation identity, independent support for an omitted candidate, all-or-nothing preflight when a new candidate is missing its derivation, correlated history, and replay. `ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField` additionally checks that a real completed default legacy profile publishes a nonempty candidate set and a later selected partial profile leaves that set untouched. These tests cover the adapter-to-project publication seam; native scheduler partitioning, cancellation/failure injection, and stale read-set retries remain pending.

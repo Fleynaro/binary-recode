@@ -33,6 +33,7 @@ set(RECODE_RUNTIME_MODULES
     storage/sqlite/statement.cppm
     storage/sqlite_projection_store.cppm
     projections/software_model/query.cppm
+    projections/software_model/model_fingerprint.cppm
     projections/software_model_projection.cppm
     projections/analysis_projection.cppm
     projections/diagnostics_projection.cppm
@@ -44,6 +45,7 @@ set(RECODE_RUNTIME_MODULES
     analysis/analyzer_registry.cppm
     analysis/trigger_coalescer.cppm
     analysis/analysis_scheduler.cppm
+    analysis/read_set_currentness.cppm
     analysis/analysis.cppm
     analysis/analysis_snapshot.cppm
     analysis/trigger_index.cppm

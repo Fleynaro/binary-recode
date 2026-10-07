@@ -10,6 +10,7 @@ import recode.core.contracts.projection;
 import recode.core.contracts.project_query;
 import recode.core.events.event;
 import recode.runtime.projections.software_model.query;
+import recode.runtime.projections.software_model.model_fingerprint;
 import recode.runtime.hypotheses.store;
 import recode.runtime.telemetry;
 
@@ -17,6 +18,7 @@ export namespace recode::runtime::projections {
 
 namespace core = recode::core;
 namespace model_query = recode::runtime::projections::software_model::query;
+namespace model_fingerprint = recode::runtime::projections::software_model;
 
 /// Stores the small replay checkpoint needed to validate and avoid duplicate shadow-import retries.
 struct LegacyFunctionMigrationCheckpoint final {
@@ -234,6 +236,33 @@ public:
         return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
+    /// Copies every query-visible partition under one lock so later commits cannot mix revisions for a reader.
+    /// @return Shared immutable project-query snapshot containing the same revision as its hypothesis query.
+    [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> pinned_snapshot() const override {
+        telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        std::shared_lock lock(mutex_);
+        auto snapshot = std::make_shared<SoftwareModelProjection>(project_);
+        snapshot->revision_ = revision_;
+        snapshot->applied_events_ = applied_events_;
+        snapshot->instructions_ = instructions_;
+        snapshot->functions_ = functions_;
+        snapshot->regions_ = regions_;
+        snapshot->symbols_ = symbols_;
+        snapshot->references_ = references_;
+        snapshot->types_ = types_;
+        snapshot->type_files_ = type_files_;
+        snapshot->hypotheses_ = hypotheses_->clone();
+        snapshot->semantic_authorities_ = semantic_authorities_;
+        snapshot->last_modified_at_ = last_modified_at_;
+        snapshot->latest_legacy_function_state_sequence_ = latest_legacy_function_state_sequence_;
+        snapshot->latest_legacy_type_state_sequence_ = latest_legacy_type_state_sequence_;
+        snapshot->legacy_function_migration_manifests_ = legacy_function_migration_manifests_;
+        span.attribute("recode.projection.snapshot_status", "captured");
+        span.result("captured");
+        return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
+    }
+
     /// Captures one immutable hypothesis view without holding the software-model projection lock afterward.
     /// @return Shared query snapshot whose registry remains fixed across later committed batches.
     [[nodiscard]] std::shared_ptr<const core::contracts::IHypothesisQuery> hypothesis_query() const override {
@@ -241,8 +270,210 @@ public:
         return std::make_shared<HypothesisQuerySnapshot>(hypotheses_, revision_);
     }
 
+    /// Recomputes an exact row token from this projection view for analyzer publication currentness.
+    /// @param partition Exact function-entry or instruction-address row observed by the analyzer.
+    /// @return Content-derived token that distinguishes row changes and row absence.
+    [[nodiscard]] core::Result<std::string>
+    project_model_partition_fingerprint(const core::contracts::ProjectModelPartition& partition) const override {
+        telemetry::Span span{"projection.model_partition_fingerprint", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project.model_partition.kind", static_cast<std::int64_t>(partition.kind));
+        const auto result = model_fingerprint::project_model_partition_fingerprint(partition, *this);
+        if (!result) {
+            span.attribute("recode.project.model_partition.status",
+                           result.error().code == core::DiagnosticCode::resource_unavailable ? "over_budget" : "error");
+            span.fail("Project-model partition currentness could not be established");
+            return std::unexpected(result.error());
+        }
+        span.attribute("recode.project.model_partition.status", "current");
+        span.result("current");
+        return result;
+    }
+
+    /// Copies one bounded page from the exact scoped query represented by a project-model partition.
+    /// @param partition Exact normalized instruction range or reference source selected by an analyzer.
+    /// @param offset Zero-based result position requested from the provider.
+    /// @param limit Maximum number of rows to copy, capped by the shared 64-row contract.
+    /// @return Stable total and typed row page from this query revision, or a scope/limit diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelPartitionPage>
+    project_model_partition_page(const core::contracts::ProjectModelPartition& partition, std::size_t offset,
+                                 std::size_t limit) const override {
+        return model_query::SoftwareModelQuery::partition_page(query_context(), partition, offset, limit);
+    }
+
+    /// Recomputes a bounded whole-collection token from this immutable project query.
+    /// @param enumeration Collection family whose complete membership and rows an analyzer observed.
+    /// @return Content-derived token for the collection, or a resource error when its reviewed bound is exceeded.
+    [[nodiscard]] core::Result<std::string>
+    project_model_enumeration_fingerprint(const core::contracts::ProjectModelEnumeration& enumeration) const override {
+        telemetry::Span span{"projection.model_enumeration_fingerprint", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project.model_enumeration.kind", static_cast<std::int64_t>(enumeration.kind));
+        const auto result = model_fingerprint::project_model_enumeration_fingerprint(enumeration, *this);
+        if (!result) {
+            span.attribute("recode.project.model_enumeration.status",
+                           result.error().code == core::DiagnosticCode::resource_unavailable ? "over_budget" : "error");
+            span.fail("Project-model collection currentness could not be established");
+            return std::unexpected(result.error());
+        }
+        span.attribute("recode.project.model_enumeration.status", "current");
+        span.result("current");
+        return result;
+    }
+
+    /// Copies one bounded, stable-identity page from this exact project query revision.
+    /// @param enumeration Collection family being read by the analyzer.
+    /// @param offset Zero-based position in the stable collection order.
+    /// @param limit Maximum row copies requested by the caller; the core contract caps this at 64.
+    /// @return Exact page and stable total, or a resource error if function-overlay resolution exceeds its work bound.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelEnumerationPage>
+    project_model_enumeration_page(const core::contracts::ProjectModelEnumeration& enumeration, std::size_t offset,
+                                   std::size_t limit) const override {
+        using Kind = core::contracts::ProjectModelEnumerationKind;
+        using Page = core::contracts::ProjectModelEnumerationPage;
+        using core::contracts::maximum_project_model_enumeration_page_size;
+        if (limit == 0U || limit > maximum_project_model_enumeration_page_size)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument,
+                                  "A project-model enumeration page limit must be from 1 through 64"));
+        if (offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument,
+                                  "Project-model enumeration page offset exceeds its supported iterator range"));
+
+        std::shared_lock lock(mutex_);
+        switch (enumeration.kind) {
+            case Kind::functions: {
+                Page page{Kind::functions, offset, functions_.size(), std::vector<core::FunctionSnapshot>{}};
+                auto& rows = std::get<std::vector<core::FunctionSnapshot>>(page.rows);
+                const auto resource = single_function_body_authority_resource_locked();
+                if (!resource) {
+                    if (hypothesis_function_body_authority_count_locked() > 1U) {
+                        page.total_count = 0U;
+                        if (offset != 0U)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "Project-model enumeration page offset is outside the empty function collection"));
+                        return page;
+                    }
+                    page.total_count = functions_.size();
+                    if (offset > page.total_count)
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                                 "Project-model function page offset is out of range"));
+                    rows = copy_stable_map_page(functions_, offset, limit);
+                    return page;
+                }
+
+                constexpr auto maximum_function_overlay_work_items =
+                    core::contracts::maximum_project_model_enumeration_rows;
+                const auto registry_work =
+                    hypotheses_->bounded_query_work_item_count(maximum_function_overlay_work_items);
+                if (functions_.size() > maximum_function_overlay_work_items ||
+                    registry_work > maximum_function_overlay_work_items - functions_.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Function enumeration overlay exceeds its bounded candidate-work budget",
+                        "Narrow the analyzer read to exact function entries or reduce the function-body hypothesis "
+                        "history before requesting a whole-project enumeration."));
+
+                const HypothesisQuerySnapshot query{hypotheses_, revision_};
+                const auto eligible_values = query.eligible_hypotheses();
+                if (eligible_values.size() > maximum_function_overlay_work_items)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Function enumeration overlay exceeds its bounded eligible-candidate budget"));
+                const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
+                const auto candidates = candidate_function_entries_locked(*resource, query, eligible);
+                std::set<core::Address> entries;
+                for (const auto& [entry, unused] : functions_) {
+                    static_cast<void>(unused);
+                    entries.insert(entry);
+                }
+                entries.insert(candidates.begin(), candidates.end());
+
+                std::size_t resolved_count{};
+                for (const auto& entry : entries) {
+                    const auto stored = functions_.find(entry);
+                    std::optional<core::FunctionSnapshot> resolved;
+                    if (stored == functions_.end()) {
+                        const auto base = candidate_function_shell(entry);
+                        resolved = resolve_function_body_locked(base, *resource, query, eligible);
+                    } else {
+                        resolved = resolve_function_body_locked(stored->second, *resource, query, eligible);
+                    }
+                    if (!resolved)
+                        continue;
+                    if (resolved_count >= offset && rows.size() < limit)
+                        rows.push_back(std::move(*resolved));
+                    ++resolved_count;
+                }
+                if (offset > resolved_count)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Project-model function page offset is out of range"));
+                page.total_count = resolved_count;
+                return page;
+            }
+            case Kind::instructions: {
+                Page page{Kind::instructions, offset, instructions_.size(), std::vector<core::Instruction>{}};
+                auto& rows = std::get<std::vector<core::Instruction>>(page.rows);
+                if (offset > page.total_count)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Project-model instruction page offset is out of range"));
+                rows = copy_stable_map_page(instructions_, offset, limit);
+                return page;
+            }
+            case Kind::data_objects: {
+                Page page{Kind::data_objects, offset, 0U, std::vector<core::DataObject>{}};
+                if (offset != 0U)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Project-model data-object page offset is out of range"));
+                return page;
+            }
+            case Kind::symbols: {
+                Page page{Kind::symbols, offset, symbols_.size(), std::vector<core::Symbol>{}};
+                auto& rows = std::get<std::vector<core::Symbol>>(page.rows);
+                if (offset > page.total_count)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Project-model symbol page offset is out of range"));
+                rows = copy_stable_map_page(symbols_, offset, limit);
+                return page;
+            }
+            case Kind::memory_regions: {
+                Page page{Kind::memory_regions, offset, regions_.size(), std::vector<core::MemoryRegion>{}};
+                auto& rows = std::get<std::vector<core::MemoryRegion>>(page.rows);
+                if (offset > page.total_count)
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "Project-model memory-region page offset is out of range"));
+                rows = copy_stable_map_page(regions_, offset, limit);
+                return page;
+            }
+            case Kind::data_types: {
+                Page page{Kind::data_types, offset, types_.size(), std::vector<core::DataTypeDescriptor>{}};
+                auto& rows = std::get<std::vector<core::DataTypeDescriptor>>(page.rows);
+                if (offset > page.total_count)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Project-model data-type page offset is out of range"));
+                rows = copy_stable_map_page(types_, offset, limit);
+                return page;
+            }
+            case Kind::data_type_files: {
+                Page page{Kind::data_type_files, offset, type_files_.size(), std::vector<core::DataTypeFileBinding>{}};
+                auto& rows = std::get<std::vector<core::DataTypeFileBinding>>(page.rows);
+                if (offset > page.total_count)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Project-model type-file page offset is out of range"));
+                rows = copy_stable_map_page(type_files_, offset, limit);
+                return page;
+            }
+            default:
+                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                         "Project-model enumeration page family is not supported"));
+        }
+    }
+
     /// Builds an isolated query epoch after typed hypothesis events without publishing them to project history.
-    /// @param events Ordered immutable records, recipes, activations, and withdrawals to apply to a registry clone.
+    /// @param events Ordered immutable records, recipes, support operations, and completed producer sets to apply.
     /// @return A query snapshot of the staged support closure, or the first registry validation error.
     /// @sideeffects Clones registry state and emits bounded preview telemetry; project state and event history are
     /// unchanged.
@@ -272,6 +503,10 @@ public:
                             return std::unexpected(result.error());
                     } else if constexpr (std::is_same_v<Value, core::events::HypothesisSupportWithdrawal>) {
                         const auto result = staged_hypotheses->withdraw(value.activation_id);
+                        if (!result)
+                            return std::unexpected(result.error());
+                    } else if constexpr (std::is_same_v<Value, core::events::HypothesisProducerPublicationSet>) {
+                        const auto result = staged_hypotheses->replace_producer_publication_set(value);
                         if (!result)
                             return std::unexpected(result.error());
                     }
@@ -477,6 +712,25 @@ public:
     }
 
 private:
+    /// Copies a bounded page from an identity-ordered map without materializing unrelated rows.
+    /// @tparam Map Ordered project-model row map whose key order is the canonical stable order.
+    /// @param rows Complete immutable map owned by the pinned projection.
+    /// @param offset Zero-based first row to copy.
+    /// @param limit Maximum number of rows copied into the result.
+    /// @return At most `limit` row copies beginning at `offset`.
+    template <typename Map>
+    [[nodiscard]] static std::vector<typename Map::mapped_type>
+    copy_stable_map_page(const Map& rows, std::size_t offset, std::size_t limit) {
+        std::vector<typename Map::mapped_type> result;
+        const auto count = std::min(limit, rows.size() - offset);
+        result.reserve(count);
+        auto current = rows.begin();
+        std::ranges::advance(current, static_cast<std::ptrdiff_t>(offset));
+        for (std::size_t index = 0U; index < count; ++index, ++current)
+            result.push_back(current->second);
+        return result;
+    }
+
     /// Adapts a copy-on-write registry epoch to the portable core query contract.
     class HypothesisQuerySnapshot final : public core::contracts::IHypothesisQuery {
     public:
@@ -735,6 +989,16 @@ private:
             return view.active_activations_of(id);
         }
 
+        /// Returns the active output tags owned by a producer's prior completed run in this snapshot.
+        /// @param producer_id Stable producer namespace used when the prior run was recorded.
+        /// @param scope Exact resource partition used by that run.
+        /// @return Live derivation/tag pairs in stable order, or an empty list before the first completed run.
+        [[nodiscard]] std::vector<std::pair<core::DerivationId, core::SupportActivationId>>
+        producer_publication_activations(std::string_view producer_id, const core::ScopeRef& scope) const override {
+            const auto view = store_->read_view();
+            return view.producer_publication_activations(producer_id, scope);
+        }
+
         /// Resolves one durable assertion tag inside the registry epoch captured by this query.
         /// @param id Support tag whose activated recipe is being inspected.
         /// @return The immutable recipe owner, or no value when the tag is unknown in this snapshot.
@@ -888,7 +1152,8 @@ private:
                                                                    const core::events::EventEnvelope& event) {
         using namespace core::events;
         if (event.event_type != hypothesis_recorded_event_type && event.event_type != derivation_recorded_event_type &&
-            event.event_type != support_activated_event_type && event.event_type != support_withdrawn_event_type)
+            event.event_type != support_activated_event_type && event.event_type != support_withdrawn_event_type &&
+            event.event_type != producer_publication_set_recorded_event_type)
             return {};
 
         auto decoded = decode_hypothesis_event_payload(event.event_type, event.schema_version, event.payload);
@@ -913,6 +1178,10 @@ private:
                     const auto withdrawn = store.withdraw(value.activation_id);
                     if (!withdrawn)
                         return std::unexpected(withdrawn.error());
+                } else if constexpr (std::is_same_v<Value, HypothesisProducerPublicationSet>) {
+                    const auto replaced = store.replace_producer_publication_set(value);
+                    if (!replaced)
+                        return std::unexpected(replaced.error());
                 }
                 return {};
             },

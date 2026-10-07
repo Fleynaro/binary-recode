@@ -14,6 +14,14 @@ export namespace recode::runtime::analysis {
 namespace core = recode::core;
 namespace workers = recode::runtime::workers;
 
+/// Retains one analyzer's input dependencies alongside the report that carries its output proposals.
+struct AnalyzerReadSetDeclaration {
+    /// Stable scheduler identity of the analyzer that observed this dependency set.
+    std::string analyzer_id;
+    /// Exact hypothesis identities and partition tokens read while computing that analyzer's output.
+    core::contracts::AnalyzerReadSet read_set;
+};
+
 /// Reports one deterministic scheduler run and all analyzer outcomes.
 struct SchedulerReport {
     /// Project revision captured for consistent read-only work.
@@ -26,6 +34,10 @@ struct SchedulerReport {
     std::vector<core::Diagnostic> diagnostics;
     /// Project entities changed by the proposed mutations.
     std::vector<core::EntityId> affected_entities;
+    /// Typed hypothesis proposals collected only when every triggered analyzer succeeds at the pinned revision.
+    std::vector<core::events::HypothesisEvent> hypothesis_events;
+    /// Read sets for analyzers that proposed output and therefore require pre-publication currentness validation.
+    std::vector<AnalyzerReadSetDeclaration> output_read_sets;
 };
 
 /// Schedules read-only analyzer work and serializes mutation proposals for a project commit lane.
@@ -52,9 +64,22 @@ public:
             span.fail("Analyzer dependency order could not be resolved");
             return std::unexpected(ordered.error());
         }
+        if (context.cancellation.stop_requested()) {
+            span.result("cancelled");
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Analysis was cancelled before scheduler execution"));
+        }
         SchedulerReport report{snapshot.revision};
-        for (const auto& analyzer : *ordered) {
-            const auto descriptor = analyzer->descriptor();
+        for (const auto& registration : *ordered) {
+            // A cancelled parent run must stop before starting later analyzers, since their output could otherwise
+            // appear complete even though the owning operation has already been abandoned.
+            if (context.cancellation.stop_requested()) {
+                span.result("cancelled");
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Analysis was cancelled before all analyzers completed"));
+            }
+            const auto& analyzer = registration.implementation;
+            const auto& descriptor = registration.descriptor;
             if (!triggered(descriptor, events))
                 continue;
             telemetry::Span analyzer_span{"analysis.analyzer", context.operation_id, telemetry::SpanKind::internal,
@@ -62,32 +87,174 @@ public:
             analyzer_span.attribute("recode.analysis.analyzer_id", descriptor.stable_id);
             analyzer_span.attribute("recode.analysis.input_event_count",
                                     static_cast<std::int64_t>(events.events.size()));
-            auto task = analyzer->analyze(snapshot, events, context);
-            auto result = task.get();
+            core::contracts::Task<core::Result<core::contracts::AnalyzerResult>> task;
+            try {
+                task = analyzer->analyze(snapshot, events, context);
+            } catch (const std::exception&) {
+                // Analyzer entry points are plugin boundaries and must not let implementation exceptions escape.
+                analyzer_span.fail("Analyzer threw before returning its task");
+                span.fail("Scheduled analyzer threw before returning its task");
+                return std::unexpected(core::Error::make(core::DiagnosticCode::unknown,
+                                                         "Analyzer threw before returning its task",
+                                                         "Inspect the analyzer logs, then retry analysis."));
+            } catch (...) {
+                analyzer_span.fail("Analyzer threw a non-standard exception before returning its task");
+                span.fail("Scheduled analyzer threw before returning its task");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unknown, "Analyzer threw a non-standard exception before returning its task",
+                    "Inspect the analyzer logs, then retry analysis."));
+            }
+            if (!task.valid()) {
+                analyzer_span.fail("Analyzer returned an invalid task");
+                span.fail("Scheduled analyzer returned an invalid task");
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::invalid_argument, "Analyzer returned an invalid task"));
+            }
+            auto result = [&]() -> core::Result<core::contracts::AnalyzerResult> {
+                try {
+                    return task.get();
+                } catch (const std::exception&) {
+                    // The worker owns exception details; the project-facing diagnostic remains bounded and stable.
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::unknown, "Analyzer task raised an exception",
+                                          "Inspect the analyzer and worker logs, then retry analysis."));
+                } catch (...) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::unknown, "Analyzer task raised a non-standard exception",
+                        "Inspect the analyzer and worker logs, then retry analysis."));
+                }
+            }();
+            const auto task_control = task.control();
+            // A successful task value is still unusable if either its parent run or task was cancelled while it ran.
+            if (context.cancellation.stop_requested() ||
+                (task_control && task_control->status() == core::contracts::OperationStatus::cancelled)) {
+                analyzer_span.result("cancelled");
+                span.result("cancelled");
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Analysis was cancelled before the result batch completed"));
+            }
             if (!result) {
                 analyzer_span.fail("Analyzer returned an error");
                 span.fail("Scheduled analyzer returned an error");
                 return std::unexpected(result.error());
             }
+            // The coordinator can revalidate the batch later, but it cannot repair a proposal made from a different
+            // snapshot; fail here so no caller can accidentally mix stale and current analyzer outputs.
+            if (result->read_revision != snapshot.revision) {
+                analyzer_span.fail("Analyzer returned proposals for a different input revision");
+                span.fail("Scheduled analyzer result did not match its pinned input revision");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "Analyzer output was produced from a stale project revision",
+                    "Rerun the analyzer against the current revision before publishing its proposals."));
+            }
+            if (result->completion_status != core::contracts::AnalyzerCompletionStatus::complete) {
+                // A partial result cannot express which omitted outputs are truly absent, so discard every proposal
+                // from it rather than allowing a completed-set event to retire the last known-good scope.
+                const auto completion = result->completion_status == core::contracts::AnalyzerCompletionStatus::partial
+                                            ? "partial"
+                                            : "budget_incomplete";
+                analyzer_span.attribute("recode.analysis.completion_status", completion);
+                analyzer_span.attribute("recode.analysis.output_discarded", true);
+                report.executed_analyzers.push_back(descriptor.stable_id);
+                report.diagnostics.insert(report.diagnostics.end(), result->diagnostics.begin(),
+                                          result->diagnostics.end());
+                report.diagnostics.push_back(core::Diagnostic{
+                    core::Severity::warning,
+                    core::DiagnosticCode::resource_unavailable,
+                    "Analyzer output was discarded because the declared scope was not completely analyzed",
+                    {},
+                    "Retry with a sufficient analysis budget; incomplete runs cannot replace completed producer "
+                    "outputs."});
+                analyzer_span.result(completion);
+                continue;
+            }
+            if (const auto valid = validate_read_set_and_publication_sets(descriptor, *result); !valid) {
+                analyzer_span.attribute("recode.analysis.input_validation", "rejected");
+                analyzer_span.fail("Analyzer read set or publication metadata failed validation");
+                span.fail("Scheduled analyzer input or publication metadata failed validation");
+                return std::unexpected(valid.error());
+            }
             analyzer_span.attribute("recode.analysis.command_count",
                                     static_cast<std::int64_t>(result->commands.size()));
             analyzer_span.attribute("recode.analysis.diagnostic_count",
                                     static_cast<std::int64_t>(result->diagnostics.size()));
+            analyzer_span.attribute("recode.analysis.hypothesis_event_count",
+                                    static_cast<std::int64_t>(result->hypothesis_events.size()));
+            analyzer_span.attribute("recode.analysis.read_item_count",
+                                    static_cast<std::int64_t>(result->input_read_set.partitions.size() +
+                                                              result->input_read_set.hypotheses.size()));
             analyzer_span.result("ok");
             report.executed_analyzers.push_back(descriptor.stable_id);
             report.commands.insert(report.commands.end(), result->commands.begin(), result->commands.end());
             report.diagnostics.insert(report.diagnostics.end(), result->diagnostics.begin(), result->diagnostics.end());
             report.affected_entities.insert(report.affected_entities.end(), result->affected_entities.begin(),
                                             result->affected_entities.end());
+            report.hypothesis_events.insert(report.hypothesis_events.end(), result->hypothesis_events.begin(),
+                                            result->hypothesis_events.end());
+            if (!result->commands.empty() || !result->affected_entities.empty() || !result->hypothesis_events.empty())
+                report.output_read_sets.push_back(
+                    AnalyzerReadSetDeclaration{descriptor.stable_id, result->input_read_set});
         }
         span.attribute("recode.analysis.analyzer_count", static_cast<std::int64_t>(report.executed_analyzers.size()));
         span.attribute("recode.analysis.command_count", static_cast<std::int64_t>(report.commands.size()));
         span.attribute("recode.analysis.diagnostic_count", static_cast<std::int64_t>(report.diagnostics.size()));
+        span.attribute("recode.analysis.hypothesis_event_count",
+                       static_cast<std::int64_t>(report.hypothesis_events.size()));
         span.result("ok");
         return report;
     }
 
 private:
+    /// Verifies output proposals have a complete typed read set and completed sets match the registered producer.
+    /// @param descriptor Immutable producer identity/version declared at analyzer registration.
+    /// @param result Successful analyzer result containing output proposals and typed input partitions.
+    /// @return Success when output and read-set metadata are consistent, or a diagnostic before collection.
+    [[nodiscard]] static core::Result<void>
+    validate_read_set_and_publication_sets(const core::contracts::AnalyzerDescriptor& descriptor,
+                                           const core::contracts::AnalyzerResult& result) {
+        const bool has_completed_set = std::ranges::any_of(result.hypothesis_events, [](const auto& event) {
+            return std::holds_alternative<core::events::HypothesisProducerPublicationSet>(event);
+        });
+        const bool has_output =
+            !result.commands.empty() || !result.affected_entities.empty() || !result.hypothesis_events.empty();
+        if (!has_output && result.input_read_set.partitions.empty() && result.input_read_set.hypotheses.empty())
+            return {};
+        // A completed collection depends on observed records and the complete partition that proved which records
+        // were present; exact identities alone cannot detect an omitted or newly added output.
+        if (has_completed_set && result.input_read_set.partitions.empty())
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument,
+                                  "Completed producer output must declare at least one typed partition read"));
+        const auto read_set_fingerprint = core::contracts::analyzer_read_set_fingerprint(result.input_read_set);
+        if (!read_set_fingerprint)
+            return std::unexpected(read_set_fingerprint.error());
+        if (!has_output)
+            return {};
+        for (const auto& event : result.hypothesis_events) {
+            const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
+            if (!publication)
+                continue;
+            if (descriptor.producer_namespace.empty() || descriptor.producer_version.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Analyzer emitted a completed producer set without declaring producer metadata",
+                    "Declare a stable producer namespace and semantic version in the analyzer descriptor."));
+            if (publication->producer_id != descriptor.producer_namespace ||
+                publication->producer_version != descriptor.producer_version)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Analyzer completed producer set does not match its declared producer identity",
+                    "Emit output only for the producer namespace and semantic version declared by this analyzer."));
+            if (publication->read_set_fingerprint != *read_set_fingerprint)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Analyzer completed producer set does not match the canonical typed input read set",
+                    "Build the publication fingerprint from the same complete typed partitions returned in the "
+                    "analyzer result."));
+        }
+        return {};
+    }
+
     /// Tests event-trigger intersection, with project analyzers running on an empty initial batch.
     /// @param descriptor Analyzer descriptor used to decide whether its implementation is triggered.
     /// @param events Committed event envelopes considered by this operation.

@@ -13,6 +13,7 @@ import recode.runtime.event_store.log;
 import recode.runtime.project.config;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.runtime_core;
+import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
 import analyzer;
 import std;
@@ -619,6 +620,37 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
+
+    // The real complete-profile path must publish candidate supports as a tracked artifact-scoped replacement set.
+    const auto completed_view = facade->query()->hypothesis_query();
+    const auto completed_outputs = completed_view->producer_publication_activations(
+        "legacy.function-candidate-profile",
+        core::ScopeRef{"resource:" + (config.primary_artifact.sha256.empty()
+                                          ? config.id.value() + ":" + config.primary_artifact.id.value()
+                                          : config.primary_artifact.sha256)});
+    ASSERT_FALSE(completed_outputs.empty())
+        << "A successful complete legacy profile must publish its captured function candidates";
+
+    // A selected subset is useful for exploration but lacks the evidence needed to retire complete-profile output.
+    const auto selected_analysis = facade->analyze(recode::analyzer::AnalysisOptions{});
+    ASSERT_TRUE(selected_analysis) << (selected_analysis ? "" : selected_analysis.error().message);
+    EXPECT_EQ(facade->query()->hypothesis_query()->producer_publication_activations(
+                  "legacy.function-candidate-profile",
+                  core::ScopeRef{"resource:" + (config.primary_artifact.sha256.empty()
+                                                    ? config.id.value() + ":" + config.primary_artifact.id.value()
+                                                    : config.primary_artifact.sha256)}),
+              completed_outputs);
+
+    const auto completed_history = read_project_event_history(config);
+    ASSERT_TRUE(completed_history) << (completed_history ? "" : completed_history.error().message);
+    const auto publication_event = std::ranges::find_if(
+        *completed_history, [](const auto& event) { return event.event_type == "HypothesisProducerPublicationSet"; });
+    ASSERT_NE(publication_event, completed_history->end());
+    EXPECT_TRUE(std::ranges::any_of(*completed_history, [&](const auto& event) {
+        return event.correlation == publication_event->correlation &&
+               (event.event_type == "FunctionStateChanged" || event.event_type == "FunctionMetadataStateChanged" ||
+                event.event_type == "ListingStateChanged");
+    })) << "Ordinary and typed analysis output must share the same correlated publication batch";
 
     const auto symbols = facade->query()->symbols();
     const auto entry_symbol =
@@ -2978,7 +3010,13 @@ TEST(ProjectRuntimeTest, CandidatePublisherPreservesOverlappingBodiesAndIndepend
                         ids.push_back("derivation:" + value.id.value());
                     else if constexpr (std::is_same_v<Event, core::events::HypothesisSupportActivation>)
                         ids.push_back("activation:" + value.activation_id.value());
-                    else
+                    else if constexpr (std::is_same_v<Event, core::events::HypothesisProducerPublicationSet>) {
+                        std::string identity = "producer-set:" + value.producer_id + ":" + value.producer_version +
+                                               ":" + value.scope.value() + ":" + value.read_set_fingerprint;
+                        for (const auto& activation : value.activations)
+                            identity += ":" + activation.derivation_id.value() + ":" + activation.activation_id.value();
+                        ids.push_back(std::move(identity));
+                    } else
                         ids.push_back("withdrawal:" + value.activation_id.value());
                 },
                 event);
@@ -3792,6 +3830,352 @@ TEST(ProjectRuntimeTest, HypothesisPublicationPinsAndReplaysAcrossReopen) {
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies a completed producer run replaces only its own producer/scope assertions, preserves independent support,
+/// handles empty output and no-op replay, rejects tag churn/theft and cross-scope results before append, and replays.
+TEST(ProjectRuntimeTest, ProducerPublicationSetReplacementIsScopedAndReplayable) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-producer-publication-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"producer-publication-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::ScopeRef primary_scope{"resource:producer-test:function-a"};
+    const core::ScopeRef secondary_scope{"resource:producer-test:function-b"};
+    /// Makes a distinct immutable output proposition with the exact scope the publication event will enforce.
+    const auto make_output = [](std::string_view subject, std::string_view value, const core::ScopeRef& scope) {
+        return core::HypothesisRecord::create(core::HypothesisIdentity{
+            "FixtureProducerOutput.v1", core::SubjectRef{std::string{subject}}, std::string{value}, scope, {}});
+    };
+    const auto output_a = make_output("output:a", "A", primary_scope);
+    const auto output_b = make_output("output:b", "B", primary_scope);
+    const auto output_c = make_output("output:c", "C", primary_scope);
+    const auto output_d = make_output("output:d", "D", secondary_scope);
+    const auto recipe_a = core::DerivationRecord::create(output_a.id, "fixture.producer.rule.v1", {}, primary_scope);
+    const auto recipe_b = core::DerivationRecord::create(output_b.id, "fixture.producer.rule.v1", {}, primary_scope);
+    const auto recipe_c = core::DerivationRecord::create(output_c.id, "fixture.producer.rule.v1", {}, primary_scope);
+    const auto recipe_d = core::DerivationRecord::create(output_d.id, "fixture.producer.rule.v1", {}, secondary_scope);
+    const core::SupportActivationId producer_a{"producer-one:scope-a:A:1"};
+    const core::SupportActivationId producer_b{"producer-one:scope-a:B:1"};
+    const core::SupportActivationId producer_c{"producer-one:scope-a:C:1"};
+    const core::SupportActivationId independent_b{"producer-two:scope-a:B:1"};
+    const core::SupportActivationId user_b{"user:scope-a:B:1"};
+    const core::SupportActivationId producer_d{"producer-one:scope-b:D:1"};
+
+    const core::events::HypothesisProducerPublicationSet first_primary_set{
+        "fixture.producer",
+        "semantic-v1",
+        primary_scope,
+        "readset-sha256-v1:primary:1",
+        {{recipe_a.id, producer_a}, {recipe_b.id, producer_b}}};
+    const core::events::HypothesisProducerPublicationSet second_producer_set{"fixture.independent",
+                                                                             "semantic-v1",
+                                                                             primary_scope,
+                                                                             "readset-sha256-v1:independent:1",
+                                                                             {{recipe_b.id, independent_b}}};
+    const core::events::HypothesisProducerPublicationSet second_scope_set{"fixture.producer",
+                                                                          "semantic-v1",
+                                                                          secondary_scope,
+                                                                          "readset-sha256-v1:secondary:1",
+                                                                          {{recipe_d.id, producer_d}}};
+    const std::vector<core::events::HypothesisEvent> initial_events{
+        output_a,
+        output_b,
+        output_c,
+        output_d,
+        recipe_a,
+        recipe_b,
+        recipe_c,
+        recipe_d,
+        core::events::HypothesisSupportActivation{recipe_b.id, user_b},
+        first_primary_set,
+        second_producer_set,
+        second_scope_set};
+    const auto initial_revision = facade->publish_hypothesis_events(initial_events, facade->state().revision);
+    ASSERT_TRUE(initial_revision) << (initial_revision ? "" : initial_revision.error().message);
+
+    const core::events::HypothesisProducerPublicationSet replacement_set{
+        "fixture.producer",
+        "semantic-v1",
+        primary_scope,
+        "readset-sha256-v1:primary:2",
+        {{recipe_a.id, producer_a}, {recipe_c.id, producer_c}}};
+    const std::vector<core::events::HypothesisEvent> replacement_events{replacement_set};
+    const auto replaced_revision = facade->publish_hypothesis_events(replacement_events, *initial_revision);
+    ASSERT_TRUE(replaced_revision) << (replaced_revision ? "" : replaced_revision.error().message);
+    const auto replaced_view = facade->query()->hypothesis_query();
+    EXPECT_EQ(replaced_view->active_activations_of(recipe_a.id), (std::vector<core::SupportActivationId>{producer_a}));
+    EXPECT_EQ(replaced_view->active_activations_of(recipe_c.id), (std::vector<core::SupportActivationId>{producer_c}));
+    const auto after_replacement_b_tags = replaced_view->active_activations_of(recipe_b.id);
+    EXPECT_EQ(after_replacement_b_tags.size(), 2U);
+    EXPECT_NE(std::ranges::find(after_replacement_b_tags, user_b), after_replacement_b_tags.end());
+    EXPECT_NE(std::ranges::find(after_replacement_b_tags, independent_b), after_replacement_b_tags.end());
+    EXPECT_EQ(replaced_view->active_activations_of(recipe_d.id), (std::vector<core::SupportActivationId>{producer_d}));
+    const auto eligible_after_replacement = replaced_view->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible_after_replacement, output_b.id), eligible_after_replacement.end());
+
+    // Replaying the exact completed output uses its content-derived idempotency key and creates no new revision.
+    const auto no_op_revision = facade->publish_hypothesis_events(replacement_events, *replaced_revision);
+    ASSERT_TRUE(no_op_revision) << (no_op_revision ? "" : no_op_revision.error().message);
+    EXPECT_EQ(*no_op_revision, *replaced_revision);
+
+    // A completed run cannot mint a second tag for unchanged A or steal B's tag from another producer.
+    const core::events::HypothesisProducerPublicationSet churned_a_set{
+        "fixture.producer",
+        "semantic-v1",
+        primary_scope,
+        "readset-sha256-v1:churned-a",
+        {{recipe_a.id, core::SupportActivationId{"producer-one:scope-a:A:2"}}, {recipe_c.id, producer_c}}};
+    const std::vector<core::events::HypothesisEvent> churned_a_events{churned_a_set};
+    const auto churned_a = facade->publish_hypothesis_events(churned_a_events, *replaced_revision);
+    ASSERT_FALSE(churned_a);
+    const core::events::HypothesisProducerPublicationSet stolen_b_set{
+        "fixture.producer", "semantic-v1", primary_scope, "readset-sha256-v1:stolen-b", {{recipe_b.id, independent_b}}};
+    const std::vector<core::events::HypothesisEvent> stolen_b_events{stolen_b_set};
+    const auto stolen_b = facade->publish_hypothesis_events(stolen_b_events, *replaced_revision);
+    ASSERT_FALSE(stolen_b);
+    EXPECT_EQ(facade->state().revision, *replaced_revision);
+    EXPECT_EQ(facade->query()->hypothesis_query()->active_activations_of(recipe_a.id),
+              (std::vector<core::SupportActivationId>{producer_a}));
+    const auto b_tags_after_rejection = facade->query()->hypothesis_query()->active_activations_of(recipe_b.id);
+    EXPECT_NE(std::ranges::find(b_tags_after_rejection, independent_b), b_tags_after_rejection.end());
+
+    // A recipe from another scope cannot be smuggled into this publication; preflight must preserve the old set.
+    const core::events::HypothesisProducerPublicationSet wrong_scope_set{
+        "fixture.producer",
+        "semantic-v1",
+        primary_scope,
+        "readset-sha256-v1:invalid",
+        {{recipe_d.id, core::SupportActivationId{"producer-one:scope-a:D:1"}}}};
+    const std::vector<core::events::HypothesisEvent> wrong_scope_events{wrong_scope_set};
+    const auto rejected = facade->publish_hypothesis_events(wrong_scope_events, *replaced_revision);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(facade->state().revision, *replaced_revision);
+    EXPECT_EQ(facade->query()->hypothesis_query()->active_activations_of(recipe_a.id),
+              (std::vector<core::SupportActivationId>{producer_a}));
+    EXPECT_EQ(facade->query()->hypothesis_query()->active_activations_of(recipe_c.id),
+              (std::vector<core::SupportActivationId>{producer_c}));
+
+    // An empty completed result retires this producer's primary-scope output but leaves its other scope and peers.
+    const core::events::HypothesisProducerPublicationSet empty_primary_set{
+        "fixture.producer", "semantic-v1", primary_scope, "readset-sha256-v1:primary:3", {}};
+    const std::vector<core::events::HypothesisEvent> empty_events{empty_primary_set};
+    const auto emptied_revision = facade->publish_hypothesis_events(empty_events, *replaced_revision);
+    ASSERT_TRUE(emptied_revision) << (emptied_revision ? "" : emptied_revision.error().message);
+    const auto emptied_view = facade->query()->hypothesis_query();
+    EXPECT_TRUE(emptied_view->active_activations_of(recipe_a.id).empty());
+    EXPECT_TRUE(emptied_view->active_activations_of(recipe_c.id).empty());
+    EXPECT_EQ(emptied_view->active_activations_of(recipe_b.id).size(), 2U);
+    EXPECT_EQ(emptied_view->active_activations_of(recipe_d.id), (std::vector<core::SupportActivationId>{producer_d}));
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_EQ(replayed->revision(), *emptied_revision);
+    EXPECT_TRUE(replayed->active_activations_of(recipe_a.id).empty());
+    EXPECT_TRUE(replayed->active_activations_of(recipe_c.id).empty());
+    EXPECT_EQ(replayed->active_activations_of(recipe_b.id).size(), 2U);
+    EXPECT_EQ(replayed->active_activations_of(recipe_d.id), (std::vector<core::SupportActivationId>{producer_d}));
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies the completed legacy candidate output is one replayable producer set and commits atomically with ordinary
+/// analysis events; incomplete staging must preserve the previous result and cannot append its ordinary prefix.
+TEST(ProjectRuntimeTest, CompleteCandidateProfilePublishesAndReplacesAtomically) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-complete-candidate-profile-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"complete-candidate-profile-project"};
+    config.directory = directory;
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"complete-candidate-artifact"}, "candidate.exe", "PE", "", 0, "test", "x86-64", true};
+    config.primary_artifact.sha256 = std::string(64U, 'b');
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    // Each proposal carries exact instruction bytes so the production candidate encoder accepts its body claim.
+    const auto make_proposal = [](std::uint64_t entry, std::string name) {
+        return recode::analyzer::FunctionCandidateProposal{
+            entry,        std::move(name),          {{entry, entry + 1U}}, {entry}, "complete-profile-discovery",
+            "x86-64.sla", {{entry, {0x55U, 0x90U}}}};
+    };
+    const std::vector<recode::analyzer::FunctionCandidateProposal> first_proposals{make_proposal(0x1000U, "alpha"),
+                                                                                   make_proposal(0x2000U, "beta")};
+    const auto correlation_one = core::CorrelationId{"complete-candidate-run-one"};
+    const auto first_view = facade->query()->hypothesis_query();
+    auto first_events = recode::runtime::project::analysis::LegacyAnalysisAdapter::make_complete_candidate_publication(
+        config, first_proposals, *first_view, correlation_one, "candidate-profile.v1", "readset:first");
+    ASSERT_TRUE(first_events) << (first_events ? "" : first_events.error().message);
+
+    // Body lookup resolves immutable IDs using the exact subjects that candidate construction is expected to emit.
+    const auto body_for_subject = [](std::span<const core::events::HypothesisEvent> events,
+                                     const core::SubjectRef& subject) -> std::optional<core::HypothesisId> {
+        for (const auto& event : events)
+            if (const auto* record = std::get_if<core::HypothesisRecord>(&event);
+                record != nullptr && record->identity.kind == "FunctionBodyHypothesis.v1" &&
+                record->identity.subject == subject)
+                return record->id;
+        return std::nullopt;
+    };
+    // Body recipe lookup distinguishes body support from the separate body-owned name recipe.
+    const auto body_recipe = [](std::span<const core::events::HypothesisEvent> events,
+                                const core::HypothesisId& body) -> std::optional<core::DerivationId> {
+        for (const auto& event : events)
+            if (const auto* derivation = std::get_if<core::DerivationRecord>(&event);
+                derivation != nullptr && derivation->conclusion == body &&
+                derivation->recipe_key.starts_with("legacy-function-body.v1:"))
+                return derivation->id;
+        return std::nullopt;
+    };
+    // Publication lookup exposes the exact activation identity that must remain stable across replacement.
+    const auto published_tag = [](std::span<const core::events::HypothesisEvent> events,
+                                  const core::DerivationId& derivation) -> std::optional<core::SupportActivationId> {
+        for (const auto& event : events)
+            if (const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event))
+                for (const auto& activation : publication->activations)
+                    if (activation.derivation_id == derivation)
+                        return activation.activation_id;
+        return std::nullopt;
+    };
+    const auto alpha_subject = core::function_body_subject(config.primary_artifact.sha256,
+                                                           core::Address{core::AddressSpaceId{"ram"}, 0x1000U});
+    const auto beta_subject = core::function_body_subject(config.primary_artifact.sha256,
+                                                          core::Address{core::AddressSpaceId{"ram"}, 0x2000U});
+    const auto alpha_body = body_for_subject(*first_events, alpha_subject);
+    const auto beta_body = body_for_subject(*first_events, beta_subject);
+    ASSERT_TRUE(alpha_body);
+    ASSERT_TRUE(beta_body);
+    const auto alpha_recipe = body_recipe(*first_events, *alpha_body);
+    const auto beta_recipe = body_recipe(*first_events, *beta_body);
+    ASSERT_TRUE(alpha_recipe);
+    ASSERT_TRUE(beta_recipe);
+    const auto alpha_tag = published_tag(*first_events, *alpha_recipe);
+    ASSERT_TRUE(alpha_tag);
+
+    const auto run_one = core::events::analysis_run_state_changed(
+        config.id, core::AnalysisRunId{"complete-candidate-run-one"}, "completed", correlation_one);
+    const std::array ordinary_one{run_one};
+    const auto first_commit =
+        facade->publish_analysis_batch(ordinary_one, *first_events, facade->state().revision, correlation_one);
+    ASSERT_TRUE(first_commit) << (first_commit ? "" : first_commit.error().message);
+    ASSERT_EQ(facade->query()->hypothesis_query()->revision(), *first_commit);
+
+    // An independent assertion remains live when the candidate-profile producer later omits beta.
+    const core::SupportActivationId independent_beta{"test-user-candidate:beta"};
+    const std::vector<core::events::HypothesisEvent> independent_support{
+        core::events::HypothesisSupportActivation{*beta_recipe, independent_beta}};
+    const auto supported_beta = facade->publish_hypothesis_events(independent_support, facade->state().revision);
+    ASSERT_TRUE(supported_beta) << (supported_beta ? "" : supported_beta.error().message);
+
+    const std::vector<recode::analyzer::FunctionCandidateProposal> second_proposals{make_proposal(0x1000U, "alpha"),
+                                                                                    make_proposal(0x3000U, "gamma")};
+    const auto correlation_two = core::CorrelationId{"complete-candidate-run-two"};
+    const auto second_view = facade->query()->hypothesis_query();
+    auto second_events = recode::runtime::project::analysis::LegacyAnalysisAdapter::make_complete_candidate_publication(
+        config, second_proposals, *second_view, correlation_two, "candidate-profile.v1", "readset:second");
+    ASSERT_TRUE(second_events) << (second_events ? "" : second_events.error().message);
+    const auto second_alpha_tag = published_tag(*second_events, *alpha_recipe);
+    ASSERT_EQ(second_alpha_tag, alpha_tag);
+
+    // A newly introduced output cannot borrow a recipe from the pinned registry, so omitting gamma's recipe must fail.
+    auto invalid_events = *second_events;
+    const auto omitted_recipe = std::ranges::find_if(invalid_events, [&](const auto& event) {
+        const auto* derivation = std::get_if<core::DerivationRecord>(&event);
+        return derivation != nullptr && derivation->recipe_key.starts_with("legacy-function-body.v1:") &&
+               derivation->conclusion != *alpha_body;
+    });
+    ASSERT_NE(omitted_recipe, invalid_events.end());
+    invalid_events.erase(omitted_recipe);
+    const auto invalid_marker = core::events::analysis_run_state_changed(
+        config.id, core::AnalysisRunId{"invalid-candidate-run"}, "completed", correlation_two);
+    const std::array invalid_ordinary{invalid_marker};
+    const auto revision_before_rejection = facade->state().revision;
+    const auto rejected =
+        facade->publish_analysis_batch(invalid_ordinary, invalid_events, revision_before_rejection, correlation_two);
+    EXPECT_FALSE(rejected);
+    EXPECT_EQ(facade->state().revision, revision_before_rejection);
+
+    const auto gamma_subject = core::function_body_subject(config.primary_artifact.sha256,
+                                                           core::Address{core::AddressSpaceId{"ram"}, 0x3000U});
+    const auto gamma_body = body_for_subject(*second_events, gamma_subject);
+    ASSERT_TRUE(gamma_body);
+    const auto gamma_recipe = body_recipe(*second_events, *gamma_body);
+    ASSERT_TRUE(gamma_recipe);
+    const auto run_two = core::events::analysis_run_state_changed(
+        config.id, core::AnalysisRunId{"complete-candidate-run-two"}, "completed", correlation_two);
+    const std::array ordinary_two{run_two};
+    const auto second_commit =
+        facade->publish_analysis_batch(ordinary_two, *second_events, revision_before_rejection, correlation_two);
+    ASSERT_TRUE(second_commit) << (second_commit ? "" : second_commit.error().message);
+
+    const auto after_replacement = facade->query()->hypothesis_query();
+    const auto producer_outputs = after_replacement->producer_publication_activations(
+        "legacy.function-candidate-profile", core::ScopeRef{"resource:" + config.primary_artifact.sha256});
+    EXPECT_NE(std::ranges::find(producer_outputs, std::pair{*alpha_recipe, *alpha_tag}), producer_outputs.end());
+    EXPECT_TRUE(
+        std::ranges::none_of(producer_outputs, [&](const auto& output) { return output.first == *beta_recipe; }));
+    EXPECT_EQ(after_replacement->active_activations_of(*beta_recipe),
+              (std::vector<core::SupportActivationId>{independent_beta}));
+    const auto eligible = after_replacement->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible, *alpha_body), eligible.end());
+    EXPECT_NE(std::ranges::find(eligible, *beta_body), eligible.end());
+    EXPECT_NE(std::ranges::find(eligible, *gamma_body), eligible.end());
+
+    const auto history = read_project_event_history(config);
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    EXPECT_TRUE(std::ranges::none_of(*history, [&](const auto& event) {
+        return event.aggregate_id == "invalid-candidate-run";
+    })) << "Rejected typed output must not leave its ordinary event prefix in history";
+    EXPECT_TRUE(std::ranges::any_of(*history, [&](const auto& event) {
+        return event.event_type == "AnalysisRunStateChanged" && event.aggregate_id == "complete-candidate-run-two" &&
+               event.correlation == correlation_two;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(*history, [&](const auto& event) {
+        return event.event_type == "HypothesisProducerPublicationSet" && event.correlation == correlation_two;
+    }));
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_EQ(replayed->revision(), *second_commit);
+    EXPECT_EQ(replayed->active_activations_of(*beta_recipe),
+              (std::vector<core::SupportActivationId>{independent_beta}));
+    EXPECT_EQ(replayed->producer_publication_activations("legacy.function-candidate-profile",
+                                                         core::ScopeRef{"resource:" + config.primary_artifact.sha256}),
+              producer_outputs);
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
 /// Verifies project preflight admits one exact partial aggregate recipe, rejects forged field membership before append,
 /// and reconstructs the active layout candidate from durable events after reopening.
 TEST(ProjectRuntimeTest, PartialAggregateRequiresExactFieldsAndReplays) {
@@ -4575,7 +4959,6 @@ TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsWhenSameTypeRouteLosesSupport
     std::filesystem::remove_all(directory, filesystem_error);
 }
 
-/// Verifies unrelated SameType evidence does not stale a complete layout, while a new route to a field does.
 /// Verifies support loss walks a mandatory-owner edge and later premise edges before staling a complete layout.
 TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsAfterTransitiveOwnerLoss) {
     const auto directory = std::filesystem::temp_directory_path() / "recode-complete-aggregate-owner-loss-project";
@@ -4597,6 +4980,12 @@ TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsAfterTransitiveOwnerLoss) {
         "FixtureProducerHypothesis.v1", core::SubjectRef{"fixture:producer"}, "producer-v1", scope, {}});
     const auto producer_recipe = core::DerivationRecord::create(producer.id, "fixture.producer-root.v1", {}, scope);
     const core::SupportActivationId producer_activation{"complete-owner-loss:producer"};
+    const core::events::HypothesisProducerPublicationSet producer_publication{
+        "fixture.complete-owner-loss.primary",
+        "fixture-v1",
+        scope,
+        "readset:complete-owner-loss:primary:1",
+        {{producer_recipe.id, producer_activation}}};
     const auto owned_observation =
         core::HypothesisRecord::create(core::HypothesisIdentity{"FixtureOwnedObservationHypothesis.v1",
                                                                 core::SubjectRef{"fixture:owned-observation"},
@@ -4617,7 +5006,7 @@ TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsAfterTransitiveOwnerLoss) {
     const std::vector<core::events::HypothesisEvent> source_events{
         producer,
         producer_recipe,
-        core::events::HypothesisSupportActivation{producer_recipe.id, producer_activation},
+        producer_publication,
         owned_observation,
         observation_recipe,
         core::events::HypothesisSupportActivation{observation_recipe.id, observation_activation},
@@ -4629,9 +5018,14 @@ TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsAfterTransitiveOwnerLoss) {
     const auto alternate_producer_recipe =
         core::DerivationRecord::create(producer.id, "fixture.producer-alternate.v1", {}, scope);
     const core::SupportActivationId alternate_producer_activation{"complete-owner-loss:producer-alternate"};
-    const std::vector<core::events::HypothesisEvent> alternate_producer_support{
-        alternate_producer_recipe,
-        core::events::HypothesisSupportActivation{alternate_producer_recipe.id, alternate_producer_activation}};
+    const core::events::HypothesisProducerPublicationSet alternate_producer_publication{
+        "fixture.complete-owner-loss.alternate",
+        "fixture-v1",
+        scope,
+        "readset:complete-owner-loss:alternate:1",
+        {{alternate_producer_recipe.id, alternate_producer_activation}}};
+    const std::vector<core::events::HypothesisEvent> alternate_producer_support{alternate_producer_recipe,
+                                                                                alternate_producer_publication};
     const auto alternate_revision = facade->publish_hypothesis_events(alternate_producer_support, *source_revision);
     ASSERT_TRUE(alternate_revision) << (alternate_revision ? "" : alternate_revision.error().message);
 
@@ -4641,14 +5035,24 @@ TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsAfterTransitiveOwnerLoss) {
     const auto aggregate_recipe = complete->support_recipe_ids.front();
     const auto pinned_before_loss = facade->query()->hypothesis_query();
     ASSERT_TRUE(std::ranges::contains(pinned_before_loss->eligible_hypotheses(), complete->aggregate_id));
+    const auto active_primary_publication =
+        pinned_before_loss->producer_publication_activations("fixture.complete-owner-loss.primary", scope);
+    ASSERT_EQ(active_primary_publication.size(), 1U);
+    EXPECT_EQ(active_primary_publication.front(), (std::pair{producer_recipe.id, producer_activation}));
 
     // One producer activation is withdrawn first; the alternate root recipe must preserve every downstream member.
-    const std::vector<core::events::HypothesisEvent> withdraw_one_producer_support{
-        core::events::HypothesisSupportWithdrawal{producer_activation}};
+    const core::events::HypothesisProducerPublicationSet remove_primary_output{
+        "fixture.complete-owner-loss.primary", "fixture-v1", scope, "readset:complete-owner-loss:primary:2", {}};
+    const std::vector<core::events::HypothesisEvent> withdraw_one_producer_support{remove_primary_output};
     const auto first_withdrawal =
         facade->publish_hypothesis_events(withdraw_one_producer_support, pinned_before_loss->revision());
     ASSERT_TRUE(first_withdrawal) << (first_withdrawal ? "" : first_withdrawal.error().message);
     const auto after_one_support = facade->query()->hypothesis_query();
+    EXPECT_TRUE(
+        after_one_support->producer_publication_activations("fixture.complete-owner-loss.primary", scope).empty());
+    EXPECT_EQ(after_one_support->producer_publication_activations("fixture.complete-owner-loss.alternate", scope),
+              (std::vector<std::pair<core::DerivationId, core::SupportActivationId>>{
+                  {alternate_producer_recipe.id, alternate_producer_activation}}));
     const auto eligible_after_one_support = after_one_support->eligible_hypotheses();
     EXPECT_TRUE(std::ranges::contains(eligible_after_one_support, producer.id));
     EXPECT_TRUE(std::ranges::contains(eligible_after_one_support, owned_observation.id));
@@ -4662,12 +5066,14 @@ TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsAfterTransitiveOwnerLoss) {
     EXPECT_EQ(current_after_one_support->status, recode::runtime::project::StructAggregateCurrentnessStatus::current);
 
     // The immutable producer record remains in history when its final root activation is withdrawn.
-    const std::vector<core::events::HypothesisEvent> withdraw_final_producer_support{
-        core::events::HypothesisSupportWithdrawal{alternate_producer_activation}};
+    const core::events::HypothesisProducerPublicationSet remove_alternate_output{
+        "fixture.complete-owner-loss.alternate", "fixture-v1", scope, "readset:complete-owner-loss:alternate:2", {}};
+    const std::vector<core::events::HypothesisEvent> withdraw_final_producer_support{remove_alternate_output};
     const auto loss_revision =
         facade->publish_hypothesis_events(withdraw_final_producer_support, after_one_support->revision());
     ASSERT_TRUE(loss_revision) << (loss_revision ? "" : loss_revision.error().message);
     const auto after_loss = facade->query()->hypothesis_query();
+    EXPECT_TRUE(after_loss->producer_publication_activations("fixture.complete-owner-loss.alternate", scope).empty());
     const auto eligible_after_loss = after_loss->eligible_hypotheses();
     EXPECT_TRUE(after_loss->hypothesis(producer.id));
     EXPECT_TRUE(after_loss->hypothesis(owned_observation.id));
@@ -5502,8 +5908,8 @@ TEST(ProjectRuntimeTest, CandidateHighPcodeGraphsAreOwnedAndReplayedWithExactPhi
     std::filesystem::remove_all(directory, filesystem_error);
 }
 
-/// Verifies direct call targets publish every exact same-entry body candidate and remain durable with target graphs
-/// unloaded.
+/// Verifies large direct-call candidate sets stay complete, scope-pinned, replayable, and sensitive to target-set and
+/// support changes while target graphs remain lazy.
 TEST(ProjectRuntimeTest, DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGraphBindings) {
     const auto directory = std::filesystem::temp_directory_path() / "recode-direct-call-target-publication";
     std::error_code filesystem_error;
@@ -5549,16 +5955,33 @@ TEST(ProjectRuntimeTest, DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGr
     ASSERT_NE(target_a->id, target_b->id);
     ASSERT_EQ(target_a->identity.subject, target_b->identity.subject);
 
+    // Cross the 64-row provider page boundary so a currentness read proves it enumerates the full candidate set.
+    std::vector<core::HypothesisRecord> target_candidates{*target_a, *target_b};
+    target_candidates.reserve(65U);
+    for (std::uint64_t candidate_index{}; candidate_index < 63U; ++candidate_index) {
+        const auto alternative = make_candidate(target_entry, 0x2030U + candidate_index);
+        ASSERT_TRUE(alternative) << (alternative ? "" : alternative.error().message);
+        ASSERT_NE(alternative->id, target_a->id);
+        ASSERT_NE(alternative->id, target_b->id);
+        target_candidates.push_back(*alternative);
+    }
+
     std::vector<core::events::HypothesisEvent> seed_events;
-    for (const auto& body : {*caller, *target_a, *target_b}) {
+    for (const auto& body : target_candidates) {
         // Each exact body alternative receives an independent root recipe so ambiguity is not hidden by support state.
         const auto derivation = core::DerivationRecord::create(
             body.id, "fixture-direct-call-body.v1:" + body.id.value(), {}, body.identity.scope);
-        const core::SupportActivationId activation{"fixture-direct-call-body:" + body.id.value()};
         seed_events.emplace_back(body);
         seed_events.emplace_back(derivation);
-        seed_events.emplace_back(core::events::HypothesisSupportActivation{derivation.id, activation});
+        seed_events.emplace_back(core::events::HypothesisSupportActivation{
+            derivation.id, core::SupportActivationId{"fixture-direct-call-body:" + body.id.value()}});
     }
+    const auto caller_derivation = core::DerivationRecord::create(
+        caller->id, "fixture-direct-call-body.v1:" + caller->id.value(), {}, caller->identity.scope);
+    seed_events.emplace_back(*caller);
+    seed_events.emplace_back(caller_derivation);
+    seed_events.emplace_back(core::events::HypothesisSupportActivation{
+        caller_derivation.id, core::SupportActivationId{"fixture-direct-call-body:" + caller->id.value()}});
     const auto seeded = facade->publish_hypothesis_events(seed_events, facade->query()->hypothesis_query()->revision());
     ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
 
@@ -5598,15 +6021,29 @@ TEST(ProjectRuntimeTest, DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGr
     const auto published = facade->publish_candidate_graph_hypotheses(caller->id, decompilation, *seeded);
     ASSERT_TRUE(published) << (published ? "" : published.error().message);
     EXPECT_EQ(published->abi_high_call_target_candidate_count, 1U);
-    EXPECT_EQ(published->call_target_hypothesis_count, 2U);
+    EXPECT_EQ(published->call_target_hypothesis_count, target_candidates.size());
     auto current = facade->query()->hypothesis_query();
     const auto eligible_values = current->eligible_hypotheses();
     const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-    const auto children =
-        current->hypothesis_dependencies(published->data_flow, core::HypothesisDependencyMode::ownership, 0U, 16U);
-    ASSERT_TRUE(children) << (children ? "" : children.error().message);
+    constexpr std::size_t dependency_page_size{64U};
+    std::vector<core::HypothesisDependencyPageItem> owned_items;
+    std::size_t ownership_total{};
+    std::size_t ownership_offset{};
+    do {
+        const auto page = current->hypothesis_dependencies(
+            published->data_flow, core::HypothesisDependencyMode::ownership, ownership_offset, dependency_page_size);
+        ASSERT_TRUE(page) << (page ? "" : page.error().message);
+        if (ownership_offset == 0U)
+            ownership_total = page->total_items;
+        ASSERT_EQ(page->total_items, ownership_total);
+        ASSERT_FALSE(page->items.empty());
+        owned_items.insert(owned_items.end(), page->items.begin(), page->items.end());
+        ownership_offset += page->items.size();
+    } while (ownership_offset < ownership_total);
+    ASSERT_EQ(ownership_offset, ownership_total);
+    ASSERT_GE(owned_items.size(), target_candidates.size());
     std::map<core::HypothesisId, core::CallTargetHypothesisPayload> relations;
-    for (const auto& item : children->items) {
+    for (const auto& item : owned_items) {
         const auto* child = std::get_if<core::OwnedHypothesisDependency>(&item);
         ASSERT_NE(child, nullptr);
         const auto record = current->hypothesis(child->child_id);
@@ -5622,9 +6059,94 @@ TEST(ProjectRuntimeTest, DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGr
         EXPECT_EQ(payload->target_entry, target_entry);
         relations.emplace(payload->target_body_id, *payload);
     }
-    ASSERT_EQ(relations.size(), 2U);
-    EXPECT_TRUE(relations.contains(target_a->id));
-    EXPECT_TRUE(relations.contains(target_b->id));
+    ASSERT_EQ(relations.size(), target_candidates.size());
+    for (const auto& candidate : target_candidates)
+        EXPECT_TRUE(relations.contains(candidate.id));
+
+    const auto representative_call_target =
+        core::create_call_target_hypothesis_record(relations.at(target_b->id), caller->identity.scope);
+    ASSERT_TRUE(representative_call_target)
+        << (representative_call_target ? "" : representative_call_target.error().message);
+    const auto call_target_partition_key =
+        core::contracts::encode_call_target_query_partition_key(core::contracts::CallTargetQueryPartition{
+            representative_call_target->identity.subject, caller->identity.scope});
+    ASSERT_TRUE(call_target_partition_key)
+        << (call_target_partition_key ? "" : call_target_partition_key.error().message);
+    core::contracts::AnalyzerPartitionRead call_target_partition{
+        core::contracts::AnalyzerPartitionKind::call_target_set, *call_target_partition_key, "placeholder", true};
+    const auto initial_call_target_token =
+        recode::runtime::analysis::current_analyzer_partition_fingerprint(call_target_partition, *current);
+    ASSERT_TRUE(initial_call_target_token)
+        << (initial_call_target_token ? "" : initial_call_target_token.error().message);
+    EXPECT_TRUE(initial_call_target_token->starts_with("analyzer-partition-sha256-v1-"));
+    const auto other_scope_key =
+        core::contracts::encode_call_target_query_partition_key(core::contracts::CallTargetQueryPartition{
+            representative_call_target->identity.subject, core::ScopeRef{"resource:another-call-target-scope"}});
+    ASSERT_TRUE(other_scope_key) << (other_scope_key ? "" : other_scope_key.error().message);
+    const core::contracts::AnalyzerPartitionRead other_scope_partition{
+        core::contracts::AnalyzerPartitionKind::call_target_set, *other_scope_key, "placeholder", true};
+    const auto other_scope_token =
+        recode::runtime::analysis::current_analyzer_partition_fingerprint(other_scope_partition, *current);
+    ASSERT_TRUE(other_scope_token) << (other_scope_token ? "" : other_scope_token.error().message);
+    EXPECT_NE(*other_scope_token, *initial_call_target_token)
+        << "The exact applicability scope is part of call-target partition identity";
+    call_target_partition.content_fingerprint = *initial_call_target_token;
+    core::contracts::AnalyzerReadSet call_target_read_set;
+    call_target_read_set.partitions.push_back(call_target_partition);
+    EXPECT_TRUE(recode::runtime::analysis::validate_analyzer_read_set_currentness(call_target_read_set, *current));
+
+    /// Collects every bounded CallTarget page under the exact subject and scope used by the currentness key.
+    /// @param query Pinned hypothesis view whose complete candidate set is being inspected.
+    /// @return Stable candidate rows, or a diagnostic if paging changes identity or fails to make progress.
+    const auto read_call_target_candidates = [&](const core::contracts::IHypothesisQuery& query)
+        -> core::Result<std::vector<core::HypothesisCandidateSummary>> {
+        constexpr std::size_t page_size{64U};
+        std::vector<core::HypothesisCandidateSummary> candidates;
+        std::size_t expected_total{};
+        std::size_t offset{};
+        while (true) {
+            const auto page = query.hypothesis_candidates(representative_call_target->identity.subject,
+                                                          std::string{core::call_target_hypothesis_kind},
+                                                          caller->identity.scope, offset, page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->subject != representative_call_target->identity.subject || page->offset != offset ||
+                (offset != 0U && page->total_items != expected_total) ||
+                (page->candidates.empty() && offset < page->total_items))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Call-target candidate pages changed identity, total, or completeness during the test query"));
+            if (offset == 0U)
+                expected_total = page->total_items;
+            candidates.insert(candidates.end(), page->candidates.begin(), page->candidates.end());
+            offset += page->candidates.size();
+            if (offset == expected_total)
+                break;
+            if (offset > expected_total)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Call-target candidate page exceeded its declared total"));
+        }
+        return candidates;
+    };
+
+    // An independent recipe changes proof strength without changing which target alternatives are grounded.
+    const auto redundant_call_target_recipe = core::DerivationRecord::create(
+        representative_call_target->id, "fixture-call-target-currentness-alternate.v1", {}, caller->identity.scope);
+    const std::vector<core::events::HypothesisEvent> redundant_support_events{
+        redundant_call_target_recipe,
+        core::events::HypothesisSupportActivation{
+            redundant_call_target_recipe.id, core::SupportActivationId{"fixture-call-target-currentness-alternate"}}};
+    const auto redundant_support_revision =
+        facade->publish_hypothesis_events(redundant_support_events, current->revision());
+    ASSERT_TRUE(redundant_support_revision)
+        << (redundant_support_revision ? "" : redundant_support_revision.error().message);
+    current = facade->query()->hypothesis_query();
+    const auto support_stable_call_target_token =
+        recode::runtime::analysis::current_analyzer_partition_fingerprint(call_target_partition, *current);
+    ASSERT_TRUE(support_stable_call_target_token)
+        << (support_stable_call_target_token ? "" : support_stable_call_target_token.error().message);
+    EXPECT_EQ(*support_stable_call_target_token, *initial_call_target_token);
+    EXPECT_TRUE(recode::runtime::analysis::validate_analyzer_read_set_currentness(call_target_read_set, *current));
 
     // Both callees have a body interpretation but neither has a graph; the target proposition must not force eager
     // decompilation.
@@ -5690,7 +6212,7 @@ TEST(ProjectRuntimeTest, DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGr
 
     const auto repeated = facade->publish_candidate_graph_hypotheses(caller->id, decompilation, current->revision());
     ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
-    EXPECT_EQ(repeated->call_target_hypothesis_count, 2U);
+    EXPECT_EQ(repeated->call_target_hypothesis_count, target_candidates.size());
     EXPECT_EQ(repeated->revision, before_rejection);
 
     std::map<core::HypothesisId, std::string> payloads_before_replay;
@@ -5735,7 +6257,7 @@ TEST(ProjectRuntimeTest, DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGr
     EXPECT_FALSE(persisted_call_target_ids.contains(forged->id))
         << "Rejected target proposition leaked into the committed event history: " << forged->id.value();
     EXPECT_EQ(persisted_call_target_ids, expected_relation_ids);
-    ASSERT_EQ(persisted_call_target_ids.size(), 2U);
+    ASSERT_EQ(persisted_call_target_ids.size(), target_candidates.size());
     auto reopened_runtime = std::make_shared<RuntimeCore>();
     auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
     ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
@@ -5754,6 +6276,113 @@ TEST(ProjectRuntimeTest, DirectCallTargetsPreserveBodyAmbiguityAndRejectForgedGr
         EXPECT_EQ(replayed_record->identity.payload_key, payload);
         EXPECT_TRUE(replayed_eligible.contains(record->id));
     }
+
+    const auto replayed_call_target_token =
+        recode::runtime::analysis::current_analyzer_partition_fingerprint(call_target_partition, *replayed);
+    ASSERT_TRUE(replayed_call_target_token)
+        << (replayed_call_target_token ? "" : replayed_call_target_token.error().message);
+    EXPECT_EQ(*replayed_call_target_token, *initial_call_target_token)
+        << "Replaying all 65 alternatives must preserve the complete paged call-target token";
+    EXPECT_TRUE(recode::runtime::analysis::validate_analyzer_read_set_currentness(call_target_read_set, *replayed));
+
+    // Losing the final root support makes exactly one historical target alternative ineligible and must stale the set.
+    const std::array withdraw_target_a{core::events::HypothesisEvent{core::events::HypothesisSupportWithdrawal{
+        core::SupportActivationId{"fixture-direct-call-body:" + target_a->id.value()}}}};
+    const auto withdrawn_target_revision =
+        reopened_facade->publish_hypothesis_events(withdraw_target_a, replayed->revision());
+    ASSERT_TRUE(withdrawn_target_revision)
+        << (withdrawn_target_revision ? "" : withdrawn_target_revision.error().message);
+    auto after_target_withdrawal = reopened_facade->query()->hypothesis_query();
+    const auto withdrawn_target_token = recode::runtime::analysis::current_analyzer_partition_fingerprint(
+        call_target_partition, *after_target_withdrawal);
+    ASSERT_TRUE(withdrawn_target_token) << (withdrawn_target_token ? "" : withdrawn_target_token.error().message);
+    EXPECT_NE(*withdrawn_target_token, *replayed_call_target_token);
+    const auto stale_after_target_withdrawal = recode::runtime::analysis::validate_analyzer_read_set_currentness(
+        call_target_read_set, *after_target_withdrawal);
+    ASSERT_FALSE(stale_after_target_withdrawal);
+    EXPECT_EQ(stale_after_target_withdrawal.error().code, core::DiagnosticCode::conflict);
+
+    const auto target_rows_after_withdrawal = read_call_target_candidates(*after_target_withdrawal);
+    ASSERT_TRUE(target_rows_after_withdrawal)
+        << (target_rows_after_withdrawal ? "" : target_rows_after_withdrawal.error().message);
+    ASSERT_EQ(target_rows_after_withdrawal->size(), target_candidates.size());
+    const auto target_a_relation =
+        core::create_call_target_hypothesis_record(relations.at(target_a->id), caller->identity.scope);
+    ASSERT_TRUE(target_a_relation) << (target_a_relation ? "" : target_a_relation.error().message);
+    const auto withdrawn_target_row =
+        std::ranges::find(*target_rows_after_withdrawal, target_a_relation->id, &core::HypothesisCandidateSummary::id);
+    ASSERT_NE(withdrawn_target_row, target_rows_after_withdrawal->end());
+    EXPECT_FALSE(withdrawn_target_row->eligible);
+
+    // Adding a newly supported same-entry body and republishing the exact caller graph grows the candidate partition.
+    const auto target_c = make_candidate(target_entry, 0x2070U);
+    ASSERT_TRUE(target_c) << (target_c ? "" : target_c.error().message);
+    const auto target_c_derivation = core::DerivationRecord::create(
+        target_c->id, "fixture-direct-call-body.v1:" + target_c->id.value(), {}, target_c->identity.scope);
+    const std::array target_c_events{
+        core::events::HypothesisEvent{*target_c}, core::events::HypothesisEvent{target_c_derivation},
+        core::events::HypothesisEvent{core::events::HypothesisSupportActivation{
+            target_c_derivation.id, core::SupportActivationId{"fixture-direct-call-body:" + target_c->id.value()}}}};
+    const auto target_c_revision =
+        reopened_facade->publish_hypothesis_events(target_c_events, after_target_withdrawal->revision());
+    ASSERT_TRUE(target_c_revision) << (target_c_revision ? "" : target_c_revision.error().message);
+    const auto after_target_addition = reopened_facade->query()->hypothesis_query();
+    auto refreshed_caller_decompilation = decompilation;
+    refreshed_caller_decompilation.read_revision = after_target_addition->revision();
+    const auto republished_caller = reopened_facade->publish_candidate_graph_hypotheses(
+        caller->id, refreshed_caller_decompilation, after_target_addition->revision());
+    ASSERT_TRUE(republished_caller) << (republished_caller ? "" : republished_caller.error().message);
+    const auto after_target_growth = reopened_facade->query()->hypothesis_query();
+    const auto grown_target_token =
+        recode::runtime::analysis::current_analyzer_partition_fingerprint(call_target_partition, *after_target_growth);
+    ASSERT_TRUE(grown_target_token) << (grown_target_token ? "" : grown_target_token.error().message);
+    EXPECT_NE(*grown_target_token, *withdrawn_target_token);
+    const auto grown_target_rows = read_call_target_candidates(*after_target_growth);
+    ASSERT_TRUE(grown_target_rows) << (grown_target_rows ? "" : grown_target_rows.error().message);
+    EXPECT_EQ(grown_target_rows->size(), target_candidates.size() + 1U);
+    const auto still_withdrawn_target_row =
+        std::ranges::find(*grown_target_rows, target_a_relation->id, &core::HypothesisCandidateSummary::id);
+    ASSERT_NE(still_withdrawn_target_row, grown_target_rows->end());
+    EXPECT_FALSE(still_withdrawn_target_row->eligible);
+    bool found_new_target{};
+    for (const auto& candidate : *grown_target_rows) {
+        const auto record = after_target_growth->hypothesis(candidate.id);
+        ASSERT_TRUE(record);
+        const auto payload = core::decode_call_target_hypothesis_payload(record->identity.payload_key);
+        ASSERT_TRUE(payload) << (payload ? "" : payload.error().message);
+        if (payload->target_body_id == target_c->id) {
+            found_new_target = candidate.eligible;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_new_target);
+
+    // A fresh activation restores the withdrawn body's eligibility and changes the same-sized candidate set again.
+    const auto target_a_reactivation_recipe = core::DerivationRecord::create(
+        target_a->id, "fixture-direct-call-body-reactivated.v1", {}, target_a->identity.scope);
+    const std::array reactivate_target_a_events{
+        core::events::HypothesisEvent{target_a_reactivation_recipe},
+        core::events::HypothesisEvent{core::events::HypothesisSupportActivation{
+            target_a_reactivation_recipe.id,
+            core::SupportActivationId{"fixture-direct-call-body-reactivated:" + target_a->id.value()}}}};
+    const auto target_a_reactivated_revision =
+        reopened_facade->publish_hypothesis_events(reactivate_target_a_events, after_target_growth->revision());
+    ASSERT_TRUE(target_a_reactivated_revision)
+        << (target_a_reactivated_revision ? "" : target_a_reactivated_revision.error().message);
+    const auto after_target_reactivation = reopened_facade->query()->hypothesis_query();
+    const auto reactivated_target_token = recode::runtime::analysis::current_analyzer_partition_fingerprint(
+        call_target_partition, *after_target_reactivation);
+    ASSERT_TRUE(reactivated_target_token) << (reactivated_target_token ? "" : reactivated_target_token.error().message);
+    EXPECT_NE(*reactivated_target_token, *grown_target_token);
+    const auto reactivated_target_rows = read_call_target_candidates(*after_target_reactivation);
+    ASSERT_TRUE(reactivated_target_rows) << (reactivated_target_rows ? "" : reactivated_target_rows.error().message);
+    EXPECT_EQ(reactivated_target_rows->size(), target_candidates.size() + 1U);
+    const auto reactivated_target_row =
+        std::ranges::find(*reactivated_target_rows, target_a_relation->id, &core::HypothesisCandidateSummary::id);
+    ASSERT_NE(reactivated_target_row, reactivated_target_rows->end());
+    EXPECT_TRUE(reactivated_target_row->eligible);
+    EXPECT_FALSE(recode::runtime::analysis::validate_analyzer_read_set_currentness(call_target_read_set,
+                                                                                   *after_target_reactivation));
 
     reopened_facade->close();
     reopened_runtime->shutdown();

@@ -18,6 +18,11 @@ if(BUILD_TESTING)
     add_custom_target(recode_hypothesis_f10_fixture DEPENDS "${HYPOTHESIS_F10_FIXTURE_EXECUTABLE}")
 
     add_executable(recode_project_tests)
+    # The project integration module covers large replay and candidate-set scenarios that exceed MSVC's default COFF
+    # section count as the acceptance suite grows.
+    if(MSVC)
+        target_compile_options(recode_project_tests PRIVATE /bigobj)
+    endif()
     target_sources(recode_project_tests PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES FILES project_tests.cppm project_migration_tests.cppm
     )

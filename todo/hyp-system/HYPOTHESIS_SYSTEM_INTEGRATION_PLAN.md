@@ -754,6 +754,10 @@ When DFG1 loses applicability: invalidate its required-node bindings and recipes
 
 Telemetry follows [OBSERVABILITY.md](docs/OBSERVABILITY.md) and [runtime telemetry](runtime/telemetry.cppm): bounded producer/version, input/output/affected counts, queue/retry/cancellation categories, durations and partition-level work. Avoid unbounded per-node tracing and raw payloads. Performance tests include no-op reruns, additions, deletions and producer replacement.
 
+**Implementation checkpoint (2026-10-07):** The event and registry layers now represent one completed publication set per stable producer namespace and exact scope. The set records semantic producer version and read-set fingerprint; replay atomically retains tags for unchanged derivations, adds fresh output tags, and retires omitted tags owned by that producer/scope only. Project preflight requires an explicit expected revision, rejects a derivation whose scope differs, rejects duplicate producer/scope replacements in one batch, and validates the staged transition before appending. Empty completed output is valid, while invalid staging leaves the previous set intact. The pinned query exposes the active prior derivation/tag pairs for one producer/scope. After the reducer validates and applies a replacement, the session records idempotent ordinary withdrawal events for omitted old tags so the existing transitive support-loss closure also stales complete aggregates in that same commit. Focused tests cover `{A,B} → {A,C}`, retained `A`, user/other-producer support for `B`, another scope, an empty result, no-op retransmission, failure without revision advance, reopen replay, and complete-aggregate invalidation through producer-set replacement while alternate support remains. This is a durable publication primitive only: `AnalyzerDescriptor`/`AnalyzerInput`/`AnalyzerOutput` still do not carry it, the coordinator does not emit a set only after completion, read-set fingerprints are stored but not checked against versioned partitions, partial-delta status and incremental scheduler work keys are not integrated, and the active publication index is rebuilt from event history rather than maintained as an on-disk index.
+
+**Follow-up (2026-10-07):** The legacy candidate-profile adapter now emits one artifact-scoped completed set after its full-profile gate, and ordinary result facts publish with the typed set in the same commit batch. The native scheduler still exposes only `MutationCommand` results and does not yet pass typed hypothesis proposals or validate that each result revision matches its pinned snapshot; see the scheduler follow-up below.
+
 ## 15. Index ownership and query cost
 
 | Query | Class | Representation / cardinality | Invalidation / cost |
@@ -1586,3 +1590,261 @@ The focused runtime regression checks page independence, scope/context separatio
 [`ProjectSession::publish_hypothesis_events`](../../runtime/project/project_session.cppm) now discovers complete-layout candidates through a bounded closure over both required-owner children and premise-dependent conclusions. This covers a producer graph or body whose withdrawal makes an owned or premise-derived field ineligible, even when the event does not directly withdraw a StructField or SameType assertion. Complete aggregates are terminal candidates; a private projection preview compares their complete field enumeration after the staged batch and adds withdrawals for every active aggregate recipe only when the membership fingerprint changed. Thus an independent alternate field proof preserves the layout. The traversal validates its paginated index responses and rejects before append if either its 8,192 unique-proposition budget or dependency-reference budget is exceeded. OTel records bounded closure, reference, and candidate counts on the project publication span.
 
 [`ProjectRuntimeTest.CompleteAggregateWithdrawsAfterTransitiveOwnerLoss`](../../runtime/project/tests/project_tests.cppm) covers producer root → required-owner child → field proof premise → complete aggregate. It verifies the aggregate activation is withdrawn in the same commit as owner loss, a previously pinned view stays stable, and reopen replays the stale aggregate with no active tag. The focused project command passed after correcting the fixture to activate the field proof recipe. This closes one synthetic transitive owner-loss lifecycle case; producer replacement/read-set deltas, scheduled refresh, graph content replacement, branch merge, dependency-budget exhaustion, and the rest of LAYOUT-03/F06 remain open.
+
+#### Completed legacy candidate-profile publication checkpoint (2026-10-07 UTC)
+
+The project coordinator now passes a revision-pinned hypothesis query into the legacy analysis adapter and publishes ordinary analysis events together with typed hypothesis events through one serialized project commit. When the default legacy profile completes its existing analyzer-count/completion checks and legacy promotion is enabled, function-body/name candidates are wrapped in one `HypothesisProducerPublicationSet` for the stable `legacy.function-candidate-profile` producer namespace and exact artifact resource scope. Its read-set fingerprint includes stable artifact identity, decoder identity, profile version, and sorted unique analyzer IDs. Existing derivation activation tags are retained for unchanged outputs; new outputs receive run-correlation-specific tags. The set is emitted only after the complete-profile gate succeeds.
+
+Selected/partial analysis profiles continue through the legacy generic-event path and do not replace the complete profile's producer set. A real no-PDB project regression runs a selected partial profile after a complete analysis and verifies the prior set remains unchanged. The synthetic replacement test verifies `{alpha,beta} → {alpha,gamma}`, unchanged `alpha` tag retention, independent support preserving `beta`, invalid typed output rejecting its ordinary event prefix before append, shared correlation, and replay. Start/end run-state markers remain separate lifecycle commits.
+
+This is an adapter integration slice, not the complete scheduler contract. `AnalyzerDescriptor`/`AnalyzerInput`/`AnalyzerOutput`, per-analyzer relevant-index read-set partitioning and currentness validation, stale-input retry, scheduler cancellation/failure injection, WorkKey coalescing/backpressure, multi-writer completion ordering, independent producer-index persistence, and safe retirement/migration of historical generic `legacy-analysis:v1` candidate supports remain pending. Cancellation and failure must preserve the previous completed set; direct scheduler-owned cancellation/failure variants still need tests. See [INC-11](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-11-completed-legacy-candidate-publication) and [progress checkpoint 44](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#44-completed-legacy-candidate-publication-integration-2026-10-07).
+
+#### Native scheduler typed-result and revision guard checkpoint (2026-10-07 UTC)
+
+`AnalyzerResult` now carries typed `HypothesisEvent` proposals alongside compatibility commands. `AnalysisScheduler` rejects invalid tasks, thrown task exceptions, cancellation, and results whose `read_revision` differs from the immutable snapshot. It collects typed proposals only in a successful `SchedulerReport`; a later triggered-analyzer failure returns an error and therefore cannot expose an earlier producer set to `AnalysisCoordinator`. The coordinator combines scheduler proposals with the legacy adapter's outputs and sends them through the existing mixed project commit batch.
+
+Focused runtime tests cover typed producer-set pass-through, stale revision rejection, cancellation after a result was computed, invalid tasks, thrown task exceptions, and failure after an earlier analyzer produced a publication. Focused project tests continue to pass after coordinator integration. This is a transport and fail-closed foundation, not full `AnalyzerDescriptor`/`AnalyzerInput`/`AnalyzerOutput` modeling: semantic producer metadata, relevant partition/read-set fingerprints, safe partial-delta classification, retry/coalescing, and external operation cancellation wiring remain pending. The detailed status and exact validation are in [progress checkpoint 45](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#45-native-scheduler-typed-output-and-pinned-result-guard-2026-10-07) and [INC-12](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-12-native-scheduler-typed-output-and-result-guard).
+
+#### Native producer metadata and read-set binding checkpoint (2026-10-07 UTC)
+
+`AnalyzerDescriptor` can now declare a stable hypothesis producer namespace and semantic version; registration rejects descriptors that set only one part. The registry captures that descriptor at registration and gives the scheduler the captured metadata with the analyzer implementation, so later mutation of the implementation's returned descriptor cannot claim a different producer. `AnalyzerResult` carries the input read-set fingerprint. Before collecting output, `AnalysisScheduler` verifies each completed `HypothesisProducerPublicationSet` belongs to the captured namespace/version and carries the same input fingerprint reported by the result. A mismatch fails the complete scheduler run before any result reaches the commit lane. This closes native output ownership and result/event token binding for INC-05/07.
+
+The token is currently self-reported and opaque. The scheduler does not recompute it from typed input partitions or compare it with current partition state. Precise partition dependencies, negative/enumeration reads, freshness validation that tolerates unrelated project changes, stale-work retries, completion/budget statuses, partial-delta semantics, WorkKey scheduling, and external cancellation remain open. Focused coverage is in [INC-13](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-13-native-producer-identity-and-read-set-binding) and [progress checkpoint 46](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#46-native-producer-identity-and-read-set-binding-2026-10-07).
+
+#### Analyzer completion and budget-incomplete output gate (2026-10-07 UTC)
+
+`AnalyzerResult` now carries `complete`, `partial`, or `budget_incomplete` status. `AnalysisScheduler` accepts proposals from a completed result only. A partial or budget-incomplete result contributes its diagnostics and one warning, but its ordinary commands, affected entities, and all hypothesis events are discarded. In particular, an incomplete `HypothesisProducerPublicationSet` cannot retire the last completed output set. This is deliberately fail-closed until a typed monotonic partial-delta event is defined.
+
+`RuntimeInfrastructureTest.AnalysisSchedulerDiscardsIncompleteProducerOutputs` covers both non-complete states with both ordinary and typed output proposals. Explicit budget counters, partial-delta publication, typed partition currentness and stale retries remain open; see [INC-14](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-14-analyzer-completion-and-budget-gate) and [progress checkpoint 47](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#47-analyzer-completion-and-budget-incomplete-output-gate-2026-10-07).
+
+#### Revision-pinned analyzer project query checkpoint (2026-10-07 UTC)
+
+`IProjectQuery::pinned_snapshot()` now provides an immutable query contract
+whose projected rows and hypothesis registry share one captured revision.
+`SoftwareModelProjection` copies all query-visible partitions and clones the
+registry while holding its shared lock. `AnalysisCoordinator` supplies this
+view to the native scheduler and legacy adapter, checks its revision against
+the lifecycle revision, and fails closed on a mismatch. The project query
+snapshot is stable across later projection commits.
+
+`RuntimeInfrastructureTest.ProjectQuerySnapshotPinsAllModelReadsToOneRevision`
+captures a view, commits another instruction, and verifies the old view's
+revision, instruction rows, and hypothesis revision remain unchanged while the
+live query advances. This addresses the project-projection part of analyzer
+snapshot isolation only. Memory and decoder providers remain shared service
+objects; commit-time currentness, retries, and lock release remain open. Typed
+partition tokens are tracked in [INC-16](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-16-canonical-typed-analyzer-read-sets). See [INC-15](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-15-revision-pinned-project-query-snapshots) and
+[progress checkpoint 48](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#48-revision-pinned-analyzer-project-query-2026-10-07).
+
+#### Canonical typed analyzer read-set checkpoint (2026-10-07 UTC)
+
+`AnalyzerResult` now carries `AnalyzerReadSet`, exact immutable hypothesis IDs
+and typed semantic partition kind/key/content-token/completeness entries,
+instead of a bare self-reported aggregate fingerprint. The core helper sorts
+hypothesis IDs and partitions canonically, rejects duplicate IDs/keys, empty
+identities/tokens, incomplete enumeration, unknown kinds, and bounded-size
+violations, then hashes versioned length-prefixed bytes. The scheduler requires
+every output to declare an exact read, and completed producer-set output to
+include at least one complete partition so omitted/new collection members are
+observable. It recomputes the digest and checks the event's durable
+`read_set_fingerprint` against that value. OTel records only the bounded total
+read-item count without recording keys, IDs, or content tokens.
+
+`RuntimeInfrastructureTest.AnalyzerReadSetFingerprintIsCanonicalAndComplete`
+checks order independence, content sensitivity, duplicate rejection, and
+incomplete-read rejection; scheduler tests reject output without declared
+reads and completed collections backed only by exact IDs. Existing producer
+ownership/version and forged publication-token tests now use typed inputs.
+This closes typed declaration and aggregate consistency only: partition tokens
+are still provider-supplied, and commit-time freshness, negative-dependency
+subscriptions, stale retries, and WorkKey coalescing remain open. See [INC-16](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-16-canonical-typed-analyzer-read-sets) and
+[progress checkpoint 49](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#49-canonical-typed-analyzer-read-set-2026-10-07).
+
+#### INC-17 project-backed read-set currentness (2026-10-07 UTC)
+
+Added bounded currentness validation for exact hypothesis IDs,
+`hypothesis_subject` partitions, and canonical function-body candidate-set
+partitions. The coordinator recomputes each supported token from one fresh
+pinned hypothesis query immediately before publication. A missing exact ID or
+changed candidate membership/eligibility rejects analyzer output; an
+unsupported partition family returns an explicit fail-closed diagnostic. The
+session mutation lock remains held while analysis and currentness checks run.
+
+Runtime tests cover subject membership and support changes, function-body
+candidate membership, unsupported provider partitions, and scheduler output
+with no typed dependency. A focused project test exposed that the read-only
+`EntryMaterializationAnalyzer` echoed unchanged function rows as
+`affected_entities`, which the scheduler correctly treated as undeclared
+output. That analyzer now reports diagnostics only; its checks do not mutate or
+produce new entity facts. This restores the complete legacy profile path without
+weakening the scheduler contract.
+
+This checkpoint does not provide currentness adapters for struct-field,
+SameType, call-target, project-model, artifact-memory, or decoder partitions.
+The session lock cannot be released until those providers expose coherent
+snapshot/currentness semantics. Stale reads currently reject the run and have
+no automatic retry; negative-dependency subscriptions, per-analyzer input
+materialization, explicit resource budgets, and WorkKey coalescing remain open.
+See [INC-17](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-17-project-backed-analyzer-read-set-currentness) and
+[progress checkpoint 50](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#50-project-backed-analyzer-read-set-currentness-2026-10-07).
+
+#### Exact project-model row currentness checkpoint (2026-10-07 UTC)
+
+The project-query contract now defines a versioned canonical key for one exact
+function entry or instruction address, including its named address space. The
+software-model projection recomputes a bounded SHA-256 token from every
+query-visible field of that row. Row absence has its own token, so adding a
+function or instruction invalidates a prior negative read. Unrelated rows and
+global revision changes do not affect an exact row token. Rows whose canonical
+representation exceeds 256 KiB return a resource-limit diagnostic.
+
+`AnalysisCoordinator` now captures a fresh pinned project query immediately
+before publication and validates both model and hypothesis dependencies through
+that one snapshot. Tests cover function and instruction absence/presence,
+meaningful row changes, unrelated address updates, pinned-view stability, and
+canonical key parsing. The project mutation lock remains held while artifact
+memory and decoder providers lack the same snapshot/currentness contract.
+
+This adds only exact function-entry and instruction-address scopes. Broad
+project-model enumeration, struct-field, SameType, call-target, artifact-memory,
+and decoder currentness, stale retry, WorkKey scheduling, and unlock/relock
+remain open. See [INC-18](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-18-exact-project-model-row-currentness) and
+[progress checkpoint 51](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#51-exact-project-model-row-currentness-2026-10-07).
+
+#### StructField partition currentness checkpoint (2026-10-07 UTC)
+
+The canonical analyzer partition contract now supports two StructField read
+modes. `struct_field_enumeration` uses the membership-only fingerprint and
+therefore remains current when a proposition keeps the same membership but
+gains or loses an independent support recipe. `struct_field_query` uses the
+proof-sensitive read-set fingerprint, so active recipes and SameType routes
+are part of its currentness contract. Both keys encode the exact target,
+scope, context, composition flag, and traversal budgets; page offsets and page
+sizes are intentionally omitted because provider tokens describe the complete
+logical query. The currentness adapter repeats the query against the same
+pinned `IHypothesisQuery`, validates page identity/completeness, and rejects
+missing tokens or incomplete traversal rather than treating them as current.
+
+Coverage includes target-variant key round-trips and pagination invariance,
+support-only changes versus membership changes, and a low-budget SameType
+traversal that must fail currentness. The coordinator already validates all
+non-model partitions through the single pinned hypothesis view captured before
+publication; its mutation lock remains held. SameType component partitions,
+call-target sets, broad project-model enumeration, artifact memory, decoder
+configuration, stale retry, per-analyzer `AnalyzerInput`, and safe lock release
+remain open. See [INC-19](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-19-struct-field-read-currentness)
+and [progress checkpoint 52](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#52-struct-field-read-currentness-2026-10-07).
+
+#### SameType component currentness checkpoint (2026-10-07 UTC)
+
+The typed analyzer partition adapter now supports `same_type_component` reads.
+Its canonical key records the exact source occurrence/type level, scope,
+condition context, context-composition flag, and state/route budgets. At
+publication, the resolver reruns `related_types` against the current pinned
+hypothesis query and hashes the complete sorted component: each reachable
+occurrence and each ordered route's relation IDs, per-relation contexts,
+guards, and weakest precision. Alternate recipes for the same supported
+relation do not alter the route identity; adding or removing a route or
+withdrawing the relation's final support changes the token. Incomplete,
+over-budget, malformed, duplicate, or unsorted results fail closed.
+
+Coverage includes partition-key round-tripping, unchanged currentness after an
+alternate recipe, stale rejection after a new route, token changes when routes
+are removed and final support is withdrawn, and rejection of state-limited
+traversal. The coordinator continues to validate against one fresh pinned
+query while holding the project mutation lock.
+
+Broad project-model enumeration, artifact memory, decoder configuration,
+automatic stale retries, per-analyzer `AnalyzerInput`, WorkKey scheduling, and
+safe lock release remain pending. Call-target set currentness is covered by
+[INC-21](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-21-call-target-set-currentness)
+and [checkpoint 54](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#54-call-target-set-currentness-2026-10-07).
+
+#### Call-target set currentness checkpoint (2026-10-07 UTC)
+
+The typed analyzer partition adapter now supports `call_target_set` using a
+canonical versioned key containing the exact shared callsite subject and
+non-empty applicability scope. Currentness recomputes the complete scoped
+candidate collection from the coordinator's pinned hypothesis query, paging in
+stable ID order and hashing each immutable canonical identity plus its grounded
+eligibility. Every page retains the same exact kind and scope filters; malformed
+pages, changed totals, duplicate ordering, incomplete enumeration, and bounded
+candidate/byte overflows fail closed. Added recipes for an already eligible
+CallTarget do not change set currentness. Eligibility changes and newly
+published target-body alternatives invalidate prior reads. The project mutation
+lock remains held during the operation.
+
+Coverage publishes and replays 65 same-entry target alternatives, crosses the
+64-candidate page boundary, checks distinct-scope tokens, proves alternate
+support stability, withdraws one target's final support, restores its
+eligibility with a fresh activation, and adds a newly supported body
+alternative. An adversarial runtime query mixes one out-of-scope row under the
+same subject and verifies the continuation preserves the exact scope filter.
+Focused runtime and project integration checks pass. The project test target uses MSVC `/bigobj` because the growing
+integration module otherwise exceeds the default COFF section limit.
+
+Broad project-model enumeration, artifact-memory and decoder currentness,
+automatic stale retries, per-analyzer `AnalyzerInput`, WorkKey scheduling, and
+safe lock release remain pending.
+
+#### Whole project-model collection currentness checkpoint (2026-10-07 UTC)
+
+`ProjectModelEnumeration` now names complete reads of functions, instructions,
+data objects, symbols, memory regions, data types, and generated type-file
+bindings. Each collection has a canonical versioned key and a content token
+computed from one pinned project query. Rows sort by stable identity;
+empty/duplicate identities fail closed. The token includes each query-visible
+row field and is independent of the global project revision, so an update to a
+different collection does not stale the read. The software-model projection
+rejects canonicalization above 4,096 rows, 256 KiB per row, or 16 MiB total.
+Checkpoint 56 adds a 64-row provider-page contract. The fingerprint validates
+collection kind, offsets, stable totals, row variants, exact page lengths, and
+cross-page identity order, and copies only one bounded page at a time. The
+projection rejects canonicalization above 4,096 rows, 256 KiB per row, or
+16 MiB total. Function-body overlays have a separate 4,096-item registry-work
+ceiling and fail closed when the estimate exceeds it. Collection attempts emit
+a bounded OpenTelemetry span with collection kind and current/error/over-budget
+result.
+
+Runtime tests cover every key kind, additions across the supported collections,
+pinned empty-view stability, function and symbol edits, type-removal effects on
+generated-file membership, and row/count limits. Eight focused GoogleTests
+cover these cases plus exact-row and CallTarget dispatch. Checkpoint 56 adds
+`ProjectModelEnumerationPagesAreStableAndBounded` for a 130-row collection,
+`ProjectModelEnumerationPageValidatorRejectsMalformedResponses` for invalid
+page shapes, and direct coverage that an over-budget collection returns only
+one page before rejection. `pinned_snapshot()` still clones the project maps
+and registry; paging removes additional fingerprint vector copies but does not
+make snapshot capture lazy. Range-specific `instructions_in`/
+`references_from` reads, artifact-memory and decoder currentness, stale
+retries, per-analyzer `AnalyzerInput`, WorkKey scheduling, and safe lock
+release remain open.
+
+#### Range-scoped project-model currentness checkpoint (2026-10-07 UTC)
+
+`ProjectModelPartition` now distinguishes exact function/instruction rows, a
+normalized instruction range, and one exact reference source address. The
+versioned key encodes address spaces and inclusive range endpoints, rejects
+non-normalized/oversized scopes, and round-trips without alternate spellings.
+`IProjectQuery` exposes bounded pages for the two collection-shaped queries;
+the software-model provider caps a logical scope at 4,096 rows, copies at most
+64 per page, preserves the existing instruction address order and reference
+insertion order, and fails before returning a partial result when the cap is
+exceeded. Fingerprints include the full scope and every query-visible
+instruction/reference field. They validate page family, offset, stable total,
+row type, scope, unique identities, byte bounds, and cross-page instruction
+ordering. The projection emits a bounded OTel span with scope kind and outcome.
+
+Tests cover key canonicalization, including the valid empty-range key and
+empty page/fingerprint behavior, instruction additions/edits and unrelated
+address stability, pinned negative reads, a 64-row continuation, malformed
+page totals/families, and both providers' over-count failure. The reference
+page also receives synthetic rows to verify source filtering and continuation.
+The repository has no `ReferenceStateChanged` or equivalent producer path and
+`references_` is never populated by committed events, so production
+non-empty-reference invalidation cannot yet be exercised. This provider is
+prepared for such rows, but producer-side reference publication remains open.
+No artifact-memory, decoder, stale-retry, WorkKey, or lock-release work was
+started in this checkpoint. See [INC-23](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-23-range-scoped-project-model-currentness),
+[checkpoint 56](HYPOTHESIS_SYSTEM_INTEGRATION_PLAN.md#whole-project-model-collection-currentness-checkpoint-2026-10-07-utc),
+and [task report 57](../../tasks/2026-10-07_15-15-09_range-read-currentness.md).

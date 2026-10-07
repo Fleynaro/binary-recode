@@ -1,6 +1,7 @@
 // Module purpose: This module defines portable, bounded, versioned event payloads for immutable hypotheses, sufficient
-// derivation recipes, support activation lifecycle, and semantic authority cuts. The event log stores these bytes as
-// authority; runtime projections decode them without invoking analyzer or resolver code.
+// derivation recipes, support activation lifecycle, completed producer publication sets, and semantic authority cuts.
+// The event log stores these bytes as authority; runtime projections decode them without invoking analyzer or resolver
+// code.
 export module recode.core.events.hypothesis;
 
 import std;
@@ -24,6 +25,8 @@ inline constexpr std::string_view derivation_recorded_event_type{"DerivationReco
 inline constexpr std::string_view support_activated_event_type{"HypothesisSupportActivated"};
 /// Stable event spelling for one previously observed support assertion being withdrawn.
 inline constexpr std::string_view support_withdrawn_event_type{"HypothesisSupportWithdrawn"};
+/// Stable event spelling for an atomically replaced complete producer/scope publication set.
+inline constexpr std::string_view producer_publication_set_recorded_event_type{"HypothesisProducerPublicationSet"};
 /// Stable event spelling for a resource's one-way switch to hypothesis-backed semantic authority.
 inline constexpr std::string_view semantic_authority_changed_event_type{"SemanticAuthorityChanged"};
 /// Schema version understood by this event module and its replay adapters.
@@ -49,9 +52,26 @@ struct HypothesisSupportWithdrawal {
     friend bool operator==(const HypothesisSupportWithdrawal&, const HypothesisSupportWithdrawal&) = default;
 };
 
+/// Describes one completed producer run's entire live support set for one exact scope and input fingerprint.
+struct HypothesisProducerPublicationSet {
+    /// Stable producer namespace shared across semantic-version upgrades.
+    std::string producer_id;
+    /// Semantic rule/build/configuration version that produced this completed set.
+    std::string producer_version;
+    /// Stable scope whose prior publication set this completed run replaces.
+    ScopeRef scope;
+    /// Fingerprint of the exact analyzer read set, including negative/partition dependencies when available.
+    std::string read_set_fingerprint;
+    /// Complete supported recipe set; each derivation appears at most once in canonical order.
+    std::vector<HypothesisSupportActivation> activations;
+
+    /// Compares the complete producer publication contract used by event round-trip and idempotency checks.
+    friend bool operator==(const HypothesisProducerPublicationSet&, const HypothesisProducerPublicationSet&) = default;
+};
+
 /// Holds one complete immutable record or support-lifecycle operation decoded from a hypothesis event.
-using HypothesisEvent =
-    std::variant<HypothesisRecord, DerivationRecord, HypothesisSupportActivation, HypothesisSupportWithdrawal>;
+using HypothesisEvent = std::variant<HypothesisRecord, DerivationRecord, HypothesisSupportActivation,
+                                     HypothesisSupportWithdrawal, HypothesisProducerPublicationSet>;
 
 /// Creates the durable event that moves one resource kind from legacy to hypothesis authority.
 /// @param project Project that owns the resource's semantic authority.
@@ -484,6 +504,85 @@ private:
                       std::move(*encoded)};
 }
 
+/// Creates one durable completed publication set that atomically replaces a producer's prior set for one scope.
+/// @param project Project whose event history owns the completed set.
+/// @param publication Producer namespace/version, exact scope, input fingerprint, and complete support output.
+/// @param correlation Logical operation correlation used to join this event with its analysis run.
+/// @param source Service identity recorded as the event origin.
+/// @return Versioned event draft, or a diagnostic for incomplete identity, duplicate derivations, or size overflow.
+[[nodiscard]] Result<EventDraft> producer_publication_set_recorded(const ProjectId& project,
+                                                                   const HypothesisProducerPublicationSet& publication,
+                                                                   const CorrelationId& correlation,
+                                                                   std::string source = "hypothesis-producer") {
+    if (publication.producer_id.empty() || publication.producer_version.empty() || publication.scope.value().empty() ||
+        publication.read_set_fingerprint.empty())
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
+                        "A completed producer publication requires producer, version, scope, and read-set fingerprint",
+                        "Publish only after the producer has completed against a bounded, identified input set."));
+
+    auto activations = publication.activations;
+    std::ranges::sort(activations, {}, &HypothesisSupportActivation::derivation_id);
+    if (activations.size() > (hypothesis_event_detail::maximum_component_count - 6U) / 2U)
+        return std::unexpected(Error::make(
+            DiagnosticCode::resource_unavailable, "A producer publication set exceeds its bounded activation limit",
+            "Split work into stable producer scopes before publishing the completed set."));
+    std::set<SupportActivationId> activation_ids;
+    for (std::size_t index = 0; index < activations.size(); ++index) {
+        const auto& activation = activations[index];
+        if (activation.derivation_id.empty() || activation.activation_id.empty())
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
+                            "A completed producer publication contains an empty recipe or activation ID"));
+        if (index > 0U && activations[index - 1U].derivation_id == activation.derivation_id)
+            return std::unexpected(
+                Error::make(DiagnosticCode::conflict,
+                            "A producer publication set may contain only one activation for each derivation",
+                            "Deduplicate equivalent producer outputs before forming the completed publication set."));
+        if (!activation_ids.insert(activation.activation_id).second)
+            return std::unexpected(
+                Error::make(DiagnosticCode::conflict,
+                            "A producer publication set cannot reuse one activation tag for multiple derivations"));
+    }
+
+    hypothesis_event_detail::PayloadBuilder payload;
+    for (const auto& component : {std::string{producer_publication_set_recorded_event_type}, publication.producer_id,
+                                  publication.producer_version, publication.scope.value(),
+                                  publication.read_set_fingerprint, std::to_string(activations.size())})
+        if (const auto result = payload.append(component); !result)
+            return std::unexpected(result.error());
+    for (const auto& activation : activations) {
+        if (const auto result = payload.append(activation.derivation_id.value()); !result)
+            return std::unexpected(result.error());
+        if (const auto result = payload.append(activation.activation_id.value()); !result)
+            return std::unexpected(result.error());
+    }
+    auto encoded = std::move(payload).finish();
+    if (!encoded)
+        return std::unexpected(encoded.error());
+
+    std::string owner_key;
+    owner_key.reserve(publication.producer_id.size() + publication.scope.value().size() + 32U);
+    owner_key += std::to_string(publication.producer_id.size());
+    owner_key.push_back(':');
+    owner_key += publication.producer_id;
+    owner_key += std::to_string(publication.scope.value().size());
+    owner_key.push_back(':');
+    owner_key += publication.scope.value();
+    const auto aggregate_id = "producer-scope-sha256-v1-" + hypothesis_digest_hex(owner_key);
+    const auto idempotency_key = "producer-publication-sha256-v1-" + hypothesis_digest_hex(*encoded);
+    return EventDraft{project,
+                      "hypothesis-producer-publication",
+                      aggregate_id,
+                      std::string{producer_publication_set_recorded_event_type},
+                      hypothesis_event_schema_version,
+                      correlation,
+                      std::nullopt,
+                      std::move(source),
+                      idempotency_key,
+                      std::move(*encoded)};
+}
+
 /// Decodes and validates one versioned hypothesis event payload without consulting runtime state.
 /// @param event_type Stable event spelling from its envelope.
 /// @param schema_version Event payload schema version recorded by the event store.
@@ -568,6 +667,50 @@ decode_hypothesis_event_payload(std::string_view event_type, std::uint32_t schem
             return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                                "A support withdrawal event contains an empty activation ID"));
         return HypothesisEvent{HypothesisSupportWithdrawal{SupportActivationId{components->at(1)}}};
+    }
+    if (event_type == producer_publication_set_recorded_event_type) {
+        if (components->size() < 6U)
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt,
+                            "A completed producer publication is missing its identity or activation-count fields"));
+        const auto activation_count = hypothesis_event_detail::parse_count(components->at(5));
+        if (!activation_count || *activation_count > (hypothesis_event_detail::maximum_component_count - 6U) / 2U ||
+            components->size() != 6U + *activation_count * 2U)
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt,
+                            "A producer publication activation count disagrees with its bounded payload"));
+        HypothesisProducerPublicationSet publication;
+        publication.producer_id = components->at(1);
+        publication.producer_version = components->at(2);
+        publication.scope = ScopeRef{components->at(3)};
+        publication.read_set_fingerprint = components->at(4);
+        if (publication.producer_id.empty() || publication.producer_version.empty() ||
+            publication.scope.value().empty() || publication.read_set_fingerprint.empty())
+            return std::unexpected(Error::make(
+                DiagnosticCode::event_corrupt,
+                "A completed producer publication contains an empty producer, version, scope, or read-set field"));
+        publication.activations.reserve(*activation_count);
+        std::set<SupportActivationId> activation_ids;
+        for (std::size_t index = 0; index < *activation_count; ++index) {
+            const auto derivation_offset = 6U + index * 2U;
+            const auto& derivation = components->at(derivation_offset);
+            const auto& activation = components->at(derivation_offset + 1U);
+            if (derivation.empty() || activation.empty())
+                return std::unexpected(
+                    Error::make(DiagnosticCode::event_corrupt,
+                                "A producer publication contains an empty derivation or activation ID"));
+            if (!publication.activations.empty() && publication.activations.back().derivation_id.value() >= derivation)
+                return std::unexpected(
+                    Error::make(DiagnosticCode::event_corrupt,
+                                "A producer publication derivation set is duplicated or not in canonical order"));
+            if (!activation_ids.insert(SupportActivationId{activation}).second)
+                return std::unexpected(
+                    Error::make(DiagnosticCode::event_corrupt,
+                                "A producer publication reuses one activation tag for more than one derivation"));
+            publication.activations.push_back(
+                HypothesisSupportActivation{DerivationId{derivation}, SupportActivationId{activation}});
+        }
+        return HypothesisEvent{std::move(publication)};
     }
     return std::unexpected(
         Error::make(DiagnosticCode::event_corrupt, "The event type is not part of the hypothesis event schema"));

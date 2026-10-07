@@ -7,6 +7,8 @@ import recode.core.architecture;
 import recode.core.binary;
 import recode.core.diagnostics;
 import recode.core.events.event;
+import recode.core.events.hypothesis;
+import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.operation;
@@ -24,6 +26,15 @@ enum class AnalysisScope : std::uint8_t { entity, range, project };
 enum class RunPolicy : std::uint8_t { incremental, one_time, repeatable };
 /// Selects whether mutations are serialized by the project lane.
 enum class ExecutionClass : std::uint8_t { serial_mutating, read_only };
+/// Describes whether an analyzer's output covers its declared producer scope.
+enum class AnalyzerCompletionStatus : std::uint8_t {
+    /// The run completed its bounded work and may replace the producer's prior complete set.
+    complete,
+    /// The run produced only a partial view and must not replace a complete producer set.
+    partial,
+    /// A resource budget stopped the run before its scope was fully analyzed.
+    budget_incomplete
+};
 
 /// Describes registration, ordering, and dependency semantics for one analyzer.
 struct AnalyzerDescriptor {
@@ -49,7 +60,157 @@ struct AnalyzerDescriptor {
     bool supports_removals{};
     /// Whether this analyzer may change project state.
     bool mutates_project{true};
+    /// Stable hypothesis producer namespace owned by this analyzer; empty means it emits no completed producer set.
+    std::string producer_namespace;
+    /// Semantic rule/build/config version used for every completed set emitted by this analyzer.
+    std::string producer_version;
 };
+
+/// Names stable semantic partition classes that may participate in analyzer currentness.
+enum class AnalyzerPartitionKind : std::uint8_t {
+    /// A bounded slice of the canonical project model, keyed by exact query scope.
+    project_model,
+    /// Supported or unsupported hypotheses indexed by one stable semantic subject.
+    hypothesis_subject,
+    /// The complete candidate set for one resource, address space, and function entry or body.
+    function_candidate_set,
+    /// A complete StructField enumeration under one exact subject, scope, and call context.
+    struct_field_enumeration,
+    /// A complete StructField query including active supports and SameType proof routes.
+    struct_field_query,
+    /// SameType relations incident to one stable subject or declared component scope.
+    same_type_component,
+    /// Candidate call targets for one callsite under one explicit analysis scope.
+    call_target_set,
+    /// Exact bytes or memory metadata consumed from one stable artifact partition.
+    artifact_content,
+    /// Decoder language, compiled specification, and semantic configuration identity.
+    decoder_configuration
+};
+
+/// Records one stable query partition and the content token observed by an analyzer.
+struct AnalyzerPartitionRead {
+    /// Semantic index family that owns this read dependency.
+    AnalyzerPartitionKind kind{AnalyzerPartitionKind::project_model};
+    /// Stable resource, scope, subject, and query-context key; it must not contain an epoch-local component ID.
+    std::string stable_key;
+    /// Canonical content/version token returned by the provider for this exact partition.
+    std::string content_fingerprint;
+    /// Whether enumeration and token production covered the entire declared partition.
+    bool complete{true};
+};
+
+/// Carries exact immutable hypothesis references and typed partition dependencies declared by one analyzer result.
+struct AnalyzerReadSet {
+    /// Exact hypothesis identities read directly; canonical hashing sorts them by stable ID.
+    std::vector<HypothesisId> hypotheses;
+    /// Partition reads in arbitrary analyzer order; canonical hashing sorts them by kind and stable key.
+    std::vector<AnalyzerPartitionRead> partitions;
+};
+
+/// Hashes a complete analyzer read set using stable, length-prefixed hypothesis and partition fields.
+/// @param read_set Exact hypothesis identities and typed partitions consumed by the analyzer.
+/// @return Versioned SHA-256 fingerprint, or a diagnostic for incomplete, duplicate, malformed, or over-budget input.
+[[nodiscard]] inline Result<std::string> analyzer_read_set_fingerprint(const AnalyzerReadSet& read_set) {
+    constexpr std::size_t maximum_read_items = 4096U;
+    constexpr std::size_t maximum_stable_key_bytes = 4096U;
+    constexpr std::size_t maximum_content_fingerprint_bytes = 256U;
+    constexpr std::size_t maximum_canonical_bytes = 4U * 1024U * 1024U;
+
+    // Kind names are explicit schema keys so enum ordering never changes persisted producer read-set identities.
+    const auto kind_key = [](AnalyzerPartitionKind kind) -> std::string_view {
+        switch (kind) {
+            case AnalyzerPartitionKind::project_model:
+                return "project-model";
+            case AnalyzerPartitionKind::hypothesis_subject:
+                return "hypothesis-subject";
+            case AnalyzerPartitionKind::function_candidate_set:
+                return "function-candidate-set";
+            case AnalyzerPartitionKind::struct_field_enumeration:
+                return "struct-field-enumeration";
+            case AnalyzerPartitionKind::struct_field_query:
+                return "struct-field-query";
+            case AnalyzerPartitionKind::same_type_component:
+                return "same-type-component";
+            case AnalyzerPartitionKind::call_target_set:
+                return "call-target-set";
+            case AnalyzerPartitionKind::artifact_content:
+                return "artifact-content";
+            case AnalyzerPartitionKind::decoder_configuration:
+                return "decoder-configuration";
+        }
+        return {};
+    };
+
+    if (read_set.hypotheses.empty() && read_set.partitions.empty())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Analyzer output must declare at least one exact input or partition read"));
+    if (read_set.partitions.size() > maximum_read_items || read_set.hypotheses.size() > maximum_read_items ||
+        read_set.partitions.size() + read_set.hypotheses.size() > maximum_read_items)
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_unavailable, "Analyzer input read set exceeds its item-count limit"));
+
+    auto ordered = read_set.partitions;
+    std::ranges::sort(ordered, [&](const auto& left, const auto& right) {
+        const auto left_kind = kind_key(left.kind);
+        const auto right_kind = kind_key(right.kind);
+        return left_kind == right_kind ? left.stable_key < right.stable_key : left_kind < right_kind;
+    });
+
+    std::string canonical{"analyzer-input-readset.v1"};
+    // Length prefixes keep arbitrary IDs and tokens unambiguous in the durable digest input.
+    const auto append_component = [&](std::string_view value) -> bool {
+        const auto length = std::to_string(value.size());
+        if (canonical.size() > maximum_canonical_bytes || value.size() > maximum_canonical_bytes - canonical.size() ||
+            length.size() + 1U > maximum_canonical_bytes - canonical.size() - value.size())
+            return false;
+        canonical += length;
+        canonical.push_back(':');
+        canonical.append(value);
+        return true;
+    };
+    auto ordered_hypotheses = read_set.hypotheses;
+    std::ranges::sort(ordered_hypotheses, {}, &HypothesisId::value);
+    std::string_view previous_hypothesis;
+    for (const auto& hypothesis_id : ordered_hypotheses) {
+        const auto& id = hypothesis_id.value();
+        if (id.empty() || id.size() > maximum_content_fingerprint_bytes)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Analyzer read set contains an invalid exact hypothesis identity"));
+        if (id == previous_hypothesis)
+            return std::unexpected(Error::make(DiagnosticCode::conflict,
+                                               "Analyzer read set contains a duplicate exact hypothesis identity"));
+        previous_hypothesis = id;
+        if (!append_component("hypothesis-id") || !append_component(id))
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Analyzer input read set exceeds its canonical byte limit"));
+    }
+    std::string_view previous_kind;
+    std::string_view previous_key;
+    for (const auto& partition : ordered) {
+        const auto kind = kind_key(partition.kind);
+        if (kind.empty() || partition.stable_key.empty() || partition.content_fingerprint.empty() ||
+            partition.stable_key.size() > maximum_stable_key_bytes ||
+            partition.content_fingerprint.size() > maximum_content_fingerprint_bytes)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Analyzer input partition has an unknown kind, empty identity/token, or excessive field length"));
+        if (!partition.complete)
+            return std::unexpected(
+                Error::make(DiagnosticCode::resource_unavailable,
+                            "Analyzer input read set contains a partition without complete enumeration"));
+        if (kind == previous_kind && partition.stable_key == previous_key)
+            return std::unexpected(
+                Error::make(DiagnosticCode::conflict, "Analyzer input read set contains a duplicate partition key"));
+        previous_kind = kind;
+        previous_key = partition.stable_key;
+        if (!append_component(kind) || !append_component(partition.stable_key) ||
+            !append_component(partition.content_fingerprint))
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Analyzer input read set exceeds its canonical byte limit"));
+    }
+    return "analyzer-readset-sha256-v1-" + hypothesis_digest_hex(canonical);
+}
 
 /// Owns the read-only providers captured at one project revision.
 struct AnalysisSnapshot {
@@ -85,7 +246,7 @@ struct MutationCommand {
     std::string payload;
 };
 
-/// Carries commands and diagnostics back to the runtime commit lane.
+/// Carries ordinary commands and immutable hypothesis proposals back to the runtime commit lane.
 struct AnalyzerResult {
     /// Project revision captured for consistent read-only work.
     Revision read_revision;
@@ -95,6 +256,12 @@ struct AnalyzerResult {
     std::vector<Diagnostic> diagnostics;
     /// Project entities changed by the proposed mutations.
     std::vector<EntityId> affected_entities;
+    /// Typed immutable records, derivations, activations, withdrawals, and completed producer output sets.
+    std::vector<events::HypothesisEvent> hypothesis_events;
+    /// Exact identities and typed partitions consumed by this run; completed producer sets require a partition.
+    AnalyzerReadSet input_read_set;
+    /// Whether this result covers the declared output scope; only complete output may replace a producer set.
+    AnalyzerCompletionStatus completion_status{AnalyzerCompletionStatus::complete};
 };
 
 /// Implements one analyzer's business behavior without owning scheduler state.
@@ -106,7 +273,7 @@ public:
     /// Returns immutable scheduler metadata.
     [[nodiscard]] virtual AnalyzerDescriptor descriptor() const = 0;
 
-    /// Performs read-only work and returns typed mutation proposals.
+    /// Performs read-only work and returns ordinary and typed hypothesis proposals for commit-lane validation.
     /// @param snapshot Immutable project snapshot at the revision being analyzed.
     /// @param event_batch Committed events used to determine which analyzers are triggered.
     /// @param context Operation context carrying cancellation and logical identity into this work.

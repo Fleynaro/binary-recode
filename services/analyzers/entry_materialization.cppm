@@ -1,3 +1,6 @@
+// Module purpose: This read-only analyzer checks that project loading and disassembly produced usable function and
+// instruction rows. It reports diagnostics for an empty materialization but does not claim unchanged input rows as
+// newly affected entities, which keeps scheduler output metadata distinct from the query data it inspected.
 export module recode.service.analyzers.entry_materialization;
 
 import std;
@@ -47,8 +50,8 @@ public:
                                      "No materialized entry function or instructions are available",
                                      {},
                                      "Load a primary binary before running analysis."});
-            for (const auto& function : functions)
-                result.affected_entities.push_back(function.key.entity);
+            // This analyzer validates materialized rows but does not produce new entity facts; echoing the unchanged
+            // function list as output would mislabel input data and bypass the typed dependency contract.
             promise->set_value(std::move(result));
         }
         return core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>{

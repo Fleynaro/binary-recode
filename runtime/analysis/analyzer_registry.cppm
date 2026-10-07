@@ -9,11 +9,20 @@ export namespace recode::runtime::analysis {
 
 namespace core = recode::core;
 
+/// Couples the registered implementation with the exact descriptor snapshot used to authorize its output.
+struct ScheduledAnalyzer {
+    /// Analyzer implementation that receives the pinned input at execution time.
+    std::shared_ptr<core::contracts::IAnalyzer> implementation;
+    /// Descriptor captured during registration; later implementation changes cannot claim another producer identity.
+    core::contracts::AnalyzerDescriptor descriptor;
+};
+
 /// Owns analyzer registration, descriptor uniqueness, and dependency ordering.
 class AnalyzerRegistry final {
 public:
     /// Registers one analyzer by stable ID and rejects duplicates.
     /// @param analyzer Analyzer implementation to register with the runtime.
+    /// @return Success or a diagnostic for a null analyzer, incomplete producer metadata, or duplicate stable ID.
     [[nodiscard]] core::Result<void> register_analyzer(std::shared_ptr<core::contracts::IAnalyzer> analyzer) {
         if (!analyzer)
             return std::unexpected(
@@ -22,6 +31,12 @@ public:
         if (descriptor.stable_id.empty())
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Analyzer stable ID must not be empty"));
+        // Producer identity is an indivisible versioned contract; accepting only one half would make later output
+        // replacement impossible to interpret safely.
+        if (descriptor.producer_namespace.empty() != descriptor.producer_version.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Analyzer producer namespace and semantic version must either both be set or both be empty"));
         if (analyzers_.contains(descriptor.stable_id))
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::conflict, "Analyzer stable ID is already registered"));
@@ -30,7 +45,7 @@ public:
     }
 
     /// Resolves prerequisites into deterministic priority/ID execution order.
-    [[nodiscard]] core::Result<std::vector<std::shared_ptr<core::contracts::IAnalyzer>>> ordered() const {
+    [[nodiscard]] core::Result<std::vector<ScheduledAnalyzer>> ordered() const {
         std::map<std::string, std::size_t> indegree;
         std::map<std::string, std::vector<std::string>> outgoing;
         for (const auto& [id, entry] : analyzers_)
@@ -49,11 +64,12 @@ public:
         for (const auto& [id, degree] : indegree)
             if (degree == 0)
                 ready.emplace(analyzers_.at(id).descriptor.priority, id);
-        std::vector<std::shared_ptr<core::contracts::IAnalyzer>> result;
+        std::vector<ScheduledAnalyzer> result;
         while (!ready.empty()) {
             const auto [unused_priority, id] = *ready.begin();
             ready.erase(ready.begin());
-            result.push_back(analyzers_.at(id).analyzer);
+            const auto& entry = analyzers_.at(id);
+            result.push_back(ScheduledAnalyzer{entry.analyzer, entry.descriptor});
             for (const auto& dependent : outgoing[id]) {
                 if (--indegree[dependent] == 0)
                     ready.emplace(analyzers_.at(dependent).descriptor.priority, dependent);

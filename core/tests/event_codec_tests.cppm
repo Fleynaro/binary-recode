@@ -101,6 +101,49 @@ TEST(CoreEventTest, HypothesisEventsRoundTripRecordsAndSupportLifecycle) {
     EXPECT_EQ(proposition.identity.payload_key, (std::string{"a\0;b=\n", 6}));
 }
 
+/// Verifies completed producer sets encode as a canonical, idempotent replacement contract rather than loose support
+/// events; duplicate derivations are rejected because a producer owns one live assertion per output recipe.
+TEST(CoreEventTest, ProducerPublicationSetRoundTripsCanonicalOutputAndRejectsDuplicates) {
+    const events::HypothesisProducerPublicationSet publication{
+        "native-dfg",
+        "semantic-v2+build-a",
+        ScopeRef{"resource-a:function:0x1000"},
+        "readset-sha256-v1-abc",
+        {{DerivationId{"recipe-b"}, SupportActivationId{"native-dfg:b:1"}},
+         {DerivationId{"recipe-a"}, SupportActivationId{"native-dfg:a:1"}}}};
+    const auto draft = events::producer_publication_set_recorded(ProjectId{"producer-project"}, publication,
+                                                                 CorrelationId{"producer-run"});
+    ASSERT_TRUE(draft) << (draft ? "" : draft.error().message);
+    EXPECT_EQ(draft->event_type, events::producer_publication_set_recorded_event_type);
+    EXPECT_EQ(draft->aggregate_kind, "hypothesis-producer-publication");
+
+    const auto decoded =
+        events::decode_hypothesis_event_payload(draft->event_type, draft->schema_version, draft->payload);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    const auto* restored = std::get_if<events::HypothesisProducerPublicationSet>(&*decoded);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->producer_id, publication.producer_id);
+    EXPECT_EQ(restored->producer_version, publication.producer_version);
+    EXPECT_EQ(restored->scope, publication.scope);
+    EXPECT_EQ(restored->read_set_fingerprint, publication.read_set_fingerprint);
+    ASSERT_EQ(restored->activations.size(), 2U);
+    EXPECT_EQ(restored->activations[0].derivation_id, DerivationId{"recipe-a"});
+    EXPECT_EQ(restored->activations[1].derivation_id, DerivationId{"recipe-b"});
+    const auto repeated =
+        events::producer_publication_set_recorded(ProjectId{"producer-project"}, *restored, CorrelationId{"retry"});
+    ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
+    EXPECT_EQ(draft->idempotency_key, repeated->idempotency_key);
+
+    auto duplicate = publication;
+    duplicate.activations.push_back(duplicate.activations.front());
+    EXPECT_FALSE(events::producer_publication_set_recorded(ProjectId{"producer-project"}, duplicate,
+                                                           CorrelationId{"producer-run"}));
+    duplicate = publication;
+    duplicate.activations[1].activation_id = duplicate.activations[0].activation_id;
+    EXPECT_FALSE(events::producer_publication_set_recorded(ProjectId{"producer-project"}, duplicate,
+                                                           CorrelationId{"producer-run"}));
+}
+
 /// Verifies aggregate events require a typed payload and exact owners, rejecting complete claims without a token.
 TEST(CoreEventTest, AggregateEventRequiresTypedPartialPayloadAndExactFieldOwners) {
     const SubjectRef root{"type-root:event-layout"};

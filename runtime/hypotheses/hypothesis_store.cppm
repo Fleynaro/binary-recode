@@ -43,6 +43,19 @@ private:
     /// Partitions interval postings by exact resource identity and address-space name.
     using FunctionBodyIntervalPartition = std::pair<std::string, std::string>;
 
+    /// Identifies one producer's independently replaceable publication partition.
+    using ProducerPublicationKey = std::pair<std::string, std::string>;
+
+    /// Retains the last completed producer output even after individual support tags later become ineligible.
+    struct ProducerPublicationState final {
+        /// Semantic rule/build/configuration version of the last completed run.
+        std::string producer_version;
+        /// Fingerprint of the complete input read set used by that run.
+        std::string read_set_fingerprint;
+        /// Exact support tags emitted by that run, ordered by derivation identity.
+        std::vector<core::events::HypothesisSupportActivation> activations;
+    };
+
 public:
     /// Acquires one stable registry view for multi-query operations such as local resolution.
     /// @return Move-only view that holds the registry's shared lock until it is destroyed.
@@ -69,6 +82,8 @@ public:
         result->activation_derivations_ = activation_derivations_;
         result->active_activations_ = active_activations_;
         result->withdrawn_activations_ = withdrawn_activations_;
+        result->producer_publication_sets_ = producer_publication_sets_;
+        result->producer_activation_owners_ = producer_activation_owners_;
         result->handle_epoch_ = handle_epoch_;
         return result;
     }
@@ -1378,6 +1393,176 @@ public:
         return true;
     }
 
+    /// Replaces every support assertion owned by one completed producer/scope run as one staged registry mutation.
+    /// @param publication Exact complete output, producer semantics, scope, and read-set fingerprint to install.
+    /// @return True when the stored completed set changed; false for an identical still-active publication.
+    /// @errors Rejects missing recipes, scope mismatch, reused/foreign activation IDs, and tag churn for retained
+    /// output.
+    [[nodiscard]] core::Result<bool>
+    replace_producer_publication_set(const core::events::HypothesisProducerPublicationSet& publication) {
+        telemetry::Span span{"hypothesis.registry.replace_producer_publication_set", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.hypothesis.producer.output_count",
+                       static_cast<std::int64_t>(publication.activations.size()));
+        if (publication.producer_id.empty() || publication.producer_version.empty() ||
+            publication.scope.value().empty() || publication.read_set_fingerprint.empty()) {
+            span.fail("Completed producer publication identity is incomplete");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A completed producer publication requires producer, version, scope, and read-set fingerprint"));
+        }
+
+        auto proposed = publication.activations;
+        std::ranges::sort(proposed, {}, &core::events::HypothesisSupportActivation::derivation_id);
+        std::set<core::SupportActivationId> proposed_activation_ids;
+        for (std::size_t index = 0; index < proposed.size(); ++index) {
+            if (proposed[index].derivation_id.empty() || proposed[index].activation_id.empty() ||
+                (index > 0U && proposed[index - 1U].derivation_id == proposed[index].derivation_id) ||
+                !proposed_activation_ids.insert(proposed[index].activation_id).second) {
+                span.fail("Completed producer publication contains malformed or duplicate output");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A producer publication must contain unique non-empty activations for unique derivations"));
+            }
+        }
+
+        const ProducerPublicationKey key{publication.producer_id, publication.scope.value()};
+        std::unique_lock lock(mutex_);
+        const auto previous = producer_publication_sets_.find(key);
+        const auto prior_activation_for =
+            [&](const core::DerivationId& derivation) -> const core::events::HypothesisSupportActivation* {
+            if (previous == producer_publication_sets_.end())
+                return nullptr;
+            const auto found = std::ranges::lower_bound(previous->second.activations, derivation, {},
+                                                        &core::events::HypothesisSupportActivation::derivation_id);
+            return found != previous->second.activations.end() && found->derivation_id == derivation ? &*found
+                                                                                                     : nullptr;
+        };
+
+        std::size_t retained_count{};
+        for (const auto& activation : proposed) {
+            const auto derivation_slot = derivation_slots_.find(activation.derivation_id);
+            if (derivation_slot == derivation_slots_.end()) {
+                span.fail("Completed producer publication references a missing derivation");
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                      "A completed producer publication can activate only registered derivations"));
+            }
+            if (derivations_[derivation_slot->second].scope != publication.scope) {
+                span.fail("Completed producer publication crosses its declared scope");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "A producer publication may contain only derivations from its exact declared scope"));
+            }
+
+            const auto* prior = prior_activation_for(activation.derivation_id);
+            const bool prior_tag_is_live = prior != nullptr && !withdrawn_activations_.contains(prior->activation_id) &&
+                                           activation_derivations_.contains(prior->activation_id) &&
+                                           activation_derivations_.at(prior->activation_id) == activation.derivation_id;
+            if (prior != nullptr && prior_tag_is_live && prior->activation_id != activation.activation_id) {
+                span.fail("A retained producer output changed its live activation identity");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "A retained derivation must keep its existing producer activation during replacement",
+                    "Reuse the live activation tag for unchanged output and create fresh tags only for new output."));
+            }
+            if (prior != nullptr && prior->activation_id == activation.activation_id && !prior_tag_is_live) {
+                span.fail("A completed producer publication attempted to reuse a retired activation");
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict,
+                                      "A retired producer activation cannot be revived by a later completed run",
+                                      "Create a fresh activation ID for newly supported output."));
+            }
+
+            const auto existing_tag = activation_derivations_.find(activation.activation_id);
+            if (existing_tag != activation_derivations_.end()) {
+                const bool is_retained = prior_tag_is_live && prior->activation_id == activation.activation_id &&
+                                         existing_tag->second == activation.derivation_id;
+                if (!is_retained) {
+                    span.fail("Completed producer publication attempted to claim an existing activation tag");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "A producer publication cannot claim a user, foreign-producer, or retired activation tag",
+                        "Use a fresh activation identity owned by this producer/scope."));
+                }
+                ++retained_count;
+            } else if (withdrawn_activations_.contains(activation.activation_id) ||
+                       producer_activation_owners_.contains(activation.activation_id)) {
+                span.fail("Completed producer publication attempted to reuse a historical activation tag");
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict,
+                                      "A historical producer activation identity cannot be reused after retirement",
+                                      "Create a fresh activation ID for newly supported output."));
+            }
+
+            if (const auto owner = producer_activation_owners_.find(activation.activation_id);
+                owner != producer_activation_owners_.end() && owner->second != key) {
+                span.fail("Completed producer publication attempted to cross producer or scope ownership");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "A producer activation tag is permanently bound to its original producer and scope"));
+            }
+        }
+
+        const bool identical_set = previous != producer_publication_sets_.end() &&
+                                   previous->second.producer_version == publication.producer_version &&
+                                   previous->second.read_set_fingerprint == publication.read_set_fingerprint &&
+                                   previous->second.activations == proposed && retained_count == proposed.size();
+        if (identical_set) {
+            span.result("unchanged");
+            return false;
+        }
+
+        std::set<core::SupportActivationId> retained_tags;
+        for (const auto& activation : proposed)
+            if (const auto* prior = prior_activation_for(activation.derivation_id);
+                prior != nullptr && prior->activation_id == activation.activation_id &&
+                !withdrawn_activations_.contains(prior->activation_id))
+                retained_tags.insert(activation.activation_id);
+
+        std::size_t withdrawn_count{};
+        if (previous != producer_publication_sets_.end()) {
+            for (const auto& prior : previous->second.activations) {
+                if (retained_tags.contains(prior.activation_id) || withdrawn_activations_.contains(prior.activation_id))
+                    continue;
+                withdrawn_activations_.insert(prior.activation_id);
+                auto active = active_activations_.find(prior.derivation_id);
+                if (active != active_activations_.end()) {
+                    active->second.erase(prior.activation_id);
+                    if (active->second.empty())
+                        active_activations_.erase(active);
+                }
+                ++withdrawn_count;
+            }
+        }
+
+        std::size_t activated_count{};
+        for (const auto& activation : proposed) {
+            if (retained_tags.contains(activation.activation_id))
+                continue;
+            activation_derivations_.emplace(activation.activation_id, activation.derivation_id);
+            active_activations_[activation.derivation_id].insert(activation.activation_id);
+            producer_activation_owners_.emplace(activation.activation_id, key);
+            ++activated_count;
+        }
+        producer_publication_sets_.insert_or_assign(
+            key, ProducerPublicationState{publication.producer_version, publication.read_set_fingerprint, proposed});
+        span.attribute("recode.hypothesis.producer.retained_count", static_cast<std::int64_t>(retained_count));
+        span.attribute("recode.hypothesis.producer.activated_count", static_cast<std::int64_t>(activated_count));
+        span.attribute("recode.hypothesis.producer.withdrawn_count", static_cast<std::int64_t>(withdrawn_count));
+        span.result("replaced");
+        telemetry::log(telemetry::Severity::info, "hypothesis", "Replaced a completed producer publication set",
+                       std::array{telemetry::Field{"recode.hypothesis.producer.output_count",
+                                                   static_cast<std::int64_t>(proposed.size())},
+                                  telemetry::Field{"recode.hypothesis.producer.retained_count",
+                                                   static_cast<std::int64_t>(retained_count)},
+                                  telemetry::Field{"recode.hypothesis.producer.activated_count",
+                                                   static_cast<std::int64_t>(activated_count)},
+                                  telemetry::Field{"recode.hypothesis.producer.withdrawn_count",
+                                                   static_cast<std::int64_t>(withdrawn_count)}});
+        return true;
+    }
+
     /// Returns a copied proposition by its stable semantic ID.
     /// @param id Stable identity of the immutable proposition to retrieve.
     [[nodiscard]] std::optional<core::HypothesisRecord> get(const core::HypothesisId& id) const {
@@ -1585,6 +1770,34 @@ public:
         span.attribute("recode.hypothesis.eligible_count", static_cast<std::int64_t>(result.size()));
         span.result("evaluated");
         return result;
+    }
+
+    /// Counts the bounded work surface needed to compute an eligibility-backed model view.
+    /// @param stop_after Maximum work-item count the caller is prepared to inspect.
+    /// @return Exact count when it is at most `stop_after`, otherwise `stop_after + 1` as an over-budget sentinel.
+    /// @sideeffects None; the registry is only inspected under a shared lock.
+    [[nodiscard]] std::size_t bounded_query_work_item_count(std::size_t stop_after) const {
+        std::shared_lock lock(mutex_);
+        std::size_t count{};
+        const auto account = [&](std::size_t amount) {
+            if (amount > stop_after - std::min(count, stop_after)) {
+                count = stop_after == std::numeric_limits<std::size_t>::max() ? stop_after : stop_after + 1U;
+                return false;
+            }
+            count += amount;
+            return true;
+        };
+        if (!account(hypotheses_.size()) || !account(derivations_.size()) || !account(active_activations_.size()))
+            return count;
+        // Eligibility walks each proof input and mandatory owner; count those links so a small registry with one
+        // pathological high-fan-in recipe cannot bypass the page work cap.
+        for (const auto& hypothesis : hypotheses_)
+            if (!account(hypothesis.identity.required_references.size()))
+                return count;
+        for (const auto& derivation : derivations_)
+            if (!account(derivation.premises.size()))
+                return count;
+        return count;
     }
 
     /// Returns all active recipes whose complete AND-input set is eligible under the current registry state.
@@ -1856,6 +2069,10 @@ private:
     std::map<core::DerivationId, std::set<core::SupportActivationId>> active_activations_;
     /// Retired assertion IDs retained so retry cannot silently reactivate old evidence.
     std::set<core::SupportActivationId> withdrawn_activations_;
+    /// Last complete publication keyed by stable producer namespace and exact scope.
+    std::map<ProducerPublicationKey, ProducerPublicationState> producer_publication_sets_;
+    /// Permanent ownership index preventing one producer/scope from claiming another run's activation identity.
+    std::map<core::SupportActivationId, ProducerPublicationKey> producer_activation_owners_;
     /// Snapshot epoch required for a dense handle to resolve.
     std::uint64_t handle_epoch_{1};
 };
@@ -2837,6 +3054,25 @@ public:
         if (found == store_->active_activations_.end())
             return {};
         return {found->second.begin(), found->second.end()};
+    }
+
+    /// Returns only live assertions from the last completed producer/scope set under this read lease.
+    /// @param producer_id Stable producer namespace recorded by the completed publication event.
+    /// @param scope Exact resource partition whose prior output is being reconciled.
+    /// @return Active derivation/tag pairs in deterministic derivation order; retired tags are excluded.
+    [[nodiscard]] std::vector<std::pair<core::DerivationId, core::SupportActivationId>>
+    producer_publication_activations(std::string_view producer_id, const core::ScopeRef& scope) const {
+        const auto publication = store_->producer_publication_sets_.find({std::string{producer_id}, scope.value()});
+        if (publication == store_->producer_publication_sets_.end())
+            return {};
+        std::vector<std::pair<core::DerivationId, core::SupportActivationId>> result;
+        result.reserve(publication->second.activations.size());
+        for (const auto& activation : publication->second.activations) {
+            const auto active = store_->active_activations_.find(activation.derivation_id);
+            if (active != store_->active_activations_.end() && active->second.contains(activation.activation_id))
+                result.emplace_back(activation.derivation_id, activation.activation_id);
+        }
+        return result;
     }
 
     /// Resolves an assertion tag while this read view holds the exact registry epoch.
