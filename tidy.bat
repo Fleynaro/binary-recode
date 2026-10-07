@@ -1,16 +1,20 @@
 @echo off
+rem Analyze the selected backend source tree; checks are read-only unless --fix is explicitly requested.
 setlocal EnableExtensions EnableDelayedExpansion
 
 set "SCRIPT_DIR=%~dp0"
 set "MODE=%~1"
 if not defined MODE set "MODE=all"
 set "SOURCE_DIR="
-set "CHECK_ONLY=0"
+set "FIX_MODE=0"
 if /I "%MODE%"=="--check" (
-    set "CHECK_ONLY=1"
     set "MODE=all"
 )
-if /I "%~2"=="--check" set "CHECK_ONLY=1"
+if /I "%MODE%"=="--fix" (
+    set "FIX_MODE=1"
+    set "MODE=all"
+)
+if /I "%~2"=="--fix" set "FIX_MODE=1"
 
 if /I "%MODE%"=="all" set "SOURCE_DIR=%SCRIPT_DIR%"
 if /I "%MODE%"=="hello" set "SOURCE_DIR=%SCRIPT_DIR%services\hello"
@@ -53,10 +57,10 @@ if not exist "%BUILD_DIR%\compile_commands.json" (
     exit /b 1
 )
 
-if "%CHECK_ONLY%"=="1" (
-    echo Checking C and C++ translation units under "%SOURCE_DIR%" without applying fixes...
-) else (
+if "%FIX_MODE%"=="1" (
     echo Applying clang-tidy fixes to C and C++ translation units under "%SOURCE_DIR%"...
+) else (
+    echo Checking C and C++ translation units under "%SOURCE_DIR%" without applying fixes...
 )
 echo Headers are analyzed when included by these translation units.
 for /r "%SOURCE_DIR%" %%F in (*.c *.cc *.cpp *.cxx *.cppm) do (
@@ -71,10 +75,10 @@ for /r "%SOURCE_DIR%" %%F in (*.c *.cc *.cpp *.cxx *.cppm) do (
             set /a SKIPPED_COUNT+=1
         ) else (
             set /a FILE_COUNT+=1
-            if "%CHECK_ONLY%"=="1" (
-                clang-tidy "%%~fF" -p "%BUILD_DIR%" -quiet -extra-arg=-Wno-unused-command-line-argument
-            ) else (
+            if "%FIX_MODE%"=="1" (
                 clang-tidy "%%~fF" -p "%BUILD_DIR%" -fix -quiet -extra-arg=-Wno-unused-command-line-argument
+            ) else (
+                clang-tidy "%%~fF" -p "%BUILD_DIR%" -quiet -extra-arg=-Wno-unused-command-line-argument
             )
             if errorlevel 1 (
                 echo ERROR: clang-tidy failed for "%%~fF".
@@ -93,9 +97,9 @@ endlocal
 exit /b 0
 
 :usage
- echo Usage: tidy.bat [all^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings^|rpc] [--check]
+ echo Usage: tidy.bat [all^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings^|rpc] [--check^|--fix]
 echo.
-echo Default mode: all. Without --check, clang-tidy applies fixes.
-echo Use --check to analyze files without modifying source files.
+echo Default mode: all, check only. Use --fix to apply clang-tidy fixes.
+echo --check is optional; --fix may be supplied as the first argument or after a mode selector.
 endlocal
 exit /b 2
