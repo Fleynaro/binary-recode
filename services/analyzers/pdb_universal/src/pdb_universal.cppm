@@ -694,6 +694,9 @@ void parse_symbol_records(std::span<const std::uint8_t> bytes, std::vector<PdbSy
             if (payload_bytes.size() < 10U)
                 continue;
             symbol.kind = "data";
+            // Keep the local/global distinction so clients such as fixture tooling can avoid indexing stack-local
+            // and function-static records as module-global data symbols.
+            symbol.global = *kind == 0x110dU;
             symbol.type_index = static_cast<std::uint32_t>(payload_bytes[0]) |
                                 (static_cast<std::uint32_t>(payload_bytes[1U]) << 8U) |
                                 (static_cast<std::uint32_t>(payload_bytes[2U]) << 16U) |

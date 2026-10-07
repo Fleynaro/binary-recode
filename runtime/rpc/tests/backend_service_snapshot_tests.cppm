@@ -11,6 +11,7 @@ module;
 export module recode.runtime.rpc.backend_service.snapshot_tests;
 
 import recode.runtime.rpc.backend_service.integration_tests;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.runtime.rpc.backend_service;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.json;
@@ -166,10 +167,12 @@ thread_local std::uint64_t snapshot_callback_slot_rva{};
 /// Keeps the module name alive while lazy data references resolve callback slots in one snapshot run.
 thread_local std::wstring snapshot_callback_module;
 
-/// Keeps the target image identity alive while the FUN_1400012B0 reimplementation accesses its global.
-thread_local std::wstring snapshot_fun_1400012b0_module;
+/// Keeps the target image identity alive while the update_entity reimplementation accesses engine_state.
+thread_local std::wstring snapshot_update_entity_module;
+/// Supplies the PDB-resolved engine_state RVA to the reimplementation without a fixture-layout constant.
+thread_local std::uint64_t snapshot_engine_state_rva{};
 /// Records the two slot addresses after snapshot materialization has replaced code pointers with thunks.
-thread_local std::array<std::uintptr_t, 2> snapshot_fun_1400012b0_trampolines{};
+thread_local std::array<std::uintptr_t, 2> snapshot_update_entity_trampolines{};
 
 /// Reimplements the eight-argument caller while replacing its direct helper with the ordered identity-checked mock.
 /// @param first First positional scalar passed to the edited target.
@@ -236,11 +239,11 @@ thread_local std::array<std::uintptr_t, 2> snapshot_fun_1400012b0_trampolines{};
     return callback_result + 1U;
 }
 
-/// Replays FUN_1400012B0 with its recovered pointer expressions and named global reference unchanged.
+/// Replays update_entity with its recovered pointer expressions and PDB-selected global reference unchanged.
 /// @param param_1 Object-shaped root whose first qword points at the two captured function-pointer slots.
 /// @return The first mock's low 32-bit result, matching the decompiler's final mask.
 /// @throws std::runtime_error After returning when either trampoline dispatch rejects recorded identity or effects.
-[[nodiscard]] std::uint64_t snapshot_fun_1400012b0_reimplementation(std::int64_t* param_1) {
+[[nodiscard]] std::uint64_t snapshot_update_entity_reimplementation(std::int64_t* param_1) {
     using code = std::uint64_t(...);
     std::uint32_t uVar1{};
     char* pcVar2{};
@@ -248,13 +251,13 @@ thread_local std::array<std::uintptr_t, 2> snapshot_fun_1400012b0_trampolines{};
 
     const auto table_address = static_cast<std::uintptr_t>(*param_1);
     const auto* table = reinterpret_cast<const std::uintptr_t*>(table_address);
-    snapshot_fun_1400012b0_trampolines[0] = table[0];
-    snapshot_fun_1400012b0_trampolines[1] = table[1];
+    snapshot_update_entity_trampolines[0] = table[0];
+    snapshot_update_entity_trampolines[1] = table[1];
     uVar1 = static_cast<std::uint32_t>((**(code**)*param_1)());
     uVar3 = static_cast<std::uint64_t>(uVar1);
     pcVar2 = reinterpret_cast<char*>((**(code**)(*param_1 + 8))(param_1));
     auto global = recode::patch::data_reference<std::int32_t>(
-        recode::patch::TargetAddress::named_module(snapshot_fun_1400012b0_module, 0x302cU));
+        recode::patch::TargetAddress::named_module(snapshot_update_entity_module, snapshot_engine_state_rva));
     global.get() = global.get() ^ static_cast<std::int32_t>(*pcVar2);
     return uVar3 & 0xffffffffULL;
 }
@@ -418,11 +421,34 @@ private:
                    {"parameters", JsonValue{std::move(parameters)}}});
 }
 
+/// Verifies the reusable fixture resolver classifies exact PDB procedure and global-data names separately.
+TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
+    const PdbSymbolResolver fixture_symbols{std::filesystem::path{RECODE_RUNTIME_RPC_FIXTURE_PATH}};
+    const std::array<std::string_view, 9> function_names{
+        "demangle_fixture::Calculator::add", "engine::Entity::~Entity", "engine::Asset::size",
+        "engine::ScriptAsset::size", "engine::Entity::update", "callback_mask", "abort_path_two",
+        "mutual_alpha", "update_entity",
+    };
+    for (const auto function_name : function_names)
+        EXPECT_GT(fixture_symbols.function_rva(function_name), 0U) << function_name;
+    EXPECT_GT(fixture_symbols.function_rva("mutual_beta"), 0U);
+    EXPECT_GT(fixture_symbols.global_rva("engine_selector"), 0U);
+    EXPECT_GT(fixture_symbols.global_rva("engine_state"), 0U);
+    EXPECT_THROW(static_cast<void>(fixture_symbols.function_rva("engine_state")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(fixture_symbols.global_rva("update_entity")), std::runtime_error);
+}
+
 /// Verifies runtime RPC preserves the unknown eight-byte first argument even though its recovered prototype has no
 /// explicit register-storage metadata for the Windows x64 snapshot proof to consume.
 TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEightAbiWidth) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x140001070");
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
+    const auto preferred_image_base =
+        std::stoull(service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(),
+                    nullptr, 0);
+    const auto function_entry =
+        preferred_image_base + fixture_symbols.function_rva("demangle_fixture::Calculator::add");
+    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_EQ(function.at("name").string(), "add");
     const auto& parameters = function.at("prototype").at("parameters").array();
@@ -634,6 +660,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
     if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
         GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes update_entity_pointer";
 
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto target_function_id = function_id_for_export("update_entity_pointer");
     const auto target_function = service().handle("function/get", object({{"functionId", target_function_id}}));
     const auto target_entry = std::stoull(target_function.at("entry").string(), nullptr, 0);
@@ -644,6 +671,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
     const auto preferred_image_base = std::stoull(
         service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(), nullptr, 0);
     ASSERT_GE(callee_entry, preferred_image_base);
+    const auto update_entity_rva = fixture_symbols.function_rva("update_entity");
+    ASSERT_EQ(callee_entry - preferred_image_base, update_entity_rva);
 
     const auto trace_directory = project_root_ / "recode" / "traces";
     std::error_code error;
@@ -703,7 +732,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
             snapshot_bytes_equal(target_arguments[0].at("bytes"), {56, 250, 143, 197, 135, 0, 0, 0}) &&
             target_arguments[1].at("typeFingerprint").string() == "type.int4" &&
             snapshot_bytes_equal(target_arguments[1].at("bytes"), {3, 0, 0, 0}) &&
-            static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == 0x12B0 &&
+            static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == update_entity_rva &&
             mock.at("result").at("typeFingerprint").string() == "type.uint8" &&
             snapshot_bytes_equal(mock.at("result").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}) &&
             snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined8" &&
@@ -711,7 +740,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
             observed_documented_invocation = true;
         if (target_arguments.size() == 2U && target_arguments[0].at("typeFingerprint").string() == "type.int8" &&
             target_arguments[1].at("typeFingerprint").string() == "type.int4" &&
-            static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == 0x12B0 &&
+            static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == update_entity_rva &&
             snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined8" &&
             snapshot_byte_arrays_equal(mock.at("result").at("bytes"), snapshot.at("expectedReturn").at("bytes")))
             observed_tail_return_provenance = true;
@@ -1429,13 +1458,16 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
     if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes FUN_140001B00";
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes engine::Entity::~Entity";
 
     const auto trace_source = std::filesystem::path{recorded_trace_value};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
-    const auto function_id = function_id_at_entry("0x140001B00");
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
+    const auto image = service().handle("workspace/load", object({})).at("image");
+    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    const auto function_entry = preferred_image_base + fixture_symbols.function_rva("engine::Entity::~Entity");
+    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    ASSERT_EQ(function.at("name").string(), "FUN_140001B00") << function.stringify();
 
     // The snapshot RPC only accepts traces inside the active project, so isolate a copy in the suite-owned tree.
     const auto trace_directory = project_root_ / "recode" / "traces";
@@ -1447,7 +1479,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
     ASSERT_FALSE(error) << error.message();
 
     // A generated editable test folder makes this function eligible for the same RPC path used by the extension.
-    const auto function_test_directory = project_root_ / "recode" / "functions" / "FUN_140001B00" / "build" / "tests";
+    const auto function_source_name = std::format("FUN_{:X}", function_entry);
+    const auto function_test_directory =
+        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
 
@@ -1457,7 +1491,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
                                   object({{"tracePath", project_trace.string()}, {"functionId", function_id}}));
     } catch (const std::exception& error_exception) {
         // Turn backend exception paths into an operation-specific assertion instead of an unlocated test exception.
-        FAIL() << "traceTestSnapshot/create for FUN_140001B00 threw: " << error_exception.what();
+        FAIL() << "traceTestSnapshot/create for engine::Entity::~Entity threw: " << error_exception.what();
     }
     ASSERT_TRUE(result.is_object()) << result.stringify();
     ASSERT_NE(result.find("targets"), nullptr) << result.stringify();
@@ -1506,7 +1540,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
         }
     }
     EXPECT_TRUE(matched_destructor_snapshot)
-        << "No FUN_140001B00 snapshot captured its non-null object-relative vtable write";
+        << "No engine::Entity::~Entity snapshot captured its non-null object-relative vtable write";
 #endif
 }
 
@@ -1526,8 +1560,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto workspace = service().handle("workspace/load", object({}));
     const auto preferred_image_base = std::stoull(workspace.at("image").at("preferredImageBase").string(), nullptr, 0);
-    // The fixture retains the exported identity for lookup while analyzer display names use the address-derived form.
-    ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0) - preferred_image_base, 0x1180U)
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
+    // Export lookup locates the function while the PDB independently supplies its expected layout for this build.
+    ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0) - preferred_image_base,
+              fixture_symbols.function_rva("mutual_alpha"))
         << function.stringify();
 
     // The production RPC restricts trace access to the active project, so it receives a suite-owned copy.
@@ -1539,8 +1575,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / function.at("name").string() / "build" / "tests";
+    const auto function_test_directory = project_root_ / "recode" / "functions" /
+                                         std::format("FUN_{:X}", std::stoull(function.at("entry").string(), nullptr, 0)) /
+                                         "build" / "tests";
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1582,10 +1619,12 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
 
     const auto beta_function_id = function_id_for_export("mutual_beta");
     const auto beta_function = service().handle("function/get", object({{"functionId", beta_function_id}}));
-    ASSERT_EQ(std::stoull(beta_function.at("entry").string(), nullptr, 0) - preferred_image_base, 0x11B0U)
+    ASSERT_EQ(std::stoull(beta_function.at("entry").string(), nullptr, 0) - preferred_image_base,
+              fixture_symbols.function_rva("mutual_beta"))
         << beta_function.stringify();
     const auto beta_test_directory =
-        project_root_ / "recode" / "functions" / beta_function.at("name").string() / "build" / "tests";
+        project_root_ / "recode" / "functions" /
+        std::format("FUN_{:X}", std::stoull(beta_function.at("entry").string(), nullptr, 0)) / "build" / "tests";
     std::filesystem::create_directories(beta_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue beta_result;
@@ -1631,13 +1670,17 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
     if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes FUN_140001C20 and FUN_140001C10";
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes engine::ScriptAsset::size and "
+                        "engine::Asset::size";
 
     const auto trace_source = std::filesystem::path{recorded_trace_value};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
-    const auto function_id = function_id_at_entry("0x140001C20");
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
+    const auto image = service().handle("workspace/load", object({})).at("image");
+    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    const auto function_entry = preferred_image_base + fixture_symbols.function_rva("engine::ScriptAsset::size");
+    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    ASSERT_EQ(function.at("name").string(), "FUN_140001C20") << function.stringify();
     // The RPC validates that the trace belongs to the project, so replay a suite-owned copy of the analyzer trace.
     const auto trace_directory = project_root_ / "recode" / "traces";
     std::error_code error;
@@ -1647,7 +1690,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory = project_root_ / "recode" / "functions" / "FUN_140001C20" / "build" / "tests";
+    const auto function_source_name = std::format("FUN_{:X}", function_entry);
+    const auto function_test_directory =
+        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1655,7 +1700,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
         result = service().handle("traceTestSnapshot/create",
                                   object({{"tracePath", project_trace.string()}, {"functionId", function_id}}));
     } catch (const std::exception& error_exception) {
-        FAIL() << "traceTestSnapshot/create for FUN_140001C20 threw: " << error_exception.what();
+        FAIL() << "traceTestSnapshot/create for engine::ScriptAsset::size threw: " << error_exception.what();
     }
     ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
     const auto& target = result.at("targets").array().front();
@@ -1682,7 +1727,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
         const auto& mock = mock_calls.front();
         const auto& mock_arguments = mock.at("arguments").array();
         const auto& effects = mock.at("effects").array();
-        if (mock.at("callee").at("relativeEntry").integer() != 0x1C10 || mock_arguments.size() != 1U ||
+        if (mock.at("callee").at("relativeEntry").integer() !=
+                static_cast<std::int64_t>(fixture_symbols.function_rva("engine::Asset::size")) ||
+            mock_arguments.size() != 1U ||
             mock_arguments.front().at("kind").string() != "object_pointer" || effects.size() != 1U ||
             effects.front().at("path").at("root").at("kind").string() != "mock_argument" ||
             effects.front().at("path").at("root").at("argumentIndex").integer() != 0 ||
@@ -1699,7 +1746,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
         break;
     }
     EXPECT_TRUE(matched_script_asset_size)
-        << "No FUN_140001C20 snapshot matched the FUN_140001C10 result and its object-relative mock effect";
+        << "No engine::ScriptAsset::size snapshot matched the engine::Asset::size result and its object-relative "
+           "mock effect";
 #endif
 }
 
@@ -1711,13 +1759,16 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
     if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes FUN_140001390";
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes abort_path_two";
 
     const auto trace_source = std::filesystem::path{recorded_trace_value};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
-    const auto function_id = function_id_at_entry("0x140001390");
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
+    const auto image = service().handle("workspace/load", object({})).at("image");
+    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    const auto function_entry = preferred_image_base + fixture_symbols.function_rva("abort_path_two");
+    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    ASSERT_EQ(function.at("name").string(), "FUN_140001390") << function.stringify();
     // Snapshot creation accepts only traces registered to this project, so copy the recording into its trace folder.
     const auto trace_directory = project_root_ / "recode" / "traces";
     std::error_code error;
@@ -1727,7 +1778,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory = project_root_ / "recode" / "functions" / "FUN_140001390" / "build" / "tests";
+    const auto function_source_name = std::format("FUN_{:X}", function_entry);
+    const auto function_test_directory =
+        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1735,7 +1788,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
         result = service().handle("traceTestSnapshot/create",
                                   object({{"tracePath", project_trace.string()}, {"functionId", function_id}}));
     } catch (const std::exception& error_exception) {
-        FAIL() << "traceTestSnapshot/create for FUN_140001390 threw: " << error_exception.what();
+        FAIL() << "traceTestSnapshot/create for abort_path_two threw: " << error_exception.what();
     }
     ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
     const auto& target = result.at("targets").array().front();
@@ -1756,18 +1809,22 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
         const auto snapshot = JsonValue::parse(snapshot_text);
         if (snapshot.at("arguments").array().empty() && snapshot.at("expectedReturn").is_null() &&
             snapshot.at("mockCalls").array().empty() &&
-            snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_path_.filename().string(), 12288,
+            snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_path_.filename().string(),
+                                       static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector")),
                                        0, {3, 0, 0, 0}) &&
-            snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_path_.filename().string(), 12332,
+            snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_path_.filename().string(),
+                                       static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state")),
                                        0, {54, 0, 0, 0}) &&
             snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0,
-                                       fixture_path_.filename().string(), 12332, 0, {56, 0, 0, 0})) {
+                                       fixture_path_.filename().string(),
+                                       static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state")), 0,
+                                       {56, 0, 0, 0})) {
             matched_global_only_snapshot = true;
             break;
         }
     }
     EXPECT_TRUE(matched_global_only_snapshot)
-        << "No FUN_140001390 snapshot matched its two global inputs and final global output";
+        << "No abort_path_two snapshot matched its engine_selector and engine_state inputs and final global output";
 #endif
 }
 
@@ -1794,25 +1851,29 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
 
     const auto image = service().handle("workspace/load", object({})).at("image");
     const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto fixture_module = fixture_path_.filename().string();
-    const std::array<std::pair<std::string_view, std::uint64_t>, 7> requested_targets{
-        std::pair{"FUN_140001C60", std::uint64_t{0x1C60}}, std::pair{"FUN_140001C10", std::uint64_t{0x1C10}},
-        std::pair{"callback_mask", std::uint64_t{0x1100}}, std::pair{"FUN_140001390", std::uint64_t{0x1390}},
-        std::pair{"FUN_140001C20", std::uint64_t{0x1C20}}, std::pair{"FUN_140001180", std::uint64_t{0x1180}},
-        std::pair{"FUN_1400012B0", std::uint64_t{0x12B0}},
+    const auto update_entity_rva = fixture_symbols.function_rva("update_entity");
+    const auto engine_asset_size_rva = fixture_symbols.function_rva("engine::Asset::size");
+    const auto mutual_beta_rva = fixture_symbols.function_rva("mutual_beta");
+    const auto engine_selector_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector"));
+    const auto engine_state_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state"));
+    const std::array<std::string_view, 7> requested_targets{
+        "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
+        "engine::ScriptAsset::size", "mutual_alpha", "update_entity",
     };
-    std::map<std::uint64_t, std::vector<JsonValue>> snapshots_by_entry;
-    std::map<std::uint64_t, std::vector<std::filesystem::path>> snapshot_files_by_entry;
+    std::map<std::string, std::vector<JsonValue>> snapshots_by_name;
+    std::map<std::string, std::vector<std::filesystem::path>> snapshot_files_by_name;
 
-    for (const auto& [function_name, relative_entry] : requested_targets) {
+    for (const auto function_name : requested_targets) {
+        const auto relative_entry = fixture_symbols.function_rva(function_name);
         // Entry lookup uses the analyzed image base, keeping the test independent of the fixture's preferred VA.
         const auto function_entry = preferred_image_base + relative_entry;
         const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
         const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-        ASSERT_EQ(function.at("name").string(), function_name) << function.stringify();
         ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0), function_entry) << function.stringify();
 
-        // The snapshot RPC writes under the canonical generated-function folder, so give each target its own test root.
+        // The editable test folder remains entry-keyed; derive its current entry from the PDB name above.
         const auto function_source_name = std::format("FUN_{:X}", function_entry);
         const auto function_test_directory =
             project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
@@ -1841,9 +1902,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         ASSERT_EQ(target.at("snapshotsCreated").integer(),
                   static_cast<std::int64_t>(target.at("snapshotFiles").array().size()))
             << target.stringify();
-        if (relative_entry == 0x12B0)
+        if (function_name == "update_entity")
             ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer())
-                << "FUN_1400012B0 must produce one complete snapshot for every observed invocation: "
+                << "update_entity must produce one complete snapshot for every observed invocation: "
                 << target.stringify();
 
         // Load every output path because the trace may produce multiple snapshots for the same function.
@@ -1859,36 +1920,37 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             ASSERT_EQ(static_cast<std::uint64_t>(snapshot.at("targetFunction").at("relativeEntry").integer()),
                       relative_entry)
                 << snapshot.stringify();
-            snapshot_files_by_entry[relative_entry].push_back(snapshot_path);
-            snapshots_by_entry[relative_entry].push_back(std::move(snapshot));
+            snapshot_files_by_name[std::string{function_name}].push_back(snapshot_path);
+            snapshots_by_name[std::string{function_name}].push_back(std::move(snapshot));
         }
     }
 
     // Match by expected data rather than file order; extra invocations may precede the sample invocation.
-    const auto has_matching_snapshot = [&](std::uint64_t relative_entry, auto&& predicate) {
-        const auto found = snapshots_by_entry.find(relative_entry);
-        if (found == snapshots_by_entry.end())
+    const auto has_matching_snapshot = [&](std::string_view function_name, auto&& predicate) {
+        const auto found = snapshots_by_name.find(std::string{function_name});
+        if (found == snapshots_by_name.end())
             return false;
         return std::ranges::any_of(found->second, std::forward<decltype(predicate)>(predicate));
     };
 
-    EXPECT_TRUE(has_matching_snapshot(0x1C60, [&](const JsonValue& snapshot) {
+    EXPECT_TRUE(has_matching_snapshot("engine::Entity::update", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         return arguments.size() == 2U && arguments[0].at("kind").string() == "object_pointer" &&
                arguments[0].at("object").at("offset").integer() == 0 &&
                arguments[1].at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(arguments[1].at("bytes"), {4, 0, 0, 0}) &&
                snapshot_has_memory_record(snapshot, "inputs", "function_argument", 0, "", 0, 8, {22, 0, 0, 0}) &&
-               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module, 12332, 0,
+               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module, engine_state_rva, 0,
                                           {59, 0, 0, 0}) &&
-               snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0, fixture_module, 12332, 0,
+               snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0, fixture_module,
+                                          engine_state_rva, 0,
                                           {85, 0, 0, 0}) &&
                snapshot.at("mockCalls").array().empty() &&
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {26, 0, 0, 0});
-    })) << "No FUN_140001C60 snapshot matched the object/global input, global output, and return example";
+    })) << "No engine::Entity::update snapshot matched the object/global input, global output, and return example";
 
-    EXPECT_TRUE(has_matching_snapshot(0x1C10, [](const JsonValue& snapshot) {
+    EXPECT_TRUE(has_matching_snapshot("engine::Asset::size", [](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         return arguments.size() == 1U && arguments.front().at("kind").string() == "object_pointer" &&
                arguments.front().at("object").at("offset").integer() == 0 &&
@@ -1896,9 +1958,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot.at("mockCalls").array().empty() &&
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined1" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {1});
-    })) << "No FUN_140001C10 snapshot matched its one-byte input and undefined1 return";
+    })) << "No engine::Asset::size snapshot matched its one-byte input and undefined1 return";
 
-    const auto has_documented_callback_sample = has_matching_snapshot(0x1100, [](const JsonValue& snapshot) {
+    const auto has_documented_callback_sample = has_matching_snapshot("callback_mask", [](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         return arguments.size() == 1U && arguments.front().at("kind").string() == "scalar" &&
                arguments.front().at("typeFingerprint").string() == "type.uint4" &&
@@ -1908,7 +1970,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {60, 165, 165, 0});
     });
     // A recording may capture a different callback argument; its output must still prove the function's mask rule.
-    const auto has_semantically_matching_callback = has_matching_snapshot(0x1100, [](const JsonValue& snapshot) {
+    const auto has_semantically_matching_callback = has_matching_snapshot("callback_mask", [](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         if (arguments.size() != 1U || arguments.front().at("kind").string() != "scalar" ||
             arguments.front().at("typeFingerprint").string() != "type.uint4" ||
@@ -1922,18 +1984,21 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     EXPECT_TRUE(has_documented_callback_sample || has_semantically_matching_callback)
         << "No callback_mask snapshot matched the supplied input/result example or the function's mask rule";
 
-    EXPECT_TRUE(has_matching_snapshot(0x1390, [&](const JsonValue& snapshot) {
+    EXPECT_TRUE(has_matching_snapshot("abort_path_two", [&](const JsonValue& snapshot) {
         return snapshot.at("arguments").array().empty() && snapshot.at("expectedReturn").is_null() &&
                snapshot.at("mockCalls").array().empty() &&
-               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module, 12288, 0,
+               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module,
+                                          engine_selector_rva, 0,
                                           {3, 0, 0, 0}) &&
-               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module, 12332, 0,
+               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module,
+                                          engine_state_rva, 0,
                                           {54, 0, 0, 0}) &&
-               snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0, fixture_module, 12332, 0,
+               snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0, fixture_module,
+                                          engine_state_rva, 0,
                                           {56, 0, 0, 0});
-    })) << "No FUN_140001390 snapshot matched its two global inputs and global output";
+    })) << "No abort_path_two snapshot matched its two global inputs and global output";
 
-    EXPECT_TRUE(has_matching_snapshot(0x1C20, [&](const JsonValue& snapshot) {
+    EXPECT_TRUE(has_matching_snapshot("engine::ScriptAsset::size", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         const auto& mock_calls = snapshot.at("mockCalls").array();
         if (arguments.size() != 1U || arguments.front().at("kind").string() != "object_pointer" ||
@@ -1948,7 +2013,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         const auto& effect_path = effects.front().at("path");
         const auto& effect_root = effect_path.at("root");
         return mock.at("callee").at("module").string() == fixture_module &&
-               mock.at("callee").at("relativeEntry").integer() == 7184 &&
+               mock.at("callee").at("relativeEntry").integer() ==
+                   static_cast<std::int64_t>(engine_asset_size_rva) &&
                mock_arguments.front().at("object").at("offset").integer() == 0 &&
                effect_root.at("kind").string() == "mock_argument" && effect_root.at("argumentIndex").integer() == 0 &&
                effect_root.at("callOrdinal").integer() == 0 && effect_root.at("callArgumentIndex").integer() == 0 &&
@@ -1960,9 +2026,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot_bytes_equal(mock.at("result").at("bytes"), {2}) &&
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {2, 16, 0, 0});
-    })) << "No FUN_140001C20 snapshot matched its FUN_140001C10 mock result and object effect";
+    })) << "No engine::ScriptAsset::size snapshot matched its engine::Asset::size mock result and object effect";
 
-    EXPECT_TRUE(has_matching_snapshot(0x1180, [&](const JsonValue& snapshot) {
+    EXPECT_TRUE(has_matching_snapshot("mutual_alpha", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         const auto& mock_calls = snapshot.at("mockCalls").array();
         if (arguments.size() != 1U || arguments.front().at("kind").string() != "scalar" ||
@@ -1981,7 +2047,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot.at("objects").array().empty() && snapshot.at("pointerEdges").array().empty() &&
                snapshot.at("inputs").array().empty() && snapshot.at("expectedOutputs").array().empty() &&
                mock.at("callee").at("module").string() == fixture_module &&
-               mock.at("callee").at("relativeEntry").integer() == 0x11B0 && mock.at("callOrdinal").integer() == 0 &&
+               mock.at("callee").at("relativeEntry").integer() == static_cast<std::int64_t>(mutual_beta_rva) &&
+               mock.at("callOrdinal").integer() == 0 &&
                mock.at("calleeOccurrence").integer() == 0 && mock_arguments.size() == 1U &&
                mock_arguments.front().at("kind").string() == "scalar" &&
                mock_arguments.front().at("typeFingerprint").string() == "type.int4" &&
@@ -1992,17 +2059,19 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                mock.at("effects").array().empty() &&
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {7, 0, 0, 0});
-    })) << "No FUN_140001180 snapshot matched its recursive FUN_1400011B0 result and caller return";
+    })) << "No mutual_alpha snapshot matched its recursive mutual_beta result and caller return";
 
-    // Select the documented invocation by exact injected values while still searching every generated snapshot.
-    const auto fun_1400012b0_snapshot_matches = [&](const JsonValue& snapshot) {
+    // Select the documented update_entity invocation by exact injected values across every generated snapshot.
+    const auto update_entity_snapshot_matches = [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         const auto& objects = snapshot.at("objects").array();
         const auto& mock_calls = snapshot.at("mockCalls").array();
         const auto& function_pointers = snapshot.at("functionPointers").array();
         if (snapshot.at("schemaVersion").at("major").integer() != 1 ||
             snapshot.at("targetFunction").at("module").string() != fixture_module ||
-            snapshot.at("targetFunction").at("relativeEntry").integer() != 0x12B0 || arguments.size() != 1U ||
+            snapshot.at("targetFunction").at("relativeEntry").integer() !=
+                static_cast<std::int64_t>(update_entity_rva) ||
+            arguments.size() != 1U ||
             arguments.front().at("kind").string() != "object_pointer" ||
             arguments.front().at("object").at("offset").integer() != 0 || objects.size() < 3U ||
             mock_calls.size() != 2U || function_pointers.size() != 2U ||
@@ -2034,7 +2103,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                        effect.at("path").at("byteOffset").integer() == 0 && effect.at("bytes").array().size() == 1U;
             });
         const auto global_output =
-            snapshot_memory_record(snapshot, "expectedOutputs", "module_global", fixture_module, 12332, 0);
+            snapshot_memory_record(snapshot, "expectedOutputs", "module_global", fixture_module, engine_state_rva, 0);
         if (global_output == nullptr || returned_pointer_effect == second_call.at("effects").array().end() ||
             global_output->at("bytes").array().size() != 4U || first_result_bytes.array().size() != 4U ||
             first_result.at("kind").string() != "scalar" || second_result.at("kind").string() != "object_pointer" ||
@@ -2064,7 +2133,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             for (const auto& effect : call.at("effects").array()) {
                 const auto& root = effect.at("path").at("root");
                 if (root.at("kind").string() == "module_global" && root.at("module").string() == fixture_module &&
-                    root.at("relativeAddress").integer() == 12332 &&
+                    root.at("relativeAddress").integer() == engine_state_rva &&
                     effect.at("path").at("byteOffset").integer() == 0 && effect.at("bytes").array().size() == 4U)
                     global_before_caller_write_bytes = std::addressof(effect.at("bytes"));
             }
@@ -2072,7 +2141,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         // If neither callee records a mutation, use the captured entry value as the caller's XOR input.
         if (global_before_caller_write_bytes == nullptr) {
             const auto* global_input =
-                snapshot_memory_record(snapshot, "inputs", "module_global", fixture_module, 12332, 0);
+                snapshot_memory_record(snapshot, "inputs", "module_global", fixture_module, engine_state_rva, 0);
             if (global_input != nullptr)
                 global_before_caller_write_bytes = std::addressof(global_input->at("bytes"));
         }
@@ -2103,31 +2172,33 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}) &&
                return_matches_first_result;
     };
-    EXPECT_TRUE(has_matching_snapshot(0x12B0, fun_1400012b0_snapshot_matches))
-        << "No FUN_1400012B0 snapshot contains both executable slot relocations, ordered mock calls, "
-           "the returned-pointer byte effect, the DAT_14000302c input/output, and the expected return";
+    EXPECT_TRUE(has_matching_snapshot("update_entity", update_entity_snapshot_matches))
+        << "No update_entity snapshot contains both executable slot relocations, ordered mock calls, "
+           "the returned-pointer byte effect, the engine_state input/output, and the expected return";
 
-    const auto fun_1400012b0_snapshots = snapshots_by_entry.find(0x12B0);
-    const auto fun_1400012b0_files = snapshot_files_by_entry.find(0x12B0);
-    ASSERT_NE(fun_1400012b0_snapshots, snapshots_by_entry.end());
-    ASSERT_NE(fun_1400012b0_files, snapshot_files_by_entry.end());
-    ASSERT_EQ(fun_1400012b0_snapshots->second.size(), fun_1400012b0_files->second.size());
-    const auto matching_fun_1400012b0 =
-        std::ranges::find_if(fun_1400012b0_snapshots->second, fun_1400012b0_snapshot_matches);
-    ASSERT_NE(matching_fun_1400012b0, fun_1400012b0_snapshots->second.end());
-    const auto sample_index =
-        static_cast<std::size_t>(std::distance(fun_1400012b0_snapshots->second.begin(), matching_fun_1400012b0));
-    const auto& sample_file = fun_1400012b0_files->second[sample_index];
-    const auto& sample = *matching_fun_1400012b0;
-    snapshot_fun_1400012b0_module = std::filesystem::path{sample.at("targetFunction").at("module").string()}.wstring();
-    snapshot_fun_1400012b0_trampolines = {};
-    const recode::patch::SnapshotFunctionIdentity fun_1400012b0_identity{
+    const auto update_entity_snapshots = snapshots_by_name.find("update_entity");
+    const auto update_entity_files = snapshot_files_by_name.find("update_entity");
+    ASSERT_NE(update_entity_snapshots, snapshots_by_name.end());
+    ASSERT_NE(update_entity_files, snapshot_files_by_name.end());
+    ASSERT_EQ(update_entity_snapshots->second.size(), update_entity_files->second.size());
+    const auto matching_update_entity =
+        std::ranges::find_if(update_entity_snapshots->second, update_entity_snapshot_matches);
+    ASSERT_NE(matching_update_entity, update_entity_snapshots->second.end());
+    const auto sample_index = static_cast<std::size_t>(
+        std::distance(update_entity_snapshots->second.begin(), matching_update_entity));
+    const auto& sample_file = update_entity_files->second[sample_index];
+    const auto& sample = *matching_update_entity;
+    snapshot_update_entity_module =
+        std::filesystem::path{sample.at("targetFunction").at("module").string()}.wstring();
+    snapshot_engine_state_rva = fixture_symbols.global_rva("engine_state");
+    snapshot_update_entity_trampolines = {};
+    const recode::patch::SnapshotFunctionIdentity update_entity_identity{
         .module = sample.at("targetFunction").at("module").string(),
         .relative_entry = static_cast<std::uint64_t>(sample.at("targetFunction").at("relativeEntry").integer()),
     };
-    auto runtime = recode::patch::SnapshotTestRuntime::open(sample_file, fun_1400012b0_identity,
+    auto runtime = recode::patch::SnapshotTestRuntime::open(sample_file, update_entity_identity,
                                                             sample.at("abi").at("prototypeFingerprint").string());
-    const auto actual_return = runtime->run(&snapshot_fun_1400012b0_reimplementation);
+    const auto actual_return = runtime->run(&snapshot_update_entity_reimplementation);
     EXPECT_EQ(actual_return, [&] {
         std::uint64_t value{};
         const auto& bytes = sample.at("expectedReturn").at("bytes").array();
@@ -2135,7 +2206,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             value |= static_cast<std::uint64_t>(bytes[index].integer()) << (index * 8U);
         return value;
     }()) << sample.stringify();
-    for (const auto address : snapshot_fun_1400012b0_trampolines) {
+    for (const auto address : snapshot_update_entity_trampolines) {
         ASSERT_NE(address, 0U) << sample.stringify();
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};

@@ -48,6 +48,7 @@ TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     const auto global = std::ranges::find(parsed->symbols, "pdb_universal_global", &recode::pdb::universal::PdbSymbol::name);
     ASSERT_NE(global, parsed->symbols.end());
     EXPECT_FALSE(global->function);
+    EXPECT_TRUE(global->global);
     EXPECT_EQ(global->kind, "data");
     EXPECT_EQ(global->section, 3U);
     EXPECT_EQ(global->offset, 0U);
