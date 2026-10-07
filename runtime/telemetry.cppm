@@ -178,9 +178,11 @@ private:
     std::shared_ptr<void> state_;
 };
 
-/// Initializes the process-wide OTLP trace and log providers without making startup depend on export.
+/// Initializes the process-wide OTLP providers and logging filters without making startup depend on export.
 /// @param default_service_name Service name used when no telemetry override is configured.
-void initialize(std::string_view default_service_name) noexcept;
+/// @param environment_file Preferred `.env` path beside the backend executable; an empty path uses the current
+/// working directory. Explicit process environment variables take precedence over this file.
+void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {}) noexcept;
 
 /// Flushes and shuts down configured exporters before process exit.
 void shutdown() noexcept;
@@ -254,6 +256,108 @@ core::OperationId& active_operation_id() {
     if (value == "ERROR")
         return Severity::error;
     return Severity::info;
+}
+
+/// Holds only the two dotenv settings consumed by the backend logging filter.
+struct DotEnvLoggingConfiguration {
+    /// Optional global minimum severity parsed from the local dotenv file.
+    std::optional<std::string> global_level;
+    /// Optional per-component severity overrides parsed from the local dotenv file.
+    std::optional<std::string> component_levels;
+};
+
+/// Removes surrounding ASCII whitespace without modifying the source buffer.
+/// @param value Text value to trim while parsing a dotenv key or value.
+/// @return A view containing the non-whitespace portion of the input.
+[[nodiscard]] std::string_view trim_ascii(std::string_view value) noexcept {
+    constexpr std::string_view whitespace{" \t\r\n"};
+    const auto first = value.find_first_not_of(whitespace);
+    if (first == std::string_view::npos)
+        return {};
+    const auto last = value.find_last_not_of(whitespace);
+    return value.substr(first, last - first + 1U);
+}
+
+/// Loads bounded logging keys from a local dotenv file without importing unrelated or secret settings.
+/// @param preferred_file Executable-adjacent dotenv path, or empty to start from the current working directory.
+/// @return The last valid values for RECODE_LOG_LEVEL and RECODE_LOG_LEVELS, if present.
+[[nodiscard]] DotEnvLoggingConfiguration
+read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
+    std::vector<std::filesystem::path> candidates;
+    if (!preferred_file.empty())
+        candidates.push_back(preferred_file);
+    std::error_code current_path_error;
+    const auto working_directory = std::filesystem::current_path(current_path_error);
+    if (!current_path_error) {
+        const auto working_file = working_directory / ".env";
+        if (std::find(candidates.begin(), candidates.end(), working_file) == candidates.end())
+            candidates.push_back(working_file);
+    }
+
+    DotEnvLoggingConfiguration configuration;
+    for (std::size_t candidate_index = 0; candidate_index < candidates.size(); ++candidate_index) {
+        const auto& candidate = candidates[candidate_index];
+        std::error_code existence_error;
+        if (!std::filesystem::exists(candidate, existence_error) || existence_error)
+            continue;
+        std::ifstream input(candidate, std::ios::binary);
+        if (!input) {
+            std::cerr
+                << "ReCode telemetry could not read a local .env file; process environment settings remain active.\n";
+            continue;
+        }
+
+        std::string line;
+        while (std::getline(input, line)) {
+            auto entry = trim_ascii(line);
+            if (entry.starts_with("\xEF\xBB\xBF"))
+                entry.remove_prefix(3U);
+            if (entry.empty() || entry.starts_with('#'))
+                continue;
+            if (entry.starts_with("export "))
+                entry = trim_ascii(entry.substr(7U));
+            const auto separator = entry.find('=');
+            if (separator == std::string_view::npos)
+                continue;
+
+            const auto key = trim_ascii(entry.substr(0, separator));
+            auto value = trim_ascii(entry.substr(separator + 1U));
+            if (value.size() >= 2U &&
+                ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\'')))
+                value = value.substr(1U, value.size() - 2U);
+            if (value.size() > 4096U) {
+                if (key == "RECODE_LOG_LEVEL" || key == "RECODE_LOG_LEVELS")
+                    std::cerr << "ReCode telemetry ignored an oversized logging setting in .env.\n";
+                continue;
+            }
+
+            // The executable-adjacent file wins when it defines a key; the working-directory file fills gaps only.
+            if (key == "RECODE_LOG_LEVEL" && (candidate_index == 0U || !configuration.global_level))
+                configuration.global_level = std::string(value);
+            else if (key == "RECODE_LOG_LEVELS" && (candidate_index == 0U || !configuration.component_levels))
+                configuration.component_levels = std::string(value);
+        }
+    }
+    return configuration;
+}
+
+/// Formats a severity using the accepted dotenv spelling for startup diagnostics.
+/// @param severity Minimum severity selected for records without a component override.
+/// @return The normalized uppercase severity name.
+[[nodiscard]] std::string_view severity_name(Severity severity) noexcept {
+    switch (severity) {
+        case Severity::trace:
+            return "TRACE";
+        case Severity::debug:
+            return "DEBUG";
+        case Severity::info:
+            return "INFO";
+        case Severity::warning:
+            return "WARN";
+        case Severity::error:
+            return "ERROR";
+    }
+    return "INFO";
 }
 
 /// Owns providers, log filtering and the named runtime instrumentation scopes.
@@ -428,15 +532,15 @@ void parse_component_levels(std::string_view configured) {
     std::size_t start = 0;
     while (start < configured.size()) {
         const auto end = configured.find(',', start);
-        const auto part =
-            configured.substr(start, end == std::string_view::npos ? configured.size() - start : end - start);
+        const auto part = trim_ascii(
+            configured.substr(start, end == std::string_view::npos ? configured.size() - start : end - start));
         const auto separator = part.find('=');
         if (separator != std::string_view::npos && separator != 0 && separator + 1 < part.size()) {
-            const auto component = part.substr(0, separator);
+            const auto component = trim_ascii(part.substr(0, separator));
             if (component.size() <= 64U) {
                 const std::scoped_lock lock(current.mutex);
                 current.component_levels.insert_or_assign(std::string(component),
-                                                          parse_severity(part.substr(separator + 1)));
+                                                          parse_severity(trim_ascii(part.substr(separator + 1))));
             }
         }
         if (end == std::string_view::npos)
@@ -646,16 +750,33 @@ std::string Span::trace_id() const {
     return format_trace_id(static_cast<SpanState*>(state_.get())->span->GetContext().trace_id());
 }
 
-/// Initializes the OpenTelemetry providers using the configured service identity.
+/// Initializes the OpenTelemetry providers using process settings or local dotenv logging settings.
 /// @param default_service_name Service name used when no telemetry override is configured.
-void initialize(std::string_view default_service_name) noexcept {
+/// @param environment_file Preferred dotenv file beside the backend executable; an empty path uses the current
+/// working directory. Explicit process environment variables take precedence over this file.
+void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file) noexcept {
     auto& current = state();
     try {
-        std::call_once(current.initialize_once, [&current, default_service_name] {
-            if (const char* level = std::getenv("RECODE_LOG_LEVEL"); level != nullptr)
-                current.global_level = parse_severity(level);
-            if (const char* levels = std::getenv("RECODE_LOG_LEVELS"); levels != nullptr)
-                parse_component_levels(levels);
+        std::call_once(current.initialize_once, [&current, default_service_name, &environment_file] {
+            const auto dotenv = read_dotenv_logging_configuration(environment_file);
+            const char* process_level = std::getenv("RECODE_LOG_LEVEL");
+            const char* process_levels = std::getenv("RECODE_LOG_LEVELS");
+            const auto configured_level = process_level != nullptr ? std::string_view{process_level}
+                                          : dotenv.global_level    ? std::string_view{*dotenv.global_level}
+                                                                   : std::string_view{};
+            const auto configured_levels = process_levels != nullptr ? std::string_view{process_levels}
+                                           : dotenv.component_levels ? std::string_view{*dotenv.component_levels}
+                                                                     : std::string_view{};
+            const std::string_view global_level_source = process_level != nullptr ? "process_environment"
+                                                         : dotenv.global_level    ? "dotenv"
+                                                                                  : "default";
+            const std::string_view component_levels_source = process_levels != nullptr ? "process_environment"
+                                                             : dotenv.component_levels ? "dotenv"
+                                                                                       : "default";
+            if (!configured_level.empty())
+                current.global_level = parse_severity(configured_level);
+            if (!configured_levels.empty())
+                parse_component_levels(configured_levels);
 
             std::string service_name(default_service_name);
             if (const char* configured = std::getenv("OTEL_SERVICE_NAME"); configured != nullptr && *configured != '\0')
@@ -689,6 +810,36 @@ void initialize(std::string_view default_service_name) noexcept {
                 std::static_pointer_cast<otel::logs::LoggerProvider>(current.logger_provider)};
             otel::logs::Provider::SetLoggerProvider(log_provider);
             current.logger = otel::logs::Provider::GetLoggerProvider()->GetLogger("recode.runtime", "ReCode", "0.1.0");
+
+            std::vector<std::pair<std::string, Severity>> component_overrides;
+            {
+                const std::scoped_lock lock(current.mutex);
+                component_overrides.assign(current.component_levels.begin(), current.component_levels.end());
+            }
+            std::sort(component_overrides.begin(), component_overrides.end(),
+                      [](const auto& left, const auto& right) { return left.first < right.first; });
+            std::string component_levels_summary;
+            constexpr std::size_t maximum_reported_component_overrides = 32U;
+            const auto reported_count = component_overrides.size() < maximum_reported_component_overrides
+                                            ? component_overrides.size()
+                                            : maximum_reported_component_overrides;
+            for (std::size_t index = 0; index < reported_count; ++index) {
+                if (!component_levels_summary.empty())
+                    component_levels_summary.push_back(',');
+                component_levels_summary.append(component_overrides[index].first);
+                component_levels_summary.push_back('=');
+                component_levels_summary.append(severity_name(component_overrides[index].second));
+            }
+            if (component_overrides.size() > reported_count)
+                component_levels_summary.append(",truncated");
+            log(Severity::info, "telemetry", "Structured logging configuration initialized",
+                std::array{
+                    Field{"recode.telemetry.global_level_source", std::string(global_level_source)},
+                    Field{"recode.telemetry.component_levels_source", std::string(component_levels_source)},
+                    Field{"recode.telemetry.global_minimum_severity", std::string(severity_name(current.global_level))},
+                    Field{"recode.telemetry.component_override_count",
+                          static_cast<std::int64_t>(component_overrides.size())},
+                    Field{"recode.telemetry.component_levels", std::move(component_levels_summary)}});
         });
     } catch (const std::exception& error) {
         std::cerr << "ReCode telemetry initialization failed; analysis will continue: " << error.what() << '\n';

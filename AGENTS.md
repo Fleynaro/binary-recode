@@ -55,8 +55,8 @@ The project uses environment variables. Keep this table up to date.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP Collector base endpoint; local default is `http://127.0.0.1:4318`. |
 | `OTEL_SERVICE_NAME` | Optional service identity override; backend and extension defaults are `recode-backend` and `recode-vscode`. |
 | `OTEL_RESOURCE_ATTRIBUTES` | Standard comma-separated OpenTelemetry resource attributes, including `deployment.environment`. |
-| `RECODE_LOG_LEVEL` | Minimum structured log severity (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`); defaults to `INFO`. |
-| `RECODE_LOG_LEVELS` | Optional comma-separated component severity overrides, for example `decompiler=DEBUG,sleigh=INFO`. |
+| `RECODE_LOG_LEVEL` | Minimum structured log severity (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`); defaults to `INFO`. The backend reads it from the executable-adjacent `.env`, then the current working directory, when it is not set in the process environment. |
+| `RECODE_LOG_LEVELS` | Optional comma-separated component severity overrides; the backend reads it from the executable-adjacent `.env`, then the current working directory, when it is not set in the process environment. Components include `analysis`, `analyzer`, `bsim`, `debugger`, `decompiler`, `event_bus`, `function_id`, `hypothesis`, `pe_loader`, `project`, `rpc`, `rpc.http`, `sleigh`, `telemetry`, and `worker_pool`; for example `hypothesis=TRACE,analysis=TRACE`. |
 | `GRAFANA_ADMIN_PASSWORD` | Local-only Grafana administrator password used by the Compose bootstrap; provide it through an untracked `.env` file. |
 | `GRAFANA_URL` | Grafana MCP endpoint override; local default is `http://127.0.0.1:${GRAFANA_PORT}`. |
 | `GRAFANA_PORT` | Loopback Grafana host port for the local Compose stack; defaults to `3001`. |
@@ -88,6 +88,7 @@ The project uses environment variables. Keep this table up to date.
 
 - To discover and control a running real or mock backend started by a VS Code extension host, use [`runtime/rpc/rpc-agent.bat`](runtime/rpc/rpc-agent.bat). This local script replaces an MCP integration for backend JSON-RPC access.
 - Run `runtime\rpc\rpc-agent.bat discover` to list live/stale instances, their endpoints, and backend worktree paths. Choose the intended live `instanceId` explicitly when multiple VS Code instances are listed.
+- Before using `rpc-agent` to investigate backend behavior, ensure the selected backend has detailed logging enabled: inspect its worktree `.env` for `RECODE_LOG_LEVEL=TRACE` and TRACE overrides in `RECODE_LOG_LEVELS`, then confirm its startup telemetry record reports `dotenv` or `process_environment` as the logging configuration source. Environment changes only take effect after backend restart; do not assume editing `.env` changes an already-running process.
 - Run `runtime\rpc\rpc-agent.bat call <instanceId> <method> [params-json]` to send any documented runtime method. Use `call-file` or `call-base64` for JSON objects with quoted fields because `cmd.exe` can strip nested quotes. Read [`runtime/rpc/API.md`](runtime/rpc/API.md) first; run `runtime\rpc\rpc-agent.bat api` to print it.
 - Include `recode.trace_id` and `recode.operation_id` from every failed response when investigating backend telemetry. Never expose discovery bearer tokens.
 - When adding or changing runtime RPC methods, follow [`runtime/rpc/AGENTS.md`](runtime/rpc/AGENTS.md) and update the API reference in the same change.

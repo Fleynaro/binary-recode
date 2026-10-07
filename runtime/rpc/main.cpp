@@ -6,10 +6,24 @@ import recode.runtime.rpc.transport;
 import recode.runtime.telemetry;
 
 /// Runs stdio JSON-RPC and the authenticated HTTP RPC listener in one backend process.
-int main() {
+/// @param argc Number of command-line arguments supplied by the process launcher.
+/// @param argv Argument strings; argv[0] identifies the executable directory when the launcher provides it.
+/// @return Process exit status from the JSON-RPC server or startup failure handling.
+int main(int argc, char** argv) {
     using namespace recode::runtime::rpc;
     using recode::runtime::telemetry::initialize;
     using recode::runtime::telemetry::shutdown;
+
+    std::filesystem::path environment_file;
+    if (argc > 0 && argv != nullptr && argv[0] != nullptr && argv[0][0] != '\0') {
+        std::error_code executable_path_error;
+        const auto executable_path = std::filesystem::absolute(argv[0], executable_path_error);
+        if (!executable_path_error)
+            environment_file = executable_path.parent_path() / ".env";
+    }
+    // Resolve telemetry before service construction so its one-time filter snapshot includes local configuration.
+    initialize("recode-backend", environment_file);
+
     Transport::configure_binary_stdio();
     Transport transport{std::cin, std::cout, std::cerr};
     BackendService service;
@@ -31,7 +45,6 @@ int main() {
     });
     HttpServer http_server{server};
     int exit_code = 1;
-    initialize("recode-backend");
     try {
         http_server.start();
         exit_code = server.run();

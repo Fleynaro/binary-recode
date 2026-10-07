@@ -543,6 +543,8 @@ copy /y "%BUILD_DIR%\recode-backend.exe" "%PUBLISH_DIR_FULL%\recode-backend.exe"
 if errorlevel 1 exit /b 1
 copy /y "%BUILD_DIR%\recode-debugger-worker.exe" "%PUBLISH_DIR_FULL%\recode-debugger-worker.exe" >nul
 if errorlevel 1 exit /b 1
+if exist "%BUILD_DIR%\.env" copy /y "%BUILD_DIR%\.env" "%PUBLISH_DIR_FULL%\.env" >nul
+if errorlevel 1 exit /b 1
 for %%D in (sqlite3.dll pugixml.dll zd.dll TTDReplay.dll TTDReplayCPU.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%PUBLISH_DIR_FULL%\%%D" >nul
 echo Published RPC backend: "%PUBLISH_DIR_FULL%\recode-backend.exe"
 exit /b 0

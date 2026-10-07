@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.28)
 
 project(ReCode VERSION 0.1.0 LANGUAGES CXX)
 
+# Keep the ignored developer-local logging settings beside the backend executable, where startup resolves them.
+if(EXISTS "${CMAKE_SOURCE_DIR}/.env")
+    configure_file("${CMAKE_SOURCE_DIR}/.env" "${CMAKE_BINARY_DIR}/.env" COPYONLY)
+elseif(EXISTS "${CMAKE_BINARY_DIR}/.env")
+    file(REMOVE "${CMAKE_BINARY_DIR}/.env")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

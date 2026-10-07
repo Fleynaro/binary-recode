@@ -176,14 +176,14 @@ The implementation uses these environment variables (and will keep the repositor
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP Collector endpoint; local default `http://127.0.0.1:4318` |
 | `OTEL_SERVICE_NAME` | SDK service identity; backend/frontend defaults are `recode-backend` and `recode-vscode` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Standard resource attributes, including `deployment.environment=development` |
-| `RECODE_LOG_LEVEL` | Global minimum structured log level; default `INFO` |
-| `RECODE_LOG_LEVELS` | Comma-separated component overrides such as `decompiler=TRACE,hypothesis=TRACE,analysis=DEBUG`; use `hypothesis=TRACE` temporarily to inspect bounded hypothesis candidate, proof, event, and RPC lifecycle details |
+| `RECODE_LOG_LEVEL` | Global minimum structured log level; default `INFO`; backend process environment takes precedence over the executable-adjacent `.env` setting |
+| `RECODE_LOG_LEVELS` | Comma-separated component overrides such as `decompiler=TRACE,hypothesis=TRACE,analysis=DEBUG`; the backend reads it from the executable-adjacent `.env` (then the current working directory) when the process environment does not define it |
 | `GRAFANA_ADMIN_PASSWORD` | Generated local Grafana admin password stored only in the ignored repository-root `.env` |
 | `GRAFANA_URL` | Optional Grafana MCP endpoint override; local default is derived from `GRAFANA_PORT` |
 | `GRAFANA_PORT` | Grafana loopback host port; local default `3001` |
 | `GRAFANA_SERVICE_ACCOUNT_TOKEN` | Read-only Grafana Viewer token populated from an ignored token file only in the MCP process environment; never committed |
 
-The C++ package is `opentelemetry-cpp[otlp-http]` through vcpkg/CMake, and the extension uses OpenTelemetry JS SDK/API/exporters in its existing extension-host package. Missing Collector availability must never break analysis; exporter failures are reported to stderr while work continues. `.env`, the Viewer token and all local telemetry data are excluded from Git.
+The C++ package is `opentelemetry-cpp[otlp-http]` through vcpkg/CMake, and the extension uses OpenTelemetry JS SDK/API/exporters in its existing extension-host package. Root CMake copies the ignored repository `.env` next to the backend executable so startup can load its logging settings; explicit process environment variables take precedence. The backend emits a startup telemetry record with the settings source, global severity, and a bounded summary of component overrides, without logging unrelated `.env` values. Missing Collector availability must never break analysis; exporter failures are reported to stderr while work continues. `.env`, the Viewer token and all local telemetry data are excluded from Git.
 
 ## Validation Plan
 
