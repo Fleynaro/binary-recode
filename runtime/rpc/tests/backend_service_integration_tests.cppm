@@ -3178,6 +3178,22 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
                                        object({{"symbolId", function_id + ".parameter.0"}, {"newName", "param_1"}})));
 }
 
+/// Verifies the generated primitive header declares the variadic function type used by preserved indirect calls.
+TEST_F(BackendServiceIntegrationTest, GeneratedPrimitiveHeaderDefinesDecompilerCodeFunctionType) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto primitive_header = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/primitives.h";
+    });
+    ASSERT_NE(primitive_header, source_tree.at("files").array().end()) << "Generated primitive header is missing";
+
+    std::ifstream file{primitive_header->at("absolutePath").string(), std::ios::binary};
+    ASSERT_TRUE(file) << "Unable to read generated primitive header";
+    const std::string source{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(source.find("using code = uint8(...);"), std::string::npos) << source;
+    EXPECT_NE(source.find("using uint8 = std::uint64_t;"), std::string::npos) << source;
+}
+
 /// Verifies a complete edited prototype regenerates the function header and restores shared fixture state.
 TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndRestored) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

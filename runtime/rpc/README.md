@@ -111,7 +111,9 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   offsets because generated type descriptors do not encode methods or class
   inheritance. The existing `types/player.h` stays bound to the default Player
   types. Existing projects with saved type state retain their declarations and
-  only receive missing primitive aliases.
+  only receive missing primitive aliases. The generated `types/primitives.h`
+  also defines the decompiler-compatible `code` function type so unprototyped
+  indirect-call expressions compile without source rewriting.
 - [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
   deterministic, conservative JSON-graph contraction pass for single-use
   temporary/register COPY chains. It retains stable surviving IDs and attaches
