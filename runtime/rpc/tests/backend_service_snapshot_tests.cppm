@@ -421,7 +421,7 @@ private:
                    {"parameters", JsonValue{std::move(parameters)}}});
 }
 
-/// Verifies the reusable fixture resolver classifies exact PDB procedure and global-data names separately.
+/// Verifies the reusable fixture resolver classifies procedure, global-data, and internal static-data names separately.
 TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     const PdbSymbolResolver fixture_symbols{std::filesystem::path{RECODE_RUNTIME_RPC_FIXTURE_PATH}};
     const std::array<std::string_view, 9> function_names{
@@ -434,21 +434,17 @@ TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     EXPECT_GT(fixture_symbols.function_rva("mutual_beta"), 0U);
     EXPECT_GT(fixture_symbols.global_rva("engine_selector"), 0U);
     EXPECT_GT(fixture_symbols.global_rva("engine_state"), 0U);
+    EXPECT_GT(fixture_symbols.data_rva("engine_static_cache"), 0U);
     EXPECT_THROW(static_cast<void>(fixture_symbols.function_rva("engine_state")), std::runtime_error);
     EXPECT_THROW(static_cast<void>(fixture_symbols.global_rva("update_entity")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(fixture_symbols.global_rva("engine_static_cache")), std::runtime_error);
 }
 
 /// Verifies runtime RPC preserves the unknown eight-byte first argument even though its recovered prototype has no
 /// explicit register-storage metadata for the Windows x64 snapshot proof to consume.
 TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEightAbiWidth) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const PdbSymbolResolver fixture_symbols{fixture_path_};
-    const auto preferred_image_base =
-        std::stoull(service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(),
-                    nullptr, 0);
-    const auto function_entry =
-        preferred_image_base + fixture_symbols.function_rva("demangle_fixture::Calculator::add");
-    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
+    const auto function_id = function_id_for_pdb_name("demangle_fixture::Calculator::add");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_EQ(function.at("name").string(), "add");
     const auto& parameters = function.at("prototype").at("parameters").array();
@@ -480,8 +476,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
 
     const auto function_id = function_id_for_export("invoke_callback");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    const auto function_entry = std::stoull(function.at("entry").string(), nullptr, 0);
-    const auto function_source_name = std::format("FUN_{:X}", function_entry);
     const auto original_prototype = function.at("prototype");
     SnapshotPrototypeRestore restore_prototype{[function_id, original_prototype] {
         static_cast<void>(BackendServiceIntegrationTest::service().handle(
@@ -536,8 +530,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
                                std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -662,9 +655,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
 
     const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto target_function_id = function_id_for_export("update_entity_pointer");
-    const auto target_function = service().handle("function/get", object({{"functionId", target_function_id}}));
-    const auto target_entry = std::stoull(target_function.at("entry").string(), nullptr, 0);
-    const auto target_source_name = std::format("FUN_{:X}", target_entry);
     const auto callee_function_id = function_id_for_export("update_entity");
     const auto callee_function = service().handle("function/get", object({{"functionId", callee_function_id}}));
     const auto callee_entry = std::stoull(callee_function.at("entry").string(), nullptr, 0);
@@ -683,8 +673,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
                                std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / target_source_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(target_function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     std::filesystem::remove_all(function_test_directory / "snapshots", error);
@@ -763,8 +752,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesComputedDirectTail
 
     const auto target_function_id = function_id_for_export("update_entity_pointer");
     const auto target_function = service().handle("function/get", object({{"functionId", target_function_id}}));
-    const auto target_entry = std::stoull(target_function.at("entry").string(), nullptr, 0);
-    const auto target_source_name = std::format("FUN_{:X}", target_entry);
     const auto callee_function_id = function_id_for_export("update_entity");
     const auto callee_function = service().handle("function/get", object({{"functionId", callee_function_id}}));
     const auto original_target_prototype = target_function.at("prototype");
@@ -804,8 +791,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesComputedDirectTail
     static_cast<void>(service().handle(
         "function/prototype/set", object({{"functionId", callee_function_id}, {"prototype", entity_tick_prototype}})));
 
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / target_source_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(target_function_id);
     std::error_code error;
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
@@ -906,8 +892,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerSupportE
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_name = function.at("name").string();
-    const auto function_test_directory = project_root_ / "recode" / "functions" / function_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1173,11 +1158,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerRejectWr
 
     const auto function_id = function_id_for_export("snapshot_damage");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    // Preserve the analyzed function display name for emitted C++ declarations; its directory is entry-based.
+    // Reuse the analyzed display name for declarations and the generated project folder.
     const auto function_name = function.at("name").string();
     ASSERT_FALSE(function_name.empty()) << function.stringify();
-    // Generated ReCode folders are keyed by entry address even when analysis displays the PE export name.
-    const auto function_source_name = std::format("FUN_{:X}", std::stoull(function.at("entry").string(), nullptr, 0));
     const auto original_prototype = function.at("prototype");
     SnapshotPrototypeRestore restore_prototype{[function_id, original_prototype] {
         static_cast<void>(BackendServiceIntegrationTest::service().handle(
@@ -1216,8 +1199,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerRejectWr
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1299,7 +1281,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerRejectWr
     const auto standalone_root = project_root_ / "standalone-snapshot-damage";
     const auto recode_root = standalone_root / "recode";
     const auto build_root = recode_root / "build";
-    const auto standalone_test_directory = recode_root / "functions" / function_source_name / "build" / "tests";
+    const auto standalone_test_directory = recode_root / "functions" / function_name / "build" / "tests";
     const auto standalone_snapshot_directory = standalone_test_directory / "snapshots";
     const auto sdk_source = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
     const auto sdk_destination = recode_root / "sdk" / "patch";
@@ -1462,12 +1444,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
 
     const auto trace_source = std::filesystem::path{recorded_trace_value};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
-    const PdbSymbolResolver fixture_symbols{fixture_path_};
-    const auto image = service().handle("workspace/load", object({})).at("image");
-    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
-    const auto function_entry = preferred_image_base + fixture_symbols.function_rva("engine::Entity::~Entity");
-    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
-    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto function_id = function_id_for_pdb_name("engine::Entity::~Entity");
 
     // The snapshot RPC only accepts traces inside the active project, so isolate a copy in the suite-owned tree.
     const auto trace_directory = project_root_ / "recode" / "traces";
@@ -1479,9 +1456,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
     ASSERT_FALSE(error) << error.message();
 
     // A generated editable test folder makes this function eligible for the same RPC path used by the extension.
-    const auto function_source_name = std::format("FUN_{:X}", function_entry);
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
 
@@ -1556,7 +1531,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
 
     const auto trace_source = std::filesystem::path{recorded_trace_value};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
-    const auto function_id = function_id_for_export("mutual_alpha");
+    const auto function_id = function_id_for_pdb_name("mutual_alpha");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto workspace = service().handle("workspace/load", object({}));
     const auto preferred_image_base = std::stoull(workspace.at("image").at("preferredImageBase").string(), nullptr, 0);
@@ -1575,9 +1550,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory = project_root_ / "recode" / "functions" /
-                                         std::format("FUN_{:X}", std::stoull(function.at("entry").string(), nullptr, 0)) /
-                                         "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1617,14 +1590,12 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
     EXPECT_EQ(recursive_callee_call.at("result").at("bytes").array()[0].integer(), 6);
     EXPECT_EQ(snapshot.at("expectedReturn").at("bytes").array()[0].integer(), 7);
 
-    const auto beta_function_id = function_id_for_export("mutual_beta");
+    const auto beta_function_id = function_id_for_pdb_name("mutual_beta");
     const auto beta_function = service().handle("function/get", object({{"functionId", beta_function_id}}));
     ASSERT_EQ(std::stoull(beta_function.at("entry").string(), nullptr, 0) - preferred_image_base,
               fixture_symbols.function_rva("mutual_beta"))
         << beta_function.stringify();
-    const auto beta_test_directory =
-        project_root_ / "recode" / "functions" /
-        std::format("FUN_{:X}", std::stoull(beta_function.at("entry").string(), nullptr, 0)) / "build" / "tests";
+    const auto beta_test_directory = test_directory_for_function(beta_function_id);
     std::filesystem::create_directories(beta_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue beta_result;
@@ -1676,11 +1647,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
     const auto trace_source = std::filesystem::path{recorded_trace_value};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
     const PdbSymbolResolver fixture_symbols{fixture_path_};
-    const auto image = service().handle("workspace/load", object({})).at("image");
-    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
-    const auto function_entry = preferred_image_base + fixture_symbols.function_rva("engine::ScriptAsset::size");
-    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
-    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto function_id = function_id_for_pdb_name("engine::ScriptAsset::size");
     // The RPC validates that the trace belongs to the project, so replay a suite-owned copy of the analyzer trace.
     const auto trace_directory = project_root_ / "recode" / "traces";
     std::error_code error;
@@ -1690,9 +1657,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_source_name = std::format("FUN_{:X}", function_entry);
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1763,12 +1728,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
 
     const auto trace_source = std::filesystem::path{recorded_trace_value};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
-    const PdbSymbolResolver fixture_symbols{fixture_path_};
-    const auto image = service().handle("workspace/load", object({})).at("image");
-    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
-    const auto function_entry = preferred_image_base + fixture_symbols.function_rva("abort_path_two");
-    const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
-    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto function_id = function_id_for_pdb_name("abort_path_two");
     // Snapshot creation accepts only traces registered to this project, so copy the recording into its trace folder.
     const auto trace_directory = project_root_ / "recode" / "traces";
     std::error_code error;
@@ -1778,9 +1738,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_source_name = std::format("FUN_{:X}", function_entry);
-    const auto function_test_directory =
-        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
+    const auto function_test_directory = test_directory_for_function(function_id);
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1849,8 +1807,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto image = service().handle("workspace/load", object({})).at("image");
-    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
     const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto fixture_module = fixture_path_.filename().string();
     const auto update_entity_rva = fixture_symbols.function_rva("update_entity");
@@ -1867,16 +1823,13 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
 
     for (const auto function_name : requested_targets) {
         const auto relative_entry = fixture_symbols.function_rva(function_name);
-        // Entry lookup uses the analyzed image base, keeping the test independent of the fixture's preferred VA.
-        const auto function_entry = preferred_image_base + relative_entry;
-        const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
+        const auto function_id = function_id_for_pdb_name(function_name);
         const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-        ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0), function_entry) << function.stringify();
+        const auto preferred_entry = preferred_image_base() + relative_entry;
+        ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0), preferred_entry) << function.stringify();
 
-        // The editable test folder remains entry-keyed; derive its current entry from the PDB name above.
-        const auto function_source_name = std::format("FUN_{:X}", function_entry);
-        const auto function_test_directory =
-            project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
+        // Use the projected symbol spelling because project folders follow the active analyzer's naming policy.
+        const auto function_test_directory = test_directory_for_function(function_id);
         std::filesystem::create_directories(function_test_directory, error);
         ASSERT_FALSE(error) << error.message();
         const auto snapshot_directory = function_test_directory / "snapshots";

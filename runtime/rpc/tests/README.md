@@ -10,7 +10,7 @@ the VS Code extension. They cover standards-compliant JSON values,
 stdout/stderr separation, and an executable-level request exchange that
 exercises PE loading and analyzer state through `recode-backend`. The process
 input is redirected from a finite file so the server receives EOF and exits
-deterministically. The real PE query tests also verify that `FUN_1400013A0`
+deterministically. The real PE query tests also verify that `abort_path_three`
 splits its conditional `JZ` into target and fallthrough blocks, reports both
 edges, and maps each returned instruction to its owning block.
 
@@ -79,15 +79,16 @@ they do not classify register storage as a parameter or call argument. Typed
 frontend validation is covered by [`../../../re-vscode/extension/tests/backendClient.test.ts`](../../../re-vscode/extension/tests/backendClient.test.ts).
 
 The suite also inspects the generated `.cpp` and `.h` for the real
-`FUN_140001B00` fixture to ensure an unspecified calling convention is not emitted
-and its direct call to `FUN_140001AF0` remains present. Their existing contract assertions remain in
+`mutual_beta` caller and `mutual_alpha` callee to ensure an unspecified calling convention is not emitted
+and the direct recursive call remains present. Their existing contract assertions remain in
 [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm)
 so the refactor does not change the GoogleTest target or test invocation.
 
 The Windows runtime-patch fixtures also include
 [`runtime_patch_analyzer_test_dll.cppm`](runtime_patch_analyzer_test_dll.cppm),
-which registers a hook at the analyzer PE's `filler_engine_a` RVA and writes a
-marker into the launched target's working directory.
+which resolves the analyzer PE's exported `filler_engine_a` name during explicit
+initialization, registers a hook at its current RVA, and writes a marker into the
+launched target's working directory.
 `RuntimePatchLaunchInjectsAnalyzerHookAndWritesMarker` exercises
 `debug/launch` with `runtimePatchPath`, checks initializer status `1`, continues
 the analyzer fixture, and verifies the marker contents.

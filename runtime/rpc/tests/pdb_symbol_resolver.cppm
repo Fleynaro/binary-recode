@@ -34,6 +34,35 @@ public:
     /// @throws std::runtime_error If the PDB does not contain exactly one RVA for this global data name.
     [[nodiscard]] std::uint64_t global_rva(std::string_view source_name) const;
 
+    /// Returns the PE-relative address of any named PDB data record, including internal-linkage static storage.
+    /// @param source_name Case-sensitive source-level data name represented by the PDB.
+    /// @return Image-relative address suitable for adding to the loaded image base.
+    /// @throws std::runtime_error If the PDB does not contain exactly one data record with this name.
+    [[nodiscard]] std::uint64_t data_rva(std::string_view source_name) const;
+
+    /// Adds a procedure RVA to the preferred image base with checked arithmetic.
+    /// @param source_name Case-sensitive source-level or qualified procedure name represented by the PDB.
+    /// @param preferred_image_base Preferred base read from the PE image or project workspace.
+    /// @return Preferred virtual address of the named PDB procedure.
+    /// @throws std::runtime_error If the symbol is missing, ambiguous, or the address overflows.
+    [[nodiscard]] std::uint64_t function_address(std::string_view source_name,
+                                                 std::uint64_t preferred_image_base) const;
+
+    /// Adds a global data RVA to the preferred image base with checked arithmetic.
+    /// @param source_name Case-sensitive source-level global data name represented by the PDB.
+    /// @param preferred_image_base Preferred base read from the PE image or project workspace.
+    /// @return Preferred virtual address of the named global data record.
+    /// @throws std::runtime_error If the symbol is missing, ambiguous, or the address overflows.
+    [[nodiscard]] std::uint64_t global_address(std::string_view source_name,
+                                               std::uint64_t preferred_image_base) const;
+
+    /// Adds any named PDB data RVA, including internal-linkage static storage, to the preferred image base.
+    /// @param source_name Case-sensitive source-level data name represented by the PDB.
+    /// @param preferred_image_base Preferred base read from the PE image or project workspace.
+    /// @return Preferred virtual address of the named PDB data record.
+    /// @throws std::runtime_error If the symbol is missing, ambiguous, or the address overflows.
+    [[nodiscard]] std::uint64_t data_address(std::string_view source_name, std::uint64_t preferred_image_base) const;
+
 private:
     /// Converts a requested section-relative symbol into an RVA with checked section and arithmetic bounds.
     /// @param symbol Parsed PDB symbol whose one-based section and offset locate the requested item.
@@ -56,6 +85,8 @@ private:
     std::map<std::string, std::set<std::uint64_t>> functions_;
     /// Maps each exact PDB global data name to its distinct section-translated image-relative addresses.
     std::map<std::string, std::set<std::uint64_t>> globals_;
+    /// Maps every exact PDB data spelling, including S_LDATA32 records, for internal-linkage fixture variables.
+    std::map<std::string, std::set<std::uint64_t>> data_;
 };
 
 } // namespace recode::runtime::rpc::tests
@@ -80,6 +111,7 @@ PdbSymbolResolver::PdbSymbolResolver(const std::filesystem::path& binary_path, c
     for (const auto& symbol : parsed_pdb->symbols) {
         auto is_function = symbol.function;
         auto is_global = symbol.kind == "data" && symbol.global;
+        auto is_data = symbol.kind == "data";
         if (symbol.kind == "public" && symbol.global) {
             if (symbol.section == 0U || symbol.section > parsed_image->sections().size())
                 throw std::runtime_error("PDB public symbol refers to an invalid PE section: " + symbol.name);
@@ -88,12 +120,12 @@ PdbSymbolResolver::PdbSymbolResolver(const std::filesystem::path& binary_path, c
             // or global-data record. PE section permissions distinguish those public code entries from global data.
             is_function = (section.characteristics & pe::section_characteristics::memory_execute) != 0U;
             is_global = !is_function;
+            is_data = is_global;
         }
 
-        // Global records and public data have stable module identities; S_LDATA32 stays out of this index even when
-        // a function-local variable happens to share a source spelling.
-        auto* destination = is_function ? &functions_ : is_global ? &globals_ : nullptr;
-        if (destination == nullptr)
+        // The strict global map accepts only global records, while the broad data map also lets tests identify
+        // internal-linkage storage such as a file-scope static; ambiguous local-static spellings are rejected later.
+        if (!is_function && !is_global && !is_data)
             continue;
 
         const auto address = symbol_rva(symbol, parsed_image->sections());
@@ -101,9 +133,18 @@ PdbSymbolResolver::PdbSymbolResolver(const std::filesystem::path& binary_path, c
         const auto source_name = decoded_name.valid && decoded_name.function == is_function
                                      ? decoded_name.qualified_name
                                      : symbol.name;
-        (*destination)[source_name].insert(address);
-        // Preserve direct access to the actual record spelling for tests that intentionally inspect mangled names.
-        (*destination)[symbol.name].insert(address);
+        if (is_function) {
+            functions_[source_name].insert(address);
+            functions_[symbol.name].insert(address);
+        }
+        if (is_global) {
+            globals_[source_name].insert(address);
+            globals_[symbol.name].insert(address);
+        }
+        if (is_data) {
+            data_[source_name].insert(address);
+            data_[symbol.name].insert(address);
+        }
     }
 }
 
@@ -113,6 +154,37 @@ std::uint64_t PdbSymbolResolver::function_rva(std::string_view source_name) cons
 
 std::uint64_t PdbSymbolResolver::global_rva(std::string_view source_name) const {
     return require_rva(globals_, source_name, "global");
+}
+
+std::uint64_t PdbSymbolResolver::data_rva(std::string_view source_name) const {
+    return require_rva(data_, source_name, "data");
+}
+
+std::uint64_t PdbSymbolResolver::function_address(std::string_view source_name,
+                                                 std::uint64_t preferred_image_base) const {
+    const auto rva = function_rva(source_name);
+    if (rva > (std::numeric_limits<std::uint64_t>::max)() - preferred_image_base)
+        throw std::runtime_error("Fixture PDB function address overflows the preferred image base: " +
+                                 std::string{source_name});
+    return preferred_image_base + rva;
+}
+
+std::uint64_t PdbSymbolResolver::global_address(std::string_view source_name,
+                                               std::uint64_t preferred_image_base) const {
+    const auto rva = global_rva(source_name);
+    if (rva > (std::numeric_limits<std::uint64_t>::max)() - preferred_image_base)
+        throw std::runtime_error("Fixture PDB global address overflows the preferred image base: " +
+                                 std::string{source_name});
+    return preferred_image_base + rva;
+}
+
+std::uint64_t PdbSymbolResolver::data_address(std::string_view source_name,
+                                              std::uint64_t preferred_image_base) const {
+    const auto rva = data_rva(source_name);
+    if (rva > (std::numeric_limits<std::uint64_t>::max)() - preferred_image_base)
+        throw std::runtime_error("Fixture PDB data address overflows the preferred image base: " +
+                                 std::string{source_name});
+    return preferred_image_base + rva;
 }
 
 std::uint64_t PdbSymbolResolver::symbol_rva(const recode::pdb::universal::PdbSymbol& symbol,

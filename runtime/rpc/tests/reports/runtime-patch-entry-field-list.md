@@ -1,12 +1,12 @@
-# HYP-RPC-LIST-B00-01: runtime-patch entry field is discoverable
+# HYP-RPC-LIST-TEXTURE-SIZE-01: runtime-patch entry field is discoverable
 
-The real runtime-patch function at `0x140001B00` reads a four-byte value from its entry pointer at `+0x10`. Candidate decompilation publishes the exact DFG, and function-scoped listing must return the type-unknown field even though its proof is an evidence link rather than a required owner.
+The real runtime-patch function selected by PDB symbol `engine::TextureAsset::size` reads a four-byte value from its entry object at `+0x10`. Candidate decompilation publishes the exact DFG, and function-scoped listing must return the type-unknown field even though its proof is an evidence link rather than a required owner.
 
 ## Observed list row
 
 | Property | Result |
 |---|---|
-| Function entry | `0x140001B00` |
+| PDB function name | `engine::TextureAsset::size` |
 | Field byte offset | `0x10` |
 | Storage width | 4 bytes |
 | Member type | unknown |

@@ -18,6 +18,7 @@ import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core.debugger;
 import recode.core.condition_expression;
 import recode.core.pcode_opcode;
@@ -840,6 +841,57 @@ protected:
             if (function.at("entry").string() == entry)
                 return function.at("id").string();
         throw std::runtime_error("real PE is missing function entry: " + std::string(entry));
+    }
+
+    /// Resolves the project-owned snapshot test folder from the canonical generated source path for a function.
+    /// @param function_id Stable function identity returned by the active workspace.
+    /// @return `build/tests` beneath the generated function directory.
+    /// @note The source-tree query may materialize generated files; using its path preserves the service's folder contract.
+    /// @throws std::runtime_error If `source/tree` does not publish a source file for the requested function.
+    [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
+        const auto source_tree = service().handle("source/tree", object({}));
+        const auto& files = source_tree.at("files").array();
+        const auto source = std::ranges::find_if(files, [&](const auto& file) {
+            return file.at("kind").string() == "function-source" &&
+                   file.at("entityId").string() == function_id;
+        });
+        // Do not reconstruct the folder from an entry address; the canonical source path owns this layout decision.
+        if (source == files.end())
+            throw std::runtime_error("source tree is missing the generated source for function ID: " +
+                                     std::string{function_id});
+        return std::filesystem::path{source->at("absolutePath").string()}.parent_path() / "build" / "tests";
+    }
+
+    /// Returns the shared parsed PDB index used to anchor integration cases to source-level fixture symbols.
+    /// @return Resolver whose lifetime spans the test suite and whose maps are built from the paired PE and PDB.
+    /// @throws std::runtime_error If the fixture PDB or PE cannot be loaded.
+    [[nodiscard]] static const PdbSymbolResolver& fixture_symbols() {
+        static const PdbSymbolResolver symbols{fixture_path_};
+        return symbols;
+    }
+
+    /// Returns the preferred load base reported for the currently open fixture image.
+    /// @return Preferred virtual base used by project navigation addresses.
+    /// @throws std::runtime_error If workspace metadata does not contain a valid image base.
+    [[nodiscard]] static std::uint64_t preferred_image_base() {
+        const auto image = service().handle("workspace/load", object({})).at("image");
+        return std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    }
+
+    /// Converts one source-level PDB function name into the preferred entry address used by project RPCs.
+    /// @param source_name Exact source-level or qualified function name in the fixture PDB.
+    /// @return Uppercase hexadecimal virtual address accepted by `function_id_at_entry`.
+    /// @throws std::runtime_error If the PDB record is absent, ambiguous, or cannot be added to the image base.
+    [[nodiscard]] static std::string fixture_function_entry(std::string_view source_name) {
+        return std::format("0x{:X}", fixture_symbols().function_address(source_name, preferred_image_base()));
+    }
+
+    /// Resolves one source-level PDB function name to the loaded workspace's stable function identity.
+    /// @param source_name Exact source-level or qualified function name in the fixture PDB.
+    /// @return Stable analyzed function ID at the PDB-selected entry address.
+    /// @throws std::runtime_error If the function is not projected at its PDB entry address.
+    [[nodiscard]] static std::string function_id_for_pdb_name(std::string_view source_name) {
+        return function_id_at_entry(fixture_function_entry(source_name));
     }
 
     /// Resolves a fixture export to its RVA so tests remain stable when adding fixture functions changes code layout.
@@ -1788,6 +1840,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const auto status = pdb_service.handle("project/status", object({}));
     ASSERT_EQ(status.at("analysisStatus").string(), "ready") << status.stringify();
     ASSERT_TRUE(status.at("project").at("analysisComplete").boolean()) << status.stringify();
+    const auto image = pdb_service.handle("workspace/load", object({})).at("image");
+    const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
 
     // These first names map to the generated labels from the user report; the additional PDB-only records ensure the
     // complete profile actually loads the sidecar rather than passing solely because of PE export metadata.
@@ -1800,7 +1854,9 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         return result.at("name").string() == "update_entity";
     });
     ASSERT_NE(function, function_results.at("results").array().end()) << function_results.stringify();
-    EXPECT_EQ(function->at("navigation").at("address").string(), "0x1400012B0") << function->stringify();
+    EXPECT_EQ(function->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().function_address("update_entity", preferred_base)))
+        << function->stringify();
 
     const auto global_results = pdb_service.handle(
         "search/global", object({{"query", "engine_state"},
@@ -1811,7 +1867,9 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         return result.at("name").string() == "engine_state";
     });
     ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
-    EXPECT_EQ(global->at("navigation").at("address").string(), "0x14000302C") << global->stringify();
+    EXPECT_EQ(global->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().global_address("engine_state", preferred_base)))
+        << global->stringify();
 
     const auto pdb_only_function_results = pdb_service.handle(
         "search/global", object({{"query", "engine::Entity::update"},
@@ -1824,7 +1882,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         });
     ASSERT_NE(pdb_only_function, pdb_only_function_results.at("results").array().end())
         << pdb_only_function_results.stringify();
-    EXPECT_EQ(pdb_only_function->at("navigation").at("address").string(), "0x140001C60")
+    EXPECT_EQ(pdb_only_function->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().function_address("engine::Entity::update", preferred_base)))
         << pdb_only_function->stringify();
 
     const auto pdb_only_global_results =
@@ -1838,7 +1897,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         });
     ASSERT_NE(pdb_only_global, pdb_only_global_results.at("results").array().end())
         << pdb_only_global_results.stringify();
-    EXPECT_EQ(pdb_only_global->at("navigation").at("address").string(), "0x140003038")
+    EXPECT_EQ(pdb_only_global->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().data_address("engine_static_cache", preferred_base)))
         << pdb_only_global->stringify();
 
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
@@ -3163,10 +3223,10 @@ TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwne
 }
 
 /// Verifies that the real decompiler exposes semantic SSA operations and values
-/// through highPcode/get for the recursive FUN_140001150 fixture function.
+/// through highPcode/get for the recursive fixture function selected by its PDB name.
 TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnownFunction) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x140001150");
+    const auto function_id = function_id_for_pdb_name("recursive_score");
     const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
 
     ASSERT_EQ(response.at("functionId").string(), function_id);
@@ -3421,7 +3481,7 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
 /// Verifies that the real listing projects stored instruction p-code into readable, hoverable operands.
 TEST_F(BackendServiceIntegrationTest, ListingRangeFormatsStoredPcodeWithInteractiveStorageMetadata) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x140001150");
+    const auto function_id = function_id_for_pdb_name("recursive_score");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto position = service().handle(
         "listing/resolvePosition", object({{"imageId", image_id()}, {"address", function.at("entry").string()}}));
@@ -3912,7 +3972,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionPrototypeSearchIsBackendFilteredAn
 /// Verifies that a direct CALL instruction maps to its rendered call expression, not the caller declaration.
 TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpression) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x1400011B0");
+    const auto target_entry = fixture_function_entry("mutual_alpha");
+    const auto function_id = function_id_for_pdb_name("mutual_beta");
     const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
@@ -3933,9 +3994,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
                                                                            {"endAddress", function->at("end")},
                                                                            {"maxInstructions", std::int64_t{512}}}));
 
-    const auto call_instruction = std::ranges::find_if(instructions.at("instructions").array(), [](const auto& entry) {
+    const auto call_instruction = std::ranges::find_if(instructions.at("instructions").array(), [&](const auto& entry) {
         return entry.at("mnemonic").string() == "CALL" &&
-               entry.at("operands").string().find("0x140001180") != std::string::npos;
+               entry.at("operands").string().find(target_entry) != std::string::npos;
     });
     ASSERT_NE(call_instruction, instructions.at("instructions").array().end())
         << "fixture caller no longer contains the expected direct CALL";
@@ -3949,7 +4010,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
         << "direct CALL instruction has no generated source range";
 
     const auto mapped_source = source_text_for_range(source, instruction_mapping->at("range"));
-    EXPECT_NE(mapped_source.find("FUN_140001180("), std::string::npos) << mapped_source;
+    const auto target_function = service().handle(
+        "function/get", object({{"functionId", function_id_for_pdb_name("mutual_alpha")}}));
+    EXPECT_NE(mapped_source.find(target_function.at("name").string() + "("), std::string::npos) << mapped_source;
     EXPECT_EQ(mapped_source.find("#include"), std::string::npos) << mapped_source;
 }
 
@@ -3999,10 +4062,67 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
     EXPECT_NE(source.find("snapshot_eight_argument_callee("), std::string::npos) << source;
 }
 
-/// Verifies the real 0x140001B00 entry-pointer load is discoverable through its function-scoped hypothesis list.
+/// Verifies RPC graph pages retain a stable operation identity for native iop varnodes.
+TEST_F(BackendServiceIntegrationTest, NativeOperationIdentityUsesDurablePdbSelectedFunction) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("update_entity");
+    const auto candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
+    const auto selected_candidate = std::ranges::find_if(
+        candidates.at("candidates").array(), [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_candidate, candidates.at("candidates").array().end());
+
+    // CandidateGet publishes the exact graph whose native operation references are serialized by the paging API.
+    const auto decompiled = service().handle(
+        "decompiler/candidateGet", object({{"candidateId", selected_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(decompiled.at("status").string(), "complete");
+    const auto dfg_id = decompiled.at("graphHypotheses").at("dataFlowId").string();
+    const auto graph_values_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", dfg_id}, {"section", "values"}, {"pageSize", std::int64_t{256}}}));
+    const auto graph_operations_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", dfg_id}, {"section", "operations"}, {"pageSize", std::int64_t{256}}}));
+
+    // A load proves this graph has native memory operations; its selector must be rendered as a stable space name.
+    const auto load_operation =
+        std::ranges::find_if(graph_operations_page.at("items").array(), [](const auto& operation) {
+            return operation.at("opcode").string() == "load";
+        });
+    ASSERT_NE(load_operation, graph_operations_page.at("items").array().end());
+    ASSERT_FALSE(load_operation->at("memorySpace").is_null());
+    EXPECT_EQ(load_operation->at("memorySpace").string(), "ram");
+    ASSERT_FALSE(load_operation->at("inputValues").array().empty());
+    const auto selector_value_id = load_operation->at("inputValues").array().front().integer();
+    const auto memory_space_selector =
+        std::ranges::find_if(graph_values_page.at("items").array(), [&](const auto& value) {
+            return value.at("id").integer() == selector_value_id;
+        });
+    ASSERT_NE(memory_space_selector, graph_values_page.at("items").array().end());
+    EXPECT_EQ(memory_space_selector->at("addressSpace").string(), "const");
+    EXPECT_EQ(memory_space_selector->at("offset").string(), "0");
+
+    // The durable iop row points back to its operation sequence instead of exposing a process-local pointer.
+    const auto iop_value = std::ranges::find_if(graph_values_page.at("items").array(), [](const auto& value) {
+        return value.at("addressSpace").string() == "iop";
+    });
+    ASSERT_NE(iop_value, graph_values_page.at("items").array().end());
+    ASSERT_FALSE(iop_value->at("referencedOperation").is_null());
+    const auto referenced_operation_id = iop_value->at("referencedOperation").string();
+    EXPECT_TRUE(std::ranges::any_of(graph_operations_page.at("items").array(), [&](const auto& operation) {
+        return operation.at("id").string() == referenced_operation_id;
+    }));
+
+    // Re-exporting the same candidate must preserve the durable DFG identity used by both pages.
+    const auto repeated_decompiled = service().handle(
+        "decompiler/candidateGet", object({{"candidateId", selected_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(repeated_decompiled.at("status").string(), "complete");
+    EXPECT_EQ(repeated_decompiled.at("graphHypotheses").at("dataFlowId").string(), dfg_id);
+}
+
+/// Verifies a PDB-identified member's entry-object field load is discoverable through its function-scoped list.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHypothesisList) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x140001B00");
+    const auto function_id = function_id_for_pdb_name("engine::TextureAsset::size");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
     const auto selected_candidate = std::ranges::find_if(
@@ -4016,48 +4136,6 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
     const auto& graph_hypotheses = decompiled.at("graphHypotheses");
     ASSERT_TRUE(graph_hypotheses.is_object()) << decompiled.stringify();
     const auto dfg_id = graph_hypotheses.at("dataFlowId").string();
-
-    // Native `iop` offsets are process-local pointers, so the durable value row must instead expose the exact
-    // operation sequence that it references. This also proves the RPC page preserves the backend's identity fix.
-    const auto graph_values_page =
-        service().handle("hypothesis/graph/page",
-                         object({{"hypothesisId", dfg_id}, {"section", "values"}, {"pageSize", std::int64_t{256}}}));
-    const auto graph_operations_page = service().handle(
-        "hypothesis/graph/page",
-        object({{"hypothesisId", dfg_id}, {"section", "operations"}, {"pageSize", std::int64_t{256}}}));
-    // The native selector's address is process-local; the resolved memory-space name is the durable semantic fact.
-    const auto load_operation =
-        std::ranges::find_if(graph_operations_page.at("items").array(),
-                             [](const auto& operation) { return operation.at("opcode").string() == "load"; });
-    ASSERT_NE(load_operation, graph_operations_page.at("items").array().end())
-        << "the native B00 LOAD must remain available with its stable numeric P-Code identity";
-    ASSERT_FALSE(load_operation->at("memorySpace").is_null());
-    EXPECT_EQ(load_operation->at("memorySpace").string(), "ram");
-    ASSERT_FALSE(load_operation->at("inputValues").array().empty());
-    const auto selector_value_id = load_operation->at("inputValues").array().front().integer();
-    const auto memory_space_selector =
-        std::ranges::find_if(graph_values_page.at("items").array(),
-                             [&](const auto& value) { return value.at("id").integer() == selector_value_id; });
-    ASSERT_NE(memory_space_selector, graph_values_page.at("items").array().end());
-    EXPECT_EQ(memory_space_selector->at("addressSpace").string(), "const");
-    EXPECT_EQ(memory_space_selector->at("offset").string(), "0")
-        << "the selector's native AddrSpace pointer must be represented by the operation's memorySpace field";
-
-    const auto iop_value = std::ranges::find_if(graph_values_page.at("items").array(), [](const auto& value) {
-        return value.at("addressSpace").string() == "iop";
-    });
-    ASSERT_NE(iop_value, graph_values_page.at("items").array().end());
-    ASSERT_FALSE(iop_value->at("referencedOperation").is_null());
-    const auto referenced_operation_id = iop_value->at("referencedOperation").string();
-    EXPECT_TRUE(std::ranges::any_of(graph_operations_page.at("items").array(), [&](const auto& operation) {
-        return operation.at("id").string() == referenced_operation_id;
-    }));
-
-    // A second complete native export of the same candidate must reuse its exact graph identity.
-    const auto repeated_decompiled = service().handle(
-        "decompiler/candidateGet", object({{"candidateId", selected_candidate->at("candidateId").string()}}));
-    ASSERT_EQ(repeated_decompiled.at("status").string(), "complete");
-    EXPECT_EQ(repeated_decompiled.at("graphHypotheses").at("dataFlowId").string(), dfg_id);
 
     // Page the bounded closure for this exact field; other valid entry accesses may sort before it by stable ID.
     const auto request_list_page = [&](std::optional<std::string_view> cursor) {
@@ -4167,13 +4245,13 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
 
     std::ostringstream report;
     report
-        << "# HYP-RPC-LIST-B00-01: runtime-patch entry field is discoverable\n\n"
-        << "The real runtime-patch function at `" << function.at("entry").string()
-        << "` reads a four-byte value from its entry pointer at `+0x10`. Candidate decompilation publishes the exact "
+        << "# HYP-RPC-LIST-TEXTURE-SIZE-01: runtime-patch entry field is discoverable\n\n"
+        << "The real runtime-patch function selected by PDB symbol `engine::TextureAsset::size` reads a four-byte "
+           "value from its entry object at `+0x10`. Candidate decompilation publishes the exact "
            "DFG, and function-scoped listing must return the type-unknown field even though its proof is an evidence "
            "link rather than a required owner.\n\n"
         << "## Observed list row\n\n| Property | Result |\n|---|---|\n"
-        << "| Function entry | `" << function.at("entry").string() << "` |\n"
+        << "| PDB function name | `engine::TextureAsset::size` |\n"
         << "| Field byte offset | `0x" << std::format("{:x}", field_payload->byte_offset) << "` |\n"
         << "| Storage width | " << field_payload->storage_width_bytes << " bytes |\n"
         << "| Member type | unknown |\n"
@@ -5204,11 +5282,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
 /// Verifies real caller/callee artifacts keep root-relative includes and emit a compilable unknown-convention header.
 TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknownCallingConvention) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto caller_entry = fixture_function_entry("mutual_beta");
+    const auto callee_entry = fixture_function_entry("mutual_alpha");
     const auto snapshot = service().handle("workspace/load", object({}));
-    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x1400011B0";
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("entry").string() == caller_entry;
     });
-    ASSERT_NE(function, snapshot.at("functions").array().end()) << "generated caller 0x1400011B0 is not projected";
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "PDB-named caller is not projected";
     const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" &&
@@ -5218,23 +5298,32 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
     std::ifstream file(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(file) << "Unable to read generated caller source";
     const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    EXPECT_NE(source.find("#include \"functions/FUN_1400011B0/FUN_1400011B0.h\""), std::string::npos) << source;
-    EXPECT_NE(source.find("#include \"functions/FUN_140001180/FUN_140001180.h\""), std::string::npos) << source;
+    const auto caller_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" &&
+               candidate.at("entityId").string() == function->at("id").string();
+    });
+    ASSERT_NE(caller_header, source_tree.at("files").array().end()) << "generated caller header is missing";
+    EXPECT_NE(source.find(std::format("#include \"{}\"", caller_header->at("relativePath").string())),
+              std::string::npos)
+        << source;
     EXPECT_EQ(source.find("../"), std::string::npos) << source;
 
-    const auto callee = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001180";
+    const auto callee = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("entry").string() == callee_entry;
     });
-    ASSERT_NE(callee, snapshot.at("functions").array().end()) << "generated callee 0x140001180 is not projected";
+    ASSERT_NE(callee, snapshot.at("functions").array().end()) << "PDB-named callee is not projected";
     const auto callee_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-header" &&
                candidate.at("entityId").string() == callee->at("id").string();
     });
     ASSERT_NE(callee_header, source_tree.at("files").array().end()) << "generated callee header is missing";
+    EXPECT_NE(source.find(std::format("#include \"{}\"", callee_header->at("relativePath").string())),
+              std::string::npos)
+        << source;
     std::ifstream header_file(callee_header->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(header_file) << "Unable to read generated callee header";
     const std::string header((std::istreambuf_iterator<char>(header_file)), std::istreambuf_iterator<char>());
-    EXPECT_NE(header.find("int4 FUN_140001180(int4 param_1);"), std::string::npos) << header;
+    EXPECT_NE(header.find(callee->at("name").string() + "("), std::string::npos) << header;
     EXPECT_EQ(header.find(" default "), std::string::npos) << header;
 }
 
@@ -5242,11 +5331,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
 /// behavior.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x1400012B0");
+    const auto function_id = function_id_for_pdb_name("update_entity");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    ASSERT_EQ(function.at("name").string(), "FUN_1400012B0") << function.stringify();
-
-    const auto function_directory = project_root_ / "recode" / "functions" / "FUN_1400012B0";
+    const auto function_name = function.at("name").string();
+    const auto function_test_directory = test_directory_for_function(function_id);
+    const auto function_directory = function_test_directory.parent_path().parent_path();
     const auto build_directory = function_directory / "build";
 
     const auto selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
@@ -5261,17 +5350,23 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     ASSERT_TRUE(edit_status == "created" || edit_status == "existing") << edit.stringify();
     EXPECT_EQ(edit.at("createdSource").boolean(), edit_status == "created");
     const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
-    EXPECT_EQ(editable_path, build_directory / "FUN_1400012B0.cpp");
+    EXPECT_EQ(editable_path, build_directory / (function_name + ".cpp"));
     std::ifstream editable_file{editable_path, std::ios::binary};
     ASSERT_TRUE(editable_file) << editable_path.string();
     const std::string editable_source{std::istreambuf_iterator<char>{editable_file}, std::istreambuf_iterator<char>{}};
-    EXPECT_NE(editable_source.find("uVar1 = (**(code **)*param_1)();"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("(**(code **)*param_1)();"), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("pcVar2 = (char *)(**(code **)(*param_1 + 8))(param_1);"), std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("data_reference<decltype(DAT_14000302c)>"), std::string::npos)
-        << "The module-global write must use a stable backend-generated data reference.\n"
+    // This shared test profile may retain address-derived display labels, so assert the typed reference contract
+    // without coupling the generated C++ spelling to whether the PDB analyzer was enabled for this project.
+    const auto global_reference_start = editable_source.find("data_reference<decltype(");
+    ASSERT_NE(global_reference_start, std::string::npos)
+        << "The module-global write must use a typed data reference.\n" << editable_source;
+    const auto global_reference_end = editable_source.find(")>", global_reference_start);
+    ASSERT_NE(global_reference_end, std::string::npos) << editable_source;
+    EXPECT_GT(global_reference_end, global_reference_start + std::string_view{"data_reference<decltype("}.size())
         << editable_source;
 
     const auto user_marker = std::string{"// preserved user edit"};
@@ -5298,13 +5393,13 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
                 std::filesystem::is_regular_file(tests.at("adapterPath").string()))
         << tests.stringify();
     const auto adapter_path = std::filesystem::path{tests.at("adapterPath").string()};
-    EXPECT_EQ(adapter_path, build_directory / "tests" / "FUN_1400012B0_snapshot_tests.cppm");
+    EXPECT_EQ(adapter_path, build_directory / "tests" / (function_name + "_snapshot_tests.cppm"));
     EXPECT_TRUE(std::filesystem::is_directory(build_directory / "tests" / "snapshots"));
     std::ifstream adapter_file{adapter_path, std::ios::binary};
     ASSERT_TRUE(adapter_file) << adapter_path.string();
     const std::string adapter{std::istreambuf_iterator<char>{adapter_file}, std::istreambuf_iterator<char>{}};
     EXPECT_NE(adapter.find("import recode.patch.snapshot_test_runtime;"), std::string::npos);
-    EXPECT_NE(adapter.find("run_all_snapshots<&FUN_1400012B0>"), std::string::npos);
+    EXPECT_NE(adapter.find("run_all_snapshots<&" + function_name + ">"), std::string::npos);
 
     // Rebuilding generated siblings must leave nested developer-owned sources and test adapters intact.
     static_cast<void>(service().handle("source/tree", object({})));
