@@ -1,3 +1,7 @@
+// Implements the PE loader's owned, checked parsing model. The public value types keep file offsets, RVAs, and
+// preferred virtual addresses distinct, while `LoadedPeImage` exposes immutable metadata and mapped bytes to
+// callers without depending on Ghidra's Program/Memory database. The private Reader and Parser stages validate
+// attacker-controlled ranges before decoding headers, mapping sections, and interpreting supported directories.
 export module pe_loader;
 
 import std;
@@ -12,630 +16,1074 @@ import std;
 
 export namespace pe {
 
+/// One byte from the original PE file or its mapped image; bytes are retained verbatim unless a parsed value is
+/// derived.
 using Byte = std::uint8_t;
+/// A 32-bit offset relative to the loaded image base; it is not interchangeable with a file offset or virtual address.
 using Rva = std::uint32_t;
+/// A 64-bit position in the on-disk file, allowing checked arithmetic before conversion to process-sized indices.
 using FileOffset = std::uint64_t;
+/// A 64-bit preferred virtual address formed from ImageBase plus an in-image RVA after overflow validation.
 using Va = std::uint64_t;
 
 /// Identifies a failure found while validating or decoding a PE file.
 enum class ParseErrorCode {
+    /// Input contains no bytes, so even the DOS signature cannot be examined.
     empty_input,
+    /// The file entry point could not open, size, or completely read the requested file.
     io_failure,
+    /// A fixed record, string, or declared byte range extends beyond available input.
     truncated,
+    /// The DOS header does not contain the required `MZ` signature.
     invalid_dos_signature,
+    /// The NT header location does not contain the required `PE\0\0` signature.
     invalid_pe_signature,
+    /// `e_lfanew` points before the DOS header end or outside the file.
     invalid_dos_offset,
+    /// The optional header has an unsupported magic or omits fields required by its declared format.
     invalid_optional_header,
+    /// Section or file alignment values violate the loader's checked mapping requirements.
     invalid_alignment,
+    /// The declared image size cannot safely contain the mapped headers and sections.
     invalid_image_size,
+    /// The section-header table is incomplete or cannot be represented within the input.
     invalid_section_table,
+    /// A section's raw or virtual extent overflows or conflicts with the validated image range.
     invalid_section_range,
+    /// A data directory or its referenced table/payload is malformed or out of bounds.
     invalid_directory,
+    /// Import descriptors, thunk records, or import names violate their expected structure.
     invalid_import,
+    /// Export tables, ordinals, names, or target RVAs are inconsistent or out of range.
     invalid_export,
+    /// A base-relocation block or relocation target is malformed.
     invalid_relocation,
+    /// Debug directory metadata or a decoded debug payload is malformed.
     invalid_debug_data,
+    /// Resource-tree metadata, path entries, or payload ranges are invalid.
     invalid_resource,
+    /// A file-offset certificate record is truncated or has an invalid declared extent.
     invalid_certificate,
+    /// A structurally valid construct requests behavior this parser does not implement.
     unsupported,
+    /// A configured bound or process allocation limit prevents safe completion.
     limit_exceeded,
 };
 
 /// Describes whether a successfully returned image contains every requested parse result.
 enum class ParseStatus {
+    /// Every requested header, symbol table, and enabled directory was decoded successfully.
     complete,
+    /// Non-strict mode retained the image but recorded one or more recoverable parse failures.
     partial,
 };
 
 /// Carries a stable error category, source offset, and actionable diagnostic.
 struct ParseError {
+    /// Stable category used by callers to distinguish malformed input from I/O and resource-limit failures.
     ParseErrorCode code{};
+    /// Location associated with the failure; raw reads report file offsets and mapped-directory checks may report RVAs.
     FileOffset offset{};
+    /// Human-readable diagnostic suitable for logs or user-facing errors; it contains no raw input bytes.
     std::string message;
 };
 
 /// Identifies a failed translation between PE address spaces.
 enum class AddressErrorCode {
+    /// Translating the requested range would wrap the destination address representation.
     overflow,
+    /// The address or requested extent lies outside the image described by SizeOfImage.
     outside_image,
+    /// No header or section mapping owns the requested address or complete range.
     unmapped,
+    /// The RVA belongs to loaded virtual memory but has no corresponding bytes in the file.
     not_file_backed,
 };
 
 /// Describes why an RVA, VA, or file offset cannot be translated.
 struct AddressError {
+    /// Reason the checked address-space conversion failed.
     AddressErrorCode code{};
+    /// Input address supplied to the failed conversion, interpreted in that operation's source space.
     Va address{};
+    /// Requested byte extent, used to report whole-range conversions as well as single-address failures.
     std::uint64_t size{};
+    /// Diagnostic explaining the rejected mapping or arithmetic condition.
     std::string message;
 };
 
 /// Describes why an image-memory read could not be completed.
 enum class MemoryErrorCode {
+    /// The requested length cannot fit a host allocation or address calculation.
     overflow,
+    /// The range crosses a gap that is not mapped by the headers or any section.
     unmapped,
+    /// The range falls outside SizeOfImage or is not a valid parsed resource payload.
     outside_image,
 };
 
 /// Carries a checked memory-access failure.
 struct MemoryError {
+    /// Reason the checked read or resource-payload copy could not be completed.
     MemoryErrorCode code{};
+    /// Preferred virtual address requested by the caller, or the relevant RVA for resource membership failures.
     Va address{};
+    /// Number of bytes requested; membership errors retain the resource leaf's declared payload size.
     std::uint64_t size{};
+    /// Stable diagnostic; no partial byte buffer is returned when an operation fails.
     std::string message;
 };
 
 /// Enumerates PE machine values while retaining unknown values in the raw header.
 enum class Machine : std::uint16_t {
+    /// No recognized architecture mapping; the exact unrecognized COFF value remains available in `machine_raw`.
     unknown = 0,
+    /// Intel 386-compatible 32-bit instruction set (IMAGE_FILE_MACHINE_I386).
     i386 = 0x014c,
+    /// AMD64 / x86-64 instruction set (IMAGE_FILE_MACHINE_AMD64).
     amd64 = 0x8664,
+    /// ARM little-endian architecture (IMAGE_FILE_MACHINE_ARM).
     arm = 0x01c0,
+    /// ARM Thumb-2 architecture (IMAGE_FILE_MACHINE_ARMNT).
     armnt = 0x01c4,
+    /// ARM Thumb instruction-set target (IMAGE_FILE_MACHINE_THUMB).
     thumb = 0x01c2,
+    /// 64-bit ARM architecture (IMAGE_FILE_MACHINE_ARM64).
     arm64 = 0xaa64,
+    /// ARM64EC hybrid ABI image target (IMAGE_FILE_MACHINE_ARM64EC).
     arm64ec = 0xa641,
+    /// ARM64X architecture with native and emulated code support (IMAGE_FILE_MACHINE_ARM64X).
     arm64x = 0xa64e,
+    /// Intel Itanium architecture (IMAGE_FILE_MACHINE_IA64).
     ia64 = 0x0200,
+    /// MIPS16 instruction-set variant (IMAGE_FILE_MACHINE_MIPS16).
     mips16 = 0x0266,
+    /// MIPS architecture with hardware floating-point support (IMAGE_FILE_MACHINE_MIPSFPU).
     mipsfpu = 0x0366,
+    /// MIPS16 architecture with floating-point support (IMAGE_FILE_MACHINE_MIPSFPU16).
     mipsfpu16 = 0x0466,
+    /// PowerPC architecture (IMAGE_FILE_MACHINE_POWERPC).
     powerpc = 0x01f0,
+    /// PowerPC architecture with floating-point support (IMAGE_FILE_MACHINE_POWERPCFP).
     powerpcfp = 0x01f1,
+    /// Hitachi SuperH-3 architecture (IMAGE_FILE_MACHINE_SH3).
     sh3 = 0x01a2,
+    /// Hitachi SuperH-4 architecture (IMAGE_FILE_MACHINE_SH4).
     sh4 = 0x01a6,
+    /// EFI Byte Code instruction set (IMAGE_FILE_MACHINE_EBC).
     ebc = 0x0ebc,
+    /// 32-bit RISC-V target (IMAGE_FILE_MACHINE_RISCV32).
     riscv32 = 0x5032,
+    /// 64-bit RISC-V target (IMAGE_FILE_MACHINE_RISCV64).
     riscv64 = 0x5064,
+    /// 128-bit RISC-V target (IMAGE_FILE_MACHINE_RISCV128).
     riscv128 = 0x5128,
+    /// 32-bit LoongArch target (IMAGE_FILE_MACHINE_LOONGARCH32).
     loongarch32 = 0x6232,
+    /// 64-bit LoongArch target (IMAGE_FILE_MACHINE_LOONGARCH64).
     loongarch64 = 0x6264,
 };
 
 /// Returns the conventional architecture name for a PE machine value.
+/// @param machine Recognized machine enum; `unknown` maps to a stable fallback label.
+/// @return Static-lifetime display text suitable for diagnostics and architecture summaries.
 [[nodiscard]] std::string_view machine_name(Machine machine) noexcept;
 
 /// Enumerates the sixteen standard PE data-directory slots.
 enum class DirectoryIndex : std::uint32_t {
+    /// Exported symbols and their ordinal/name lookup tables.
     export_table = 0,
+    /// Imported DLL descriptors and import-name/address thunks.
     import_table = 1,
+    /// Hierarchical type/name/language resources and payload references.
     resource_table = 2,
+    /// Architecture-specific exception and runtime-function data.
     exception_table = 3,
+    /// Authenticode certificates stored by file offset outside normal image mapping.
     security = 4,
+    /// Image-base relocation blocks used when an image is loaded away from its preferred base.
     base_relocation_table = 5,
+    /// Debug records and separately located debug payloads such as CodeView data.
     debug = 6,
+    /// Architecture-specific metadata whose format is not generally interpreted here.
     architecture = 7,
+    /// Global-pointer metadata for architectures that define this slot.
     global_pointer = 8,
+    /// Thread-local-storage template, index, and callback metadata.
     tls_table = 9,
+    /// Versioned loader security and control-flow-guard configuration.
     load_config = 10,
+    /// Bound import timestamps and precomputed forwarder references.
     bound_import = 11,
+    /// Import address table slots used by the loader and linker.
     import_address_table = 12,
+    /// Deferred imports resolved when a delay-loaded module is first used.
     delay_import = 13,
+    /// CLR/COM descriptor identifying a managed image and its metadata.
     clr_runtime_header = 14,
+    /// Reserved standard slot, retained for index fidelity but not interpreted here.
     reserved = 15,
 };
 
 /// Returns the Windows symbolic name for a directory index.
+/// @param index Standard slot index; values outside the named set use the reserved fallback.
+/// @return Static-lifetime Windows `IMAGE_DIRECTORY_ENTRY_*` spelling for display and diagnostics.
 [[nodiscard]] std::string_view directory_name(DirectoryIndex index) noexcept;
 
 /// Decodes the fixed IMAGE_DOS_HEADER fields without exposing file readers.
 struct DosHeader {
+    /// Required `MZ` signature used to establish that the input uses the DOS/PE container format.
     std::uint16_t e_magic{};
+    /// Number of bytes in the last 512-byte DOS page, retained for complete legacy-header inspection.
     std::uint16_t e_cblp{};
+    /// Number of 512-byte pages in the DOS image, including any partial final page.
     std::uint16_t e_cp{};
+    /// Count of legacy DOS relocation entries; PE mapping does not apply these relocations.
     std::uint16_t e_crlc{};
+    /// DOS header length in 16-byte paragraphs, used by the legacy DOS loader.
     std::uint16_t e_cparhdr{};
+    /// Minimum extra memory requested by the DOS image, in paragraphs.
     std::uint16_t e_minalloc{};
+    /// Maximum extra memory requested by the DOS image, in paragraphs.
     std::uint16_t e_maxalloc{};
+    /// Initial DOS stack segment, retained although it does not describe the PE stack.
     std::uint16_t e_ss{};
+    /// Initial DOS stack pointer, retained for faithful parsing of the legacy header.
     std::uint16_t e_sp{};
+    /// Legacy DOS checksum; distinct from the PE optional-header checksum.
     std::uint16_t e_csum{};
+    /// Initial DOS instruction pointer within the code segment.
     std::uint16_t e_ip{};
+    /// Initial DOS code segment paired with `e_ip`.
     std::uint16_t e_cs{};
+    /// File-relative location of the legacy DOS relocation table.
     std::uint16_t e_lfarlc{};
+    /// DOS overlay number, preserved without assigning PE semantics.
     std::uint16_t e_ovno{};
+    /// Reserved DOS words preserved verbatim rather than interpreted as PE fields.
     std::uint16_t e_res[4]{};
+    /// OEM identifier supplied by a DOS producer, if present.
     std::uint16_t e_oemid{};
+    /// OEM-specific value paired with `e_oemid`.
     std::uint16_t e_oeminfo{};
+    /// Additional reserved DOS words retained for complete header decoding.
     std::uint16_t e_res2[10]{};
+    /// File-relative location of the NT signature; it is range-checked before any NT-header access.
     std::uint32_t e_lfanew{};
 };
 
 /// Represents one decoded record from the XOR-protected Microsoft Rich header.
 struct RichRecord {
+    /// Packed compiler/product identity recovered by XOR-decoding this Rich record.
     std::uint32_t comp_id{};
+    /// Upper 16-bit product identifier portion of `comp_id`, exposed for grouping toolchain records.
     std::uint16_t product_id{};
+    /// Lower 16-bit build number paired with the decoded product identifier.
     std::uint16_t build{};
+    /// Object count attributed to this product/build by the compiler metadata.
     std::uint32_t object_count{};
 };
 
 /// Represents the optional Rich header found between the DOS stub and NT header.
 struct RichHeader {
+    /// File-relative start of the full Rich region, including its markers.
     FileOffset offset{};
+    /// Encoded byte extent of the region retained from between the DOS stub and NT headers.
     std::uint32_t size{};
+    /// XOR key stored in the decoded DanS marker and required to interpret record words.
     std::uint32_t mask{};
+    /// Decoded compiler records in their original on-disk order.
     std::vector<RichRecord> records;
 };
 
 /// Decodes the fixed 20-byte IMAGE_FILE_HEADER fields.
 struct CoffHeader {
+    /// Exact COFF machine value, including architectures not represented by the public enum.
     std::uint16_t machine_raw{};
+    /// Recognized architecture mapping; unknown raw values remain recoverable from `machine_raw`.
     Machine machine{Machine::unknown};
+    /// Number of section headers following the optional header.
     std::uint16_t number_of_sections{};
+    /// Raw producer timestamp; the parser does not infer timezone or wall-clock meaning.
     std::uint32_t time_date_stamp{};
+    /// File offset of the optional COFF symbol table; zero indicates that no table is declared.
     std::uint32_t pointer_to_symbol_table{};
+    /// Number of 18-byte symbol records, including auxiliary records counted by the COFF format.
     std::uint32_t number_of_symbols{};
+    /// Declared optional-header byte count used to constrain all optional-field reads.
     std::uint16_t size_of_optional_header{};
+    /// Raw IMAGE_FILE_HEADER characteristic bits preserved for higher-level interpretation.
     std::uint16_t characteristics{};
+    /// File offset at which this fixed IMAGE_FILE_HEADER begins, for source correlation.
     FileOffset file_offset{};
 };
 
 /// Describes one RVA/size pair from the optional-header data-directory array.
 struct DataDirectory {
+    /// Interpreted standard slot; indexes outside the known range are represented as `reserved`.
     DirectoryIndex index{DirectoryIndex::reserved};
+    /// Original numeric slot, retained even when no named `DirectoryIndex` value exists.
     std::uint32_t index_raw{};
+    /// Encoded address: an RVA for ordinary slots and a file offset for the security slot.
     Rva rva{};
+    /// Declared payload extent; a zero size is preserved as an empty slot and is not traversed.
     std::uint32_t size{};
+    /// Marks the security-directory exception, whose address field is file-relative by PE specification.
     bool address_is_file_offset{};
+    /// Resolved file location when the directory begins in file-backed bytes; absent means unresolved or virtual-only.
     std::optional<FileOffset> file_offset;
 };
 
 /// Represents the ASCII payload of IMAGE_DIRECTORY_ENTRY_ARCHITECTURE.
 struct ArchitectureDirectory {
+    /// RVA declared by IMAGE_DIRECTORY_ENTRY_ARCHITECTURE.
     Rva rva{};
+    /// Declared directory extent, retained after the parser confirms that the full range is file-backed.
     std::uint32_t size{};
+    /// ASCII text up to the first NUL with trailing control/space bytes trimmed; raw bytes remain in the image.
     std::string copyright;
+    /// File location of the first payload byte when the RVA is file-backed.
     std::optional<FileOffset> file_offset;
 };
 
 /// Represents the validated RVA stored by IMAGE_DIRECTORY_ENTRY_GLOBALPTR.
 struct GlobalPointerDirectory {
+    /// Directory RVA validated against the declared image extent.
     Rva rva{};
+    /// Declared slot size retained even though the global-pointer record has no table to traverse.
     std::uint32_t size{};
+    /// Preferred VA formed from ImageBase and `rva` only after checked addition succeeds.
     Va global_pointer_va{};
+    /// File location corresponding to the RVA when the byte is physically present in the input.
     std::optional<FileOffset> file_offset;
 };
 
 /// Decodes PE32 and PE32+ optional headers while preserving directory values.
 struct OptionalHeader {
+    /// PE32 (`0x10b`) or PE32+ (`0x20b`) discriminator that selects width-dependent offsets and fields.
     std::uint16_t magic{};
+    /// True for PE32+, whose image, stack, and heap addresses are 64-bit and which omits BaseOfData.
     bool pe32_plus{};
+    /// Major linker-version component reported by the producer.
     std::uint8_t major_linker_version{};
+    /// Minor linker-version component paired with `major_linker_version`.
     std::uint8_t minor_linker_version{};
+    /// Aggregate code-section size reported in the optional header; section records remain authoritative for mapping.
     std::uint32_t size_of_code{};
+    /// Aggregate initialized-data size reported by the producer.
     std::uint32_t size_of_initialized_data{};
+    /// Aggregate uninitialized-data size reported by the producer.
     std::uint32_t size_of_uninitialized_data{};
+    /// Entry-point RVA; zero is preserved as “no entry point” and is converted to a VA only on request.
     Rva address_of_entry_point{};
+    /// RVA of the first code section, independent of the entry-point RVA.
     Rva base_of_code{};
+    /// PE32-only base of initialized data; absent in PE32+ because that field is not encoded there.
     std::optional<Rva> base_of_data;
+    /// Preferred load address used for checked address translation, not a process's relocated runtime base.
     Va image_base{};
+    /// In-memory section alignment used when deriving aligned virtual section placement.
     std::uint32_t section_alignment{};
+    /// On-disk alignment of headers and raw section data, checked separately from `section_alignment`.
     std::uint32_t file_alignment{};
+    /// Minimum required operating-system major version.
     std::uint16_t major_operating_system_version{};
+    /// Minimum required operating-system minor version.
     std::uint16_t minor_operating_system_version{};
+    /// Producer-assigned image version major component.
     std::uint16_t major_image_version{};
+    /// Producer-assigned image version minor component.
     std::uint16_t minor_image_version{};
+    /// Minimum subsystem major version required by the image.
     std::uint16_t major_subsystem_version{};
+    /// Minimum subsystem minor version required by the image.
     std::uint16_t minor_subsystem_version{};
+    /// Reserved Win32 version value preserved verbatim; this parser does not attach loader behavior to it.
     std::uint32_t win32_version_value{};
+    /// Total mapped-image bound; validated section and directory ranges may not exceed this extent.
     std::uint32_t size_of_image{};
+    /// Header bytes copied at RVA zero when constructing the in-memory image.
     std::uint32_t size_of_headers{};
+    /// Optional-header checksum retained verbatim; checksum verification is outside this module's contract.
     std::uint32_t check_sum{};
+    /// Subsystem identifier describing the Windows environment expected to launch the image.
     std::uint16_t subsystem{};
+    /// Raw DLL/loader capability flags exposed for higher-level interpretation.
     std::uint16_t dll_characteristics{};
+    /// Preferred stack reservation size, widened during decoding without changing its encoded meaning.
     std::uint64_t size_of_stack_reserve{};
+    /// Initial stack commit size, distinct from the maximum reserved stack extent.
     std::uint64_t size_of_stack_commit{};
+    /// Preferred heap reservation size requested by the image.
     std::uint64_t size_of_heap_reserve{};
+    /// Initial heap commit size, distinct from the maximum reserved heap extent.
     std::uint64_t size_of_heap_commit{};
+    /// Legacy loader flags retained for format fidelity even though current loaders generally ignore them.
     std::uint32_t loader_flags{};
+    /// Producer-declared slot count; parsing rejects the header if this count exceeds its stored directory capacity.
     std::uint32_t number_of_rva_and_sizes{};
+    /// Directory slots whose full records fit in the declared header, retained in encoded order.
     std::vector<DataDirectory> data_directories;
+    /// File offset where this optional header begins, used to keep reads inside the declared record.
     FileOffset file_offset{};
+    /// Declared record length; a read may not consume trailing section-table bytes beyond this boundary.
     std::uint16_t declared_size{};
 };
 
 /// Represents section permission and image characteristics bits.
 namespace section_characteristics {
+/// Indicates that the linker omitted alignment padding from this section's raw data.
 inline constexpr std::uint32_t type_no_pad = 0x00000008;
+/// Marks content that contains executable code according to the COFF section flags.
 inline constexpr std::uint32_t contains_code = 0x00000020;
+/// Marks content initialized from bytes stored in the file.
 inline constexpr std::uint32_t contains_initialized_data = 0x00000040;
+/// Marks content whose memory is allocated but initialized to zero rather than copied from the file.
 inline constexpr std::uint32_t contains_uninitialized_data = 0x00000080;
+/// Marks a section that may be discarded after the loader no longer needs it.
 inline constexpr std::uint32_t memory_discardable = 0x02000000;
+/// Marks a section whose memory should not be cached by the platform.
 inline constexpr std::uint32_t memory_not_cached = 0x04000000;
+/// Marks a section whose memory should not be paged out by the platform.
 inline constexpr std::uint32_t memory_not_paged = 0x08000000;
+/// Marks a section intended to be shared between processes.
 inline constexpr std::uint32_t memory_shared = 0x10000000;
+/// Grants execute permission in the loaded-memory view derived from section characteristics.
 inline constexpr std::uint32_t memory_execute = 0x20000000;
+/// Grants read permission in the loaded-memory view derived from section characteristics.
 inline constexpr std::uint32_t memory_read = 0x40000000;
+/// Grants write permission in the loaded-memory view derived from section characteristics.
 inline constexpr std::uint32_t memory_write = 0x80000000;
 } // namespace section_characteristics
 
 /// Represents one IMAGE_SECTION_HEADER and both its memory-block and aligned virtual extents.
 struct Section {
+    /// Decoded display name, including long names resolved through the COFF string table when available.
     std::string name;
+    /// Unrounded virtual content size from IMAGE_SECTION_HEADER; it may differ from the aligned loaded extent.
     std::uint32_t virtual_size{};
+    /// Original section RVA as encoded in the file's section table.
     Rva virtual_address{};
-    /// SectionAlignment-rounded RVA used for loaded-image placement.
+    /// SectionAlignment-rounded RVA used for mapped-image placement and RVA translation.
     Rva aligned_virtual_address{};
+    /// Declared raw-data byte count; raw padding can make it larger than the meaningful virtual content.
     std::uint32_t raw_size{};
+    /// Portion of raw data that is both present in the file and admitted into the mapped virtual extent.
     std::uint32_t file_backed_size{};
+    /// File-relative beginning of section raw data, retained even when the range is empty.
     FileOffset raw_offset{};
+    /// File offset of the COFF relocation table associated with this section, if supplied by the producer.
     std::uint32_t pointer_to_relocations{};
+    /// File offset of the legacy line-number table associated with this section.
     std::uint32_t pointer_to_line_numbers{};
+    /// Number of COFF relocation records referenced by `pointer_to_relocations`.
     std::uint16_t number_of_relocations{};
+    /// Number of legacy line-number records referenced by `pointer_to_line_numbers`.
     std::uint16_t number_of_line_numbers{};
+    /// Raw permission/content flags; mapping derives effective read/write/execute permissions from these bits.
     std::uint32_t characteristics{};
-    /// Size exposed by Ghidra's loaded memory block and used for mapped reads.
+    /// Mapped section length, matching the loader's exposed memory-block extent and controlling readable bytes.
     std::uint32_t loaded_size{};
-    /// SectionAlignment-rounded extent used for image-range validation.
+    /// SectionAlignment-rounded virtual extent used to reject overlap or ranges beyond SizeOfImage.
     std::uint32_t virtual_extent{};
+    /// Zero-based section-table position, retained so region metadata can point back to its source record.
     std::size_t index{};
 };
 
 /// Describes a loaded image range and its effective permissions.
 struct MemoryRegion {
+    /// Region label (`headers` or the decoded section name) used for diagnostics and inspection.
     std::string name;
+    /// Preferred virtual address at which this complete header/section region begins.
     Va start{};
+    /// Number of mapped bytes owned by this region; end calculations are performed with checked range logic.
     std::uint64_t size{};
+    /// Effective read permission derived from the header role or section characteristics.
     bool readable{};
+    /// Effective write permission derived from section characteristics.
     bool writable{};
+    /// Effective execute permission derived from section characteristics.
     bool executable{};
+    /// True for every region emitted by the current mapper; it does not promise that every byte came from disk, so
+    /// inspect the associated Section.file_backed_size when physical backing matters.
     bool initialized{};
+    /// Distinguishes the header mapping from sections, which can affect inspection and address attribution.
     bool headers{};
+    /// Section-table index for a section region; absent for the headers region.
     std::optional<std::size_t> section_index;
 };
 
 /// Represents one imported symbol and both thunk locations.
 struct ImportedSymbol {
+    /// Decoded import name; ordinal imports use an empty name and carry their identifier in `ordinal`.
     std::string name;
+    /// Ordinal requested directly by the importing image, present only when the thunk uses ordinal encoding.
     std::optional<std::uint16_t> ordinal;
+    /// Hint from the IMAGE_IMPORT_BY_NAME record; advisory to the loader and meaningful only for named imports.
     std::uint16_t hint{};
+    /// Records whether the source thunk was ordinal-encoded so zero-valued hint/name fields are not ambiguous.
     bool imported_by_ordinal{};
+    /// RVA of the lookup thunk in the import-name table (INT/OriginalFirstThunk).
     Rva int_slot_rva{};
+    /// RVA of the corresponding destination thunk in the import address table.
     Rva iat_slot_rva{};
+    /// Preferred VA corresponding to `iat_slot_rva`, computed with checked image-base addition.
     Va iat_slot_va{};
+    /// File offset of the IAT slot's first byte when that RVA maps to raw data; absent for zero-filled virtual storage.
     std::optional<FileOffset> iat_slot_file_offset;
+    /// Raw pointer-width value read from the lookup thunk before interpreting name/ordinal flag bits.
     std::uint64_t thunk_value{};
+    /// RVA of IMAGE_IMPORT_BY_NAME for a named import; absent when encoded by ordinal.
     std::optional<Rva> import_by_name_rva;
+    /// File offset of the import-name record's first byte when that RVA maps to raw data.
     std::optional<FileOffset> import_by_name_file_offset;
 };
 
 /// Represents one raw slot in the import address table directory.
 struct IatEntry {
+    /// RVA of this pointer-sized slot within the mapped image.
     Rva slot_rva{};
+    /// Preferred VA corresponding to `slot_rva` after checked base addition.
     Va slot_va{};
+    /// File location of the raw slot if the slot has on-disk bytes.
     std::optional<FileOffset> file_offset;
+    /// Raw pointer-width slot value, retained independently from symbol-name interpretation.
     std::uint64_t value{};
 };
 
 /// Represents one IMAGE_IMPORT_DESCRIPTOR and all decoded thunk entries.
 struct ImportDescriptor {
+    /// DLL/module name decoded from the descriptor's name RVA.
     std::string dll_name;
+    /// RVA of the null-terminated DLL name string.
     Rva name_rva{};
+    /// File location of the DLL name when its string is file-backed.
     std::optional<FileOffset> name_file_offset;
+    /// RVA of the import lookup table; zero permits use of `first_thunk_rva` as the lookup table.
     Rva original_first_thunk_rva{};
+    /// RVA of the import address table that will hold resolved module addresses.
     Rva first_thunk_rva{};
+    /// Binding timestamp from the descriptor; zero or the format's special value indicates unbound metadata.
     std::uint32_t time_date_stamp{};
+    /// Forwarder-chain marker retained from the descriptor for compatibility and inspection.
     std::uint32_t forwarder_chain{};
+    /// True when descriptor metadata indicates binding was applied to the import table.
     bool bound{};
+    /// Decoded symbols in thunk-table order, preserving correspondence between lookup and destination slots.
     std::vector<ImportedSymbol> symbols;
 };
 
 /// Represents IMAGE_EXPORT_DIRECTORY header fields.
 struct ExportDirectory {
+    /// Reserved characteristics word copied from IMAGE_EXPORT_DIRECTORY.
     std::uint32_t characteristics{};
+    /// Raw producer timestamp; no timezone or wall-clock interpretation is applied.
     std::uint32_t time_date_stamp{};
+    /// Export-directory format major version.
     std::uint16_t major_version{};
+    /// Export-directory format minor version.
     std::uint16_t minor_version{};
+    /// RVA of the DLL/export module name string.
     Rva name_rva{};
+    /// Decoded DLL/export module name associated with the tables.
     std::string name;
+    /// Base subtracted/added when mapping zero-based EAT indexes to public ordinals.
     std::uint32_t ordinal_base{};
+    /// Number of address-table entries, including unnamed exports and empty slots.
     std::uint32_t number_of_functions{};
+    /// Number of name-pointer entries; may be smaller than the function count.
     std::uint32_t number_of_names{};
+    /// RVA of the Export Address Table containing function RVAs or forwarder strings.
     Rva address_of_functions_rva{};
+    /// RVA of the name-pointer table containing RVAs of exported names.
     Rva address_of_names_rva{};
+    /// RVA of the ordinal-index table pairing each name with an EAT index.
     Rva address_of_name_ordinals_rva{};
+    /// File offset of the first address-table byte when its starting RVA maps to raw data.
     std::optional<FileOffset> address_of_functions_file_offset;
+    /// File offset of the first name-pointer byte when its starting RVA maps to raw data.
     std::optional<FileOffset> address_of_names_file_offset;
+    /// File offset of the first name-ordinal byte when its starting RVA maps to raw data.
     std::optional<FileOffset> address_of_name_ordinals_file_offset;
 };
 
 /// Represents one named or ordinal-only exported function.
 struct ExportedSymbol {
+    /// Public export ordinal after adding the directory's ordinal base to its EAT index.
     std::uint32_t ordinal{};
+    /// Exported name when a name-pointer entry refers to this function; absent for ordinal-only exports.
     std::optional<std::string> name;
+    /// Target RVA from the EAT; for a forwarder this points inside the export directory to its forwarder string.
     Rva address_rva{};
+    /// Preferred VA form of the EAT target, including the VA of a forwarder string; `address_rva` remains the RVA form.
     Va address_va{};
+    /// File offset of the target's first byte when its RVA maps to raw data.
     std::optional<FileOffset> file_offset;
+    /// True when the EAT target lies within the export directory and therefore names another module/symbol.
     bool forwarded{};
+    /// Parsed forwarder expression (module and symbol/ordinal) for an entry marked `forwarded`.
     std::optional<std::string> forwarder;
 };
 
 /// Represents one IMAGE_BASE_RELOCATION block entry.
 struct RelocationEntry {
+    /// Original 16-bit type/offset word, preserved so architecture-specific encodings remain inspectable.
     std::uint16_t raw_value{};
+    /// High four bits of the word, identifying the relocation operation for the target machine.
     std::uint16_t type{};
+    /// Low twelve bits of the word, added to the block page RVA to locate the relocation target.
     std::uint16_t offset{};
+    /// Validated target RVA formed from the block page and entry offset.
     Rva target_rva{};
+    /// Preferred VA corresponding to `target_rva`, if the image-base addition is representable.
     Va target_va{};
+    /// File offset of target bytes when present in raw data; a virtual-only target has no file location.
     std::optional<FileOffset> target_file_offset;
 };
 
 /// Represents one IMAGE_BASE_RELOCATION block.
 struct RelocationBlock {
+    /// RVA of the 4 KiB image page to which this block's 12-bit entry offsets are relative.
     Rva page_rva{};
+    /// Encoded block extent, including the page RVA and size fields as well as all entries.
     std::uint32_t block_size{};
+    /// File offset of the block header's first byte when that RVA maps to raw data.
     std::optional<FileOffset> file_offset;
+    /// Decoded entries in source order; architecture-specific type values are preserved without applying fixes.
     std::vector<RelocationEntry> entries;
 };
 
 /// Enumerates standard IMAGE_DEBUG_TYPE values without rejecting extensions.
 enum class DebugType : std::uint32_t {
+    /// Unrecognized value or a record kind not modeled by this module.
     unknown = 0,
+    /// COFF symbol and line-number debug information.
     coff = 1,
+    /// CodeView debug data, commonly an NBxx or RSDS record.
     code_view = 2,
+    /// Frame Pointer Omission optimization metadata.
     fpo = 3,
+    /// Miscellaneous debug information such as an executable image name.
     misc = 4,
+    /// Exception/debug information used by legacy toolchains.
     exception = 5,
+    /// Fixup information used by legacy toolchains.
     fixup = 6,
+    /// OMAP mapping from optimized addresses back to source addresses.
     omap_to_src = 7,
+    /// OMAP mapping from source addresses to optimized addresses.
     omap_from_src = 8,
+    /// Borland-specific debug information.
     borland = 9,
+    /// Reserved debug type value retained for raw-value compatibility.
     reserved10 = 10,
+    /// CLSID-associated debug payload.
     clsid = 11,
 };
 
 /// Represents decoded CodeView payload when a debug entry contains one.
 struct CodeViewInfo {
+    /// Exact four-byte CodeView signature identifying the payload variant (for example `RSDS` or `NB10`).
     std::string signature;
+    /// Identifier bytes carried by the CodeView record; for RSDS these are the GUID bytes.
     std::vector<Byte> identifier;
+    /// CodeView age/generation value paired with the identifier for symbol-file matching.
     std::uint32_t age{};
+    /// Null-terminated PDB path decoded from the record, retained as metadata rather than opened by this parser.
     std::string path;
+    /// True only when the payload signature, declared size, and required fields passed the decoder's checks.
     bool valid{};
 };
 
 /// Represents one IMAGE_DEBUG_DIRECTORY record and its raw payload location.
 struct DebugDirectoryEntry {
+    /// Characteristics word retained from the fixed debug-directory record.
     std::uint32_t characteristics{};
+    /// Raw producer timestamp without timezone interpretation.
     std::uint32_t time_date_stamp{};
+    /// Debug-record format major version.
     std::uint16_t major_version{};
+    /// Debug-record format minor version.
     std::uint16_t minor_version{};
+    /// Original numeric debug type, retained even when it is outside the known enum.
     std::uint32_t type_raw{};
+    /// Recognized debug kind, with unknown numeric extensions represented by `unknown`.
     DebugType type{DebugType::unknown};
+    /// Payload byte count that bounds reads at the selected raw-data location.
     std::uint32_t size_of_data{};
+    /// Image-relative payload address, which can be zero when the payload is only file-offset-addressable.
     Rva address_of_raw_data{};
+    /// File-relative payload pointer from the record, preserved alongside its independent RVA.
     std::uint32_t pointer_to_raw_data{};
+    /// Validated file location selected for payload access, if the declared range exists in the file.
     std::optional<FileOffset> data_file_offset;
+    /// Decoded CodeView fields when the type and payload are recognized and structurally valid.
     std::optional<CodeViewInfo> code_view;
 };
 
 /// Represents one x64/ARM64 or x86 runtime-function table row.
 struct RuntimeFunction {
+    /// First RVA covered by this runtime-function entry.
     Rva begin_rva{};
+    /// One-past-last RVA when the row format stores a range; packed ARM rows omit an end and retain `begin_rva` here.
     Rva end_rva{};
+    /// RVA of unwind metadata for table formats that store an external unwind record.
     Rva unwind_info_rva{};
+    /// Preferred VA corresponding to the function start RVA.
     Va begin_va{};
+    /// Preferred VA for `end_rva`; packed ARM rows use the start value because their record has no end field.
     Va end_va{};
+    /// Preferred VA of the external unwind record when the architecture uses one.
     Va unwind_info_va{};
+    /// File location of external unwind bytes when the record is file-backed.
     std::optional<FileOffset> unwind_info_file_offset;
+    /// Packed unwind word for formats such as ARM64 that encode unwind operations in the table row itself.
     std::optional<std::uint32_t> packed_unwind_data;
 };
 
 /// Represents IMAGE_TLS_DIRECTORY32/64 and decoded callback addresses.
 struct TlsDirectory {
+    /// Preferred VA of the first byte in the TLS template copied for each thread; zero denotes no template start.
     Va start_address_of_raw_data{};
+    /// Preferred VA one past the last byte in the TLS template.
     Va end_address_of_raw_data{};
+    /// Preferred VA of the loader-managed TLS index slot.
     Va address_of_index{};
+    /// Preferred VA of the null-terminated callback-pointer array, if callbacks are declared.
     Va address_of_callbacks{};
+    /// Additional per-thread zero-fill bytes appended after the initialized template.
     std::uint32_t size_of_zero_fill{};
+    /// Raw architecture/format flags associated with the TLS directory.
     std::uint32_t characteristics{};
+    /// Callback pointer values read in array order, excluding the terminator; the targets are not resolved here.
     std::vector<Va> callback_addresses;
 };
 
 /// Represents fields shared by PE32 and PE32+ load-config records.
 struct LoadConfigDirectory {
+    /// Record size claimed by the image, which determines which versioned fields are logically present.
     std::uint32_t size{};
+    /// Maximum record prefix permitted by the declared record size and directory size; each field still requires mapped
+    /// bytes.
     std::uint32_t available_size{};
+    /// Raw load-config timestamp.
     std::uint32_t time_date_stamp{};
+    /// Load-config format major version.
     std::uint16_t major_version{};
+    /// Load-config format minor version.
     std::uint16_t minor_version{};
+    /// Default timeout for critical-section initialization in older load-config formats.
     std::uint32_t critical_section_default_timeout{};
+    /// VA of the compiler security cookie used to detect stack corruption.
     Va security_cookie{};
+    /// VA of the legacy SafeSEH handler table.
     Va se_handler_table{};
+    /// Number of entries in the legacy SafeSEH table.
     Va se_handler_count{};
+    /// VA of the Control Flow Guard check routine pointer slot.
     Va guard_cf_check_function_pointer{};
+    /// VA of the Control Flow Guard dispatch routine pointer slot.
     Va guard_cf_dispatch_function_pointer{};
+    /// VA of the Guard CF function table used to validate indirect call targets.
     Va guard_cf_function_table{};
+    /// Number of records in the Guard CF function table.
     Va guard_cf_function_count{};
+    /// Raw flags describing Guard CF table entry encoding and enabled protections.
     std::uint32_t guard_flags{};
+    /// VA of the table listing IAT entries whose addresses are taken by code.
     Va guard_address_taken_iat_entry_table{};
+    /// Number of records in the address-taken IAT table.
     Va guard_address_taken_iat_entry_count{};
+    /// VA of the table listing legal long-jump targets for control-flow validation.
     Va guard_long_jump_target_table{};
+    /// Number of entries in the long-jump target table.
     Va guard_long_jump_target_count{};
+    /// VA of CHPE metadata describing hybrid x86/ARM64 code in applicable images.
     Va chpe_metadata_pointer{};
+    /// VA of ARM64EC metadata used to describe hybrid ABI mappings.
     Va arm64ec_metadata_pointer{};
+    /// VA of the Guard RF failure routine.
     Va guard_rf_failure_routine{};
+    /// VA of the pointer slot that selects the Guard RF failure routine.
     Va guard_rf_failure_routine_function_pointer{};
+    /// VA of the Guard RF stack-pointer verification routine pointer slot.
     Va guard_rf_verify_stack_pointer_function_pointer{};
+    /// VA of the dynamic-value relocation table used by newer loader relocation schemes.
     Va dynamic_value_reloc_table{};
+    /// Offset within the image of the dynamic-value relocation table when that field is present.
     std::uint32_t dynamic_value_reloc_table_offset{};
+    /// Section number associated with `dynamic_value_reloc_table_offset` in the encoded format.
     std::uint16_t dynamic_value_reloc_table_section{};
+    /// Bounded raw record bytes retained so consumers can inspect versioned fields this model does not decode.
     std::vector<Byte> raw_bytes;
 };
 
 /// Identifies a resource path component by numeric ID or UTF-16 name.
 struct ResourceIdentifier {
+    /// Selects whether this path component is interpreted from `id` or from `name`.
     bool named{};
+    /// Numeric resource ID, meaningful when `named` is false.
     std::uint32_t id{};
+    /// UTF-8-decoded resource name, meaningful when `named` is true.
     std::string name;
 };
 
 /// Represents one IMAGE_RESOURCE_DATA_ENTRY and its type/name/language path.
 struct ResourceLeaf {
+    /// First-level resource kind component in the path from the resource-tree root.
     ResourceIdentifier type;
+    /// Second-level resource name or ID component in the path.
     ResourceIdentifier name;
+    /// Language component identifying the localized variant selected by this leaf.
     ResourceIdentifier language;
+    /// RVA of the resource payload bytes; interpreted through the mapped image, not as a file offset.
     Rva data_rva{};
+    /// Declared payload length; checked reads return exactly this many mapped bytes or an error.
     std::uint32_t size{};
+    /// Windows code-page identifier supplied for the payload; it is retained without decoding the payload.
     std::uint32_t code_page{};
+    /// Reserved IMAGE_RESOURCE_DATA_ENTRY value preserved for round-trip inspection.
     std::uint32_t reserved{};
+    /// File offset when a nonempty payload is entirely file-backed; zero-length payloads have no resolved offset.
     std::optional<FileOffset> file_offset;
 };
 
 /// Represents the root metadata and all leaves of an RT resource tree.
 struct ResourceDirectory {
+    /// Reserved characteristics word from the root resource directory.
     std::uint32_t characteristics{};
+    /// Raw creation timestamp for the directory tree.
     std::uint32_t time_date_stamp{};
+    /// Resource-tree format major version.
     std::uint16_t major_version{};
+    /// Resource-tree format minor version.
     std::uint16_t minor_version{};
+    /// Number of name-keyed entries directly in the directory represented by this summary.
     std::uint16_t number_of_named_entries{};
+    /// Number of numeric-ID entries directly in the directory represented by this summary.
     std::uint16_t number_of_id_entries{};
+    /// Flattened data leaves discovered by bounded traversal; intermediate tree nodes are not exposed here.
     std::vector<ResourceLeaf> leaves;
 };
 
 /// Represents one WIN_CERTIFICATE record in the file-offset security directory.
 struct SecurityCertificate {
+    /// Record length including the fixed WIN_CERTIFICATE header but excluding inter-record alignment padding.
     std::uint32_t length{};
+    /// Certificate-format revision, retained as encoded for signature consumers.
     std::uint16_t revision{};
+    /// Certificate payload kind; the loader preserves unknown values without interpreting the bytes.
     std::uint16_t type{};
+    /// File-relative start of the WIN_CERTIFICATE record; security data is not mapped as an RVA.
     FileOffset file_offset{};
+    /// Payload bytes after the fixed header and before any alignment padding.
     std::vector<Byte> certificate_bytes;
 };
 
 /// Represents one IMAGE_BOUND_IMPORT_DESCRIPTOR and forwarder references.
 struct BoundImport {
+    /// Binding timestamp copied from the descriptor, used by loaders to detect stale binding metadata.
     std::uint32_t time_date_stamp{};
+    /// Offset from the beginning of the bound-import directory to the module-name string.
     std::uint16_t module_name_offset{};
+    /// Number of adjacent forwarder-reference records belonging to this descriptor.
     std::uint16_t number_of_forwarder_refs{};
+    /// Decoded module name for the bound import.
     std::string module_name;
+    /// Module names named by this import's forwarder references, retained in table order.
     std::vector<std::string> forwarder_modules;
 };
 
 /// Represents one IMAGE_DELAYLOAD_DESCRIPTOR and its decoded delay imports.
 struct DelayImportDescriptor {
+    /// Descriptor attribute flags; the RVA/VA interpretation bit controls conversion of encoded fields.
     std::uint32_t attributes{};
+    /// DLL name used when resolving the deferred import.
     std::string dll_name;
+    /// Address of the DLL-name string, normalized to an RVA after considering descriptor attributes.
     Rva name_rva{};
+    /// RVA of the module-handle storage slot updated when the DLL is loaded.
     Rva module_handle_rva{};
+    /// RVA of the delay IAT receiving resolved function addresses.
     Rva import_address_table_rva{};
+    /// RVA of the import-name table supplying symbol names or ordinals.
     Rva import_name_table_rva{};
+    /// RVA of the bound delay-IAT table, if prebinding data is present.
     Rva bound_import_address_table_rva{};
+    /// RVA of the table used to restore unresolved delay-IAT entries after unloading.
     Rva unload_information_table_rva{};
+    /// Timestamp associated with bound delay-import data.
     std::uint32_t time_date_stamp{};
+    /// True when the descriptor encodes RVAs; false means legacy preferred VAs were normalized to RVAs.
     bool uses_rva{};
+    /// Decoded delay-import symbols in thunk-table order.
     std::vector<ImportedSymbol> symbols;
 };
 
 /// Represents one IMAGE_COR20_HEADER for managed PE files.
 struct ClrHeader {
+    /// Declared number of bytes in IMAGE_COR20_HEADER, used to determine available fixed fields.
     std::uint32_t size{};
+    /// Target CLR runtime major version.
     std::uint16_t major_runtime_version{};
+    /// Target CLR runtime minor version.
     std::uint16_t minor_runtime_version{};
+    /// RVA of the CLR metadata root.
     Rva metadata_rva{};
+    /// Byte extent of the CLR metadata root.
     std::uint32_t metadata_size{};
+    /// CLR flags, including the native-entry-point selection bit.
     std::uint32_t flags{};
+    /// True when the entry-point field is a native RVA rather than a managed metadata token.
     bool entry_point_is_native{};
+    /// Native RVA or managed metadata token selected by `entry_point_is_native`.
     std::uint32_t entry_point_token_or_rva{};
+    /// RVA of managed resources embedded in the PE image.
     Rva resources_rva{};
+    /// Byte extent of the managed-resource region.
     std::uint32_t resources_size{};
+    /// RVA of the strong-name signature blob used to authenticate the managed assembly.
     Rva strong_name_signature_rva{};
+    /// Byte extent of the strong-name signature blob.
     std::uint32_t strong_name_signature_size{};
+    /// RVA of the optional code-manager table used by runtime support.
     Rva code_manager_table_rva{};
+    /// Byte extent of the code-manager table.
     std::uint32_t code_manager_table_size{};
+    /// RVA of the vtable-fixup table used to connect managed and native method slots.
     Rva vtable_fixups_rva{};
+    /// Byte extent of the vtable-fixup table.
     std::uint32_t vtable_fixups_size{};
+    /// RVA of native export-address-table jump thunks for managed methods.
     Rva export_address_table_jumps_rva{};
+    /// Byte extent of the export-address-table jump region.
     std::uint32_t export_address_table_jumps_size{};
+    /// RVA of a managed-native header such as native-image metadata.
     Rva managed_native_header_rva{};
+    /// Byte extent of the managed-native header.
     std::uint32_t managed_native_header_size{};
 };
 
 /// Represents one COFF symbol table record when a PE contains one.
 struct CoffSymbol {
+    /// Short or string-table-resolved symbol name from the COFF record.
     std::string name;
+    /// Section-relative value for ordinary section symbols, interpreted with `section_number`.
     std::uint32_t value{};
+    /// One-based ordinary section number; zero denotes an undefined symbol and negative values are COFF special
+    /// sections.
     std::int16_t section_number{};
+    /// COFF derived/base type bits retained without applying language-specific type decoding.
     std::uint16_t type{};
+    /// Raw storage-class code describing linkage and visibility.
     std::uint8_t storage_class{};
+    /// Number of following auxiliary records that belong to this symbol table entry.
     std::uint8_t auxiliary_count{};
+    /// File offset of the primary 18-byte record, not of its auxiliary records.
     FileOffset file_offset{};
 };
 
 /// Controls parser strictness and resource limits for attacker-controlled input.
 struct LoadOptions {
+    /// Decode an optional Microsoft Rich header between the DOS stub and NT signature.
     bool parse_rich_header{true};
+    /// Traverse supported data directories after mapping; headers and the COFF symbol table remain parseable alone.
     bool parse_directories{true};
+    /// Treat recoverable symbol/directory errors as fatal when true; false preserves the image and records diagnostics.
     bool strict{true};
+    /// Maximum admitted SizeOfImage to prevent attacker-controlled sparse/huge allocations; default is 1 GiB.
     std::uint64_t maximum_image_size{1ULL << 30};
+    /// Maximum number of table entries accepted by bounded directory/symbol decoders.
     std::uint32_t maximum_directory_entries{1U << 20};
+    /// Maximum nested resource-directory depth; stops cyclic or pathologically deep trees.
     std::uint32_t maximum_resource_depth{32};
 };
 
-/// Owns a validated PE file and its zero-filled, section-aware loaded image.
+/// Owns the source file, decoded PE metadata, and a zero-filled section-aware image view.
+/// The value is move-only because its internal storage is unique; accessors expose immutable references/spans whose
+/// lifetime ends when the image is moved from or destroyed. Address conversions use the preferred ImageBase and
+/// checked RVA/file mappings; this type describes imports and relocations but does not resolve or apply them.
 class LoadedPeImage {
 public:
-    /// Stores all owned bytes and decoded values behind the public image contract.
+    /// Holds every input byte, decoded header, parsed directory, and mapping behind immutable public accessors.
+    /// The parser builds this aggregate before transferring it into an image, so callers never observe a partially
+    /// initialized storage object; nested views returned by the image remain valid only while that image is alive.
     struct Storage {
+        /// Owned copy of the original file, ensuring the parsed image does not depend on the caller's span lifetime.
         std::vector<Byte> file;
+        /// Decoded legacy header containing the validated NT-header offset.
         DosHeader dos;
+        /// Optional Rich metadata; empty when absent or when its decoding option was disabled.
         std::optional<RichHeader> rich;
+        /// Decoded COFF/file header, including raw machine identity and section count.
         CoffHeader coff;
+        /// Decoded PE32/PE32+ values governing image layout and directory discovery.
         OptionalHeader optional;
+        /// Validated section records in the same order as the on-disk section table.
         std::vector<Section> sections;
+        /// Directory records physically declared by the optional header, including unsupported slots.
         std::vector<DataDirectory> directories;
+        /// Parsed architecture-directory payload, if the corresponding slot is populated and accepted.
         std::optional<ArchitectureDirectory> architecture_directory;
+        /// Parsed global-pointer slot after checked image-base translation, if present.
         std::optional<GlobalPointerDirectory> global_pointer_directory;
+        /// Header and section regions that define valid virtual reads and effective permissions.
         std::vector<MemoryRegion> memory_regions;
+        /// Zero-initialized image-sized buffer with headers and file-backed section bytes copied into their RVAs.
         std::vector<Byte> mapped_image;
+        /// Parsed ordinary imports with source lookup slots and destination IAT slots.
         std::vector<ImportDescriptor> imports;
+        /// Raw entries from the standalone import-address-table directory.
         std::vector<IatEntry> iat_entries;
+        /// Parsed export-directory header, absent when no export slot is declared.
         std::optional<ExportDirectory> exports;
+        /// Expanded exports in EAT/ordinal order, including entries without names.
         std::vector<ExportedSymbol> exported_symbols;
+        /// Relocation blocks and targets; the parser describes fixups but does not apply them.
         std::vector<RelocationBlock> relocations;
+        /// Parsed debug-directory records and any recognized CodeView metadata.
         std::vector<DebugDirectoryEntry> debug_entries;
+        /// Runtime-function rows decoded from the architecture's exception directory.
         std::vector<RuntimeFunction> exception_functions;
+        /// Parsed TLS directory and callback values, if declared.
         std::optional<TlsDirectory> tls;
+        /// Versioned load-config values plus their bounded original record bytes.
         std::optional<LoadConfigDirectory> load_config;
+        /// Flattened resource leaves rooted at the image's resource directory.
         std::optional<ResourceDirectory> resources;
+        /// Authenticode certificate records read from file offsets, not from the mapped image.
         std::vector<SecurityCertificate> certificates;
+        /// Bound-import records and their forwarder module references.
         std::vector<BoundImport> bound_imports;
+        /// Delay-import records and their independently decoded thunk lists.
         std::vector<DelayImportDescriptor> delay_imports;
+        /// Parsed CLR header when a managed COM descriptor is present.
         std::optional<ClrHeader> clr_header;
+        /// Primary COFF symbol records with auxiliary records skipped but counted during traversal.
         std::vector<CoffSymbol> coff_symbols;
+        /// Completeness classification for this storage after enabled parsing stages finish.
         ParseStatus parse_status{ParseStatus::complete};
+        /// Recoverable errors retained when strict mode is disabled; empty for a complete successful parse.
         std::vector<ParseError> parse_diagnostics;
     };
 
-    /// Creates an empty object used internally before successful parsing.
+    /// Creates a valid empty storage owner used while the parser prepares a successful image.
+    /// @post All accessors can be called, but parsed headers and collections have their default values.
     LoadedPeImage() : storage_(std::make_unique<Storage>()) {}
 
-    /// Transfers ownership of all parsed metadata and image bytes.
+    /// Transfers the parsed storage without copying file or mapped-image bytes.
+    /// @param other Image whose storage ownership is transferred; it is reset to an empty valid state afterward.
+    /// @post This image owns the former storage and `other` remains destructible and queryable as an empty image.
     LoadedPeImage(LoadedPeImage&& other) noexcept : storage_(std::move(other.storage_)) {
         if (!other.storage_) {
             other.storage_ = std::make_unique<Storage>();
         }
     }
 
-    /// Transfers ownership from another loaded image.
+    /// Replaces this image's storage by transferring the source image's allocation.
+    /// @param other Source image; self-assignment is accepted and leaves the existing storage intact.
+    /// @return Reference to this image so move assignment can be chained.
+    /// @post On a distinct source, this image owns the source data and the source is reset to an empty state.
     LoadedPeImage& operator=(LoadedPeImage&& other) noexcept {
         if (this != &other) {
             storage_ = std::move(other.storage_);
@@ -646,14 +1094,19 @@ public:
         return *this;
     }
 
-    /// Releases owned file and mapped-image storage.
+    /// Releases this image's owned input, parsed metadata, and mapped bytes.
+    /// @post Borrowed references and spans previously returned by accessors are no longer valid.
     ~LoadedPeImage() = default;
 
-    /// Wraps parser-owned opaque storage in an image object.
+    /// Takes ownership of storage assembled by the parser, substituting empty storage for a null pointer.
+    /// @param storage Parser-created aggregate to own; it is moved and must not be relied on afterward.
+    /// @post The image has a non-null storage owner, preserving the invariant used by all accessors.
     explicit LoadedPeImage(std::unique_ptr<Storage> storage)
         : storage_(storage ? std::move(storage) : std::make_unique<Storage>()) {}
 
+    /// Prohibits copying because image ownership includes large byte buffers and stable borrowed views.
     LoadedPeImage(const LoadedPeImage&) = delete;
+    /// Prohibits copy assignment so a loaded image has one unambiguous storage owner.
     LoadedPeImage& operator=(const LoadedPeImage&) = delete;
 
     /// Returns the decoded DOS header.
@@ -813,6 +1266,9 @@ public:
     ///
     /// A copy is returned deliberately: callers cannot mutate loader-owned
     /// permissions or section metadata while traversing the image.
+    /// @param address First preferred virtual address to test.
+    /// @param size Number of bytes that must fit in one region; defaults to a point lookup.
+    /// @return A value copy of the owning region, or empty when the range is unmapped or crosses its boundary.
     [[nodiscard]] std::optional<MemoryRegion> find_memory_region(Va address, std::uint64_t size = 1) const noexcept {
         for (const auto& region : storage_->memory_regions) {
             if (address < region.start) {
@@ -827,12 +1283,18 @@ public:
     }
 
     /// Reports whether a complete virtual range belongs to executable memory.
+    /// @param address First preferred virtual address to test.
+    /// @param size Number of bytes that must fit in one executable region; defaults to a point lookup.
+    /// @return True only when the entire range is mapped by a region with execute permission.
     [[nodiscard]] bool is_executable(Va address, std::uint64_t size = 1) const noexcept {
         const auto region = find_memory_region(address, size);
         return region.has_value() && region->executable;
     }
 
     /// Converts an RVA backed by file bytes to its raw file offset.
+    /// @param rva In-image relative address; a virtual-only zero-fill tail has no file offset.
+    /// @return File offset for a file-backed header/section byte, or a categorized translation error.
+    /// Failure: Returns `outside_image`, `not_file_backed`, or `unmapped` without modifying the image.
     [[nodiscard]] std::expected<FileOffset, AddressError> rva_to_file_offset(Rva rva) const {
         if (rva >= storage_->optional.size_of_image) {
             return std::unexpected(AddressError{AddressErrorCode::outside_image, rva, 1, "RVA is outside SizeOfImage"});
@@ -856,6 +1318,9 @@ public:
     }
 
     /// Converts a raw file offset in a header or section to an RVA.
+    /// @param offset File-relative position that must belong to headers or section raw data.
+    /// @return Corresponding RVA, or an error when the offset is unmapped or the result would overflow.
+    /// Failure: Returns `unmapped` or `overflow`; the input image remains unchanged.
     [[nodiscard]] std::expected<Rva, AddressError> file_offset_to_rva(FileOffset offset) const {
         if (offset < storage_->optional.size_of_headers && offset < storage_->file.size()) {
             return static_cast<Rva>(offset);
@@ -876,6 +1341,9 @@ public:
     }
 
     /// Converts an in-image RVA to its preferred-image virtual address.
+    /// @param rva Relative address strictly inside SizeOfImage.
+    /// @return Preferred VA after checked ImageBase addition.
+    /// Failure: Returns `outside_image` when the RVA is outside the image or addition would overflow.
     [[nodiscard]] std::expected<Va, AddressError> rva_to_va(Rva rva) const {
         if (rva >= storage_->optional.size_of_image ||
             storage_->optional.image_base > std::numeric_limits<Va>::max() - rva) {
@@ -886,6 +1354,9 @@ public:
     }
 
     /// Converts a preferred-image virtual address to an in-image RVA.
+    /// @param va Preferred VA that must be at or above ImageBase and within SizeOfImage.
+    /// @return Relative address representable by the PE's 32-bit RVA type.
+    /// Failure: Returns `outside_image` when the VA precedes the base, exceeds SizeOfImage, or cannot fit an RVA.
     [[nodiscard]] std::expected<Rva, AddressError> va_to_rva(Va va) const {
         if (va < storage_->optional.image_base) {
             return std::unexpected(
@@ -900,6 +1371,10 @@ public:
     }
 
     /// Reads bytes from a mapped region and returns zero-filled virtual tails.
+    /// @param address First preferred VA to read; it must begin in the loaded image.
+    /// @param size Requested byte count; the entire range must fit one mapped region and one host allocation.
+    /// @return A complete copy of the mapped bytes, including zero-fill, or a checked failure with no partial result.
+    /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-image, or gap ranges.
     [[nodiscard]] std::expected<std::vector<Byte>, MemoryError> read_memory(Va address, std::uint64_t size) const {
         if (size > std::numeric_limits<std::size_t>::max()) {
             return std::unexpected(
@@ -924,6 +1399,8 @@ public:
     }
 
     /// Reads one byte from a mapped image region.
+    /// @param address Preferred VA of the requested byte.
+    /// @return The byte value or the same checked error produced by a one-byte `read_memory` request.
     [[nodiscard]] std::expected<Byte, MemoryError> read_byte(Va address) const {
         auto bytes = read_memory(address, 1);
         if (!bytes) {
@@ -933,10 +1410,15 @@ public:
     }
 
     /// Copies a resource leaf payload from the mapped image or reports a checked memory error.
+    /// @param leaf Candidate leaf; every path/address/size attribute must match a leaf owned by this parsed image.
+    /// @return A copy of the complete payload, including valid zero-length payloads, or a checked error.
+    /// Failure: Returns `outside_image` for a foreign leaf or invalid RVA, and propagates mapped-read failures.
     [[nodiscard]] std::expected<std::vector<Byte>, MemoryError> read_resource_payload(const ResourceLeaf& leaf) const {
         const auto same_identifier = [](const ResourceIdentifier& left, const ResourceIdentifier& right) {
             return left.named == right.named && left.id == right.id && left.name == right.name;
         };
+        // Match the complete parsed path and extent, not merely the RVA, so a caller cannot use this convenience API
+        // to read an arbitrary image range by fabricating a ResourceLeaf value.
         const bool is_parsed_leaf =
             storage_->resources &&
             std::any_of(storage_->resources->leaves.begin(), storage_->resources->leaves.end(),
@@ -963,6 +1445,9 @@ public:
     }
 
     /// Copies the indexed resource leaf payload from the parsed resource tree.
+    /// @param leaf_index Zero-based index into the parsed tree's flattened `leaves` sequence.
+    /// @return A copy of that leaf's payload, or an index/mapping error when the resource is unavailable.
+    /// Failure: Returns `outside_image` when no resource tree exists or the index is out of range.
     [[nodiscard]] std::expected<std::vector<Byte>, MemoryError> read_resource_payload(std::size_t leaf_index) const {
         if (!storage_->resources || leaf_index >= storage_->resources->leaves.size()) {
             return std::unexpected(MemoryError{MemoryErrorCode::outside_image, 0, 0,
@@ -972,6 +1457,7 @@ public:
     }
 
 private:
+    /// Unique owner for all image data; keeping it non-null makes every read-only accessor safe after construction.
     std::unique_ptr<Storage> storage_;
 
     friend class PeLoader;
@@ -992,24 +1478,39 @@ namespace pe {
 namespace {
 
 /// Constructs a parser error without throwing from attacker-controlled input handling.
+/// @tparam T Result type carried by `std::expected`; using one helper keeps parse failures consistently structured.
+/// @param code Stable failure category used by the public API.
+/// @param offset File-relative position associated with the failed validation.
+/// @param message English diagnostic describing the rejected input; ownership is moved into the result.
+/// @return An unexpected value containing the complete diagnostic; this helper performs no I/O or mutation.
 template <typename T>
 [[nodiscard]] std::expected<T, ParseError> parse_failure(ParseErrorCode code, FileOffset offset, std::string message) {
     return std::unexpected(ParseError{code, offset, std::move(message)});
 }
 
 /// Returns true when adding two unsigned values would overflow.
+/// @param left First operand in the address/range calculation.
+/// @param right Addend whose inclusion must remain representable.
+/// @return True if the mathematical sum exceeds the 64-bit unsigned range.
 [[nodiscard]] bool add_overflow(std::uint64_t left, std::uint64_t right) noexcept {
     return right > std::numeric_limits<std::uint64_t>::max() - left;
 }
 
 /// Returns true when multiplying two unsigned values would overflow.
+/// @param left First factor, commonly an entry count.
+/// @param right Second factor, commonly an encoded record size.
+/// @return True if the product cannot be represented as a 64-bit unsigned value.
 [[nodiscard]] bool multiply_overflow(std::uint64_t left, std::uint64_t right) noexcept {
     return left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left;
 }
 
 /// Rounds a PE size or RVA upward without allowing the alignment calculation to wrap.
 // Related source: ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/SectionHeader.java
+/// @param value Unrounded value to place on an alignment boundary.
+/// @param alignment Positive alignment unit; zero is invalid because rounding would be undefined.
+/// @return Least aligned value greater than or equal to `value`, or empty if alignment/addition is unrepresentable.
 [[nodiscard]] std::optional<std::uint64_t> align_up_checked(std::uint64_t value, std::uint32_t alignment) noexcept {
+    // Check the precondition and carry before adding alignment-1; unsigned wrap would turn a large PE extent small.
     if (alignment == 0 || value > std::numeric_limits<std::uint64_t>::max() - (alignment - 1U)) {
         return std::nullopt;
     }
@@ -1018,17 +1519,29 @@ template <typename T>
 }
 
 /// Converts a bounded file offset to size_t after a range check.
+/// @param offset First file byte requested.
+/// @param size Number of bytes requested from that offset.
+/// @param extent Size of the complete input span to which the range must be confined.
+/// @return True only when `[offset, offset + size)` fits within `extent`, using subtraction to avoid overflow.
 [[nodiscard]] bool valid_range(FileOffset offset, std::uint64_t size, std::size_t extent) noexcept {
     return offset <= extent && size <= extent - static_cast<std::size_t>(offset);
 }
 
 /// Reads little-endian integers from a byte span with checked bounds.
+/// The reader borrows immutable storage: callers must keep the original span alive for each operation. Every
+/// multi-byte read first validates the entire encoded field, so truncated input never yields a partial integer.
 class Reader {
 public:
     /// Creates a non-owning reader over immutable PE file bytes.
+    /// @param bytes Complete source span; its lifetime must outlast all uses of this reader.
+    /// @post No bytes are copied and reads are restricted to this span.
     explicit Reader(std::span<const Byte> bytes) noexcept : bytes_(bytes) {}
 
     /// Checks that a complete range exists in the input span.
+    /// @param offset File-relative start of the requested range.
+    /// @param size Number of bytes that must be available.
+    /// @param what Field/record label included in a truncation diagnostic.
+    /// @return Success for a fully contained range, otherwise a `truncated` parse error at `offset`.
     [[nodiscard]] std::expected<void, ParseError> require(FileOffset offset, std::uint64_t size,
                                                           std::string_view what) const {
         if (!valid_range(offset, size, bytes_.size())) {
@@ -1039,6 +1552,9 @@ public:
     }
 
     /// Reads one byte at a checked file offset.
+    /// @param offset File-relative location of the byte.
+    /// @param what Field label used if the byte is missing.
+    /// @return The byte value or the checked truncation error from `require`.
     [[nodiscard]] std::expected<Byte, ParseError> u8(FileOffset offset, std::string_view what) const {
         auto checked = require(offset, 1, what);
         if (!checked) {
@@ -1048,6 +1564,9 @@ public:
     }
 
     /// Reads a little-endian 16-bit integer.
+    /// @param offset File-relative beginning of the two-byte field.
+    /// @param what Field label used if either encoded byte is unavailable.
+    /// @return The zero-extended little-endian value or a truncation error.
     [[nodiscard]] std::expected<std::uint16_t, ParseError> u16(FileOffset offset, std::string_view what) const {
         auto checked = require(offset, 2, what);
         if (!checked) {
@@ -1058,6 +1577,9 @@ public:
     }
 
     /// Reads a little-endian 32-bit integer.
+    /// @param offset File-relative beginning of the four-byte field.
+    /// @param what Field label used if any encoded byte is unavailable.
+    /// @return The zero-extended little-endian value or a truncation error.
     [[nodiscard]] std::expected<std::uint32_t, ParseError> u32(FileOffset offset, std::string_view what) const {
         auto checked = require(offset, 4, what);
         if (!checked) {
@@ -1070,6 +1592,9 @@ public:
     }
 
     /// Reads a little-endian 64-bit integer.
+    /// @param offset File-relative beginning of the eight-byte field.
+    /// @param what Field label used if any encoded byte is unavailable.
+    /// @return The little-endian value or a truncation error before any byte is consumed.
     [[nodiscard]] std::expected<std::uint64_t, ParseError> u64(FileOffset offset, std::string_view what) const {
         auto checked = require(offset, 8, what);
         if (!checked) {
@@ -1084,6 +1609,10 @@ public:
     }
 
     /// Returns a checked immutable file subspan.
+    /// @param offset File-relative start of the requested byte range.
+    /// @param size Number of bytes to expose.
+    /// @param what Field label used if the requested range is truncated.
+    /// @return A borrowed view into the input bytes; it remains valid only as long as the original span does.
     [[nodiscard]] std::expected<std::span<const Byte>, ParseError> span(FileOffset offset, std::uint64_t size,
                                                                         std::string_view what) const {
         auto checked = require(offset, size, what);
@@ -1094,15 +1623,19 @@ public:
     }
 
     /// Returns the complete source byte span.
+    /// @return The immutable borrowed input view, with the same lifetime as the span passed to the constructor.
     [[nodiscard]] std::span<const Byte> bytes() const noexcept {
         return bytes_;
     }
 
 private:
+    /// Borrowed source bytes; the constructor does not copy, own, or extend this span's lifetime.
     std::span<const Byte> bytes_;
 };
 
 /// Converts a raw machine value to the public architecture enum.
+/// @param raw Exact IMAGE_FILE_HEADER.Machine value read from the file.
+/// @return Matching known architecture or `Machine::unknown`; the caller retains `raw` for lossless reporting.
 [[nodiscard]] Machine decode_machine(std::uint16_t raw) noexcept {
     switch (raw) {
         case static_cast<std::uint16_t>(Machine::i386):
@@ -1155,13 +1688,20 @@ private:
 }
 
 /// Converts a bounded byte sequence to a PE section name.
+/// @param bytes At-most-eight-byte name field from IMAGE_SECTION_HEADER; the caller validates its source range.
+/// @return Bytes up to the first NUL as a string; no scan can escape the supplied span.
 [[nodiscard]] std::string section_name(std::span<const Byte> bytes) {
     const auto end = std::find(bytes.begin(), bytes.end(), Byte{0});
     return std::string(reinterpret_cast<const char*>(bytes.data()),
                        static_cast<std::size_t>(std::distance(bytes.begin(), end)));
 }
 
-/// Converts a null-terminated ASCII/UTF-8 string at a file offset.
+/// Reads a bounded null-terminated byte string from a file offset without validating its text encoding.
+/// @param reader Checked view over the complete input file.
+/// @param offset File-relative start of the string.
+/// @param maximum Maximum bytes that may be scanned; it is clipped to the remaining file extent.
+/// @param what Field label used for truncation diagnostics.
+/// @return The bytes preceding the first NUL, or an error if the bounded range contains no terminator.
 [[nodiscard]] std::expected<std::string, ParseError> read_file_string(const Reader& reader, FileOffset offset,
                                                                       std::uint64_t maximum, std::string_view what) {
     auto checked = reader.require(offset, 0, what);
@@ -1169,6 +1709,7 @@ private:
         return std::unexpected(checked.error());
     }
     const auto bytes = reader.bytes();
+    // Clamp the caller's format-derived limit to the physical file so finding a terminator never probes past input.
     if (offset > bytes.size() || maximum > bytes.size() - static_cast<std::size_t>(offset)) {
         maximum = bytes.size() - static_cast<std::size_t>(offset);
     }
@@ -1183,6 +1724,9 @@ private:
 }
 
 /// Encodes one Unicode scalar as UTF-8 for resource names.
+/// @param output Destination string that receives the encoded bytes.
+/// @param code_point Scalar value to encode; callers supply a decoded UTF-16 code point or replacement character.
+/// @post Appends one to four UTF-8 bytes without clearing or otherwise changing existing output.
 void append_utf8(std::string& output, std::uint32_t code_point) {
     if (code_point <= 0x7f) {
         output.push_back(static_cast<char>(code_point));
@@ -1202,14 +1746,18 @@ void append_utf8(std::string& output, std::uint32_t code_point) {
 }
 
 /// Converts UTF-16 code units from a resource directory to UTF-8.
+/// @param code_units Resource-name code units in on-disk order, without a trailing length prefix.
+/// @return UTF-8 string; valid surrogate pairs become one scalar, while isolated surrogates become U+FFFD.
 [[nodiscard]] std::string utf16_to_utf8(std::span<const std::uint16_t> code_units) {
     std::string output;
     for (std::size_t index = 0; index < code_units.size(); ++index) {
         std::uint32_t code_point = code_units[index];
         if (code_point >= 0xd800U && code_point <= 0xdbffU && index + 1 < code_units.size() &&
             code_units[index + 1] >= 0xdc00U && code_units[index + 1] <= 0xdfffU) {
+            // Consume a low surrogate only when it forms a valid pair; malformed input must not merge unrelated units.
             code_point = 0x10000U + ((code_point - 0xd800U) << 10U) + (code_units[++index] - 0xdc00U);
         } else if (code_point >= 0xd800U && code_point <= 0xdfffU) {
+            // Replace isolated surrogate halves so returned resource names are always valid UTF-8.
             code_point = 0xfffdU;
         }
         append_utf8(output, code_point);
@@ -1218,16 +1766,27 @@ void append_utf8(std::string& output, std::uint32_t code_point) {
 }
 
 /// Parses PE headers, maps sections, and decodes supported data directories.
+/// Parsing is staged so structural headers establish safe image bounds before section bytes are copied or directory
+/// pointers are followed. Strict mode turns recoverable table failures into errors; relaxed mode records diagnostics
+/// while preserving a usable partial image. This type is private because callers consume only the owning image model.
 class Parser {
 public:
     /// Creates a parser over caller bytes while retaining no caller-owned lifetime.
+    /// @param bytes Immutable PE input; it must remain alive until `run` completes because Reader borrows it.
+    /// @param options Parsing switches and attacker-input limits copied into the parser for this operation.
+    /// @post The parser owns no reference beyond the synchronous parse call and starts with empty decoded storage.
     Parser(std::span<const Byte> bytes, const LoadOptions& options) : reader_(bytes), options_(options) {}
 
     /// Runs all validation and returns an owning loaded image on success.
+    /// @return Image that owns a copy of the source bytes and all decoded/mapped data.
+    /// Failure: Returns the first fatal structural error; relaxed mode tolerates only the explicitly recoverable
+    /// tables.
+    /// @post On success, no returned view depends on the caller's input span; allocation failures are categorized.
     [[nodiscard]] std::expected<LoadedPeImage, ParseError> run() {
         try {
             storage_.file.assign(reader_.bytes().begin(), reader_.bytes().end());
         } catch (const std::bad_alloc&) {
+            // The public image promises to own its input; fail early if that ownership copy cannot be established.
             return parse_failure<LoadedPeImage>(ParseErrorCode::limit_exceeded, 0,
                                                 "Unable to retain the PE input bytes");
         }
@@ -1240,6 +1799,8 @@ public:
             if (options_.strict) {
                 return std::unexpected(symbols.error());
             }
+            // COFF symbols are auxiliary metadata, so relaxed mode can still return a mapped image while exposing
+            // the failed symbol-table stage through partial status and diagnostics.
             record_partial(symbols.error());
         }
         auto mapping = map_image();
@@ -1247,6 +1808,7 @@ public:
             return std::unexpected(mapping.error());
         }
         if (options_.parse_directories) {
+            // Directory traversal is optional for callers that need only validated layout and mapped image bytes.
             auto directories = parse_directories();
             if (!directories) {
                 return std::unexpected(directories.error());
@@ -1257,6 +1819,10 @@ public:
 
 private:
     /// Parses DOS, NT, COFF, optional-header, directory, and section metadata.
+    /// @return Success after required headers and section table have been decoded and validated.
+    /// Failure: Returns a categorized error for missing signatures, truncated records, invalid alignment, or bad
+    /// ranges.
+    /// @post Populates header, directory, and section state but does not allocate the mapped image.
     [[nodiscard]] std::expected<void, ParseError> parse_headers() {
         if (reader_.bytes().empty()) {
             return parse_failure<void>(ParseErrorCode::empty_input, 0, "The PE input is empty");
@@ -1266,6 +1832,7 @@ private:
             return std::unexpected(dos_size.error());
         }
 
+        // Keep DOS fixed-field reads uniform so the field offset and diagnostic stay tied to the same bytes.
         auto read_dos_u16 = [&](FileOffset offset, std::uint16_t& target,
                                 std::string_view name) -> std::expected<void, ParseError> {
             auto value = reader_.u16(offset, name);
@@ -1340,6 +1907,8 @@ private:
         }
         storage_.dos.e_lfanew = *dos_offset;
         nt_offset_ = storage_.dos.e_lfanew;
+        // The fixed DOS header has already established at least 64 input bytes, so this subtraction is safe and
+        // requires room for the four-byte signature before any NT-header decoder is entered.
         if (nt_offset_ < 64 || nt_offset_ > reader_.bytes().size() - 4) {
             return parse_failure<void>(ParseErrorCode::invalid_dos_offset, 0x3c,
                                        "DOS e_lfanew points outside the input");
@@ -1398,6 +1967,7 @@ private:
         if (!optional_range) {
             return std::unexpected(optional_range.error());
         }
+        // Each optional-header accessor enforces the COFF-declared boundary before Reader checks the file boundary.
         auto optional_u16 = [&](std::uint64_t relative,
                                 std::string_view name) -> std::expected<std::uint16_t, ParseError> {
             if (relative > storage_.coff.size_of_optional_header ||
@@ -1442,6 +2012,8 @@ private:
                                        "Optional header magic is neither PE32 nor PE32+");
         }
         storage_.optional.pe32_plus = *magic == 0x20b;
+        // PE32 and PE32+ share early fields but place the directory array at different offsets and require different
+        // fixed prefixes; validating the whole prefix prevents later field access from borrowing section-table bytes.
         const std::uint64_t minimum_optional_size = storage_.optional.pe32_plus ? 112 : 96;
         const std::uint64_t directory_offset = storage_.optional.pe32_plus ? 112 : 96;
         if (storage_.coff.size_of_optional_header < minimum_optional_size) {
@@ -1572,6 +2144,8 @@ private:
         const auto alignment_power_of_two = [](std::uint32_t value) {
             return value != 0 && (value & (value - 1U)) == 0;
         };
+        // Alignment must be nonzero and power-of-two for checked rounding; small SectionAlignment images require
+        // equal file alignment because the loader places raw bytes directly at those sub-page boundaries.
         if (!alignment_power_of_two(section_alignment_value) || !alignment_power_of_two(file_alignment_value) ||
             file_alignment_value > 0x10000 ||
             (section_alignment_value < 0x1000 && section_alignment_value != file_alignment_value)) {
@@ -1584,6 +2158,8 @@ private:
             return parse_failure<void>(ParseErrorCode::invalid_image_size, optional_offset + 56,
                                        "PE image or header size is outside configured limits");
         }
+        // Later address getters add any in-image RVA to ImageBase, so validating the full image extent once makes
+        // those per-entry additions safe after each RVA has been checked against SizeOfImage.
         if (add_overflow(storage_.optional.image_base, storage_.optional.size_of_image)) {
             return parse_failure<void>(ParseErrorCode::invalid_image_size, optional_offset + 24,
                                        "Image base plus image size overflows a virtual address");
@@ -1613,6 +2189,8 @@ private:
             data_directory.rva = *rva;
             data_directory.size = *size;
             if (data_directory.index == DirectoryIndex::security && data_directory.size != 0) {
+                // SECURITY is the one standard directory whose address is a file pointer, so validate it against
+                // file length here instead of applying the ordinary image-RVA checks used during directory parsing.
                 if (!valid_range(data_directory.rva, data_directory.size, reader_.bytes().size())) {
                     return parse_failure<void>(ParseErrorCode::invalid_directory,
                                                optional_offset + directory_offset + index * 8,
@@ -1692,6 +2270,8 @@ private:
                                            "Section raw bytes overlap the PE header area");
             }
             if (section.raw_size != 0 && section.raw_offset < reader_.bytes().size()) {
+                // A short final raw range is retained only to the bytes physically available; range checks above
+                // still reject a section that claims data overlapping headers or outside its virtual image extent.
                 section.file_backed_size = static_cast<std::uint32_t>(
                     std::min<std::uint64_t>(section.raw_size, reader_.bytes().size() - section.raw_offset));
             }
@@ -1730,6 +2310,8 @@ private:
                 const auto second_raw_end = second.raw_offset + second.raw_size;
                 const bool raw_overlap = first.raw_size != 0 && second.raw_size != 0 &&
                                          first.raw_offset < second_raw_end && second.raw_offset < first_raw_end;
+                // Check both address spaces: distinct RVAs can still alias the same source bytes, and non-overlapping
+                // file extents can still compete for the same loaded-image region after alignment.
                 if (virtual_overlap || raw_overlap) {
                     return parse_failure<void>(ParseErrorCode::invalid_section_range, first.virtual_address,
                                                "PE sections overlap in virtual or raw file space");
@@ -1750,6 +2332,9 @@ private:
 
     // Related source: ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/RichHeader.java
     /// Decodes the optional Rich header between DOS and NT headers.
+    /// @return Success when no usable Rich candidate exists or when a candidate's bounds, markers, mask, and records
+    /// validate. Failure: Returns a parse error when a candidate reaches a bounded file read that is truncated.
+    /// @post Sets `storage_.rich` only after the region has been completely decoded.
     [[nodiscard]] std::expected<void, ParseError> parse_rich_header() {
         const auto bytes = reader_.bytes();
         const FileOffset search_begin = 64;
@@ -1757,11 +2342,15 @@ private:
             return {};
         }
         const auto begin = bytes.begin() + static_cast<std::ptrdiff_t>(search_begin);
+        // Rich metadata is conventionally near the DOS header; retain the bounded 100-DWORD search instead of
+        // scanning arbitrary DOS-stub contents for marker-like bytes.
         const auto scan_end = std::min<FileOffset>(nt_offset_, search_begin + 100U * 4U);
         const auto end = bytes.begin() + static_cast<std::ptrdiff_t>(scan_end);
         constexpr std::array<Byte, 4> rich_signature = {'R', 'i', 'c', 'h'};
         auto rich_magic = std::search(begin, end, rich_signature.begin(), rich_signature.end());
         if (rich_magic == end || std::distance(begin, rich_magic) < 16) {
+            // Rich is optional toolchain metadata; absence or a marker too close to the DOS header leaves PE parsing
+            // valid.
             return {};
         }
         const FileOffset rich_end = static_cast<FileOffset>(std::distance(bytes.begin(), rich_magic));
@@ -1780,6 +2369,7 @@ private:
             }
         }
         if (!found_dans || rich_end + 8 > nt_offset_ || rich_end < dans + 16) {
+            // A Rich signature without a consistent DanS prefix is not trusted as a decoded record table.
             return {};
         }
         // Related source: ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/RichTable.java
@@ -1787,6 +2377,8 @@ private:
         for (FileOffset padding_offset = dans + 4; padding_offset < dans + 16; padding_offset += 4) {
             auto padding = reader_.u32(padding_offset, "Rich padding");
             if (!padding || (*padding ^ *mask) != 0) {
+                // The mask-protected padding words are part of the format signature; reject this candidate rather
+                // than expose records from unrelated DOS-stub bytes.
                 return {};
             }
         }
@@ -1813,6 +2405,9 @@ private:
     }
 
     /// Builds the zero-filled image and section/header memory regions.
+    /// @return Success after the validated headers and file-backed section bytes fit in the allocated image.
+    /// Failure: Returns an image-size/section error if allocation bounds, overlapping placement, or source ranges fail.
+    /// @post Creates `mapped_image` and effective region permissions without applying relocations or imports.
     [[nodiscard]] std::expected<void, ParseError> map_image() {
         try {
             storage_.mapped_image.assign(storage_.optional.size_of_image, Byte{0});
@@ -1823,11 +2418,14 @@ private:
         const auto header_size = static_cast<std::size_t>(storage_.optional.size_of_headers);
         const auto copied_header_size = std::min<std::size_t>(header_size, reader_.bytes().size());
         std::copy_n(reader_.bytes().begin(), copied_header_size, storage_.mapped_image.begin());
+        // Retain the optional header's full extent as one mapped region; bytes absent from the source remain zero
+        // because the destination image was initialized before copying.
         storage_.memory_regions.push_back(MemoryRegion{"Headers", storage_.optional.image_base,
                                                        storage_.optional.size_of_headers, true, false, false, true,
                                                        true, std::nullopt});
         for (const auto& section : storage_.sections) {
             if (section.loaded_size == 0) {
+                // Empty sections have no addressable memory and therefore must not create zero-length regions.
                 continue;
             }
             auto destination = storage_.mapped_image.begin() + section.aligned_virtual_address;
@@ -1845,7 +2443,12 @@ private:
     }
 
     /// Parses every supported PE directory present in the optional header.
+    /// @return Success after all populated supported directories are either decoded or accepted in relaxed mode.
+    /// Failure: In strict mode, returns the first directory failure; relaxed mode stores it and continues.
+    /// @post Updates directory-derived storage and marks tolerated failures as a partial parse.
     [[nodiscard]] std::expected<void, ParseError> parse_directories() {
+        // Preserve upstream dependency order: load-config can reveal CHPE metadata that changes how exception rows
+        // are decoded, so it must run before the exception parser consults that state.
         const std::array<std::pair<DirectoryIndex, std::expected<void, ParseError> (Parser::*)(const DataDirectory&)>,
                          15>
             parsers = {{
@@ -1868,6 +2471,8 @@ private:
             }};
         for (const auto& [index, parser] : parsers) {
             const auto* data_directory = directory(index);
+            // A global-pointer slot can carry a meaningful RVA even with Size == 0; table-like slots need a payload
+            // extent, and an all-zero address denotes an absent optional directory.
             const bool global_pointer_without_payload =
                 index == DirectoryIndex::global_pointer && data_directory != nullptr && data_directory->rva != 0;
             if (data_directory == nullptr || (data_directory->size == 0 && !global_pointer_without_payload) ||
@@ -1882,6 +2487,8 @@ private:
                 if (options_.strict) {
                     return std::unexpected(std::move(error));
                 }
+                // Relaxed parsing preserves independent directories after one malformed slot while making the
+                // incomplete status explicit through a retained diagnostic.
                 record_partial(std::move(error));
                 continue;
             }
@@ -1899,8 +2506,14 @@ private:
     // Related source:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ArchitectureDataDirectory.java
     /// Parses the bounded architecture-specific ASCII directory payload.
+    /// @param directory_value Validated directory slot; its address/size are still rechecked before reading payload
+    /// bytes.
+    /// @return Success when empty or when its bounded payload is decoded.
+    /// Failure: Returns a directory error for an out-of-image or malformed payload.
+    /// @post Stores the parsed architecture payload while leaving original mapped bytes unchanged.
     [[nodiscard]] std::expected<void, ParseError> parse_architecture(const DataDirectory& directory_value) {
         constexpr std::uint32_t maximum_copyright_size = 1000;
+        // Match the upstream loader's small printable architecture payload bound before allocating or scanning it.
         if (directory_value.size > maximum_copyright_size) {
             return parse_failure<void>(ParseErrorCode::limit_exceeded, directory_value.rva,
                                        "Architecture directory exceeds the Ghidra size limit");
@@ -1931,7 +2544,13 @@ private:
     // Related source:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/GlobalPointerDataDirectory.java
     /// Validates and records the global-pointer directory RVA.
+    /// @param directory_value Populated global-pointer slot from the optional header.
+    /// @return Success when the RVA and preferred VA can be represented and stored.
+    /// Failure: Returns a categorized directory error when the address lies outside the image or VA addition overflows.
+    /// @post Stores the normalized directory metadata without dereferencing the global pointer.
     [[nodiscard]] std::expected<void, ParseError> parse_global_pointer(const DataDirectory& directory_value) {
+        // The optional-header validation already proved ImageBase + SizeOfImage is representable, so adding an
+        // in-range directory RVA remains safe; rva_for_va then rejects a value beyond the image's declared extent.
         auto global_pointer_va = rva_for_va(storage_.optional.image_base + directory_value.rva);
         if (!global_pointer_va) {
             return parse_failure<void>(ParseErrorCode::invalid_directory, directory_value.rva,
@@ -1949,6 +2568,11 @@ private:
     // Related source:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ExportDataDirectory.java
     /// Parses the export directory and its name/function tables.
+    /// @param directory_value Populated export slot whose fixed header and tables are read from mapped RVAs.
+    /// @return Success when every declared function/name entry and any forwarder string is structurally valid.
+    /// Failure: Returns an export/directory error for missing mapped bytes, excessive counts, bad ordinals, or invalid
+    /// targets.
+    /// @post Stores the directory header and expanded ordinal-ordered symbols only as parsing succeeds.
     [[nodiscard]] std::expected<void, ParseError> parse_exports(const DataDirectory& directory_value) {
         if (directory_value.size < 40) {
             return parse_failure<void>(ParseErrorCode::invalid_export, directory_value.rva,
@@ -2000,6 +2624,8 @@ private:
         exports.address_of_name_ordinals_file_offset = raw_offset_for_rva(*ordinals_rva);
         std::vector<std::optional<std::string>> names(*name_count);
         std::vector<std::uint16_t> name_ordinals(*name_count);
+        // The name-ordinal table maps each named entry to an EAT index; storing by that index later also preserves
+        // unnamed exports instead of treating the name table as the complete export list.
         for (std::uint32_t index = 0; index < *name_count; ++index) {
             const auto name_delta = static_cast<std::uint64_t>(index) * 4U;
             if (name_delta > std::numeric_limits<Rva>::max() ||
@@ -2053,6 +2679,8 @@ private:
             symbol.file_offset = raw_offset_for_rva(*function_rva);
             const auto function_rva_u64 = static_cast<std::uint64_t>(*function_rva);
             const auto export_end_rva = static_cast<std::uint64_t>(directory_value.rva) + directory_value.size;
+            // PE forwarders are encoded as strings inside the export directory's own RVA range; the same integer
+            // outside that range is a normal code/data RVA and must satisfy SizeOfImage instead.
             const bool forwarded = function_rva_u64 >= directory_value.rva && function_rva_u64 < export_end_rva;
             if (!forwarded && *function_rva != 0 && *function_rva >= storage_.optional.size_of_image) {
                 return parse_failure<void>(ParseErrorCode::invalid_export, function_slot,
@@ -2081,6 +2709,10 @@ private:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ThunkData.java,
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ImportByName.java
     /// Parses import descriptors, import-by-name records, and thunk slots.
+    /// @param directory_value Populated import slot bounding the descriptor sequence.
+    /// @return Success at the all-zero terminator after each descriptor and its thunks are decoded.
+    /// Failure: Returns an import/directory error for unterminated tables, invalid RVAs, or malformed names/thunks.
+    /// @post Appends descriptors in file order; each descriptor preserves the INT/IAT slot relationship.
     [[nodiscard]] std::expected<void, ParseError> parse_imports(const DataDirectory& directory_value) {
         constexpr std::uint32_t descriptor_size = 20;
         if (directory_value.rva > std::numeric_limits<Rva>::max() - directory_value.size) {
@@ -2088,6 +2720,7 @@ private:
                                        "Import descriptor directory overflows the RVA space");
         }
         bool terminated = false;
+        // The import table is a sentinel-terminated sequence, but the directory size remains the hard scan bound.
         for (std::uint32_t offset = 0; directory_value.size - offset >= descriptor_size; offset += descriptor_size) {
             const auto rva = directory_value.rva + offset;
             auto original = mapped_u32(rva);
@@ -2119,6 +2752,8 @@ private:
             descriptor.time_date_stamp = *timestamp;
             descriptor.forwarder_chain = *forwarder;
             descriptor.bound = *timestamp != 0;
+            // Bound images can omit OriginalFirstThunk after the loader has overwritten IAT values, so preserve the
+            // PE fallback to FirstThunk for the lookup source when no independent INT is provided.
             const auto int_rva = *original != 0 ? *original : *first_thunk;
             auto thunks = parse_thunks(descriptor.symbols, int_rva, *first_thunk, options_.maximum_directory_entries);
             if (!thunks) {
@@ -2134,10 +2769,21 @@ private:
     }
 
     /// Parses one INT/IAT pair and appends decoded imported symbols.
+    /// @param symbols Destination sequence; successfully decoded thunks are appended in table order.
+    /// @param int_rva RVA of the lookup table, which may fall back to the IAT for bound images.
+    /// @param iat_rva RVA of the corresponding destination table receiving resolved addresses.
+    /// @param maximum_entries Hard upper bound that prevents missing terminators from causing unbounded traversal.
+    /// @param thunk_values_are_va True for legacy delay-import descriptors whose source thunk values encode VAs.
+    /// @return Success after a null thunk terminator, including an empty table.
+    /// Failure: Returns an import error for overflow, missing mapped slots, invalid name/ordinal encoding, or no
+    /// terminator.
+    /// @post Appends only complete symbols; callers discard the enclosing descriptor if a later thunk fails.
     [[nodiscard]] std::expected<void, ParseError> parse_thunks(std::vector<ImportedSymbol>& symbols, Rva int_rva,
                                                                Rva iat_rva, std::uint32_t maximum_entries,
                                                                bool thunk_values_are_va = false) {
         const std::uint64_t width = storage_.optional.pe32_plus ? 8 : 4;
+        // The ordinal flag occupies the top bit of the pointer-sized thunk; choosing width first avoids treating a
+        // PE32 value as an ordinal based on the unrelated high half of a 64-bit temporary.
         const std::uint64_t ordinal_flag = storage_.optional.pe32_plus ? 0x8000000000000000ULL : 0x80000000ULL;
         const std::uint64_t value_mask = storage_.optional.pe32_plus ? 0x7fffffffffffffffULL : 0x7fffffffULL;
         for (std::uint32_t index = 0; index < maximum_entries; ++index) {
@@ -2183,6 +2829,8 @@ private:
                 const auto address_of_data = *thunk & value_mask;
                 std::optional<Rva> name_rva;
                 if (thunk_values_are_va) {
+                    // Legacy delay-import fields may contain preferred VAs; normalize them before mapped reads so
+                    // the rest of the thunk decoder operates exclusively in RVA space.
                     name_rva = rva_for_va(address_of_data);
                 } else if (address_of_data <= std::numeric_limits<Rva>::max()) {
                     name_rva = static_cast<Rva>(address_of_data);
@@ -2213,7 +2861,12 @@ private:
     }
 
     /// Parses the raw import-address-table directory slots.
+    /// @param directory_value Populated IAT slot; its declared size determines the number of pointer-width entries.
+    /// @return Success after every complete slot in the bounded directory is read.
+    /// Failure: Returns a directory error for a partial-width tail or an unmapped slot.
+    /// @post Appends raw IAT values without interpreting them as imported symbols.
     [[nodiscard]] std::expected<void, ParseError> parse_iat(const DataDirectory& directory_value) {
+        // IAT entries are pointer-width values; rejecting a partial final slot avoids exposing a truncated pointer.
         const std::uint32_t slot_size = storage_.optional.pe32_plus ? 8 : 4;
         if (directory_value.size % slot_size != 0) {
             return parse_failure<void>(ParseErrorCode::invalid_import, directory_value.rva,
@@ -2250,6 +2903,10 @@ private:
     // Related source:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/BaseRelocationDataDirectory.java
     /// Parses base-relocation blocks and validates every target RVA.
+    /// @param directory_value Populated relocation slot bounded by its declared RVA and size.
+    /// @return Success after all complete blocks and their entries have been decoded.
+    /// Failure: Returns a relocation error for malformed block sizes, unmapped words, or targets outside SizeOfImage.
+    /// @post Describes fixups but deliberately does not apply them to the preferred-base mapped bytes.
     [[nodiscard]] std::expected<void, ParseError> parse_relocations(const DataDirectory& directory_value) {
         std::uint32_t offset = 0;
         while (offset < directory_value.size) {
@@ -2265,6 +2922,7 @@ private:
                                            "Relocation block is unmapped");
             }
             if (*page == 0 && *block_size == 0) {
+                // Accept the all-zero block terminator without treating its remaining directory bytes as entries.
                 break;
             }
             if (*block_size < 8 || (*block_size & 1U) != 0 || *block_size > directory_value.size - offset) {
@@ -2317,6 +2975,10 @@ private:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/debug/DebugDirectoryParser.java,
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/pdb/PdbInfoCodeView.java
     /// Parses debug directory entries and CodeView payloads.
+    /// @param directory_value Populated debug slot containing fixed-size IMAGE_DEBUG_DIRECTORY records.
+    /// @return Success after every declared record is validated and recognized CodeView payloads are decoded.
+    /// Failure: Returns a debug/directory error for truncated records or payloads that claim invalid bounds.
+    /// @post Retains raw type/location metadata even for debug kinds this module does not decode.
     [[nodiscard]] std::expected<void, ParseError> parse_debug(const DataDirectory& directory_value) {
         constexpr std::uint32_t entry_size = 28;
         if (directory_value.size % entry_size != 0) {
@@ -2348,6 +3010,8 @@ private:
             entry.address_of_raw_data = *data_rva;
             entry.pointer_to_raw_data = *raw_pointer;
             if (*size != 0) {
+                // Prefer the explicit file pointer when valid; otherwise accept the RVA copy used by producers that
+                // place debug data in a section but leave PointerToRawData unusable.
                 if (valid_range(*raw_pointer, *size, reader_.bytes().size())) {
                     entry.data_file_offset = *raw_pointer;
                 } else if (raw_offset_for_rva(*data_rva).has_value() &&
@@ -2368,6 +3032,7 @@ private:
                     CodeViewInfo code_view;
                     code_view.signature.assign(reinterpret_cast<const char*>(signature->data()), 4);
                     if (code_view.signature == "RSDS" && *size >= 24) {
+                        // RSDS stores a 16-byte GUID, age, and path after the four-byte signature.
                         auto payload = reader_.span(payload_offset, *size, "RSDS payload");
                         auto age = reader_.u32(payload_offset + 20, "RSDS age");
                         if (!payload || !age) {
@@ -2381,6 +3046,7 @@ private:
                             code_view.valid = true;
                         }
                     } else if (code_view.signature == "NB10" && *size >= 16) {
+                        // NB10 predates RSDS and identifies the PDB with timestamp plus age instead of a GUID.
                         auto timestamp_value = reader_.u32(payload_offset + 8, "NB10 timestamp");
                         auto age = reader_.u32(payload_offset + 12, "NB10 age");
                         if (!timestamp_value || !age) {
@@ -2407,7 +3073,13 @@ private:
     // Related source:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ExceptionDataDirectory.java
     /// Parses exception runtime-function records using the target machine width.
+    /// @param directory_value Populated exception slot containing architecture-specific table rows.
+    /// @return Success after complete rows and their target/unwind addresses have been validated.
+    /// Failure: Returns a directory error for partial rows or function/unwind RVAs outside the declared image.
+    /// @post Stores metadata only; it does not interpret unwind opcodes or mutate code bytes.
     [[nodiscard]] std::expected<void, ParseError> parse_exceptions(const DataDirectory& directory_value) {
+        // CHPE metadata can require packed ARM-style rows in hybrid images even when the COFF machine value alone
+        // does not describe the format of every code range.
         const bool chpe_image = storage_.load_config.has_value() && storage_.load_config->chpe_metadata_pointer != 0;
         const bool packed_arm_records =
             storage_.coff.machine == Machine::arm || storage_.coff.machine == Machine::armnt ||
@@ -2438,6 +3110,7 @@ private:
                                            "Exception runtime-function begin address is unmapped");
             }
             if (packed_arm_records) {
+                // ARM runtime-function records reserve the low begin-address bit; remove it before range/VA use.
                 *begin &= ~1U;
             }
             auto end = packed_arm_records ? std::optional<std::uint32_t>(*begin) : mapped_u32(rva + 4);
@@ -2452,11 +3125,13 @@ private:
             function.begin_va = storage_.optional.image_base + *begin;
             function.end_va = storage_.optional.image_base + *end;
             if (packed_arm_records && (*unwind & 3U) != 0) {
+                // A nonzero low-bit tag means the unwind operations are packed into this word, not addressed by RVA.
                 function.packed_unwind_data = *unwind;
                 function.unwind_info_rva = 0;
                 function.unwind_info_va = 0;
                 function.unwind_info_file_offset.reset();
             } else if (packed_arm_records) {
+                // A zero low-bit tag denotes an aligned external unwind-info RVA in ARM-style rows.
                 function.unwind_info_rva = *unwind & ~3U;
                 if (function.unwind_info_rva >= storage_.optional.size_of_image) {
                     return parse_failure<void>(ParseErrorCode::invalid_directory, rva + 4,
@@ -2481,6 +3156,11 @@ private:
     // Related sources: ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/TLSDataDirectory.java
     // and ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/TLSDirectory.java
     /// Parses the architecture-dependent TLS directory and callback array.
+    /// @param directory_value Populated TLS slot; directory width is selected from PE32 versus PE32+ format.
+    /// @return Success after fixed fields and any null-terminated callback list have been decoded.
+    /// Failure: Returns a directory error for invalid directory size, address translation, callback slots, or
+    /// termination.
+    /// @post Stores callback VAs in order without running them or resolving their code.
     [[nodiscard]] std::expected<void, ParseError> parse_tls(const DataDirectory& directory_value) {
         const std::uint32_t minimum_size = storage_.optional.pe32_plus ? 40 : 24;
         if (directory_value.size < minimum_size) {
@@ -2492,6 +3172,8 @@ private:
                                        "TLS directory overflows the RVA space");
         }
         auto read_pointer = [&](Rva rva) -> std::optional<Va> {
+            // TLS pointer fields are VAs in both file formats; PE32 values are widened only after reading their
+            // actual 32-bit width so sign extension cannot corrupt addresses above 0x7fffffff.
             return storage_.optional.pe32_plus
                        ? mapped_u64(rva)
                        : mapped_u32(rva).transform([](std::uint32_t value) { return static_cast<Va>(value); });
@@ -2519,6 +3201,8 @@ private:
                 return parse_failure<void>(ParseErrorCode::invalid_directory, directory_value.rva,
                                            "TLS callback array address is outside the image");
             }
+            // Callback lists have no independent byte count; the fixed cap prevents an unterminated hostile array
+            // from scanning an entire sparse image while still allowing unusually large legitimate lists.
             for (std::uint32_t callback_index = 0; callback_index < 4096; ++callback_index) {
                 const auto delta = static_cast<std::uint64_t>(callback_index) * (storage_.optional.pe32_plus ? 8U : 4U);
                 if (delta > std::numeric_limits<Rva>::max() ||
@@ -2551,6 +3235,10 @@ private:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/LoadConfigDataDirectory.java and
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/LoadConfigDirectory.java
     /// Parses the versioned load-config directory fields available in this image.
+    /// @param directory_value Populated load-config slot; record-size fields further constrain versioned reads.
+    /// @return Success after all fields wholly available in the bounded record are copied or decoded.
+    /// Failure: Returns a directory error for an invalid fixed header or an out-of-range mapped record.
+    /// @post Stores both recognized values and bounded raw bytes so consumers can inspect fields not modeled here.
     [[nodiscard]] std::expected<void, ParseError> parse_load_config(const DataDirectory& directory_value) {
         if (directory_value.size < 4) {
             return parse_failure<void>(ParseErrorCode::invalid_directory, directory_value.rva,
@@ -2562,6 +3250,8 @@ private:
                                        "Load-config size is invalid");
         }
         const auto available = std::min<std::uint32_t>(*declared_size, directory_value.size);
+        // Load-config structures grow over time; optional reads return empty when an older or truncated record does
+        // not contain the full field, preserving the supported prefix instead of reading adjacent image data.
         auto u16 = [&](std::uint32_t offset) -> std::optional<std::uint16_t> {
             return offset <= available && 2 <= available - offset ? mapped_u16(directory_value.rva + offset)
                                                                   : std::nullopt;
@@ -2587,6 +3277,7 @@ private:
         for (std::uint32_t index = 0; index < available; ++index) {
             auto byte = mapped_byte(directory_value.rva + index);
             if (!byte) {
+                // Keep only the contiguous mapped prefix; field decoders below independently require complete fields.
                 break;
             }
             config.raw_bytes.push_back(*byte);
@@ -2691,6 +3382,11 @@ private:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/resource/ResourceDirectory.java,
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/resource/ResourceDataEntry.java
     /// Traverses the resource tree and decodes all resource leaves.
+    /// @param directory_value Populated resource slot used as the base and upper bound for relative child offsets.
+    /// @return Success after bounded depth-first traversal reaches all valid data leaves.
+    /// Failure: Returns a resource error for cycles/depth overflow, invalid name/data offsets, or unmapped payload
+    /// ranges.
+    /// @post Stores a flattened leaf list; payload bytes remain in the mapped image and are read on demand.
     [[nodiscard]] std::expected<void, ParseError> parse_resources(const DataDirectory& directory_value) {
         if (directory_value.size < 16) {
             return parse_failure<void>(ParseErrorCode::invalid_resource, directory_value.rva,
@@ -2717,6 +3413,8 @@ private:
         resources.minor_version = *root_minor;
         resources.number_of_named_entries = *root_named;
         resources.number_of_id_entries = *root_ids;
+        // Track only nodes on the active recursion path: this rejects cycles but still permits two parents to
+        // reference the same well-formed subtree without mistaking legal sharing for recursion.
         std::unordered_set<std::uint32_t> active_directories;
 
         auto resource_string = [&](std::uint32_t relative) -> std::expected<std::string, ParseError> {
@@ -2743,6 +3441,7 @@ private:
         };
         auto resource_identifier = [&](std::uint32_t raw) -> std::expected<ResourceIdentifier, ParseError> {
             ResourceIdentifier identifier;
+            // The high bit distinguishes a directory-relative UTF-16 name offset from an integer resource ID.
             if ((raw & 0x80000000U) != 0) {
                 auto name = resource_string(raw & 0x7fffffffU);
                 if (!name) {
@@ -2766,6 +3465,7 @@ private:
                 return parse_failure<void>(ParseErrorCode::invalid_resource, directory_value.rva + relative,
                                            "Resource directory contains an invalid or cyclic node");
             }
+            // Entry arrays follow their node header and must fit inside the root directory's declared extent.
             auto named = mapped_u16(directory_value.rva + relative + 12);
             auto ids = mapped_u16(directory_value.rva + relative + 14);
             if (!named || !ids ||
@@ -2791,6 +3491,7 @@ private:
                 }
                 Path next_path = path;
                 next_path.push_back(std::move(*identifier));
+                // The high bit marks another directory node; otherwise the low 31 bits identify a data-entry record.
                 if ((*raw_data & 0x80000000U) != 0) {
                     auto child = walk(*raw_data & 0x7fffffffU, next_path, depth + 1);
                     if (!child) {
@@ -2823,6 +3524,8 @@ private:
                 leaf.code_page = *code_page;
                 leaf.reserved = *reserved;
                 if (leaf.size != 0) {
+                    // Resource payload reads promise serialized bytes from the image; a SizeOfImage-only zero-fill
+                    // range is not a valid resource payload even though ordinary mapped memory can expose that tail.
                     if (leaf.data_rva > storage_.optional.size_of_image ||
                         leaf.size > storage_.optional.size_of_image - leaf.data_rva) {
                         active_directories.erase(relative);
@@ -2853,6 +3556,11 @@ private:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/SecurityDataDirectory.java and
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/SecurityCertificate.java
     /// Parses file-offset Authenticode certificates.
+    /// @param directory_value Security slot whose address field is a file offset rather than an RVA.
+    /// @return Success after each aligned WIN_CERTIFICATE record fits in the declared file range.
+    /// Failure: Returns a certificate error for invalid lengths, truncation, or an invalid security-directory file
+    /// range.
+    /// @post Copies certificate payload bytes separately; certificate records are not added to mapped image regions.
     [[nodiscard]] std::expected<void, ParseError> parse_security(const DataDirectory& directory_value) {
         std::uint32_t offset = 0;
         while (offset < directory_value.size) {
@@ -2881,6 +3589,8 @@ private:
             certificate.certificate_bytes.assign(bytes->begin(), bytes->end());
             storage_.certificates.push_back(std::move(certificate));
             const auto aligned_length = (static_cast<std::uint64_t>(*length) + 7U) & ~7ULL;
+            // Certificates are eight-byte aligned between records; accept a final record ending exactly at the
+            // directory boundary even when no trailing alignment padding is present in the declared range.
             if (aligned_length > directory_value.size - offset) {
                 if (offset + *length == directory_value.size) {
                     break;
@@ -2896,6 +3606,11 @@ private:
     // Related source:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/BoundImportDataDirectory.java
     /// Parses bound import descriptors and their forwarder references.
+    /// @param directory_value Populated bound-import slot whose names use offsets relative to this directory base.
+    /// @return Success at a zero terminator or when no complete descriptor remains; trailing sub-record bytes are
+    /// ignored. Failure: Returns a directory error for malformed name offsets or truncated declared forwarder-reference
+    /// records.
+    /// @post Stores decoded module names and references in descriptor order without rebinding imports.
     [[nodiscard]] std::expected<void, ParseError> parse_bound_imports(const DataDirectory& directory_value) {
         std::uint32_t offset = 0;
         while (offset + 8 <= directory_value.size) {
@@ -2924,6 +3639,8 @@ private:
             descriptor.number_of_forwarder_refs = *forwarder_count;
             descriptor.module_name = std::move(*module_name);
             const auto refs_offset = offset + 8;
+            // Reference records immediately follow their parent descriptor, while their names remain offsets from
+            // the start of the complete bound-import directory.
             if (*forwarder_count > (directory_value.size - refs_offset) / 8) {
                 return parse_failure<void>(ParseErrorCode::invalid_directory, directory_value.rva + refs_offset,
                                            "Bound-import forwarder references are truncated");
@@ -2951,6 +3668,11 @@ private:
     // Related source:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/DelayImportDataDirectory.java
     /// Parses delay-import descriptors and their thunk tables.
+    /// @param directory_value Populated delay-import slot bounded by its declared extent.
+    /// @return Success after the all-zero descriptor terminator and each referenced thunk table are validated.
+    /// Failure: Returns an import/directory error when descriptor attributes, address normalization, or thunks are
+    /// invalid.
+    /// @post Stores delay-load metadata without loading DLLs or modifying IAT slots.
     [[nodiscard]] std::expected<void, ParseError> parse_delay_imports(const DataDirectory& directory_value) {
         constexpr std::uint32_t descriptor_size = 32;
         if (directory_value.rva > std::numeric_limits<Rva>::max() - directory_value.size) {
@@ -2959,6 +3681,8 @@ private:
         }
         bool terminated = false;
         auto resolve = [&](std::uint32_t value, bool uses_rva) -> std::optional<Rva> {
+            // Delay-import descriptors support both modern image-relative fields and legacy preferred VAs; normalize
+            // both encodings here so every subsequent table/string lookup uses the common RVA-based mapper.
             return uses_rva ? (value < storage_.optional.size_of_image ? std::optional<Rva>(value) : std::nullopt)
                             : rva_for_va(value);
         };
@@ -3029,6 +3753,10 @@ private:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/COMDescriptorDataDirectory.java and
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ImageCor20Header.java
     /// Parses the optional managed COM descriptor.
+    /// @param directory_value Populated CLR/COM slot; the declared record size gates fields present in the format.
+    /// @return Success after the fixed descriptor fields fit within the directory and mapped image.
+    /// Failure: Returns a directory error for an incomplete header or invalid field range.
+    /// @post Stores managed-image metadata without parsing CLR metadata streams.
     [[nodiscard]] std::expected<void, ParseError> parse_clr(const DataDirectory& directory_value) {
         // Related source:
         // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ImageCor20Header.java The Java
@@ -3109,6 +3837,10 @@ private:
     }
 
     /// Parses the optional COFF symbol/string tables.
+    /// @return Success when no table is declared or when symbols, auxiliary counts, and the string table are valid.
+    /// Failure: Returns a directory error for truncated records, invalid string offsets, excessive counts, or malformed
+    /// names.
+    /// @post Appends primary symbols and may resolve slash-prefixed long section names from the COFF string table.
     [[nodiscard]] std::expected<void, ParseError> parse_coff_symbols() {
         if (storage_.coff.pointer_to_symbol_table == 0 || storage_.coff.number_of_symbols == 0) {
             return {};
@@ -3136,6 +3868,7 @@ private:
             if (!name_bytes) {
                 return std::unexpected(name_bytes.error());
             }
+            // COFF stores short names inline; a zero first DWORD switches the union to a string-table offset.
             const auto zero = std::find(name_bytes->begin(), name_bytes->begin() + 4, Byte{0});
             if (zero != name_bytes->begin()) {
                 const auto end = std::find(name_bytes->begin(), name_bytes->end(), Byte{0});
@@ -3147,6 +3880,8 @@ private:
                 return parse_failure<std::string>(ParseErrorCode::invalid_directory, offset,
                                                   "COFF symbol string offset is invalid");
             }
+            // The encoded offset is relative to the string data after its four-byte total-size word, while
+            // string_table_offset itself points at that size word.
             return read_file_string(reader_, string_table_offset + *string_offset - 4,
                                     *string_table_size - *string_offset, "COFF symbol name");
         };
@@ -3176,11 +3911,15 @@ private:
                 return parse_failure<void>(ParseErrorCode::invalid_directory, symbol_offset + 17,
                                            "COFF auxiliary-symbol count exceeds the table");
             }
+            // Auxiliary records count in the table header but belong to the preceding primary symbol, so skip them
+            // as one group rather than exposing their bytes as independent symbols.
             index += 1 + *auxiliary_count;
         }
         for (auto& section : storage_.sections) {
             if (section.name.size() > 1 && section.name.front() == '/') {
                 try {
+                    // Long COFF section names use a slash followed by a decimal string-table offset in the fixed
+                    // eight-byte section-name field; malformed producer text is reported with the section location.
                     const auto string_offset = static_cast<std::uint32_t>(std::stoul(section.name.substr(1)));
                     if (string_offset >= 4 && string_offset < *string_table_size) {
                         auto name = read_file_string(reader_, string_table_offset + string_offset - 4,
@@ -3199,6 +3938,9 @@ private:
     }
 
     /// Resolves an RVA to raw bytes during parsing.
+    /// @param rva Image-relative position whose original file-backed byte is requested.
+    /// @return File offset in headers/section raw bytes, or empty for virtual-only tails and unmapped image gaps.
+    /// @post Performs no mutation; unlike public conversion it returns optional to support best-effort metadata fields.
     [[nodiscard]] std::optional<FileOffset> raw_offset_for_rva(Rva rva) const {
         if (rva < storage_.optional.size_of_headers && rva < reader_.bytes().size()) {
             return rva;
@@ -3213,6 +3955,8 @@ private:
     }
 
     /// Resolves a virtual address to an RVA during parsing.
+    /// @param va Preferred virtual address, interpreted relative to this image's declared ImageBase.
+    /// @return In-image 32-bit RVA, or empty when the base subtraction, width, or SizeOfImage bound is invalid.
     [[nodiscard]] std::optional<Rva> rva_for_va(Va va) const {
         if (va < storage_.optional.image_base || va - storage_.optional.image_base > 0xffffffffULL) {
             return std::nullopt;
@@ -3222,6 +3966,9 @@ private:
     }
 
     /// Reads a mapped byte during directory parsing.
+    /// @param rva In-image relative byte position.
+    /// @return Byte when the address is inside headers or a section's loaded extent, including zero-fill; empty for
+    /// gaps.
     [[nodiscard]] std::optional<Byte> mapped_byte(Rva rva) const {
         if (rva >= storage_.mapped_image.size()) {
             return std::nullopt;
@@ -3237,6 +3984,8 @@ private:
     }
 
     /// Reads a little-endian integer from mapped image bytes.
+    /// @param rva First mapped byte of the two-byte field; arithmetic at the RVA limit is rejected.
+    /// @return Decoded little-endian value only when both bytes are mapped.
     [[nodiscard]] std::optional<std::uint16_t> mapped_u16(Rva rva) const {
         auto first = mapped_byte(rva);
         auto second = rva != std::numeric_limits<Rva>::max() ? mapped_byte(rva + 1) : std::nullopt;
@@ -3246,6 +3995,8 @@ private:
     }
 
     /// Reads a little-endian integer from mapped image bytes.
+    /// @param rva First mapped byte of the four-byte field.
+    /// @return Decoded little-endian value only when all four non-overflowing RVAs are mapped.
     [[nodiscard]] std::optional<std::uint32_t> mapped_u32(Rva rva) const {
         std::uint32_t value = 0;
         for (std::uint32_t index = 0; index < 4; ++index) {
@@ -3262,6 +4013,8 @@ private:
     }
 
     /// Reads a little-endian integer from mapped image bytes.
+    /// @param rva First mapped byte of the eight-byte field.
+    /// @return Decoded little-endian value only when all eight non-overflowing RVAs are mapped.
     [[nodiscard]] std::optional<std::uint64_t> mapped_u64(Rva rva) const {
         std::uint64_t value = 0;
         for (std::uint32_t index = 0; index < 8; ++index) {
@@ -3278,6 +4031,10 @@ private:
     }
 
     /// Reads a null-terminated mapped string with a bounded scan.
+    /// @param rva In-image start of the string.
+    /// @param maximum Maximum bytes to inspect; callers derive this from the enclosing record or a parser limit.
+    /// @param what Field label included in overflow, gap, and unterminated-string diagnostics.
+    /// @return Bytes before the first NUL, or a categorized error when the bound is invalid or no terminator is found.
     [[nodiscard]] std::expected<std::string, ParseError> mapped_string(Rva rva, std::uint64_t maximum,
                                                                        std::string_view what) const {
         std::string result;
@@ -3301,29 +4058,44 @@ private:
     }
 
     /// Gets a directory by index when the optional header declares it.
+    /// @param index Standard slot requested by a directory parser.
+    /// @return Pointer to the owned slot when its index was declared, otherwise null; the pointer is borrowed from
+    /// storage.
     [[nodiscard]] const DataDirectory* directory(DirectoryIndex index) const noexcept {
         const auto numeric = static_cast<std::size_t>(index);
         return numeric < storage_.directories.size() ? &storage_.directories[numeric] : nullptr;
     }
 
     /// Records a tolerated parsing error and marks the result as partial.
+    /// @param error Recoverable failure retained for the caller's diagnostics.
+    /// @post Sets partial status and transfers the diagnostic into owned storage.
     void record_partial(ParseError error) {
         storage_.parse_status = ParseStatus::partial;
         storage_.parse_diagnostics.push_back(std::move(error));
     }
 
+    /// Borrowing byte reader; its source span remains alive for the synchronous duration of `run`.
     Reader reader_;
+    /// Per-load option copy, keeping strictness and limits stable throughout every parsing stage.
     LoadOptions options_;
+    /// Mutable aggregate populated in validation order and moved into the public image only on success.
     LoadedPeImage::Storage storage_;
+    /// File offset of the validated NT signature, reused as the upper bound for DOS-stub metadata searches.
     FileOffset nt_offset_{};
 };
 
 } // namespace
 
-/// Provides the public byte-span and file-based PE loading entry points.
+/// Provides public loading entry points that return one owning, validated image or a categorized parse failure.
+/// The implementation keeps file I/O separate from the common parser pipeline so span-based callers and file-based
+/// callers receive the same PE semantics and resource limits.
 export class PeLoader {
 public:
     /// Validates and parses a PE byte span without retaining the caller's storage.
+    /// @param bytes Complete immutable PE file bytes; the parser copies them before returning a successful image.
+    /// @param options Strictness, directory selection, and allocation/traversal limits for this load.
+    /// @return Owning image on success; no result retains a view into `bytes`.
+    /// Failure: Returns the first fatal parse/allocation error with a stable category and source offset.
     [[nodiscard]] static std::expected<LoadedPeImage, ParseError> load(std::span<const Byte> bytes,
                                                                        const LoadOptions& options = {}) {
         try {
@@ -3335,6 +4107,11 @@ public:
     }
 
     /// Reads a file and parses it using the same checked loader pipeline.
+    /// @param path Filesystem path to the PE input; it is used only for this synchronous open/read operation.
+    /// @param options Strictness and parser resource limits applied after the file has been read.
+    /// @return Owning parsed image when file access and parsing succeed.
+    /// Failure: Returns `io_failure` for open/size/read errors, a limit error for unrepresentable allocation, or a
+    /// parse error.
     [[nodiscard]] static std::expected<LoadedPeImage, ParseError> load_file(const std::filesystem::path& path,
                                                                             const LoadOptions& options = {}) {
         std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -3372,6 +4149,8 @@ public:
 };
 
 /// Returns the conventional architecture name for a PE machine value.
+/// @param machine Recognized machine enum; unknown and extension values share a stable fallback label.
+/// @return Static-lifetime display text; no allocation or parsing state is involved.
 std::string_view machine_name(Machine machine) noexcept {
     switch (machine) {
         case Machine::i386:
@@ -3424,6 +4203,8 @@ std::string_view machine_name(Machine machine) noexcept {
 }
 
 /// Returns the Windows symbolic name for a directory index.
+/// @param index Standard directory index whose Windows spelling is requested.
+/// @return Static-lifetime `IMAGE_DIRECTORY_ENTRY_*` text, or `RESERVED` for unrecognized values.
 std::string_view directory_name(DirectoryIndex index) noexcept {
     switch (index) {
         case DirectoryIndex::export_table:
