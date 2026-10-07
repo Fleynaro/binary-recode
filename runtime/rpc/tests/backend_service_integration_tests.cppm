@@ -3340,6 +3340,24 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
     const auto graph_operations_page = service().handle(
         "hypothesis/graph/page",
         object({{"hypothesisId", dfg_id}, {"section", "operations"}, {"pageSize", std::int64_t{256}}}));
+    // The native selector's address is process-local; the resolved memory-space name is the durable semantic fact.
+    const auto load_operation =
+        std::ranges::find_if(graph_operations_page.at("items").array(),
+                             [](const auto& operation) { return operation.at("opcode").string() == "load"; });
+    ASSERT_NE(load_operation, graph_operations_page.at("items").array().end())
+        << "the native B00 LOAD must remain available with its stable numeric P-Code identity";
+    ASSERT_FALSE(load_operation->at("memorySpace").is_null());
+    EXPECT_EQ(load_operation->at("memorySpace").string(), "ram");
+    ASSERT_FALSE(load_operation->at("inputValues").array().empty());
+    const auto selector_value_id = load_operation->at("inputValues").array().front().integer();
+    const auto memory_space_selector =
+        std::ranges::find_if(graph_values_page.at("items").array(),
+                             [&](const auto& value) { return value.at("id").integer() == selector_value_id; });
+    ASSERT_NE(memory_space_selector, graph_values_page.at("items").array().end());
+    EXPECT_EQ(memory_space_selector->at("addressSpace").string(), "const");
+    EXPECT_EQ(memory_space_selector->at("offset").string(), "0")
+        << "the selector's native AddrSpace pointer must be represented by the operation's memorySpace field";
+
     const auto iop_value = std::ranges::find_if(graph_values_page.at("items").array(), [](const auto& value) {
         return value.at("addressSpace").string() == "iop";
     });
@@ -3369,6 +3387,7 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
     auto list_page = request_list_page(std::nullopt);
     std::optional<JsonValue> field_row;
     std::size_t owned_dfg_count = 0U;
+    // Scan the complete bounded list because fields and owner rows may sort onto different pages.
     for (;;) {
         for (const auto& row : list_page.at("items").array()) {
             if (row.at("kind").string() == core::function_data_flow_graph_hypothesis_kind &&
@@ -3376,15 +3395,15 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
                 ++owned_dfg_count;
             if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
                 continue;
-            const auto candidate_payload = core::decode_struct_field_hypothesis_payload(
-                decode_base64_page(row.at("payloadPreviewBase64").string()));
-            if (candidate_payload && candidate_payload->byte_offset == 0x10U &&
-                candidate_payload->storage_width_bytes == 4U) {
-                field_row = row;
-                break;
+            if (!field_row) {
+                const auto candidate_payload = core::decode_struct_field_hypothesis_payload(
+                    decode_base64_page(row.at("payloadPreviewBase64").string()));
+                if (candidate_payload && candidate_payload->byte_offset == 0x10U &&
+                    candidate_payload->storage_width_bytes == 4U)
+                    field_row = row;
             }
         }
-        if (field_row || list_page.at("nextCursor").is_null())
+        if (list_page.at("nextCursor").is_null())
             break;
         list_page = request_list_page(list_page.at("nextCursor").string());
     }

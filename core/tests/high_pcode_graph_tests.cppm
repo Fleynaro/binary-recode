@@ -1456,8 +1456,9 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     dfg.values.push_back(HighPcodeValue{7U, "iop", 0x1FDC19BFA60U, 8U, std::nullopt, {}, 41U});
     dfg.values.push_back(HighPcodeValue{8U, "unique", 0x30U, 4U, 42U, {}});
     dfg.values.push_back(HighPcodeValue{9U, "unique", 0x38U, 8U, 44U, {}});
+    // Native High P-Code uses lowercase display names, so selector normalization must rely on the opcode value.
     dfg.operations.push_back(HighPcodeOperation{42U,
-                                                "LOAD",
+                                                "load",
                                                 std::to_underlying(PcodeOpcode::load),
                                                 "ram",
                                                 0x1000U,
@@ -1580,6 +1581,10 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
         ASSERT_NE(value, normalized_dfg->values.end());
         EXPECT_EQ(value->offset, 0U);
     }
+    const auto normalized_load = std::ranges::find(normalized_dfg->operations, 42U, &HighPcodeOperation::id);
+    ASSERT_NE(normalized_load, normalized_dfg->operations.end());
+    ASSERT_TRUE(normalized_load->memory_space.has_value());
+    EXPECT_EQ(normalized_load->memory_space->name(), "ram");
     const auto indirect_reference = std::ranges::find(normalized_dfg->values, 7U, &HighPcodeValue::id);
     ASSERT_NE(indirect_reference, normalized_dfg->values.end());
     EXPECT_EQ(indirect_reference->referenced_operation, 41U);

@@ -2730,8 +2730,12 @@ create_function_graph_hypothesis_records(const HypothesisRecord& function_body, 
     // The graph edges, stable operation IDs, and memory_space field already retain their semantic relationships.
     std::set<std::uint32_t> memory_space_selector_values;
     for (const auto& operation : dfg.operations) {
-        if (operation.memory_space && (operation.opcode == "LOAD" || operation.opcode == "STORE") &&
-            !operation.input_values.empty())
+        // Native opcode labels are lowercase (for example, `load`); classify by the numeric P-Code contract so a
+        // display spelling cannot leave a process pointer in the content identity.
+        const bool is_memory_operation =
+            operation.opcode_value == static_cast<std::uint32_t>(std::to_underlying(PcodeOpcode::load)) ||
+            operation.opcode_value == static_cast<std::uint32_t>(std::to_underlying(PcodeOpcode::store));
+        if (operation.memory_space && is_memory_operation && !operation.input_values.empty())
             memory_space_selector_values.insert(operation.input_values.front());
     }
     for (auto& value : dfg.values) {

@@ -79,6 +79,13 @@ public:
     [[nodiscard]] core::Result<HypothesisHandle> add_hypothesis(core::HypothesisRecord record) {
         telemetry::Span span{"hypothesis.registry.add", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        // Registry telemetry describes bounded proposition classes and payload sizes, never identity IDs or payloads.
+        const auto telemetry_kind = record.identity.kind.substr(0U, 128U);
+        const auto telemetry_payload_bytes = static_cast<std::int64_t>(record.identity.payload_key.size());
+        const auto telemetry_owner_count = static_cast<std::int64_t>(record.identity.required_references.size());
+        span.attribute("recode.hypothesis.kind", telemetry_kind);
+        span.attribute("recode.hypothesis.payload_bytes", telemetry_payload_bytes);
+        span.attribute("recode.hypothesis.required_owner_count", telemetry_owner_count);
         std::unique_lock lock(mutex_);
 
         if (record.id.empty() || record.identity.kind.empty() || record.identity.subject.empty()) {
@@ -367,7 +374,13 @@ public:
                 telemetry::log(telemetry::Severity::error, "hypothesis", "Rejected a hypothesis ID collision");
                 return std::unexpected(error);
             }
+            span.attribute("recode.hypothesis.registration_outcome", "duplicate");
             span.result("duplicate");
+            telemetry::log(
+                telemetry::Severity::debug, "hypothesis", "Reused an existing immutable hypothesis",
+                std::array{telemetry::Field{"recode.hypothesis.kind", telemetry_kind},
+                           telemetry::Field{"recode.hypothesis.payload_bytes", telemetry_payload_bytes},
+                           telemetry::Field{"recode.hypothesis.required_owner_count", telemetry_owner_count}});
             return HypothesisHandle{existing->second, handle_epoch_};
         }
 
@@ -824,10 +837,14 @@ public:
         if (body_subject && body_payload)
             index_function_body_locked(*body_subject, *body_payload, id);
 
+        span.attribute("recode.hypothesis.registration_outcome", "inserted");
         span.attribute("recode.hypothesis.registry_size", static_cast<std::int64_t>(hypotheses_.size()));
         span.result("inserted");
         telemetry::log(telemetry::Severity::info, "hypothesis", "Registered an immutable hypothesis",
-                       std::array{telemetry::Field{"recode.hypothesis.registry_size",
+                       std::array{telemetry::Field{"recode.hypothesis.kind", telemetry_kind},
+                                  telemetry::Field{"recode.hypothesis.payload_bytes", telemetry_payload_bytes},
+                                  telemetry::Field{"recode.hypothesis.required_owner_count", telemetry_owner_count},
+                                  telemetry::Field{"recode.hypothesis.registry_size",
                                                    static_cast<std::int64_t>(hypotheses_.size())}});
         return HypothesisHandle{slot, handle_epoch_};
     }
