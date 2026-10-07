@@ -119,8 +119,8 @@ The project uses environment variables. Keep this table up to date.
 - Prefer the C++ module system for imports over legacy `#include` directives whenever practical.
 - Use the `.cppm` extension for C++ module interface files; do not use `.ixx`.
 - Organize C++ classes in a Java-like one-class-per-module layout: each primary class must have its complete declaration and implementation in one dedicated `.cppm` module. Do not split one class across a header, a separate implementation file, or multiple `.cppm` files; place each independent class in its own module and use imports to compose classes.
-- Format C++ code with `clang-format` and validate it with `clang-tidy` through the repository wrappers [`format.bat`](format.bat) and [`tidy.bat`](tidy.bat), not by invoking the tools with an ad hoc file list. Both scripts default to `all` and accept one module selector: `all`, `hello`, `sleigh`, `pe`, `function_id`, `decompiler`, or `analyzer`. Each module also provides local `format.bat` and `tidy.bat` wrappers that select the corresponding root module mode.
-- Run `format.bat [module]` to format the selected module in place. `tidy.bat` defaults to read-only clang-tidy checking; use `tidy.bat [module]` or `tidy.bat [module] --check` for validation. Agents must not pass `--fix` or otherwise apply clang-tidy fixes unless the user specifically requests fixes. Before finalizing C++ changes, format the affected module and run its tidy check, then inspect the diff for unintended formatting or fixes.
+- The repository wrappers [`format.bat`](format.bat) and [`tidy.bat`](tidy.bat) support these module selectors: `all`, `hello`, `sleigh`, `pe`, `function_id`, `decompiler`, or `analyzer`. Each module also provides local wrappers that select its corresponding root module mode. `tidy.bat` defaults to read-only clang-tidy checking; `--fix` explicitly enables fixes.
+- Do not run `format.bat`, `tidy.bat`, `clang-format`, or `clang-tidy` unless the user explicitly requests their use. This also applies when changing C++ code. If requested, use the repository wrappers; agents must not pass `--fix` or otherwise apply clang-tidy fixes unless the user specifically requests fixes. Inspect the diff after formatting or fixes.
 - When a function must be decompiled from supplied hex bytes, especially while developing or testing a new decompiler feature, use the standalone decompiler CLI rather than coupling the check to test fixtures or GoogleTest. Follow the argument grammar and reproducible examples in [`features/decompiler/cli/README.md`](features/decompiler/cli/README.md), and include the relevant `.sla`, address/range, hex bytes, and provider metadata in the command.
 
 ## Feature Telemetry
@@ -158,7 +158,7 @@ The project uses environment variables. Keep this table up to date.
 ## Validation
 
 - Before considering a task complete, build the affected targets and run the relevant tests or validation tools.
-- Run formatting and static analysis for modified C++ code.
+- Do not run formatting or static-analysis tools unless the user explicitly requests them; see the C++ wrapper guidance above.
 - Review the final diff for accidental files, hard-coded local values, secrets, non-English content, and missing documentation updates.
 - Report validation failures clearly instead of hiding or ignoring them.
 
