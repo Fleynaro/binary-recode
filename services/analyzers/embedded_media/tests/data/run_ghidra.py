@@ -8,11 +8,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shared" / "test_support"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared" / "test_support"))
 from evidence import render_evidence
 
 ANALYZER_NAME = "Embedded Media"
-MEDIA_TYPES = {"GIF", "PNG", "JPEG", "WAVE", "MIDI", "AU"}
+MEDIA_TYPES = {"GIF", "PNG", "JPEG", "WAVE", "MIDI", "AU", "AIFF"}
 
 
 def offset(address) -> int:
@@ -194,6 +194,14 @@ def main() -> int:
         bookmarks = bookmark_rows(program)
         if sum(name.startswith("GIF") for _, name, _ in data_rows) < 2:
             raise RuntimeError(f"The real GIF87 positive case was not created alongside GIF89a: {data_rows}")
+        if sum(name.startswith("AIFF") for _, name, _ in data_rows) != 2:
+            raise RuntimeError(f"Both AIFF and AIFC program-endian cases must be created: {data_rows}")
+        if sum(name.startswith("MIDI") and length == 48 for _, name, length in data_rows) != 1:
+            raise RuntimeError(f"The two-track MIDI case must include its intervening chunk: {data_rows}")
+        if sum(name.startswith("PNG") for _, name, _ in data_rows) != 1:
+            raise RuntimeError(f"Only the CRC-valid PNG should be created: {data_rows}")
+        if len(data_rows) != 10:
+            raise RuntimeError(f"Only the ten supported fixture payloads should be created: {data_rows}")
         if not data_rows:
             raise RuntimeError("Embedded Media created no supported positive data objects")
         project.save(program)

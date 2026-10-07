@@ -1,3 +1,7 @@
+// Module purpose: Detects undefined filler bytes after discovered functions and replaces matching runs with alignment
+// data. The module owns filler selection and run-boundary rules while delegating function/listing state and data writes
+// to the shared analyzer context.
+
 export module analyzer_condense_filler_bytes;
 
 import analyzer;
@@ -9,6 +13,11 @@ class CondenseFillerBytesAnalyzer final : public Analyzer {
 public:
     /// Returns the Condense Filler Bytes analyzer contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
+
+    /// Selects the most frequent observed byte for Auto mode.
+    /// @param observations One undefined boundary byte sampled after each eligible function.
+    /// @return The most frequent byte, or no value when there are no usable function boundaries.
+    [[nodiscard]] static std::optional<std::uint8_t> most_frequent_filler(std::span<const std::uint8_t> observations);
 
     /// Converts eligible undefined filler runs following functions to alignment data.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
@@ -90,14 +99,14 @@ void CondenseFillerBytesAnalyzer::analyze(AnalysisContext& context, std::span<co
     if (!context.options().condense_filler_bytes) {
         return;
     }
-    std::map<std::uint8_t, std::size_t> observations;
+    std::vector<std::uint8_t> observations;
     for (const auto& [entry, function] : context.functions()) {
         static_cast<void>(entry);
         if (cancellation.is_cancelled()) {
             return;
         }
         if (const auto sample = first_filler_byte(context, function)) {
-            ++observations[sample->second];
+            observations.push_back(sample->second);
         }
     }
     if (observations.empty()) {
@@ -106,10 +115,11 @@ void CondenseFillerBytesAnalyzer::analyze(AnalysisContext& context, std::span<co
 
     std::uint8_t filler = context.options().filler_byte;
     if (context.options().filler_auto_detect) {
-        const auto winner =
-            std::max_element(observations.begin(), observations.end(),
-                             [](const auto& left, const auto& right) { return left.second < right.second; });
-        filler = winner->first;
+        const auto winner = most_frequent_filler(observations);
+        if (!winner) {
+            return;
+        }
+        filler = *winner;
     }
     const std::uint32_t minimum = std::max<std::uint32_t>(1U, context.options().filler_minimum_length);
     for (const auto& [entry, function] : context.functions()) {
@@ -128,6 +138,21 @@ void CondenseFillerBytesAnalyzer::analyze(AnalysisContext& context, std::span<co
         // AlignmentDataType is represented as an alignment DataObject in the native listing model.
         static_cast<void>(context.add_data(DataObject{sample->first, length, "alignment", "", false, true, false}));
     }
+}
+
+std::optional<std::uint8_t>
+CondenseFillerBytesAnalyzer::most_frequent_filler(std::span<const std::uint8_t> observations) {
+    if (observations.empty()) {
+        return std::nullopt;
+    }
+    std::map<std::uint8_t, std::size_t> counts;
+    for (const std::uint8_t value : observations) {
+        ++counts[value];
+    }
+    // Ordered keys make tied observations deterministic while preserving the original greatest-count rule.
+    const auto winner = std::max_element(
+        counts.begin(), counts.end(), [](const auto& left, const auto& right) { return left.second < right.second; });
+    return winner->first;
 }
 
 } // namespace recode::analyzer

@@ -17,7 +17,7 @@ export module sleigh_runtime:slghpattern;
 export import :context;
 export import :slaformat;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 class PatternBlock;
 class Pattern;
@@ -1107,4 +1107,4 @@ inline Pattern* orSimplifyClone(const OrPattern* self) {
     return new OrPattern(newlist);
 }
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

@@ -289,6 +289,34 @@ struct PrototypeDescription {
     std::optional<Storage> hidden_return_storage;
 };
 
+/// Describes one parameter recovered from the native function prototype after action analysis.
+struct RecoveredParameterDescription {
+    /// Recovered parameter name; this may be empty when the binary has no stable name evidence.
+    std::string name;
+    /// Native data-type name inferred or retained for this logical parameter.
+    std::string type_name;
+    /// One representable storage location; absent for invalid or split join-space locations.
+    std::optional<Storage> storage;
+    /// True when this parameter is the implicit object pointer identified by the calling convention.
+    bool this_pointer{};
+    /// True when this parameter is an implicit pointer used to return a structure by reference.
+    bool hidden_return{};
+};
+
+/// Captures the native compiler model and parameter facts produced by decompilation.
+struct RecoveredPrototypeDescription {
+    /// Final `FuncProto` model name after native action analysis; this can be `default` or `unknown`.
+    std::string calling_convention;
+    /// Recovered return data-type name, such as `void`, `int`, or `char *`.
+    std::string return_type;
+    /// One representable return storage location, absent for void or joined locations.
+    std::optional<Storage> return_storage;
+    /// Ordered native parameter descriptions, including implicit parameters when the model exposes them.
+    std::vector<RecoveredParameterDescription> parameters;
+    /// True when the native prototype is variadic.
+    bool variadic{};
+};
+
 /// Supplies calling conventions, parameters, and return-value declarations.
 class PrototypeProvider {
 public:
@@ -494,11 +522,15 @@ struct ArchitectureDescription {
     std::string data_space = "ram";
     std::string stack_register = "RSP";
     std::string calling_convention = "default";
+    /// Names the ABI represented by the compiler-spec default when its internal model name is generic.
+    std::string default_calling_convention = "default";
     std::uint32_t pointer_size = 8;
+    /// Width of the architecture's native wchar_t, in bytes, used by Ghidra string-copy recovery.
+    std::uint32_t wchar_size = 4;
 };
 
 /// Provides an x86-64 provider description whose register offsets match the x86 Sleigh language.
-/// In particular, the extended integer registers start at 0x80 rather than following RDI contiguously.
+/// It includes the Windows ABI's four positional XMM argument aliases as well as GP registers.
 [[nodiscard]] inline ArchitectureDescription make_x86_64_architecture() {
     ArchitectureDescription result;
     result.name = "x86-64 analysis";
@@ -524,10 +556,26 @@ struct ArchitectureDescription {
                                       std::pair{std::string_view{"R15"}, std::uint64_t{0xb8}}};
     for (const auto [name, offset] : registers)
         result.registers.push_back({std::string(name), {"register", offset, 8}});
+    // The Windows compiler spec records these architectural effects by name; preserve their real Sleigh storage so
+    // its global and unaffected lists can be validated by the provider-backed translation layer.
+    result.registers.push_back({"DF", {"register", 0x20a, 1}});
+    result.registers.push_back({"GS_OFFSET", {"register", 0x118, 8}});
+    result.registers.push_back({"MXCSR", {"register", 0x1094, 4}});
+    // Windows x64 selects one XMM or GP register per argument slot based on the parameter type.
+    for (std::uint64_t index = 0; index < 16; ++index) {
+        const std::uint64_t offset = 0x1200U + index * 0x10U;
+        const std::string register_name = "XMM" + std::to_string(index);
+        result.registers.push_back({register_name, {"register", offset, 16}});
+        if (index < 4) {
+            result.registers.push_back({register_name + "_Qa", {"register", offset, 8}});
+        }
+    }
     result.code_space = "ram";
     result.data_space = "ram";
     result.stack_register = "RSP";
+    result.default_calling_convention = "__fastcall";
     result.pointer_size = 8;
+    result.wchar_size = 2;
     return result;
 }
 
@@ -724,6 +772,10 @@ struct DecompilationResult {
     std::string control_flow;
     std::string ast;
     std::string c_source;
+    /// Structured native prototype facts after the decompiler's action pipeline, independent of C printer spelling.
+    RecoveredPrototypeDescription recovered_prototype;
+    /// Input varnodes and analyzed types from native ParamID, independent of weak seeded root parameter types.
+    std::vector<RecoveredParameterDescription> parameter_id_inputs;
     /// XML Clang markup emitted by the native `EmitMarkup` path.
     std::string clang_markup;
     /// Structured Clang nodes with stable per-result IDs and complete origins.

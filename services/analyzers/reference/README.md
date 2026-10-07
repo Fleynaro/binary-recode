@@ -11,9 +11,15 @@ Ports the instruction-side behavior of `OperandReferenceAnalyzer` from
 - Priority: `600`.
 - Consumers: data references and downstream state observers.
 
-LOAD and STORE address operands are resolved only when their p-code value is
-concrete and mapped. The implementation does not create functions from data
-operands, and duplicate references are retained only once.
+LOAD/STORE memory operations and RAM COPY input/output varnodes are resolved
+only when their p-code values are concrete and mapped. References retain their
+read/write direction, operand index, and existing stronger provenance. Exact
+code events scope the scan; constant/external changes currently refresh the
+pass broadly. The implementation does not create functions from data operands,
+and duplicate references are retained only once. This is a partial port: string,
+pointer, relocation, table, subroutine, external-flow, and delayed-disassembly
+families from Ghidra remain pending.
 
 Golden evidence: [`tests/data/`](tests/data/) and
 [`../data_reference/tests/data/`](../data_reference/tests/data/).
+Port comparison and remaining gaps: [`GHIDRA_PORT.md`](GHIDRA_PORT.md).

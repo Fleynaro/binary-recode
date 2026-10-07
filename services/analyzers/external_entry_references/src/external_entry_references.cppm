@@ -1,3 +1,6 @@
+// Module purpose: Converts already-decoded external entry points into function starts when they satisfy Ghidra's
+// instruction and fall-through guards. It consumes shared entry seeds and event scope but never disassembles code.
+
 export module analyzer_external_entry_references;
 
 import analyzer;
@@ -6,14 +9,14 @@ import std;
 // Original source:
 // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/function/ExternalEntryFunctionAnalyzer.java
 
-/// Creates functions at executable PE exports that are already decoded and are not fall-through targets.
+/// Creates functions at eligible, already-decoded external entry points.
 export namespace recode::analyzer {
 class ExternalEntryReferencesAnalyzer final : public Analyzer {
 public:
     /// Returns the original name and CODE_ANALYSIS.before().before() priority.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Converts eligible exported external entries into named functions.
+    /// Converts scoped external-entry seeds into functions when they already have instruction starts.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 };
 } // namespace recode::analyzer
@@ -40,43 +43,56 @@ AnalyzerDescriptor ExternalEntryReferencesAnalyzer::descriptor() const {
 }
 
 /// Applies Ghidra's instruction-start and no-fall-through eligibility checks before function creation.
-void ExternalEntryReferencesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+void ExternalEntryReferencesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                               CancellationToken& cancellation) {
     if (!context.options().external_entry_references) {
         return;
     }
-    for (const auto& exported : context.image().exported_symbols()) {
+    // Memory events may seed either one new address or an entire newly added block at its start address.
+    const auto is_in_event_scope = [&](Address address) {
+        if (events.empty()) {
+            // Direct analyzer invocations without scheduler events act on the complete current entry set.
+            return true;
+        }
+        for (const auto& event : events) {
+            for (const Address event_address : event.addresses) {
+                if (event_address == address) {
+                    return true;
+                }
+                if (event.kind == EventKind::memory_added) {
+                    const auto region = context.image().find_memory_region(event_address);
+                    if (region && region->start == event_address && address >= region->start &&
+                        address - region->start < region->size) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    for (const Address entry : context.external_entries()) {
         if (cancellation.is_cancelled()) {
             return;
         }
-        if (exported.forwarded || !exported.name) {
+        if (!is_in_event_scope(entry) || !context.image().is_executable(entry)) {
             continue;
         }
-        static_cast<void>(context.add_external_entry(exported.address_va));
-        if (!context.image().is_executable(exported.address_va)) {
+        const auto exported =
+            std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                         [entry](const auto& symbol) { return symbol.address_va == entry; });
+        if (exported != context.image().exported_symbols().end() && exported->forwarded) {
             continue;
         }
-        if (!context.instructions().contains(exported.address_va)) {
-            static_cast<void>(context.disassemble_flow(exported.address_va));
-        }
-        if (!context.instructions().contains(exported.address_va)) {
+        // Ghidra's `isGoodFunctionStart()` requires an existing instruction at the entry and never disassembles it.
+        if (!context.instructions().contains(entry)) {
             continue;
         }
-        if (context.function_at(exported.address_va) || falls_through_to(context, exported.address_va)) {
+        if (context.function_at(entry) || falls_through_to(context, entry)) {
             continue;
         }
-        static_cast<void>(context.create_function(exported.address_va, *exported.name));
-    }
-
-    // The PE loader exposes the image entry point separately from the named export table,
-    // while Ghidra's symbol table presents both as external entry points.
-    if (const auto entry = context.image().entry_point_va(); entry && !cancellation.is_cancelled() &&
-                                                             context.image().is_executable(*entry) &&
-                                                             context.instructions().contains(*entry)) {
-        static_cast<void>(context.add_external_entry(*entry));
-        if (!context.function_at(*entry) && !falls_through_to(context, *entry)) {
-            static_cast<void>(context.create_function(*entry));
-        }
+        const std::string name =
+            exported != context.image().exported_symbols().end() && exported->name ? *exported->name : std::string{};
+        static_cast<void>(context.create_function(entry, name));
     }
 }
 

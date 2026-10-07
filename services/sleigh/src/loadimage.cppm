@@ -21,7 +21,7 @@ export module sleigh_runtime:loadimage;
 import std;
 export import :address;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// Exception indicating that an image cannot satisfy a byte request.
 struct DataUnavailError : public LowlevelError {
@@ -37,7 +37,7 @@ struct DataUnavailError : public LowlevelError {
 /// by `Sleigh` and its in-memory adapter.
 ///
 /// The distinct name is intentional: the decompiler port also defines
-/// `ghidra::LoadImage`, and both static libraries can be linked into one
+/// `sleigh_runtime::ghidra::LoadImage`, and both static libraries can be linked into one
 /// executable. Keeping this reduced contract separate avoids an ODR and weak
 /// virtual-destructor collision on MSVC.
 class SleighLoadImage {
@@ -58,4 +58,4 @@ public:
     virtual void adjustVma(long adjust) = 0;
 };
 
-} // namespace ghidra
+} // namespace sleigh_runtime::ghidra

@@ -146,7 +146,7 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
         if (cancellation.is_cancelled()) {
             return;
         }
-        if (function.external ||
+        if (function.external || function.thunk || function.thunk_target.has_value() ||
             function.instruction_starts.size() < context.options().function_id_minimum_instructions) {
             continue;
         }

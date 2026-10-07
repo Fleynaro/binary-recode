@@ -24,7 +24,7 @@ import std;
 
 export import :error;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// \brief Wrapper for the inflate algorithm
 ///
@@ -89,4 +89,4 @@ public:
     }
 };
 
-} // namespace ghidra
+} // namespace sleigh_runtime::ghidra

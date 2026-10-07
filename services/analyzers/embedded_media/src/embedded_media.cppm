@@ -1,3 +1,7 @@
+// Module purpose: Finds embedded media signatures in initialized PE memory, validates each container with bounded
+// format-specific parsers, and records only complete ranges that the shared listing can accept. The analyzer owns
+// parser and length rules while leaving data ownership, bookmarks, and reanalysis to AnalysisContext.
+
 export module analyzer_embedded_media;
 
 import analyzer;
@@ -7,6 +11,11 @@ import std;
 export namespace recode::analyzer {
 class EmbeddedMediaAnalyzer final : public Analyzer {
 public:
+    /// Applies PngResource's maximum accepted chunk-size limit.
+    /// @param length Unsigned chunk payload length decoded from the big-endian PNG header.
+    /// @return True when the length does not exceed Ghidra's 10 MiB limit.
+    [[nodiscard]] static bool is_png_chunk_length_supported(std::uint32_t length) noexcept;
+
     /// Returns the EmbeddedMediaAnalyzer name and block-analysis priority.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
@@ -139,7 +148,8 @@ struct MediaMatch {
     std::size_t cursor = magic.size();
     while (cursor < bytes.size()) {
         const auto length = read_be32(bytes, cursor);
-        if (!length || bytes.size() - cursor < 12U || *length > bytes.size() - cursor - 12U) {
+        if (!length || !EmbeddedMediaAnalyzer::is_png_chunk_length_supported(*length) || bytes.size() - cursor < 12U ||
+            *length > bytes.size() - cursor - 12U) {
             return std::nullopt;
         }
         const std::size_t chunk_end = cursor + 12U + *length;
@@ -197,30 +207,42 @@ struct MediaMatch {
     return *payload + 8U;
 }
 
-/// Validates a Standard MIDI file and all track chunk lengths needed by it.
+/// Computes the dynamic length using Ghidra's track-count scan and bounded chunk traversal.
 [[nodiscard]] std::optional<std::uint32_t> midi_length(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() < 14U || std::memcmp(bytes.data(), "MThd", 4U) != 0) {
+    if (bytes.size() < 18U || std::memcmp(bytes.data(), "MThd", 4U) != 0 ||
+        std::memcmp(bytes.data() + 14U, "MTrk", 4U) != 0) {
+        // The analyzer's original 18-byte search pattern requires the first track chunk immediately after MThd.
         return std::nullopt;
     }
     const auto header_length = read_be32(bytes, 4U);
     if (!header_length || *header_length != 6U || bytes.size() < 8U + *header_length) {
         return std::nullopt;
     }
-    const std::size_t tracks = (static_cast<std::size_t>(bytes[10]) << 8U) | bytes[11];
+    std::size_t remaining_tracks = (static_cast<std::size_t>(bytes[10]) << 8U) | bytes[11];
     std::size_t cursor = 14U;
-    std::size_t remaining = tracks;
-    while (remaining != 0U) {
-        if (bytes.size() - cursor < 8U || std::memcmp(bytes.data() + cursor, "MTrk", 4U) != 0) {
+    std::size_t computed_length = 14U;
+    while (remaining_tracks != 0U) {
+        if (bytes.size() - cursor < 8U) {
             return std::nullopt;
         }
+        const bool is_track = std::memcmp(bytes.data() + cursor, "MTrk", 4U) == 0;
         const auto length = read_be32(bytes, cursor + 4U);
         if (!length || *length > bytes.size() - cursor - 8U) {
             return std::nullopt;
         }
-        cursor += 8U + *length;
-        --remaining;
+        const std::size_t chunk_size = 8U + static_cast<std::size_t>(*length);
+        if (chunk_size > std::numeric_limits<std::uint32_t>::max() - computed_length) {
+            return std::nullopt;
+        }
+        computed_length += chunk_size;
+        cursor += chunk_size;
+        // MIDIDataType advances across any bounded chunk, but only MTrk
+        // chunks satisfy the header's declared track count.
+        if (is_track) {
+            --remaining_tracks;
+        }
     }
-    return static_cast<std::uint32_t>(cursor);
+    return static_cast<std::uint32_t>(computed_length);
 }
 
 /// Validates an AU header whose offsets and lengths are big-endian.
@@ -237,13 +259,15 @@ struct MediaMatch {
     return *offset + *length;
 }
 
-/// Validates an AIFF/AIFC FORM header and its big-endian data size.
+/// Validates an AIFF/AIFC FORM header using the active PE language's field byte order.
 [[nodiscard]] std::optional<std::uint32_t> aiff_length(std::span<const std::uint8_t> bytes) {
     if (bytes.size() < 12U || std::memcmp(bytes.data(), "FORM", 4U) != 0 ||
         (std::memcmp(bytes.data() + 8U, "AIFF", 4U) != 0 && std::memcmp(bytes.data() + 8U, "AIFC", 4U) != 0)) {
         return std::nullopt;
     }
-    const auto length = read_be32(bytes, 4U);
+    // Ghidra's AIFFDataType reads this field through MemBuffer.getInt(), which
+    // follows program-language endianness; imported PE programs are little-endian.
+    const auto length = read_le32(bytes, 4U);
     if (!length || *length == 0U || *length > bytes.size() - 8U) {
         return std::nullopt;
     }
@@ -288,6 +312,12 @@ struct MediaMatch {
 }
 
 } // namespace
+
+bool EmbeddedMediaAnalyzer::is_png_chunk_length_supported(std::uint32_t length) noexcept {
+    // PngResource rejects oversized lengths before allocating the chunk payload buffer.
+    constexpr std::uint32_t maximum_chunk_size = 10U * 1024U * 1024U;
+    return length <= maximum_chunk_size;
+}
 
 /// Returns the Embedded Media analyzer priority and memory-event contract.
 AnalyzerDescriptor EmbeddedMediaAnalyzer::descriptor() const {

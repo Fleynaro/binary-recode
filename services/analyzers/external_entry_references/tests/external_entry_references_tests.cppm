@@ -1,3 +1,6 @@
+// Module purpose: Verifies external-entry function creation follows Ghidra's pre-existing-instruction, event-scope,
+// and no-fall-through contract without letting the analyzer perform unrelated disassembly.
+
 module;
 
 #include <gtest/gtest.h>
@@ -31,6 +34,132 @@ TEST(ExternalEntryReferencesAnalyzerTest, CreatesOnlyGoodExportFunctionStarts) {
     EXPECT_EQ(context.function_at(0x140001054ULL), nullptr);
 }
 
+/// Verifies an undecoded external entry does not cause the analyzer to disassemble code or synthesize a function.
+TEST(ExternalEntryReferencesAnalyzerTest, RequiresAnExistingInstructionAtTheEntry) {
+    auto context = load_fixture("external_entry_references");
+    context.options().seed_provider_functions = false;
+    const auto code_region =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(code_region, context.image().memory_regions().end());
+    const auto instruction_count = context.instructions().size();
+    const auto function_count = context.functions().size();
+    const AnalysisEvent memory_event{EventKind::memory_added, {code_region->start}, 1U, false};
+
+    CancellationToken cancellation;
+    ExternalEntryReferencesAnalyzer analyzer;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&memory_event, 1U}, cancellation);
+
+    EXPECT_EQ(context.instructions().size(), instruction_count);
+    EXPECT_EQ(context.functions().size(), function_count);
+}
+
+/// Verifies the analyzer creates only the in-scope decoded export and leaves unrelated entries and code untouched.
+TEST(ExternalEntryReferencesAnalyzerTest, HonorsEventScopeAndDoesNotDisassembleEntries) {
+    auto context = load_fixture("external_entry_references");
+    context.options().seed_provider_functions = false;
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && exported.name && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+        }
+    }
+    const auto candidate = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [&](const auto& exported) {
+            if (exported.forwarded || !exported.name || !context.instructions().contains(exported.address_va)) {
+                return false;
+            }
+            return std::none_of(context.instructions().begin(), context.instructions().end(), [&](const auto& item) {
+                return item.second.instruction.flow.has_fallthrough &&
+                       item.first + item.second.instruction.length == exported.address_va;
+            });
+        });
+    ASSERT_NE(candidate, context.image().exported_symbols().end());
+    const auto instruction_count = context.instructions().size();
+    const AnalysisEvent code_event{EventKind::code_added, {candidate->address_va}, 1U, false};
+
+    CancellationToken cancellation;
+    ExternalEntryReferencesAnalyzer analyzer;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&code_event, 1U}, cancellation);
+
+    EXPECT_NE(context.function_at(candidate->address_va), nullptr);
+    EXPECT_EQ(context.instructions().size(), instruction_count);
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (exported.address_va != candidate->address_va) {
+            EXPECT_EQ(context.function_at(exported.address_va), nullptr);
+        }
+    }
+}
+
+/// Verifies a data-only external-entry seed cannot become a function even when explicitly present in shared analysis
+/// state. Ghidra's eligibility checks require an executable code address before function creation.
+TEST(ExternalEntryReferencesAnalyzerTest, RejectsDataOnlyExternalEntries) {
+    auto context = load_fixture("external_entry_references");
+    constexpr Address data_entry = 0x140002000ULL;
+    ASSERT_FALSE(context.image().is_executable(data_entry));
+    ASSERT_TRUE(context.add_external_entry(data_entry));
+    const auto function_count = context.functions().size();
+    CancellationToken cancellation;
+    ExternalEntryReferencesAnalyzer analyzer;
+
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(context.functions().size(), function_count);
+    EXPECT_EQ(context.function_at(data_entry), nullptr);
+}
+
+/// Verifies an already existing function at an external entry is preserved with its original user name.
+TEST(ExternalEntryReferencesAnalyzerTest, PreservesPreexistingFunctionAtExternalEntry) {
+    auto context = load_fixture("external_entry_references");
+    const auto candidate = std::find_if(context.image().exported_symbols().begin(),
+                                        context.image().exported_symbols().end(), [&](const auto& exported) {
+                                            return !exported.forwarded && exported.name &&
+                                                   context.image().is_executable(exported.address_va);
+                                        });
+    ASSERT_NE(candidate, context.image().exported_symbols().end());
+    ASSERT_TRUE(context.disassemble_flow(candidate->address_va));
+    ASSERT_TRUE(context.create_function(candidate->address_va, "user_owned_entry"));
+    const AnalysisEvent code_event{EventKind::code_added, {candidate->address_va}, 1U, false};
+    CancellationToken cancellation;
+    ExternalEntryReferencesAnalyzer analyzer;
+
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&code_event, 1U}, cancellation);
+
+    ASSERT_NE(context.function_at(candidate->address_va), nullptr);
+    EXPECT_EQ(context.function_at(candidate->address_va)->name, "user_owned_entry");
+}
+
+/// Verifies a caller-provided external-entry seed creates a function even when no PE export supplies that address.
+TEST(ExternalEntryReferencesAnalyzerTest, CreatesUserAddedNonExportEntry) {
+    auto context = load_fixture("external_entry_references");
+    context.options().seed_provider_functions = false;
+    const auto code_region =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size > 0U; });
+    ASSERT_NE(code_region, context.image().memory_regions().end());
+    const Address user_entry = code_region->start + code_region->size - 1U;
+    ASSERT_FALSE(std::any_of(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                             [user_entry](const auto& symbol) { return symbol.address_va == user_entry; }));
+
+    // The adapter models an already-decoded user-created entry; the analyzer must not require PE export metadata.
+    sleigh_runtime::Instruction instruction;
+    instruction.address = user_entry;
+    instruction.length = 1U;
+    instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.add_external_entry(user_entry));
+    ASSERT_EQ(context.function_at(user_entry), nullptr);
+    const AnalysisEvent code_event{EventKind::code_added, {user_entry}, 1U, false};
+
+    CancellationToken cancellation;
+    ExternalEntryReferencesAnalyzer analyzer;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&code_event, 1U}, cancellation);
+
+    EXPECT_NE(context.function_at(user_entry), nullptr);
+    EXPECT_TRUE(context.image().is_executable(user_entry));
+    EXPECT_FALSE(std::any_of(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                             [user_entry](const auto& symbol) { return symbol.address_va == user_entry; }));
+}
 /// Verifies the original analyzer identity and priority are stable for scheduler integration.
 TEST(ExternalEntryReferencesAnalyzerTest, PreservesAnalyzerDescriptor) {
     const auto descriptor = ExternalEntryReferencesAnalyzer{}.descriptor();

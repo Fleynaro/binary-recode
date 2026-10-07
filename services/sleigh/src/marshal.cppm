@@ -22,7 +22,7 @@ export import :types;
 export import :error;
 export import :opcodes;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 using std::list;
 using std::unordered_map;
@@ -1070,4 +1070,4 @@ ElementId ELEM_VOID = ElementId("void", 10);
 
 ElementId ELEM_UNKNOWN = ElementId("XMLunknown", 291); // Number serves as next open index
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

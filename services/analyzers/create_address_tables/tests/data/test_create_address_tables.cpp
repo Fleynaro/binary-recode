@@ -12,8 +12,8 @@
 // * fixture_table is an aligned run of valid 64-bit addresses in otherwise undefined
 //   read-only data. The analyzer must recognize the run, create pointer data, and add an
 //   Analysis bookmark named "Address Table" at its first entry.
-// * fixture_after_table is a non-pointer sentinel. It prevents the run from being
-//   interpreted as an unbounded table and makes the expected table boundary observable.
+// * fixture_table_index is a byte run immediately after the pointers and exercises Ghidra's secondary index rule.
+// * fixture_after_table is the first out-of-range byte and terminates the index scan without padding.
 // * fixture_entry reads one table element so MSVC retains the table and emits relocation
 //   records in the PE. The analyzer uses those loader facts only as a relocation guide;
 //   it does not depend on another analysis analyzer.
@@ -31,7 +31,7 @@
 // * build.bat emits a deterministic PE32+ executable with .text and .rdata sections,
 //   x64 relocations, and no CRT imports.
 // * PyGhidra should discover one Address Table bookmark and pointer data at the contiguous
-//   table entries. It must not claim the sentinel as another table entry.
+//   table entries. It must not claim index bytes or the sentinel as another pointer entry.
 // * run_ghidra.py writes only those analyzer-specific facts plus the enabled option list.
 
 extern "C" volatile unsigned long long fixture_sink = 0;
@@ -68,12 +68,22 @@ extern "C" __declspec(dllexport) __declspec(allocate(".rdata$fixture")) const ta
     table_target_four,
 };
 
-extern "C" __declspec(dllexport) __declspec(allocate(".rdata$fixture")) const unsigned long long fixture_after_table =
-    0x0102030405060708ULL;
+// Preserve a Java-style byte index immediately after the pointer table for switch-table discovery.
+extern "C" __declspec(dllexport) __declspec(allocate(".rdata$fixture")) const unsigned char fixture_table_index[] = {
+    0U,
+    1U,
+    2U,
+    3U,
+};
 
-// Retain the table and sentinel through a normal executable call path.
+// The first value outside [0, table-size) terminates Ghidra's byte-index scan without alignment padding.
+extern "C" __declspec(dllexport) __declspec(allocate(".rdata$fixture")) const unsigned char fixture_after_table[] = {
+    4U,
+};
+
+// Retain both the table and the terminating sentinel through a normal executable call path.
 extern "C" __declspec(noinline) void fixture_entry() {
     table_target target = fixture_table[fixture_sink & 3ULL];
     target();
-    fixture_sink ^= fixture_after_table;
+    fixture_sink ^= fixture_after_table[0];
 }

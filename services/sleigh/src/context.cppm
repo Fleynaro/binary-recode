@@ -22,7 +22,7 @@ export import :globalcontext;
 export import :opcodes;
 export import :translate;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// \brief A multiple-byte sized chunk of pattern in the instruction byte stream
 class Token {
@@ -655,4 +655,4 @@ struct SleighError : public LowlevelError {
     SleighError(const string& s) : LowlevelError(s) {} ///< Constructor
 };
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

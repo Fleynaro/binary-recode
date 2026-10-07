@@ -20,7 +20,7 @@
 export module sleigh_runtime:opcodes;
 import std;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// \brief The op-code defining a specific p-code operation (PcodeOp)
 ///
@@ -128,4 +128,4 @@ enum OpCode {
     CPUI_MAX = 75 ///< Value indicating the end of the op-code values
 };
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

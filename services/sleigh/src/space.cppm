@@ -22,7 +22,7 @@ export import :error;
 export import :marshal;
 export import :varnode;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// \brief Fundemental address space types
 ///
@@ -792,4 +792,4 @@ AttributeId ATTRIB_DELAY = AttributeId("delay", 91);
 AttributeId ATTRIB_LOGICALSIZE = AttributeId("logicalsize", 92);
 AttributeId ATTRIB_PHYSICAL = AttributeId("physical", 93);
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

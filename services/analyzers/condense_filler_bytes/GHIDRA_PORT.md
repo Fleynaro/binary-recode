@@ -24,6 +24,9 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 
 - Every function contributes only its immediately following undefined byte to
   Auto-mode frequency detection.
+- Auto mode selects the byte with the greatest boundary-sample count; the
+  native helper keeps the result deterministic by selecting the lowest byte on
+  a tie, while Java's `HashMap` iteration leaves ties unspecified.
 - The winning byte is used to count a contiguous undefined run, and the run is
   ignored when it is shorter than the configured minimum.
 - Explicit filler selection bypasses frequency detection.
@@ -47,5 +50,9 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 [`tests/condense_filler_bytes_tests.cppm`](tests/condense_filler_bytes_tests.cppm)
 uses the real fixture and hardcodes the `0x1400002B9`/one-byte result from
 [`tests/data/test_condense_filler_bytes.md`](tests/data/test_condense_filler_bytes.md).
-It never reads the Markdown file at runtime. PyGhidra fixture scripts must be
-launched via [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).
+It verifies a majority choice across three distinct observed bytes, Auto
+selection on the fixture, matching explicit-byte selection, a two-byte minimum
+against a one-byte run, preservation of preexisting data at the boundary, and
+idempotent reruns. It never reads the Markdown file at runtime. PyGhidra fixture
+scripts must be launched via
+[`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).

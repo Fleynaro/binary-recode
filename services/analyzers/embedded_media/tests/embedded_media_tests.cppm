@@ -11,7 +11,14 @@ import std;
 namespace recode::analyzer::tests {
 namespace {
 
-/// Verifies every positive media container in the checked-in fixture and the default bookmark contract.
+/// Verifies the native PNG parser uses Ghidra's inclusive 10 MiB chunk boundary before reading payload bytes.
+TEST(EmbeddedMediaParserTest, MatchesGhidraPngMaximumChunkLength) {
+    constexpr std::uint32_t maximum_chunk_size = 10U * 1024U * 1024U;
+    EXPECT_TRUE(EmbeddedMediaAnalyzer::is_png_chunk_length_supported(maximum_chunk_size));
+    EXPECT_FALSE(EmbeddedMediaAnalyzer::is_png_chunk_length_supported(maximum_chunk_size + 1U));
+}
+
+/// Verifies every positive media container, including interleaved MIDI chunks and program-endian AIFF forms.
 TEST(EmbeddedMediaIntegrationTest, MatchesAllSupportedFixtureMedia) {
     auto context = load_fixture("embedded_media");
     context.options().embedded_media = true;
@@ -24,9 +31,10 @@ TEST(EmbeddedMediaIntegrationTest, MatchesAllSupportedFixtureMedia) {
 
     const std::map<Address, std::pair<std::string, std::uint32_t>> expected{
         {0x140002040ULL, {"GIF-Image", 35U}},  {0x140002068ULL, {"GIF-Image", 35U}},
-        {0x140002090ULL, {"PNG-Image", 68U}},  {0x1400020E0ULL, {"JPEG-Image", 1345U}},
-        {0x140002628ULL, {"WAVE-Sound", 44U}}, {0x140002658ULL, {"MIDI-Score", 26U}},
-        {0x140002678ULL, {"AU-Sound", 24U}},
+        {0x140002090ULL, {"PNG-Image", 68U}},  {0x140002100ULL, {"JPEG-Image", 1345U}},
+        {0x140002648ULL, {"WAVE-Sound", 44U}}, {0x140002678ULL, {"MIDI-Score", 26U}},
+        {0x140002698ULL, {"MIDI-Score", 48U}}, {0x1400026F0ULL, {"AU-Sound", 24U}},
+        {0x140002710ULL, {"AIFF-Sound", 20U}}, {0x140002728ULL, {"AIFF-Sound", 20U}},
     };
     ASSERT_EQ(context.embedded_media().size(), expected.size());
     ASSERT_EQ(std::count_if(context.bookmarks().begin(), context.bookmarks().end(),
@@ -44,16 +52,18 @@ TEST(EmbeddedMediaIntegrationTest, MatchesAllSupportedFixtureMedia) {
     }
 }
 
-/// Verifies that an already defined listing object prevents a second media application at the same address.
+/// Verifies overlapping defined data remains intact and blocks partial media application across its range.
 TEST(EmbeddedMediaIntegrationTest, DoesNotOverwriteExistingData) {
     auto context = load_fixture("embedded_media");
-    ASSERT_TRUE(context.add_data(DataObject{0x140002040ULL, 35U, "existing"}));
+    ASSERT_TRUE(context.add_data(DataObject{0x140002050ULL, 1U, "existing"}));
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<EmbeddedMediaAnalyzer>());
     ASSERT_TRUE(manager.analyze().completed);
     EXPECT_EQ(std::count_if(context.embedded_media().begin(), context.embedded_media().end(),
                             [](const EmbeddedMediaRecord& media) { return media.address == 0x140002040ULL; }),
               0U);
+    ASSERT_TRUE(context.data().contains(0x140002050ULL));
+    EXPECT_EQ(context.data().at(0x140002050ULL).type, "existing");
 }
 
 } // namespace

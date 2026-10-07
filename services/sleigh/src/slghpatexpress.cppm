@@ -16,7 +16,7 @@
 export module sleigh_runtime:slghpatexpress;
 export import :slghpattern;
 
-namespace ghidra {
+namespace sleigh_runtime::ghidra {
 
 static intb getInstructionBytes(ParserWalker& walker, int4 bytestart, int4 byteend, bool bigendian) {
     // Build a intb from the instruction bytes
@@ -65,9 +65,9 @@ static intb getContextBytes(ParserWalker& walker, int4 bytestart, int4 byteend) 
     return res;
 }
 
-} // namespace ghidra
+} // namespace sleigh_runtime::ghidra
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 class PatternExpression;
 class SleighBase;
@@ -1825,4 +1825,4 @@ public:
     }
 };
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

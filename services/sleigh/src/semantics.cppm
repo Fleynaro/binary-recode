@@ -20,7 +20,7 @@ export module sleigh_runtime:semantics;
 export import :context;
 export import :slaformat;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 // These named constants preserve the legacy directive/opcode mapping without
 // relying on preprocessor state across module boundaries.
@@ -1245,4 +1245,4 @@ public:
     virtual void appendCrossBuild(OpTpl* bld, int4 secnum) = 0;
 };
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

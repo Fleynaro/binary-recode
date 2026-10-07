@@ -15,9 +15,24 @@ Ports `FindNoReturnFunctionsAnalyzer.added()`, `detectNoReturn()`,
 Known PE/runtime and imported names are normalized before matching by the early
 `Known Non-Returning Functions` phase. Discovered
 no-return functions require the configurable default threshold of three
-independent post-call INT3 or UD2 indicators. Explicit call fall-through
-metadata, including external IAT references, is converted to a `CALL_RETURN`
-override, preserving the observable Ghidra state.
+independent post-call indicators. The listing walk follows decoded fall-through
+instructions until a real function, data, missing-code, or control-flow boundary;
+it has no arbitrary instruction-count cutoff and guards repeated addresses. A
+resolved function call-fixup that explicitly falls through suppresses heuristic
+no-return classification for that target. Call references to confirmed
+no-return functions receive a `CALL_RETURN` override and caller-body repair.
+The discovered phase also checks incoming call references and applies Ghidra's
+same-function guard to post-call data references classified from P-code `LOAD`
+and `STORE` operations; unknown access direction does not count as read/write evidence.
+Its target-only propagation walks reachable native simple blocks, so unreachable
+return instructions do not mask a path that ends at a known no-return target.
 
 Golden evidence: [`../non_returning_functions_known/tests/data/`](../non_returning_functions_known/tests/data/)
 and [`../non_returning_functions_discovered/tests/data/`](../non_returning_functions_discovered/tests/data/).
+Focused regressions also synthesize an indicator after 300 instructions, compare
+same-function versus unrelated-function data references, test reachable versus
+unreachable returns in target-only traversal, and combine real fixture evidence
+with a fall-through call-fixup rule; see
+[`tests/non_returning_functions_tests.cppm`](tests/non_returning_functions_tests.cppm).
+See [`GHIDRA_PORT.md`](GHIDRA_PORT.md) for original-source references and the
+remaining parity limits.

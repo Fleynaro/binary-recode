@@ -20,7 +20,7 @@ export module sleigh_runtime:types;
 
 import std;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 // Use of uintm and intm is deprecated.  They must currently be set to be 32-bit.
 typedef std::uint32_t uintm;
@@ -59,4 +59,4 @@ inline uintb calc_mask(int4 size) {
     return uintbmasks[((uint4)size) < 8 ? size : 8];
 }
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

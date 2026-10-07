@@ -11,6 +11,68 @@ import analyzer_test_support;
 import std;
 
 namespace recode::analyzer::tests {
+/// Verifies a stronger pre-existing memory reference retains its origin while later analysis refines access direction.
+TEST(AnalysisContextReferenceTest, EnrichesStrongerReferenceAccessWithoutReplacingIt) {
+    auto context = load_shared_fixture("function_body");
+    constexpr Address source = 0x140001000ULL;
+    constexpr Address target = 0x140002000ULL;
+    Reference original{source, target, ReferenceKind::data, 1U, std::nullopt, FlowOverride::none, false};
+    ASSERT_TRUE(context.add_reference(original));
+
+    Reference analyzed{source, target, ReferenceKind::data, 1U, std::nullopt, FlowOverride::none, true};
+    analyzed.access = ReferenceAccess::read;
+    EXPECT_TRUE(context.add_reference(analyzed));
+    analyzed.access = ReferenceAccess::write;
+    EXPECT_TRUE(context.add_reference(analyzed));
+
+    ASSERT_EQ(context.references().size(), 1U);
+    EXPECT_FALSE(context.references().front().analysis_source);
+    EXPECT_EQ(context.references().front().kind, ReferenceKind::data);
+    EXPECT_EQ(context.references().front().access, ReferenceAccess::read_write);
+}
+
+/// Verifies analysis output cannot demote imported labels or rewrite imported/user function metadata.
+TEST(AnalysisContextSourcePriorityTest, PreservesHigherPrioritySymbolsNamesAndSignatures) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address entry = executable->start + 0x200U;
+    sleigh_runtime::Instruction instruction;
+    instruction.address = entry;
+    instruction.length = 1U;
+    instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.create_function(entry, "provider_name"));
+    ASSERT_TRUE(context.set_function_name(entry, "user_name", SymbolSource::user_defined));
+    ASSERT_TRUE(context.set_function_signature(entry, "__cdecl", "long", {}, false, true, SymbolSource::imported));
+    ASSERT_TRUE(context.add_symbol(
+        SymbolRecord{entry, {}, "imported_label", {}, "label", false, true, SymbolSource::imported}));
+
+    EXPECT_FALSE(context.set_function_name(entry, "analysis_name", SymbolSource::analysis));
+    EXPECT_FALSE(context.set_function_signature(entry, "__stdcall", "int", {}, false, true, SymbolSource::analysis));
+    ASSERT_TRUE(context.add_symbol(
+        SymbolRecord{entry, {}, "analysis_label", {}, "label", false, true, SymbolSource::analysis}));
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "user_name");
+    EXPECT_EQ(function->name_source, SymbolSource::user_defined);
+    EXPECT_EQ(function->calling_convention, "__cdecl");
+    EXPECT_EQ(function->return_type, "long");
+    EXPECT_EQ(function->signature_source, SymbolSource::imported);
+    const auto imported = std::find_if(context.symbols().begin(), context.symbols().end(),
+                                       [](const auto& symbol) { return symbol.demangled_name == "imported_label"; });
+    const auto analysis = std::find_if(context.symbols().begin(), context.symbols().end(),
+                                       [](const auto& symbol) { return symbol.demangled_name == "analysis_label"; });
+    ASSERT_NE(imported, context.symbols().end());
+    ASSERT_NE(analysis, context.symbols().end());
+    EXPECT_TRUE(imported->primary);
+    EXPECT_FALSE(analysis->primary);
+}
+
 namespace {
 
 /// Verifies data references do not become control-flow edges during function creation.

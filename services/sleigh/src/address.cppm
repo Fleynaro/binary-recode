@@ -27,7 +27,7 @@ export module sleigh_runtime:address;
 import std;
 export import :marshal;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 class AddrSpace;
 class AddrSpaceManager;
@@ -1468,4 +1468,4 @@ inline int4 bit_transitions(uintb val, int4 sz) {
 AttributeId ATTRIB_FIRST = AttributeId("first", 27);
 AttributeId ATTRIB_LAST = AttributeId("last", 28);
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

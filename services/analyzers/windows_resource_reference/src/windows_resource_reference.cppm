@@ -1,3 +1,6 @@
+// Module purpose: This module locates constant resource IDs at supported Windows API call sites and adds native
+// analysis references to matching PE resource payloads. It keeps call-argument recovery and resource lookup local to
+// the analyzer while documenting the remaining decompiler and non-x64 gaps.
 export module analyzer_windows_resource_reference;
 
 import analyzer;
@@ -29,8 +32,16 @@ namespace {
     return value;
 }
 
-/// Returns the resource family associated with a supported Windows lookup API.
-[[nodiscard]] std::optional<std::string> resource_family(std::string_view name) {
+/// Describes the resource argument and lookup family configured for one script routine.
+struct ResourceRoutine {
+    /// PE resource family, or an empty family when the original script uses a wildcard.
+    std::string_view family;
+    /// Zero-based API argument containing the resource ID or name.
+    std::size_t argument_index{};
+};
+
+/// Returns the exact resource argument and family configured by the original script.
+[[nodiscard]] std::optional<ResourceRoutine> resource_routine(std::string_view name) {
     auto lower = lower_copy(std::string{name});
     for (const auto prefix : {std::string_view{"__imp_"}, std::string_view{"_imp_"}, std::string_view{"imp_"}}) {
         if (lower.starts_with(prefix)) {
@@ -38,41 +49,309 @@ namespace {
             break;
         }
     }
-    if (lower == "loadstringa" || lower == "loadstringw" || lower == "afxmessagebox") {
-        return "StringTable";
+    // Exact names and indexes mirror the original Java script. A wildcard family
+    // still uses the API's own name argument, never an arbitrary earlier constant.
+    static constexpr std::array<std::pair<std::string_view, ResourceRoutine>, 27> routines{{
+        {"afxmessagebox", {"StringTable", 0}},
+        {"createdialogparama", {"Dialog", 1}},
+        {"createdialogparamw", {"Dialog", 1}},
+        {"dialogboxparama", {"Dialog", 1}},
+        {"dialogboxparamw", {"Dialog", 1}},
+        {"findresourcea", {"", 1}},
+        {"findresourcew", {"", 1}},
+        {"findresourcehandle", {"", 1}},
+        {"loadacceleratorsa", {"Accelerator", 1}},
+        {"loadacceleratorsw", {"Accelerator", 1}},
+        {"loadbitmapa", {"Bitmap", 1}},
+        {"loadbitmapw", {"Bitmap", 1}},
+        {"loadcursora", {"", 1}},
+        {"loadcursorw", {"", 1}},
+        {"loadicona", {"GroupIcon", 1}},
+        {"loadiconw", {"GroupIcon", 1}},
+        {"loadimagea", {"", 1}},
+        {"loadimagew", {"", 1}},
+        {"regloadmuistringw", {"MUI", 5}},
+        {"loadmenua", {"Menu", 1}},
+        {"loadmenuw", {"Menu", 1}},
+        {"loadregtypelib", {"", 1}},
+        {"loadstringa", {"StringTable", 1}},
+        {"loadstringw", {"StringTable", 1}},
+        {"loadtypelib", {"", 1}},
+        {"loadtypelibex", {"", 1}},
+        {"playsoundw", {"WAVE", 0}},
+    }};
+    const auto found =
+        std::find_if(routines.begin(), routines.end(), [&](const auto& item) { return item.first == lower; });
+    return found == routines.end() ? std::nullopt : std::optional{found->second};
+}
+
+/// Describes how one x64 register alias affects its 64-bit parent register.
+struct X64RegisterAlias {
+    /// Canonical 64-bit general-purpose register name shared by this alias.
+    std::string_view parent;
+    /// Whether the alias write establishes every bit of the parent register.
+    bool defines_complete_value{};
+    /// Whether a 32-bit alias write zero-extends into the parent register.
+    bool zero_extends_to_64_bits{};
+};
+
+/// Normalizes a Windows x64 general-purpose register spelling and its write semantics.
+/// @param text Printed register alias, with optional whitespace or a leading percent sign.
+/// @return The canonical parent and write behavior, or no value for an unsupported register.
+[[nodiscard]] std::optional<X64RegisterAlias> x64_register_parent(std::string_view text) {
+    std::string value{text};
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+        value.erase(value.begin());
     }
-    if (lower == "loadacceleratorsa" || lower == "loadacceleratorsw") {
-        return "Accelerator";
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+        value.pop_back();
     }
-    if (lower == "loadbitmapa" || lower == "loadbitmapw") {
-        return "Bitmap";
+    if (value.starts_with("%")) {
+        value.erase(value.begin());
     }
-    if (lower == "loadicona" || lower == "loadiconw") {
-        return "GroupIcon";
+    if (value.empty()) {
+        return std::nullopt;
     }
-    if (lower == "regloadmuistringw") {
-        return "MUI";
-    }
-    if (lower == "playsoundw") {
-        return "WAVE";
-    }
-    if (lower.find("dialog") != std::string::npos) {
-        return "Dialog";
-    }
-    if (lower.find("menu") != std::string::npos) {
-        return "Menu";
-    }
-    if (lower.find("cursor") != std::string::npos || lower.find("findresource") != std::string::npos ||
-        lower.find("loadimage") != std::string::npos) {
-        return std::string{};
-    }
-    if (lower == "loadmenua" || lower == "loadmenuw") {
-        return "Menu";
-    }
-    if (lower == "loadregtypelib" || lower == "loadtypelib" || lower == "loadtypelibex") {
-        return std::string{};
+    static constexpr std::array<std::pair<std::string_view, std::array<std::string_view, 5>>, 16> aliases{{
+        {"rax", {"rax", "eax", "ax", "al", "ah"}},
+        {"rbx", {"rbx", "ebx", "bx", "bl", "bh"}},
+        {"rcx", {"rcx", "ecx", "cx", "cl", "ch"}},
+        {"rdx", {"rdx", "edx", "dx", "dl", "dh"}},
+        {"rsi", {"rsi", "esi", "si", "sil", ""}},
+        {"rdi", {"rdi", "edi", "di", "dil", ""}},
+        {"rbp", {"rbp", "ebp", "bp", "bpl", ""}},
+        {"rsp", {"rsp", "esp", "sp", "spl", ""}},
+        {"r8", {"r8", "r8d", "r8w", "r8b", ""}},
+        {"r9", {"r9", "r9d", "r9w", "r9b", ""}},
+        {"r10", {"r10", "r10d", "r10w", "r10b", ""}},
+        {"r11", {"r11", "r11d", "r11w", "r11b", ""}},
+        {"r12", {"r12", "r12d", "r12w", "r12b", ""}},
+        {"r13", {"r13", "r13d", "r13w", "r13b", ""}},
+        {"r14", {"r14", "r14d", "r14w", "r14b", ""}},
+        {"r15", {"r15", "r15d", "r15w", "r15b", ""}},
+    }};
+    for (const auto& [parent, names] : aliases) {
+        const auto alias = std::find(names.begin(), names.end(), value);
+        if (alias != names.end()) {
+            // A 32-bit alias defines the whole parent through architectural zero-extension; narrower aliases do not.
+            const bool zero_extends = alias == names.begin() + 1;
+            const bool defines_complete_value = alias == names.begin() || zero_extends;
+            return X64RegisterAlias{parent, defines_complete_value, zero_extends};
+        }
     }
     return std::nullopt;
+}
+
+/// Removes surrounding whitespace from one assembly operand fragment.
+/// @param text Operand text whose leading and trailing whitespace should be ignored.
+/// @return A view into `text` without surrounding whitespace; the caller retains ownership.
+[[nodiscard]] std::string_view trim_operand_view(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1U);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1U);
+    }
+    return text;
+}
+
+/// Parses the conservative x64 LEA form used for resource IDs: one 64-bit base plus a signed literal.
+/// @param operand Printed source operand, including square brackets.
+/// @return The canonical base register and signed displacement, or no value for indexed or malformed forms.
+[[nodiscard]] std::optional<std::pair<std::string_view, std::int64_t>>
+x64_lea_base_displacement(std::string_view operand) {
+    operand = trim_operand_view(operand);
+    if (operand.size() < 3U || operand.front() != '[' || operand.back() != ']') {
+        return std::nullopt;
+    }
+
+    const auto expression = trim_operand_view(operand.substr(1U, operand.size() - 2U));
+    std::size_t base_end = 0U;
+    while (base_end < expression.size()) {
+        const auto character = static_cast<unsigned char>(expression[base_end]);
+        if (std::isalnum(character) == 0 && expression[base_end] != '%') {
+            break;
+        }
+        ++base_end;
+    }
+    if (base_end == 0U) {
+        return std::nullopt;
+    }
+    const auto base = x64_register_parent(expression.substr(0U, base_end));
+    // Address-size overrides and scaled indexes need distinct arithmetic; reject them until modeled explicitly.
+    if (!base || !base->defines_complete_value || base->zero_extends_to_64_bits) {
+        return std::nullopt;
+    }
+
+    auto displacement_text = trim_operand_view(expression.substr(base_end));
+    std::int64_t sign = 1;
+    if (!displacement_text.empty()) {
+        if (displacement_text.front() == '+') {
+            displacement_text.remove_prefix(1U);
+        } else if (displacement_text.front() == '-') {
+            sign = -1;
+            displacement_text.remove_prefix(1U);
+        } else {
+            return std::nullopt;
+        }
+        displacement_text = trim_operand_view(displacement_text);
+
+        // Some Intel printers render a negative immediate as `+ -0xNN`; compose both signs without guessing.
+        if (!displacement_text.empty() && (displacement_text.front() == '+' || displacement_text.front() == '-')) {
+            if (displacement_text.front() == '-') {
+                sign = -sign;
+            }
+            displacement_text.remove_prefix(1U);
+            displacement_text = trim_operand_view(displacement_text);
+        }
+    } else {
+        return std::pair{base->parent, std::int64_t{0}};
+    }
+
+    std::uint64_t magnitude = 0U;
+    int radix = 10;
+    if (displacement_text.starts_with("0x") || displacement_text.starts_with("0X")) {
+        radix = 16;
+        displacement_text.remove_prefix(2U);
+    }
+    const auto parsed = std::from_chars(displacement_text.data(), displacement_text.data() + displacement_text.size(),
+                                        magnitude, radix);
+    if (displacement_text.empty() || parsed.ec != std::errc{} ||
+        parsed.ptr != displacement_text.data() + displacement_text.size() ||
+        magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return std::nullopt;
+    }
+    const auto signed_displacement = static_cast<std::int64_t>(magnitude) * sign;
+    return std::pair{base->parent, signed_displacement};
+}
+
+/// Resolves one register value from a bounded, straight-line x64 definition chain.
+/// @param context Analysis state containing decoded instructions and their printed operands.
+/// @param before Address of the call or definition before which the register value is requested.
+/// @param target_register Canonical x64 general-purpose register whose value is required.
+/// @param depth Number of register-to-register definitions followed so far.
+/// @return A known immediate-derived value, or no value at a clobber, join, unsupported operation, or bound.
+[[nodiscard]] std::optional<std::uint64_t> x64_register_value_before(const AnalysisContext& context, Address before,
+                                                                     std::string_view target_register,
+                                                                     std::size_t depth = 0U) {
+    if (depth >= 8U) {
+        return std::nullopt;
+    }
+    const auto& instructions = context.instructions();
+    auto instruction = instructions.lower_bound(before);
+    std::size_t visited = 0;
+    while (instruction != instructions.begin() && visited++ < 256U) {
+        --instruction;
+        const auto& decoded = instruction->second.instruction;
+        if (decoded.flow.kind == sleigh_runtime::FlowKind::call ||
+            decoded.flow.kind == sleigh_runtime::FlowKind::conditional_call ||
+            decoded.flow.kind == sleigh_runtime::FlowKind::indirect_call ||
+            decoded.flow.kind == sleigh_runtime::FlowKind::branch ||
+            decoded.flow.kind == sleigh_runtime::FlowKind::conditional_branch ||
+            decoded.flow.kind == sleigh_runtime::FlowKind::return_op) {
+            // The original follows merged HighFunction definitions; this direct path
+            // fails closed at control-flow joins or calls whose clobbers are unknown.
+            break;
+        }
+        if (decoded.operands.empty()) {
+            continue;
+        }
+        const auto destination = x64_register_parent(decoded.operands.front().text);
+        if (!destination || destination->parent != target_register) {
+            continue;
+        }
+        const auto mnemonic = lower_copy(decoded.mnemonic);
+        if (mnemonic == "cmp" || mnemonic == "test") {
+            continue;
+        }
+        if (!destination->defines_complete_value || decoded.operands.size() < 2U) {
+            return std::nullopt;
+        }
+        const auto& source_operand = decoded.operands[1];
+        if (mnemonic.starts_with("mov")) {
+            if (source_operand.kind == sleigh_runtime::OperandKind::immediate && source_operand.value) {
+                return destination->zero_extends_to_64_bits ? *source_operand.value & 0xffff'ffffULL
+                                                            : *source_operand.value;
+            }
+            const auto source_register = x64_register_parent(source_operand.text);
+            if (source_register && source_register->defines_complete_value) {
+                // Follow only full-width or zero-extending 32-bit copies; partial source writes leave unknown bits.
+                const auto source_value =
+                    x64_register_value_before(context, decoded.address, source_register->parent, depth + 1U);
+                if (!source_value) {
+                    return std::nullopt;
+                }
+                // Reading or writing a 32-bit alias observes only the low dword before architectural zero-extension.
+                return source_register->zero_extends_to_64_bits || destination->zero_extends_to_64_bits
+                           ? *source_value & 0xffff'ffffULL
+                           : *source_value;
+            }
+            return std::nullopt;
+        }
+        if (mnemonic == "xor") {
+            const auto source_register = x64_register_parent(source_operand.text);
+            if (source_register && source_register->parent == target_register &&
+                source_register->defines_complete_value) {
+                return 0U;
+            }
+        }
+        if (mnemonic == "lea") {
+            const auto expression = x64_lea_base_displacement(source_operand.text);
+            if (!expression) {
+                return std::nullopt;
+            }
+            const auto base = x64_register_value_before(context, decoded.address, expression->first, depth + 1U);
+            if (!base) {
+                return std::nullopt;
+            }
+            // LEA computes an address value without reading memory; 32-bit destinations then zero-extend it.
+            const auto displacement = expression->second;
+            const std::uint64_t value = displacement < 0 ? *base - static_cast<std::uint64_t>(-displacement)
+                                                         : *base + static_cast<std::uint64_t>(displacement);
+            return destination->zero_extends_to_64_bits ? value & 0xffff'ffffULL : value;
+        }
+        if ((mnemonic == "add" || mnemonic == "sub") && source_operand.kind == sleigh_runtime::OperandKind::immediate &&
+            source_operand.value) {
+            const auto previous = x64_register_value_before(context, decoded.address, target_register, depth + 1U);
+            if (!previous) {
+                return std::nullopt;
+            }
+            // x86 arithmetic wraps at the destination width; 32-bit writes then zero-extend into the x64 register.
+            const std::uint64_t value =
+                mnemonic == "add" ? *previous + *source_operand.value : *previous - *source_operand.value;
+            return destination->zero_extends_to_64_bits ? value & 0xffff'ffffULL : value;
+        }
+        // Memory loads and other computed definitions remain unknown until a sound transfer is added.
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// Resolves a Windows x64 API argument from its ABI register and nearby definitions.
+/// @param context Analysis state containing decoded instructions before the call.
+/// @param source Address of the API call instruction.
+/// @param argument_index Zero-based Windows x64 integer/pointer argument position.
+/// @return A known argument value, or no value for unsupported positions or ambiguous definitions.
+[[nodiscard]] std::optional<std::uint64_t> x64_call_argument(const AnalysisContext& context, Address source,
+                                                             std::size_t argument_index) {
+    static constexpr std::array<std::string_view, 4> argument_registers{"rcx", "rdx", "r8", "r9"};
+    if (argument_index >= argument_registers.size()) {
+        return std::nullopt;
+    }
+    return x64_register_value_before(context, source, argument_registers[argument_index]);
+}
+
+/// Resolves a resource argument only when the current PE ABI value is directly known.
+[[nodiscard]] std::optional<std::uint64_t> call_argument_constant(const AnalysisContext& context, Address source,
+                                                                  std::size_t argument_index) {
+    if (context.image().coff_header().machine != pe::Machine::amd64 || !context.image().optional_header().pe32_plus) {
+        // Ghidra's script supports every P-code language; the native adapter has a
+        // verified direct-constant path for Windows x64 and skips other ABIs for safety.
+        return std::nullopt;
+    }
+    return x64_call_argument(context, source, argument_index);
 }
 
 /// Returns the resource leaf's preferred virtual address.
@@ -85,7 +364,7 @@ namespace {
 [[nodiscard]] std::optional<Address> string_table_address(const AnalysisContext& context, const pe::ResourceLeaf& leaf,
                                                           std::uint64_t resource_id) {
     if (resource_id == 0U || leaf.type.named || leaf.type.id != 6U || leaf.name.named ||
-        leaf.name.id != (resource_id - 1U) / 16U + 1U) {
+        leaf.name.id != resource_id / 16U + 1U) {
         return std::nullopt;
     }
     const auto base = resource_address(context, leaf);
@@ -94,7 +373,7 @@ namespace {
         return std::nullopt;
     }
     std::size_t offset = 0;
-    const auto wanted = (resource_id - 1U) % 16U;
+    const auto wanted = resource_id % 16U;
     for (std::uint64_t index = 0; index <= wanted; ++index) {
         if (offset + 2U > payload->size()) {
             return std::nullopt;
@@ -102,6 +381,8 @@ namespace {
         const auto length =
             static_cast<std::size_t>((*payload)[offset]) | (static_cast<std::size_t>((*payload)[offset + 1U]) << 8U);
         if (index == wanted) {
+            // Loader-created Ghidra Data uses the string-table slot's length word
+            // as the referenceable item address, matching Ghidra's data walk.
             return *base + offset;
         }
         if (length > (payload->size() - offset - 2U) / 2U) {
@@ -139,60 +420,6 @@ namespace {
     return std::nullopt;
 }
 
-/// Collects immediate and propagated values before a resource call in deterministic order.
-[[nodiscard]] std::vector<std::uint64_t> candidate_ids(const AnalysisContext& context, Address source) {
-    std::vector<std::uint64_t> result;
-    const auto function = context.function_containing(source);
-    std::vector<Address> instruction_addresses;
-    if (function) {
-        instruction_addresses.assign(function->instruction_starts.begin(), function->instruction_starts.end());
-    } else {
-        // The original helper obtains a HighFunction. During the native migration, use the
-        // closest decoded instructions when the caller function has not been materialized yet.
-        for (const auto& instruction_record : context.instructions()) {
-            const auto address = instruction_record.first;
-            if (address < source) {
-                instruction_addresses.push_back(address);
-            }
-        }
-        if (instruction_addresses.size() > 64U) {
-            instruction_addresses.erase(instruction_addresses.begin(), instruction_addresses.end() - 64);
-        }
-    }
-    for (const auto address : instruction_addresses) {
-        if (address >= source) {
-            break;
-        }
-        const auto instruction = context.instructions().find(address);
-        if (instruction == context.instructions().end()) {
-            continue;
-        }
-        for (const auto& operand : instruction->second.instruction.operands) {
-            if (operand.value && (operand.kind == sleigh_runtime::OperandKind::immediate ||
-                                  operand.kind == sleigh_runtime::OperandKind::address)) {
-                result.push_back(*operand.value);
-                continue;
-            }
-            const auto marker = operand.text.find("0x");
-            if (marker != std::string::npos) {
-                std::uint64_t value = 0;
-                const auto parsed = std::from_chars(operand.text.data() + marker + 2,
-                                                    operand.text.data() + operand.text.size(), value, 16);
-                if (parsed.ec == std::errc{}) {
-                    result.push_back(value);
-                }
-            }
-        }
-    }
-    for (const auto& fact : context.constant_facts()) {
-        if (fact.instruction < source && fact.value < 0x100000U) {
-            result.push_back(fact.value);
-        }
-    }
-    std::reverse(result.begin(), result.end());
-    return result;
-}
-
 /// Returns the external symbol whose IAT address is the supplied call target.
 [[nodiscard]] const ExternalSymbol* external_at(const AnalysisContext& context, Address target) {
     const auto symbol = std::find_if(context.external_symbols().begin(), context.external_symbols().end(),
@@ -228,25 +455,27 @@ void WindowsResourceReferenceAnalyzer::analyze(AnalysisContext& context, std::sp
         if (!external) {
             continue;
         }
-        const auto family = resource_family(external->name);
-        if (!family) {
+        const auto routine = resource_routine(external->name);
+        if (!routine) {
             continue;
         }
-        for (const auto id : candidate_ids(context, reference.source)) {
-            const auto target = find_resource(context, *family, id);
-            if (!target) {
-                continue;
-            }
-            static_cast<void>(context.add_reference(Reference{reference.source, *target, ReferenceKind::data,
-                                                              std::nullopt, std::nullopt, FlowOverride::none, true}));
-            const std::string symbol_name = "Rsrc_" + (family->empty() ? std::string{"resource"} : *family);
-            static_cast<void>(
-                context.add_symbol(SymbolRecord{*target, {}, symbol_name, {}, "windows_resource", false, true}));
-            if (context.options().create_analysis_bookmarks) {
-                static_cast<void>(context.add_bookmark(
-                    Bookmark{reference.source, "WindowsResourceReference", "Added Resource Reference"}));
-            }
-            break;
+        const auto id = call_argument_constant(context, reference.source, routine->argument_index);
+        if (!id) {
+            continue;
+        }
+        const auto target = find_resource(context, routine->family, *id);
+        if (!target) {
+            continue;
+        }
+        static_cast<void>(context.add_reference(Reference{reference.source, *target, ReferenceKind::data, std::nullopt,
+                                                          std::nullopt, FlowOverride::none, true}));
+        const std::string symbol_name =
+            "Rsrc_" + (routine->family.empty() ? std::string{"resource"} : std::string{routine->family});
+        static_cast<void>(
+            context.add_symbol(SymbolRecord{*target, {}, symbol_name, {}, "windows_resource", false, true}));
+        if (context.options().create_analysis_bookmarks) {
+            static_cast<void>(context.add_bookmark(
+                Bookmark{reference.source, "WindowsResourceReference", "Added Resource Reference"}));
         }
     }
 }

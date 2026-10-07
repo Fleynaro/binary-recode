@@ -21,7 +21,7 @@
 export module sleigh_runtime:partmap;
 import std;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// \brief A map from a linear space to value objects
 ///
@@ -187,4 +187,4 @@ public:
     } ///< Return \b true if there are no split points
 };
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

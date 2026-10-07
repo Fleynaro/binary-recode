@@ -35,19 +35,56 @@ TEST(AnalyzerPipelineTest, MaterializesMemoryReferences) {
     // Copied from the exact Ghidra operand rows. The set assertion verifies
     // source, target, and operand identity instead of hiding regressions behind
     // a reference count.
-    std::set<std::tuple<Address, Address, std::size_t>> actual;
+    std::set<std::tuple<Address, Address, std::size_t, ReferenceAccess>> actual;
     for (const auto& reference : context.references()) {
         if (reference.kind == ReferenceKind::data) {
-            actual.emplace(reference.source, reference.target, reference.operand_index.value_or(99U));
+            actual.emplace(reference.source, reference.target, reference.operand_index.value_or(99U), reference.access);
         }
     }
-    const std::set<std::tuple<Address, Address, std::size_t>> expected{
-        {0x140001000, 0x140003000, 1}, {0x140001015, 0x140003000, 0}, {0x14000101C, 0x140003000, 1},
-        {0x140001069, 0x140003000, 0}, {0x140001070, 0x140003000, 1}, {0x14000107C, 0x140003000, 1},
-        {0x140001086, 0x140003000, 0}};
+    const std::set<std::tuple<Address, Address, std::size_t, ReferenceAccess>> expected{
+        {0x140001000, 0x140003000, 1, ReferenceAccess::read}, {0x140001015, 0x140003000, 0, ReferenceAccess::write},
+        {0x14000101C, 0x140003000, 1, ReferenceAccess::read}, {0x140001069, 0x140003000, 0, ReferenceAccess::write},
+        {0x140001070, 0x140003000, 1, ReferenceAccess::read}, {0x14000107C, 0x140003000, 1, ReferenceAccess::read},
+        {0x140001086, 0x140003000, 0, ReferenceAccess::write}};
     EXPECT_EQ(actual, expected);
 }
 
+/// Verifies an unrelated code event leaves a changed instruction untouched and its exact event creates the reference.
+TEST(ReferenceAnalyzerTest, HonorsCodeAddedEventScope) {
+    auto context = load_fixture("reference");
+    context.options() = {};
+    context.options().reference = true;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size > 2U; });
+    const auto data_region = std::find_if(
+        context.image().memory_regions().begin(), context.image().memory_regions().end(),
+        [](const pe::MemoryRegion& region) { return region.readable && !region.executable && region.size > 0U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    ASSERT_NE(data_region, context.image().memory_regions().end());
+    const Address source = executable->start;
+    const Address target = data_region->start;
+
+    sleigh_runtime::Instruction instruction;
+    instruction.address = source;
+    instruction.length = 1U;
+    instruction.operands.push_back(
+        sleigh_runtime::Operand{"qword ptr [absolute]", sleigh_runtime::OperandKind::memory, target});
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    const AnalysisEvent unrelated{EventKind::code_added, {source + 1U}, 1U, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&unrelated, 1U}, cancellation);
+    EXPECT_FALSE(std::any_of(context.references().begin(), context.references().end(),
+                             [source](const Reference& reference) { return reference.source == source; }));
+
+    const AnalysisEvent changed_instruction{EventKind::code_added, {source}, 2U, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&changed_instruction, 1U}, cancellation);
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == target && reference.kind == ReferenceKind::data;
+    }));
+}
 /// Verifies unrestricted repeat analysis requeues existing listing state and
 /// remains idempotent instead of reseeding only the PE entry point.
 TEST(AnalyzerPipelineTest, ReAnalyzeAllIsIdempotentForExistingListing) {

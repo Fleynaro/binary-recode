@@ -36,16 +36,36 @@ def configure_analysis(project, program) -> list[str]:
 
 
 def fixture_table_range(program) -> tuple[int, int]:
-    """Return the exact exported fixture-table range, excluding the sentinel."""
+    """Return the exported pointer-cell range, excluding both index bytes and the sentinel."""
     table = next(iter(program.getSymbolTable().getGlobalSymbols("fixture_table")), None)
-    after = next(iter(program.getSymbolTable().getGlobalSymbols("fixture_after_table")), None)
-    if table is None or after is None:
+    index = next(iter(program.getSymbolTable().getGlobalSymbols("fixture_table_index")), None)
+    if table is None or index is None:
         raise RuntimeError("Exported fixture table boundary symbols were not imported")
     start = int(table.getAddress().getOffset())
-    end = int(after.getAddress().getOffset()) - 1
+    end = int(index.getAddress().getOffset()) - 1
     if end < start:
         raise RuntimeError(f"Invalid fixture table range: {start:#x}..{end:#x}")
     return start, end
+
+
+def ghidra_secondary_index(program, table_start: int) -> tuple[int, list[int]]:
+    """Check AddressTable.getEntry() recognizes the fixture's byte-index array."""
+    from ghidra.app.plugin.core.disassembler import AddressTable
+    from ghidra.util.task import TaskMonitor
+
+    address = program.getAddressFactory().getDefaultAddressSpace().getAddress(table_start)
+    candidate = AddressTable.getEntry(program, address, TaskMonitor.DUMMY, True, 4, 1, 0, 0x400, True, True, True)
+    if candidate is None or candidate.getNumberAddressEntries() != 4:
+        raise RuntimeError("Ghidra did not recognize the four-entry fixture address table")
+    index_address = candidate.getTopIndexAddress()
+    expected_index_address = table_start + 4 * program.getDefaultPointerSize()
+    if index_address is None or int(index_address.getOffset()) != expected_index_address:
+        raise RuntimeError(f"Ghidra returned the wrong secondary-index address: {index_address}")
+    values = [program.getMemory().getByte(index_address.add(index)) & 0xFF
+              for index in range(candidate.getIndexLength())]
+    if values != [0, 1, 2, 3]:
+        raise RuntimeError(f"Ghidra returned unexpected secondary-index bytes: {values}")
+    return int(index_address.getOffset()), values
 
 
 def table_facts(program, table_range: tuple[int, int]) -> list[tuple[str, int, str]]:
@@ -110,8 +130,8 @@ def delta_lines(before, after) -> list[str]:
     return lines
 
 
-def report(input_path: Path, enabled: list[str], table_range, before, after) -> str:
-    """Render phase snapshots and an explicit delta within the fixture-table range."""
+def report(input_path: Path, enabled: list[str], table_range, before, after, secondary_index) -> str:
+    """Render phase snapshots, the original secondary-index result, and a confined delta."""
     start, end = table_range
     lines = [
         "# Create Address Tables Behavioral Fixture",
@@ -122,7 +142,7 @@ def report(input_path: Path, enabled: list[str], table_range, before, after) -> 
         "",
         f"- **Input:** `{input_path.name}`",
         f"- **Enabled boolean analyzers:** `{', '.join(enabled)}`",
-        f"- **Fixture table range:** `0x{start:016X}` through `0x{end:016X}` (the exported sentinel begins immediately afterward).",
+        f"- **Fixture pointer table range:** `0x{start:016X}` through `0x{end:016X}`.",
         "",
         "## Before target analysis",
         "",
@@ -132,7 +152,8 @@ def report(input_path: Path, enabled: list[str], table_range, before, after) -> 
     lines.extend(f"| `{addr}` | `{length}` | `{comment}` |" for addr, length, comment in before)
     lines.extend(["", "## After target analysis", "", "| Address | Length | Kind or bookmark comment |", "| --- | ---: | --- |"])
     lines.extend(f"| `{addr}` | `{length}` | `{comment}` |" for addr, length, comment in after)
-    lines.extend(["", "## Fixture Assertions", "", f"- **Facts before analysis in fixture range:** `{len(before)}`", f"- **Facts after analysis in fixture range:** `{len(after)}`", "- Pointer metadata outside the exported table range is intentionally excluded from this report.", ""])
+    index_address, index_values = secondary_index
+    lines.extend(["", "## Fixture Assertions", "", f"- **Facts before analysis in fixture range:** `{len(before)}`", f"- **Facts after analysis in fixture range:** `{len(after)}`", f"- **Ghidra secondary index:** `0x{index_address:016X}` with values `{', '.join(str(value) for value in index_values)}`.", "- Pointer metadata outside the exported pointer-table range is intentionally excluded from this report.", ""])
     lines.extend(delta_lines(before, after))
     return "\n".join(lines)
 
@@ -188,6 +209,7 @@ def main() -> int:
             program.endTransaction(tx, committed)
 
         table_range = fixture_table_range(program)
+        secondary_index = ghidra_secondary_index(program, table_range[0])
         before = table_facts(program, table_range)
         enabled = configure_analysis(project, program)
         expected = sorted({ANALYZER, *DEPENDENCIES})
@@ -198,7 +220,7 @@ def main() -> int:
         if not after or any(int(address, 16) < table_range[0] or int(address, 16) > table_range[1]
                             for address, _, _ in after):
             raise RuntimeError(f"No confined fixture table facts were created: before={before}, after={after}")
-        output_path.write_text(report(input_path, enabled, table_range, before, after), encoding="utf-8", newline="\n")
+        output_path.write_text(report(input_path, enabled, table_range, before, after, secondary_index), encoding="utf-8", newline="\n")
         project.save(program)
         print(f"[+] Wrote {output_path}")
     finally:

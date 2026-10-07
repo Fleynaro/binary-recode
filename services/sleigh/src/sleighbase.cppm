@@ -22,7 +22,7 @@ export import :slaformat;
 export import :slghsymbol;
 export import :translate;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// \brief class for recording source file information for SLEIGH constructors.
 
@@ -375,4 +375,4 @@ PatternExpression* sleighBaseDecodeExpression(Decoder& decoder, SleighBase* base
     return PatternExpression::decodeExpression(decoder, static_cast<Translate*>(base));
 }
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

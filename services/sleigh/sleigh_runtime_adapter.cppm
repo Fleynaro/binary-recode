@@ -7,7 +7,7 @@ namespace sleigh_runtime {
 namespace {
 
 /// Converts a legacy Ghidra varnode into the owning public representation.
-[[nodiscard]] Varnode materialize_varnode(const ghidra::VarnodeData& varnode) {
+[[nodiscard]] Varnode materialize_varnode(const sleigh_runtime::ghidra::VarnodeData& varnode) {
     // Ghidra reference: Ghidra/Features/Decompiler/src/decompile/cpp/sleigh.cc
     // SleighBuilder::generateLocation() and PcodeCacher::emit().
     if (varnode.space == nullptr) {
@@ -19,10 +19,11 @@ namespace {
 /// Captures the assembly callback emitted by the legacy Sleigh runtime.
 // Ghidra reference: Ghidra/Features/Decompiler/src/decompile/cpp/sleigh.cc
 // Sleigh::printAssembly().
-class AssemblyCapture final : public ghidra::AssemblyEmit {
+class AssemblyCapture final : public sleigh_runtime::ghidra::AssemblyEmit {
 public:
     /// Stores the mnemonic and operand body for one decoded instruction.
-    void dump(const ghidra::Address&, const ghidra::string& mnemonic, const ghidra::string& body) override {
+    void dump(const sleigh_runtime::ghidra::Address&, const sleigh_runtime::ghidra::string& mnemonic,
+              const sleigh_runtime::ghidra::string& body) override {
         mnemonic_ = mnemonic;
         body_ = body;
     }
@@ -45,22 +46,24 @@ private:
 /// Captures and owns every raw p-code operation emitted for one instruction.
 // Ghidra reference: Ghidra/Features/Decompiler/src/decompile/cpp/sleigh.cc
 // Sleigh::oneInstruction() and PcodeEmit::dump().
-class PcodeCapture final : public ghidra::PcodeEmit {
+class PcodeCapture final : public sleigh_runtime::ghidra::PcodeEmit {
 public:
     /// Copies the raw operation before the legacy cache can reuse its storage.
-    void dump(const ghidra::Address&, ghidra::OpCode opcode, ghidra::VarnodeData* output, ghidra::VarnodeData* inputs,
-              ghidra::int4 input_count) override {
+    void dump(const sleigh_runtime::ghidra::Address&, sleigh_runtime::ghidra::OpCode opcode,
+              sleigh_runtime::ghidra::VarnodeData* output, sleigh_runtime::ghidra::VarnodeData* inputs,
+              sleigh_runtime::ghidra::int4 input_count) override {
         PcodeOp op{static_cast<PcodeOpcode>(opcode), std::nullopt, {}};
         if (output != nullptr) {
             op.output = materialize_varnode(*output);
         }
         op.inputs.reserve(static_cast<std::size_t>(input_count));
-        for (ghidra::int4 index = 0; index < input_count; ++index) {
+        for (sleigh_runtime::ghidra::int4 index = 0; index < input_count; ++index) {
             op.inputs.push_back(materialize_varnode(inputs[index]));
         }
-        if ((opcode == ghidra::CPUI_LOAD || opcode == ghidra::CPUI_STORE) && input_count > 0 &&
-            inputs[0].space != nullptr && inputs[0].space->getType() == ghidra::IPTR_CONSTANT) {
-            auto* memory_space = reinterpret_cast<ghidra::AddrSpace*>(inputs[0].offset);
+        if ((opcode == sleigh_runtime::ghidra::CPUI_LOAD || opcode == sleigh_runtime::ghidra::CPUI_STORE) &&
+            input_count > 0 && inputs[0].space != nullptr &&
+            inputs[0].space->getType() == sleigh_runtime::ghidra::IPTR_CONSTANT) {
+            auto* memory_space = reinterpret_cast<sleigh_runtime::ghidra::AddrSpace*>(inputs[0].offset);
             if (memory_space != nullptr) {
                 op.memory_space = memory_space->getName();
             }
@@ -80,7 +83,7 @@ private:
 /// Stores a bounded instruction byte window for the standalone SleighLoadImage interface.
 // Ghidra reference: Ghidra/Features/Decompiler/src/decompile/cpp/loadimage.hh
 // LoadImage::loadFill().
-class ByteLoadImage final : public ghidra::SleighLoadImage {
+class ByteLoadImage final : public sleigh_runtime::ghidra::SleighLoadImage {
 public:
     /// Creates an image whose bytes are supplied by the public decoder call.
     ByteLoadImage() = default;
@@ -93,18 +96,19 @@ public:
     }
 
     /// Supplies bytes requested by Sleigh's parser and rejects unrelated addresses.
-    void loadFill(ghidra::uint1* destination, ghidra::int4 size, const ghidra::Address& address) override {
+    void loadFill(sleigh_runtime::ghidra::uint1* destination, sleigh_runtime::ghidra::int4 size,
+                  const sleigh_runtime::ghidra::Address& address) override {
         if (destination == nullptr || size < 0) {
-            throw ghidra::DataUnavailError("Invalid load image request");
+            throw sleigh_runtime::ghidra::DataUnavailError("Invalid load image request");
         }
         if (address.getOffset() != address_ || static_cast<std::size_t>(size) > window_.size()) {
-            throw ghidra::DataUnavailError("Requested bytes are outside the instruction window");
+            throw sleigh_runtime::ghidra::DataUnavailError("Requested bytes are outside the instruction window");
         }
         std::copy_n(window_.begin(), size, destination);
     }
 
     /// Identifies this in-memory image to the legacy runtime.
-    [[nodiscard]] ghidra::string getArchType() const override {
+    [[nodiscard]] sleigh_runtime::ghidra::string getArchType() const override {
         return "sleigh-runtime";
     }
 
@@ -260,27 +264,29 @@ private:
 /// Applies the original SleighDebugLogger operand-mask recursion to one pattern expression.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighDebugLogger.java
-void combine_pattern_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* state,
-                          ghidra::PatternExpression* expression, int offset, std::vector<std::uint8_t>& mask);
+void combine_pattern_mask(sleigh_runtime::ghidra::ParserWalker& walker, sleigh_runtime::ghidra::ConstructState* state,
+                          sleigh_runtime::ghidra::PatternExpression* expression, int offset,
+                          std::vector<std::uint8_t>& mask);
 
 /// Combines the visible print-piece masks belonging to one resolved constructor state.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighDebugLogger.java
-void combine_symbol_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* state, std::vector<std::uint8_t>& mask);
+void combine_symbol_mask(sleigh_runtime::ghidra::ParserWalker& walker, sleigh_runtime::ghidra::ConstructState* state,
+                         std::vector<std::uint8_t>& mask);
 
 /// Recursively combines one operand's constructor and token-field value bits.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighDebugLogger.java
-void combine_operand_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* state, ghidra::OperandSymbol* symbol,
-                          std::vector<std::uint8_t>& mask) {
-    ghidra::PatternExpression* expression = nullptr;
+void combine_operand_mask(sleigh_runtime::ghidra::ParserWalker& walker, sleigh_runtime::ghidra::ConstructState* state,
+                          sleigh_runtime::ghidra::OperandSymbol* symbol, std::vector<std::uint8_t>& mask) {
+    sleigh_runtime::ghidra::PatternExpression* expression = nullptr;
     if (state == nullptr || state->ct == nullptr || symbol == nullptr)
         return;
     const int handle = symbol->getIndex();
     if (handle < 0 || handle >= state->ct->getNumOperands())
         return;
     if (auto* triple = symbol->getDefiningSymbol()) {
-        if (triple->getType() == ghidra::SleighSymbol::subtable_symbol) {
+        if (triple->getType() == sleigh_runtime::ghidra::SleighSymbol::subtable_symbol) {
             auto* substate = state->resolve[handle];
             if (substate == nullptr)
                 return;
@@ -305,27 +311,28 @@ void combine_operand_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* 
 /// Recursively combines unary, binary, operand, and token-field pattern expressions.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighDebugLogger.java
-void combine_pattern_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* state,
-                          ghidra::PatternExpression* expression, int offset, std::vector<std::uint8_t>& mask) {
+void combine_pattern_mask(sleigh_runtime::ghidra::ParserWalker& walker, sleigh_runtime::ghidra::ConstructState* state,
+                          sleigh_runtime::ghidra::PatternExpression* expression, int offset,
+                          std::vector<std::uint8_t>& mask) {
     if (expression == nullptr)
         return;
-    if (const auto* unary = dynamic_cast<const ghidra::UnaryExpression*>(expression)) {
+    if (const auto* unary = dynamic_cast<const sleigh_runtime::ghidra::UnaryExpression*>(expression)) {
         combine_pattern_mask(walker, state, unary->getUnary(), offset, mask);
         return;
     }
-    if (const auto* binary = dynamic_cast<const ghidra::BinaryExpression*>(expression)) {
+    if (const auto* binary = dynamic_cast<const sleigh_runtime::ghidra::BinaryExpression*>(expression)) {
         combine_pattern_mask(walker, state, binary->getLeft(), offset, mask);
         combine_pattern_mask(walker, state, binary->getRight(), offset, mask);
         return;
     }
-    if (const auto* operand = dynamic_cast<const ghidra::OperandValue*>(expression)) {
+    if (const auto* operand = dynamic_cast<const sleigh_runtime::ghidra::OperandValue*>(expression)) {
         auto* constructor = operand->getConstructor();
         if (constructor == nullptr || operand->getIndex() < 0 || operand->getIndex() >= constructor->getNumOperands())
             return;
         combine_operand_mask(walker, state, constructor->getOperand(operand->getIndex()), mask);
         return;
     }
-    const auto* field = dynamic_cast<const ghidra::TokenField*>(expression);
+    const auto* field = dynamic_cast<const sleigh_runtime::ghidra::TokenField*>(expression);
     if (field == nullptr)
         return;
     const int start = field->getByteStart();
@@ -358,7 +365,8 @@ void combine_pattern_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* 
 /// Combines only the operand print pieces, matching getOpRepresentationList().
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
-void combine_symbol_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* state, std::vector<std::uint8_t>& mask) {
+void combine_symbol_mask(sleigh_runtime::ghidra::ParserWalker& walker, sleigh_runtime::ghidra::ConstructState* state,
+                         std::vector<std::uint8_t>& mask) {
     if (state == nullptr || state->ct == nullptr)
         return;
     for (const auto& piece : state->ct->getPrintPieces()) {
@@ -373,13 +381,15 @@ void combine_symbol_mask(ghidra::ParserWalker& walker, ghidra::ConstructState* s
 /// Collects the exact fixed handles printed by one operand representation.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
-void collect_operand_handles(ghidra::ParserWalker& walker, ghidra::OperandSymbol* symbol,
-                             std::vector<ghidra::FixedHandle>& handles);
+void collect_operand_handles(sleigh_runtime::ghidra::ParserWalker& walker,
+                             sleigh_runtime::ghidra::OperandSymbol* symbol,
+                             std::vector<sleigh_runtime::ghidra::FixedHandle>& handles);
 
 /// Collects all visible operand handles from one matched subconstructor.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
-void collect_constructor_handles(ghidra::ParserWalker& walker, std::vector<ghidra::FixedHandle>& handles) {
+void collect_constructor_handles(sleigh_runtime::ghidra::ParserWalker& walker,
+                                 std::vector<sleigh_runtime::ghidra::FixedHandle>& handles) {
     if (walker.getConstructor() == nullptr)
         return;
     for (const auto& piece : walker.getConstructor()->getPrintPieces()) {
@@ -394,8 +404,9 @@ void collect_constructor_handles(ghidra::ParserWalker& walker, std::vector<ghidr
 /// Collects one operand's nested print representation and resolved fixed handles.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
-void collect_operand_handles(ghidra::ParserWalker& walker, ghidra::OperandSymbol* symbol,
-                             std::vector<ghidra::FixedHandle>& handles) {
+void collect_operand_handles(sleigh_runtime::ghidra::ParserWalker& walker,
+                             sleigh_runtime::ghidra::OperandSymbol* symbol,
+                             std::vector<sleigh_runtime::ghidra::FixedHandle>& handles) {
     if (symbol == nullptr || walker.getConstructor() == nullptr || symbol->getIndex() < 0 ||
         symbol->getIndex() >= walker.getConstructor()->getNumOperands())
         return;
@@ -403,7 +414,7 @@ void collect_operand_handles(ghidra::ParserWalker& walker, ghidra::OperandSymbol
     if (!walker.isState())
         return;
     if (auto* triple = symbol->getDefiningSymbol();
-        triple && triple->getType() == ghidra::SleighSymbol::subtable_symbol) {
+        triple && triple->getType() == sleigh_runtime::ghidra::SleighSymbol::subtable_symbol) {
         collect_constructor_handles(walker, handles);
     } else {
         handles.push_back(walker.getParentHandle());
@@ -414,8 +425,8 @@ void collect_operand_handles(ghidra::ParserWalker& walker, ghidra::OperandSymbol
 /// Collects printed operand handles directly from resolved ConstructState children.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/symbol/OperandSymbol.java
-void collect_state_handles(ghidra::ConstructState* state, ghidra::OperandSymbol* symbol,
-                           std::vector<ghidra::FixedHandle>& handles) {
+void collect_state_handles(sleigh_runtime::ghidra::ConstructState* state, sleigh_runtime::ghidra::OperandSymbol* symbol,
+                           std::vector<sleigh_runtime::ghidra::FixedHandle>& handles) {
     if (state == nullptr || state->ct == nullptr || symbol == nullptr)
         return;
     const auto index = symbol->getIndex();
@@ -425,7 +436,7 @@ void collect_state_handles(ghidra::ConstructState* state, ghidra::OperandSymbol*
     if (child == nullptr || child->ct == nullptr)
         return;
     if (auto* triple = symbol->getDefiningSymbol();
-        triple && triple->getType() == ghidra::SleighSymbol::subtable_symbol) {
+        triple && triple->getType() == sleigh_runtime::ghidra::SleighSymbol::subtable_symbol) {
         for (const auto& piece : child->ct->getPrintPieces()) {
             if (piece.size() > 1 && piece[0] == '\n') {
                 const auto nested_index = static_cast<int>(piece[1] - 'A');
@@ -444,18 +455,19 @@ void collect_state_handles(ghidra::ConstructState* state, ghidra::OperandSymbol*
 /// Carries one flattened OperandSymbol representation and its exact value mask.
 struct FlattenedOperand {
     std::vector<std::uint8_t> mask;
-    std::vector<ghidra::FixedHandle> handles;
+    std::vector<sleigh_runtime::ghidra::FixedHandle> handles;
 };
 
 /// Flattens nested Sleigh print operands exactly as OperandSymbol.printList().
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/symbol/OperandSymbol.java
-void collect_flattened_operands(ghidra::ParserWalker& walker, ghidra::ConstructState* state,
-                                ghidra::OperandSymbol* symbol, std::size_t length,
+void collect_flattened_operands(sleigh_runtime::ghidra::ParserWalker& walker,
+                                sleigh_runtime::ghidra::ConstructState* state,
+                                sleigh_runtime::ghidra::OperandSymbol* symbol, std::size_t length,
                                 std::vector<FlattenedOperand>& result) {
     walker.pushOperand(symbol->getIndex());
     if (auto* triple = symbol->getDefiningSymbol();
-        triple && triple->getType() == ghidra::SleighSymbol::subtable_symbol) {
+        triple && triple->getType() == sleigh_runtime::ghidra::SleighSymbol::subtable_symbol) {
         auto* substate = state->resolve[symbol->getIndex()];
         for (const auto& piece : substate->ct->getPrintPieces()) {
             if (piece.size() > 1 && piece[0] == '\n') {
@@ -475,13 +487,14 @@ void collect_flattened_operands(ghidra::ParserWalker& walker, ghidra::ConstructS
 /// Converts one fixed handle into the Scalar, Register, or Address object consumed by FunctionID.
 // Ghidra reference:
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
-void append_hash_handle(const ghidra::Sleigh& translator, const ghidra::Address& current,
-                        const ghidra::FixedHandle& handle, bool whole_scalar, bool address_scalar,
+void append_hash_handle(const sleigh_runtime::ghidra::Sleigh& translator,
+                        const sleigh_runtime::ghidra::Address& current,
+                        const sleigh_runtime::ghidra::FixedHandle& handle, bool whole_scalar, bool address_scalar,
                         std::vector<Operand::HashObject>& objects) {
     if (handle.space == nullptr)
         return;
     const auto type = handle.space->getType();
-    if (type == ghidra::IPTR_CONSTANT) {
+    if (type == sleigh_runtime::ghidra::IPTR_CONSTANT) {
         auto value = static_cast<std::int64_t>(handle.offset_offset);
         const auto effective_size =
             handle.size != 0
@@ -489,8 +502,8 @@ void append_hash_handle(const ghidra::Sleigh& translator, const ghidra::Address&
                 : (handle.offset_size != 0 ? handle.offset_size : translator.getDefaultCodeSpace()->getAddrSize());
         const auto width = static_cast<unsigned>(effective_size) * 8U;
         if (width != 0 && width < 64U &&
-            (handle.offset_offset & (static_cast<ghidra::uintb>(1) << (width - 1U))) != 0) {
-            value |= static_cast<std::int64_t>(~((static_cast<ghidra::uintb>(1) << width) - 1U));
+            (handle.offset_offset & (static_cast<sleigh_runtime::ghidra::uintb>(1) << (width - 1U))) != 0) {
+            value |= static_cast<std::int64_t>(~((static_cast<sleigh_runtime::ghidra::uintb>(1) << width) - 1U));
         }
         objects.push_back({Operand::HashObject::Kind::scalar, value, whole_scalar, address_scalar, false});
         return;
@@ -511,24 +524,26 @@ void append_hash_handle(const ghidra::Sleigh& translator, const ghidra::Address&
 }
 
 /// Appends a hash object while excluding non-address Sleigh spaces for generic architectures.
-void append_generic_hash_handle(const ghidra::Sleigh& translator, const ghidra::FixedHandle& handle, bool whole_scalar,
+void append_generic_hash_handle(const sleigh_runtime::ghidra::Sleigh& translator,
+                                const sleigh_runtime::ghidra::FixedHandle& handle, bool whole_scalar,
                                 bool address_scalar, std::vector<Operand::HashObject>& objects) {
     if (handle.space == nullptr)
         return;
     const auto type = handle.space->getType();
-    if (type == ghidra::IPTR_CONSTANT) {
+    if (type == sleigh_runtime::ghidra::IPTR_CONSTANT) {
         auto value = static_cast<std::int64_t>(handle.offset_offset);
         const auto effective_size =
             handle.size != 0
                 ? handle.size
                 : (handle.offset_size != 0 ? handle.offset_size : translator.getDefaultCodeSpace()->getAddrSize());
         const auto width = static_cast<unsigned>(effective_size) * 8U;
-        if (width != 0 && width < 64U && (handle.offset_offset & (static_cast<ghidra::uintb>(1) << (width - 1U))) != 0)
-            value |= static_cast<std::int64_t>(~((static_cast<ghidra::uintb>(1) << width) - 1U));
+        if (width != 0 && width < 64U &&
+            (handle.offset_offset & (static_cast<sleigh_runtime::ghidra::uintb>(1) << (width - 1U))) != 0)
+            value |= static_cast<std::int64_t>(~((static_cast<sleigh_runtime::ghidra::uintb>(1) << width) - 1U));
         objects.push_back({Operand::HashObject::Kind::scalar, value, whole_scalar, address_scalar, false});
         return;
     }
-    if (type != ghidra::IPTR_PROCESSOR)
+    if (type != sleigh_runtime::ghidra::IPTR_PROCESSOR)
         return;
     if (!translator.getRegisterName(handle.space, handle.offset_offset, handle.size).empty()) {
         objects.push_back({Operand::HashObject::Kind::register_value, static_cast<std::int64_t>(handle.offset_offset),
@@ -536,7 +551,7 @@ void append_generic_hash_handle(const ghidra::Sleigh& translator, const ghidra::
     } else if (handle.offset_space == nullptr) {
         objects.push_back(
             {Operand::HashObject::Kind::address, static_cast<std::int64_t>(handle.offset_offset), false, true, false});
-    } else if (handle.offset_space->getType() == ghidra::IPTR_PROCESSOR &&
+    } else if (handle.offset_space->getType() == sleigh_runtime::ghidra::IPTR_PROCESSOR &&
                !translator.getRegisterName(handle.offset_space, handle.offset_offset, handle.offset_size).empty()) {
         objects.push_back({Operand::HashObject::Kind::register_value, static_cast<std::int64_t>(handle.offset_offset),
                            true, false, false});
@@ -544,7 +559,7 @@ void append_generic_hash_handle(const ghidra::Sleigh& translator, const ghidra::
 }
 
 /// Returns whether a Sleigh translator exposes the canonical x86 register names.
-bool is_x86_translator(const ghidra::Sleigh& translator) {
+bool is_x86_translator(const sleigh_runtime::ghidra::Sleigh& translator) {
     try {
         (void)translator.getRegister("RAX");
         return true;
@@ -562,8 +577,9 @@ bool is_x86_translator(const ghidra::Sleigh& translator) {
 // Ghidra references:
 // Ghidra/Features/FunctionID/src/main/java/ghidra/feature/fid/hash/MessageDigestFidHasher.java and
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
-void materialize_hash_metadata(const ghidra::Sleigh& translator, ghidra::ParserContext* parser,
-                               std::vector<Operand>& operands, std::vector<std::uint8_t>& instruction_mask) {
+void materialize_hash_metadata(const sleigh_runtime::ghidra::Sleigh& translator,
+                               sleigh_runtime::ghidra::ParserContext* parser, std::vector<Operand>& operands,
+                               std::vector<std::uint8_t>& instruction_mask) {
     if (parser == nullptr)
         return;
     auto* root = parser->getBaseState();
@@ -574,8 +590,8 @@ void materialize_hash_metadata(const ghidra::Sleigh& translator, ghidra::ParserC
     // instruction bytes are fixed constructor bits before operand masks clear
     // relocatable/register/immediate fields, matching PatternGroup.getMask().
     instruction_mask.assign(length, 0xffU);
-    std::vector<ghidra::uint1> fixed_mask;
-    std::vector<ghidra::uint1> fixed_value;
+    std::vector<sleigh_runtime::ghidra::uint1> fixed_mask;
+    std::vector<sleigh_runtime::ghidra::uint1> fixed_value;
     if (translator.getInstructionMask(parser->getAddr(), fixed_mask, fixed_value)) {
         const auto count = std::min(length, fixed_mask.size());
         for (std::size_t index = 0; index < count; ++index) {
@@ -583,7 +599,7 @@ void materialize_hash_metadata(const ghidra::Sleigh& translator, ghidra::ParserC
                 instruction_mask[index] = fixed_mask[index];
         }
     }
-    ghidra::ParserWalker walker(parser);
+    sleigh_runtime::ghidra::ParserWalker walker(parser);
     walker.baseState();
     auto* mnemonic_state = root;
     while (mnemonic_state->ct->getFlowthruIndex() >= 0) {
@@ -608,7 +624,7 @@ void materialize_hash_metadata(const ghidra::Sleigh& translator, ghidra::ParserC
     }
     for (const int constructor_index : visible_indices) {
         auto* symbol = mnemonic_state->ct->getOperand(constructor_index);
-        std::vector<ghidra::FixedHandle> handles;
+        std::vector<sleigh_runtime::ghidra::FixedHandle> handles;
         collect_state_handles(mnemonic_state, symbol, handles);
         if (handles.empty() && x86)
             collect_operand_handles(walker, symbol, handles);
@@ -624,11 +640,11 @@ void materialize_hash_metadata(const ghidra::Sleigh& translator, ghidra::ParserC
         if (std::all_of(operand.value_mask.begin(), operand.value_mask.end(),
                         [](const auto value) { return value == 0; })) {
             if (auto* triple = symbol->getDefiningSymbol();
-                triple && triple->getType() == ghidra::SleighSymbol::subtable_symbol) {
+                triple && triple->getType() == sleigh_runtime::ghidra::SleighSymbol::subtable_symbol) {
                 if (auto* child = mnemonic_state->resolve[symbol->getIndex()];
                     child != nullptr && child->ct != nullptr && child->ct->getParent() != nullptr) {
-                    std::vector<ghidra::uint1> fallback_mask;
-                    std::vector<ghidra::uint1> fallback_value;
+                    std::vector<sleigh_runtime::ghidra::uint1> fallback_mask;
+                    std::vector<sleigh_runtime::ghidra::uint1> fallback_value;
                     child->ct->getParent()->getConstructorMask(child->ct, fallback_mask, fallback_value, child->offset);
                     if (fallback_mask.size() == operand.value_mask.size()) {
                         operand.value_mask = std::move(fallback_mask);
@@ -644,10 +660,10 @@ void materialize_hash_metadata(const ghidra::Sleigh& translator, ghidra::ParserC
             continue;
         const auto parent_handle = parent_state->hand;
         const bool whole_scalar =
-            parent_handle.space != nullptr && parent_handle.space->getType() == ghidra::IPTR_CONSTANT;
+            parent_handle.space != nullptr && parent_handle.space->getType() == sleigh_runtime::ghidra::IPTR_CONSTANT;
         const bool address_scalar =
             parent_handle.space != nullptr && parent_handle.offset_space == nullptr &&
-            parent_handle.space->getType() != ghidra::IPTR_CONSTANT &&
+            parent_handle.space->getType() != sleigh_runtime::ghidra::IPTR_CONSTANT &&
             translator.getRegisterName(parent_handle.space, parent_handle.offset_offset, parent_handle.size).empty();
         for (const auto& handle : handles) {
             if (x86)
@@ -661,7 +677,7 @@ void materialize_hash_metadata(const ghidra::Sleigh& translator, ghidra::ParserC
 }
 
 /// Converts legacy Ghidra decoder errors into the public error value.
-[[nodiscard]] DecodeError make_decode_error(const ghidra::LowlevelError& error) {
+[[nodiscard]] DecodeError make_decode_error(const sleigh_runtime::ghidra::LowlevelError& error) {
     return DecodeError{error.explain};
 }
 
@@ -747,8 +763,8 @@ class SharedSleighRuntime final {
 public:
     /// Loads the SLA tables once and retains bootstrap state for the shared translator lifetime.
     explicit SharedSleighRuntime(const std::filesystem::path& path)
-        : bootstrap_image_(), bootstrap_context_(std::make_unique<ghidra::ContextInternal>()),
-          translator_(std::make_unique<ghidra::Sleigh>(&bootstrap_image_, bootstrap_context_.get())) {
+        : bootstrap_image_(), bootstrap_context_(std::make_unique<sleigh_runtime::ghidra::ContextInternal>()),
+          translator_(std::make_unique<sleigh_runtime::ghidra::Sleigh>(&bootstrap_image_, bootstrap_context_.get())) {
         translator_->initialize(path.string());
     }
 
@@ -763,8 +779,10 @@ public:
 
     std::mutex mutex;               ///< Serializes rebinding and decoding through the shared legacy translator.
     ByteLoadImage bootstrap_image_; ///< Keeps the initial translator image alive until process teardown.
-    std::unique_ptr<ghidra::ContextInternal> bootstrap_context_; ///< Keeps initial registered context storage alive.
-    std::unique_ptr<ghidra::Sleigh> translator_; ///< Owns immutable SLA tables and mutable parser state.
+    std::unique_ptr<sleigh_runtime::ghidra::ContextInternal>
+        bootstrap_context_; ///< Keeps initial registered context storage alive.
+    std::unique_ptr<sleigh_runtime::ghidra::Sleigh>
+        translator_; ///< Owns immutable SLA tables and mutable parser state.
 };
 
 /// Forms a cache key that changes when the normalized SLA file changes on disk.
@@ -819,8 +837,8 @@ class Decoder::Implementation {
 public:
     /// Constructs an implementation and loads the compiled specification once.
     explicit Implementation(std::filesystem::path path)
-        : sla_path_(resolve_sla_path(std::move(path))), image_(), context_(std::make_unique<ghidra::ContextInternal>()),
-          runtime_() {
+        : sla_path_(resolve_sla_path(std::move(path))), image_(),
+          context_(std::make_unique<sleigh_runtime::ghidra::ContextInternal>()), runtime_() {
         if (!std::filesystem::is_regular_file(sla_path_)) {
             throw std::runtime_error("SLA file does not exist: " + sla_path_.string());
         }
@@ -828,9 +846,9 @@ public:
             runtime_ = shared_sleigh_runtime(sla_path_);
             std::scoped_lock lock(runtime_->mutex);
             runtime_->translator_->attach(&image_, context_.get());
-        } catch (const ghidra::LowlevelError& error) {
+        } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
             throw std::runtime_error(error.explain);
-        } catch (const ghidra::DecoderError& error) {
+        } catch (const sleigh_runtime::ghidra::DecoderError& error) {
             throw std::runtime_error(error.explain);
         }
     }
@@ -847,7 +865,7 @@ public:
 
         try {
             std::scoped_lock runtime_lock(runtime_->mutex);
-            ghidra::Sleigh& translator = *runtime_->translator_;
+            sleigh_runtime::ghidra::Sleigh& translator = *runtime_->translator_;
             image_.set_bytes(address, bytes);
             context_->reset();
             translator.reset(&image_, context_.get());
@@ -855,7 +873,7 @@ public:
                 context_->setVariableDefault(name, value);
             }
 
-            const ghidra::Address instruction_address(translator.getDefaultCodeSpace(), address);
+            const sleigh_runtime::ghidra::Address instruction_address(translator.getDefaultCodeSpace(), address);
             AssemblyCapture assembly;
             const int length = translator.printAssembly(assembly, instruction_address);
             if (length <= 0 || static_cast<std::size_t>(length) > bytes.size()) {
@@ -880,9 +898,9 @@ public:
             result.pcode = std::move(pcode).take_operations();
             result.flow = find_flow(result.pcode);
             return result;
-        } catch (const ghidra::LowlevelError& error) {
+        } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
             return std::unexpected(make_decode_error(error));
-        } catch (const ghidra::DecoderError& error) {
+        } catch (const sleigh_runtime::ghidra::DecoderError& error) {
             return std::unexpected(DecodeError{error.explain});
         } catch (const std::exception& error) {
             return std::unexpected(DecodeError{error.what()});
@@ -891,13 +909,13 @@ public:
 
     /// Resolves a register storage range through the shared compiled Sleigh translator.
     std::string register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size) {
-        if (size == 0 || size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+        if (size == 0 || size > static_cast<std::uint32_t>(std::numeric_limits<sleigh_runtime::ghidra::int4>::max()))
             return {};
         std::scoped_lock runtime_lock(runtime_->mutex);
         auto* space = runtime_->translator_->getSpaceByName(std::string(space_name));
         if (space == nullptr)
             return {};
-        return runtime_->translator_->getRegisterName(space, offset, static_cast<ghidra::int4>(size));
+        return runtime_->translator_->getRegisterName(space, offset, static_cast<sleigh_runtime::ghidra::int4>(size));
     }
 
     /// Resolves a symbolic register through the same translator that materializes instruction storage.
@@ -912,7 +930,7 @@ public:
             if (storage.space == nullptr || storage.size == 0U)
                 return std::nullopt;
             return Varnode{storage.space->getName(), storage.offset, storage.size};
-        } catch (const ghidra::LowlevelError&) {
+        } catch (const sleigh_runtime::ghidra::LowlevelError&) {
             // A missing name means this SLA cannot supply the complete ABI profile; the caller keeps it unknown.
             return std::nullopt;
         }
@@ -921,7 +939,7 @@ public:
 private:
     std::filesystem::path sla_path_;
     ByteLoadImage image_;
-    std::unique_ptr<ghidra::ContextInternal> context_;
+    std::unique_ptr<sleigh_runtime::ghidra::ContextInternal> context_;
     std::shared_ptr<SharedSleighRuntime> runtime_;
 };
 

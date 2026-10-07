@@ -57,10 +57,13 @@ public:
     }
 
     /// Runs the event-driven pipeline from PE memory and metadata seeds.
+    /// The initial memory event covers every initialized mapped region because data analyzers such as address-table
+    /// and media discovery must receive read-only/non-executable storage as well as executable code.
+    /// @return The aggregate analysis status, executed analyzer names, and any bounded scheduler errors.
     [[nodiscard]] AnalysisResult analyze() {
         std::vector<Address> seeds;
         for (const auto& region : context_.image().memory_regions()) {
-            if (region.executable) {
+            if (region.initialized && (region.readable || region.writable || region.executable)) {
                 seeds.push_back(region.start);
             }
         }

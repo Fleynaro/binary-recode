@@ -1,7 +1,12 @@
+// Module purpose: Identifies an unknown function calling convention from the native decompiler's recovered
+// prototype model. This analyzer owns candidate selection and safe signature mutation; ABI selection and rendering
+// remain responsibilities of the decompiler frontend.
+
 export module analyzer_call_convention_id;
 
 import analyzer;
 import decompiler;
+import recode.runtime.telemetry;
 import sleigh_runtime;
 import std;
 
@@ -11,9 +16,6 @@ import std;
 
 export namespace recode::analyzer {
 
-/// Extracts an explicit convention emitted by the native decompiler C printer.
-[[nodiscard]] std::optional<std::string> identify_calling_convention(std::string_view c_source);
-
 /// Identifies unknown function conventions by running the decompiler frontend.
 class CallConventionIdAnalyzer final : public Analyzer {
 public:
@@ -21,12 +23,18 @@ public:
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
     /// Decompiles eligible functions and persists only explicit convention results.
-    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+    /// @param context Mutable program facts and providers used for each synchronous decompilation.
+    /// @param events Event batch that triggered this pass; candidates are read from the current context snapshot.
+    /// @param cancellation Cooperative stop signal checked between function decompilations.
+    /// @return None; successful evidence is committed to `context` and unsupported bodies are skipped.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override;
 };
 
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Supplies PE bytes to the decompiler's immutable memory boundary.
@@ -70,8 +78,11 @@ private:
 /// Supplies the prototype already retained by the analyzer model.
 class ContextPrototype final : public recode::decompiler::PrototypeProvider {
 public:
-    /// Borrows the function table for one synchronous frontend invocation.
-    explicit ContextPrototype(const AnalysisContext& context) : context_(context) {}
+    /// Borrows function facts and identifies the root whose unknown prototype uses the compiler default.
+    /// @param context Analysis state supplying the root and called-function prototypes.
+    /// @param inference_entry Root address whose unresolved convention and parameters are recovered from p-code.
+    ContextPrototype(const AnalysisContext& context, Address inference_entry)
+        : context_(context), inference_entry_(inference_entry) {}
 
     /// Converts the current native function signature without adding ABI guesses.
     [[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
@@ -79,6 +90,13 @@ public:
         const auto* function = context_.function_at(address);
         if (!function)
             return std::nullopt;
+        if (address == inference_entry_ &&
+            (function->calling_convention.empty() || function->calling_convention == "default" ||
+             function->calling_convention == "unknown")) {
+            // The original analyzer exposes an unknown root to compiler-model analysis instead of pinning a default
+            // provider prototype; returning no root record lets the native engine apply its actual default model.
+            return std::nullopt;
+        }
         recode::decompiler::PrototypeDescription prototype;
         prototype.calling_convention = function->calling_convention.empty() ? "default" : function->calling_convention;
         prototype.return_type = function->return_type.empty() ? "void" : function->return_type;
@@ -118,6 +136,8 @@ private:
     }
 
     const AnalysisContext& context_;
+    /// Entry whose unresolved convention must be inferred from the compiler's default prototype model.
+    const Address inference_entry_;
 };
 
 /// Supplies the current function name to the decompiler printer.
@@ -136,6 +156,7 @@ public:
     }
 
 private:
+    /// Borrows the analysis context for this synchronous provider lifetime.
     const AnalysisContext& context_;
 };
 
@@ -162,7 +183,7 @@ private:
     recode::decompiler::ProviderContext providers;
     providers.pcode = std::make_shared<ContextPcode>(context);
     providers.memory = std::make_shared<ContextMemory>(context);
-    providers.prototypes = std::make_shared<ContextPrototype>(context);
+    providers.prototypes = std::make_shared<ContextPrototype>(context, function.entry);
     providers.symbols = std::make_shared<ContextSymbols>(context);
     recode::decompiler::Decompiler frontend(architecture(), std::move(providers));
     return frontend.decompile({function.name, function.entry, *end});
@@ -170,32 +191,55 @@ private:
 
 } // namespace
 
-/// Finds an explicit convention token in generated C, never inferring from registers or names.
-std::optional<std::string> identify_calling_convention(std::string_view c_source) {
-    for (const std::string_view convention : {"__fastcall", "__stdcall", "__thiscall", "__vectorcall", "__cdecl"})
-        if (c_source.find(convention) != std::string_view::npos)
-            return std::string(convention);
-    return std::nullopt;
-}
-
 /// Returns the decompiler convention analyzer scheduling contract.
 AnalyzerDescriptor CallConventionIdAnalyzer::descriptor() const {
     return {"Call Convention ID", 900, {EventKind::function_added, EventKind::function_changed}, {}};
 }
 
-/// Decompiles uncommitted functions and stores only conventions emitted by the frontend.
-void CallConventionIdAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// Decompiles unresolved functions with signature evidence and stores the native compiler model that analyzed them.
+/// @param context Mutable program facts and providers used for each synchronous decompilation.
+/// @param events Event batch that triggered this pass; candidates are read from the current context snapshot.
+/// @param cancellation Cooperative stop signal checked between function decompilations.
+/// @return None; recovered models update only the convention and retain stronger signature provenance.
+void CallConventionIdAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] std::span<const AnalysisEvent> events,
                                        CancellationToken& cancellation) {
-    if (!context.options().call_convention_id)
+    telemetry::Span analysis_span{"analyzer.call_convention_id", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "analyzer"};
+    if (!context.options().call_convention_id) {
+        analysis_span.result("disabled");
         return;
+    }
+
+    // Ghidra requires at least one non-default parameter type or a non-default namespaced signature before analysis.
+    const auto has_defined_parameters = [](const Function& function) {
+        return std::any_of(function.parameters.begin(), function.parameters.end(),
+                           [](const FunctionParameter& parameter) {
+                               const std::string_view type = parameter.type;
+                               return !type.empty() && type != "default" && type != "unknown" && type != "void" &&
+                                      !type.starts_with("undefined");
+                           });
+    };
     std::vector<Address> entries;
-    for (const auto& [entry, function] : context.functions())
-        if (!function.external && !function.signature_committed &&
-            (function.calling_convention.empty() || function.calling_convention == "default"))
+    for (const auto& [entry, function] : context.functions()) {
+        const bool unknown_convention = function.calling_convention.empty() ||
+                                        function.calling_convention == "default" ||
+                                        function.calling_convention == "unknown";
+        const bool qualified_nondefault_signature =
+            function.name.find("::") != std::string::npos && function.signature_source != SymbolSource::default_source;
+        const bool standard_library_namespace = function.name.starts_with("std::");
+        if (!function.external && !function.thunk && !function.call_fixup_name && !standard_library_namespace &&
+            unknown_convention && (has_defined_parameters(function) || qualified_nondefault_signature)) {
             entries.push_back(entry);
+        }
+    }
+    analysis_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
+    std::int64_t updated_count = 0;
+    std::int64_t failed_count = 0;
     for (const Address entry : entries) {
-        if (cancellation.is_cancelled())
+        if (cancellation.is_cancelled()) {
+            analysis_span.result("cancelled");
             return;
+        }
         const auto* function = context.function_at(entry);
         if (!function)
             continue;
@@ -203,17 +247,27 @@ void CallConventionIdAnalyzer::analyze(AnalysisContext& context, std::span<const
             const auto result = decompile(context, *function);
             if (!result)
                 continue;
-            const auto convention = identify_calling_convention(result->c_source);
-            if (convention && *convention != "default")
-                static_cast<void>(context.set_function_signature(entry, *convention, function->return_type,
-                                                                 function->parameters, function->variadic, true));
+            const std::string& convention = result->recovered_prototype.calling_convention;
+            if (convention.empty() || convention == "default" || convention == "unknown")
+                continue;
+            const SymbolSource source = function->signature_source == SymbolSource::default_source
+                                            ? SymbolSource::analysis
+                                            : function->signature_source;
+            if (context.set_function_signature(entry, convention, function->return_type, function->parameters,
+                                               function->variadic, function->signature_committed, source)) {
+                ++updated_count;
+            }
         } catch (...) {
             // One malformed or unsupported native function must not abort the
             // aggregate run. The Java analyzer skips a failed decompiler task;
             // preserve that isolation while allowing later functions to run.
+            ++failed_count;
             continue;
         }
     }
+    analysis_span.attribute("recode.analyzer.updated_count", updated_count);
+    analysis_span.attribute("recode.analyzer.failed_count", failed_count);
+    analysis_span.result("ok");
 }
 
 } // namespace recode::analyzer

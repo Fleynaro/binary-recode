@@ -21,7 +21,7 @@ import std;
 export import :compression;
 export import :marshal;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 namespace sla {
 
 extern const int4 FORMAT_SCOPE;   ///< Grouping elements/attributes for SLA file format
@@ -398,4 +398,4 @@ bool isSlaFormat(istream& s)
 
 const int4 FormatDecode::IN_BUFFER_SIZE = 4096;
 } // End namespace sla
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

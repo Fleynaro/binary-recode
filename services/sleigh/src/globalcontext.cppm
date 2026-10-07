@@ -22,7 +22,7 @@ export import :partmap;
 export import :varnode;
 export import :space;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 extern ElementId ELEM_CONTEXT_DATA;     ///< Marshaling element \<context_data>
 extern ElementId ELEM_CONTEXT_POINTS;   ///< Marshaling element \<context_points>
@@ -898,4 +898,4 @@ public:
     }
 };
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

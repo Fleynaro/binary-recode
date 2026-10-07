@@ -20,7 +20,7 @@ import std;
 export import :semantics;
 export import :slghpatexpress;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 using std::log;
 
@@ -3202,4 +3202,4 @@ bool constructorIsRecursive(const Constructor& constructor) {
     return false;
 }
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

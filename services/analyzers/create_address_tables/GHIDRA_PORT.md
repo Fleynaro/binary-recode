@@ -10,50 +10,106 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 
 ## Original Sources
 
-- [`AddressTableAnalyzer.java`](../../../../Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzer.java)
+Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
+
+- `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzer.java`
   supplies `canAnalyze()`, searchable-memory filtering, defined-code filtering,
   option defaults, table iteration, table processing, bookmarks, and valid-code
   disassembly.
-- [`AddressTable.java`](../../../../Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/AddressTable.java)
+- `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/AddressTable.java`
   supplies pointer decoding, alignment, minimum-address, memory, relocation,
   collision, distance, table truncation, and function-entry rules.
-- [`AddressTableAnalyzerTest.java`](../../../../Ghidra/Features/Base/src/test/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzerTest.java)
-  supplies the undefined pointer-run and bookmark fixture contract.
+- `Ghidra/Features/Base/src/test/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzerTest.java`
+  supplies the undefined pointer-run, reference-split, minimum-size, and bookmark test contracts.
 
 ## Transferred Behavior
 
 - PE32 and PE32+ pointer widths are selected from the loader's optional header.
+- Four-byte pointer cells apply the configured compiler data-organization shift before
+  mapped-memory validation; eight-byte cells retain the original unshifted value.
 - Search is restricted to initialized regions having at least one read/write/
   execute permission, with table-start and pointer-target alignment enforced.
-- Zero, unmapped, too-small, too-distant, relocation-inconsistent, and
+- Nonempty scheduler events constrain candidate checks to their affected addresses;
+  a `memory_added` event at a mapped block start scans that block. Direct calls with
+  no events retain a whole-image scan for focused tests and explicit callers.
+- Zero, non-absolute or unmapped, too-small, too-distant, relocation-inconsistent, and
   disallowed offcut targets terminate a candidate table.
-- A table is recorded only when its configured minimum entry count is reached;
-  a sentinel terminates the run. The native model records one table data object
-  spanning all entries and preserves every resolved target in the record.
+- An incoming reference to a pointer cell after the first two entries terminates the
+  candidate, matching `AddressTable.getEntry()`'s interior-reference guard.
+- After scanning a candidate, the first reference or symbol strictly after its start
+  truncates the accepted prefix using the original pointer-stride division. Analysis
+  can then recognize a later aligned table beginning at the boundary. Tests cover both
+  a reference and an existing label that split the fixture into two exact two-entry tables.
+- Existing undefined listing ranges, including an undefined pointer-array range, may
+  supply table bytes. Materialization replaces only accepted pointer bytes and retains
+  any undefined suffix outside that range, matching the original undefined-data and
+  `CLEAR_ALL_UNDEFINED_CONFLICT_DATA` behavior.
+- Already accepted primary and secondary ranges are excluded from subsequent candidate
+  scans, preventing data-added reanalysis from rediscovering a shifted overlapping table.
+- Existing targets reached by fall-through are rejected, and function-interior targets
+  are rejected unless a data or direct-jump reference marks a possible shared routine.
+- A zero minimum uses the one-in-a-billion probability threshold computed from mapped bytes and pointer width, with a two-entry lower bound. An explicit positive minimum overrides it; a sentinel terminates the run.
+- A table record retains all resolved targets, while listing materialization creates one pointer data object per table entry, stores each resolved address on that object, and emits the corresponding source-cell data reference, matching the reference side effect of Ghidra pointer data.
+- For tables shorter than 128 entries, the analyzer checks the contiguous bytes after the pointer run against `AddressTable.getEntry()`'s index constraints: each byte must be below the entry count, the run must be at least as long as the table, and fewer than 100 bytes may be zero. Accepted index start and bytes are retained in `AddressTableRecord` for downstream switch work.
+- `AddressTableAnalyzer.checkTable()`'s possible-Unicode-string filter is ported for PE memory: native scans byte starts in the primary table and recognized index, accepts UTF-16 little-endian values in the original printable ASCII/tab/CR/LF set, requires the original `strLen > 4` boundary, includes the extra endpoint byte, and trims before an entry when its first or fourth byte overlaps the range. Read-ahead is clamped to the containing mapped region.
+- A preexisting `Address Table` bookmark at a candidate start suppresses duplicate recognition, as in `processAddressTable()`; a regression test covers a bookmarked candidate without an in-memory record.
 - Bookmarks use category `Address Table` and the original `Address table[N]
-  created` comment. Optional deterministic analysis symbols represent
-  `autoLabelTable`.
+  created` comment. When `autoLabelTable` is enabled, the native analyzer creates
+  an `AddrTable<address>` name and an `IndexToAddrTable<address>` name for a
+  retained secondary index, and refreshes only its own generated prefixes. It
+  preserves imported/user primary names. As in `AddressTable.setLabels()`, labels
+  for each pointed-to table element remain disabled; a regression test verifies
+  no element names are produced.
+- Ghidra's per-analyzer `Create Analysis Bookmarks` option is represented by
+  `address_table_create_bookmarks` and defaults to enabled. The shared
+  `create_analysis_bookmarks` preference can additionally suppress bookmarks
+  across analyzers. A regression test confirms disabling the address-table
+  option does not disable table or pointer-data materialization.
 - When all targets are executable, `AnalysisContext::disassemble_flow()` is
-  used instead of duplicating Sleigh decoding.
+  scheduled only when every target is an instruction start or passes a native
+  one-instruction decode, and no target overlaps defined data or the interior
+  of an existing instruction. This follows `getFunctionEntries()`'s all-target
+  gate; existing instruction starts count as valid but are not disassembled a
+  second time.
 
 ## Differences and Risks
 
-- The Java `AddressTable` can create one PointerDataType code unit per entry,
-  secondary index arrays, switch-table labels, and function-body repairs. The
-  current shared model exposes one `AddressTableRecord` and one table data
-  object; index-table and switch-specific behavior remains pending because no
-  corresponding native model fields exist.
+- The native adapter must explicitly supply `address_table_pointer_shift`; automatic
+  discovery from `DataTypeManager.getDataOrganization().getPointerShift()` is pending.
+  Secondary-index recognition and metadata retention are implemented, but the native
+  switch analyzer does not yet consume the index to create case labels, references, or
+  function-body repairs. The current shared model retains the index but does not provide
+  Ghidra's complete `AddressTable` lifecycle or switch-table mutation API.
 - Java's relocation table abstraction is mapped to parsed PE relocation entries.
   Relocation guidance is enforced only when the image contains relocation
   entries, matching the Java relocatable/non-empty guard.
-- Full Unicode-string and low-bit processor-mode heuristics are not reimplemented
-  in this x64-oriented module; instruction offcuts are conservatively rejected
-  unless the shared option allows them.
+- Ghidra's low-bit processor-mode heuristic is not reimplemented in this PE-focused port;
+  instruction offcuts are conservatively rejected unless the shared option allows them.
+- `PseudoDisassembler.isValidCode()` receives Ghidra's program context and language
+  state. The current check uses the native decoder's default context and does not
+  model language context registers, so context-dependent instruction validity can
+  still differ. Existing defined data and instruction containment are checked
+  against the native listing before decode.
 
 ## Verification
 
 [`tests/create_address_tables_tests.cppm`](tests/create_address_tables_tests.cppm)
-hardcodes the four pointer rows at `0x140002038` through `0x140002050` from
-[`tests/data/test_create_address_tables.md`](tests/data/test_create_address_tables.md)
-and never reads Markdown at runtime. PyGhidra scripts use the required
+checks the default threshold and absolute-address rule, hardcodes the four
+pointer rows at `0x140002038` through `0x140002050` from
+[`tests/data/test_create_address_tables.md`](tests/data/test_create_address_tables.md),
+checks shifted PE32 pointer resolution and verifies that eight-byte values are not shifted,
+  checks reference and symbol splitting into two later table records, and checks the fall-through collision and
+direct-jump shared-routine exception. It also asserts that a defined-data target
+suppresses batch disassembly for the table while an all-decodable fixture still
+disassembles its destinations. Per-cell assertions compare the pointer's resolved
+target and emitted data reference with the Java-derived table target. A fixture byte array verifies that secondary
+index bytes `0, 1, 2, 3` immediately after the four entries are retained, and that
+an existing undefined range is replaced only over the pointer cells. Rule tests
+cover too-short, out-of-range, zero-filled, and 128-entry rejection. A Java-derived
+UTF-16 boundary test asserts trimming at the first cell whose fourth byte overlaps a
+five-code-unit string; a four-code-unit run does not trigger trimming. Scheduler-scope
+coverage verifies an unrelated code event cannot discover the fixture table and a
+data event at the table address can. A separate test verifies an existing Address Table bookmark suppresses duplicate materialization.
+Tests never read Markdown at runtime.
+PyGhidra scripts use the required
 [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat) wrapper.

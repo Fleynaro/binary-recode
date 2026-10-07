@@ -25,7 +25,7 @@ import std;
 
 export import :types;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 using std::dec;
 using std::deque;
@@ -73,4 +73,4 @@ struct DecoderError {
     DecoderError(const string& s) : explain(s) {}
 };
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

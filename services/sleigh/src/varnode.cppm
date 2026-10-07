@@ -20,7 +20,7 @@
 export module sleigh_runtime:varnode;
 export import :address;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 /// Describes a concrete address-space, offset, and byte-size triple.
 ///
@@ -131,4 +131,4 @@ void decodeVarnodeData(Decoder& decoder, AddrSpace*& space, uintb& offset, uint4
     size = varnode.size;
 }
 
-} // namespace ghidra
+} // namespace sleigh_runtime::ghidra

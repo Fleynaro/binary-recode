@@ -23,7 +23,7 @@ import std;
 export import :varnode;
 export import :space;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 extern AttributeId ATTRIB_CODE;         ///< Marshaling attribute "code"
 extern AttributeId ATTRIB_CONTAIN;      ///< Marshaling attribute "contain"
@@ -1074,4 +1074,4 @@ ElementId ELEM_SPACE_OVERLAY = ElementId("space_overlay", 34);
 ElementId ELEM_SPACE_UNIQUE = ElementId("space_unique", 35);
 ElementId ELEM_TRUNCATE_SPACE = ElementId("truncate_space", 36);
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

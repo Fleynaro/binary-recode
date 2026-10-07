@@ -21,7 +21,7 @@ import std;
 export import :sleighbase;
 export import :loadimage;
 
-export namespace ghidra {
+export namespace sleigh_runtime::ghidra {
 
 class SleighLoadImage;
 
@@ -1163,4 +1163,4 @@ public:
 
 */
 
-} // End namespace ghidra
+} // End namespace sleigh_runtime::ghidra

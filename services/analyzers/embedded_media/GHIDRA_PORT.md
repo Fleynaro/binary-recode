@@ -13,13 +13,22 @@ This file records the native port of **Embedded Media**. It complements
 - [`GifDataType.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/GifDataType.java)
   and its `GIFResource` parser supply GIF dynamic lengths.
 - [`PngDataType.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/PngDataType.java)
-  supplies PNG signature, chunk, and dynamic-length behavior.
+  and [`PngResource.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/PngResource.java)
+  supply PNG signature, CRC, chunk, and dynamic-length behavior, including the
+  10 MiB maximum for an individual chunk.
 - [`JPEGDataType.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/JPEGDataType.java),
   [`WAVEDataType.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/WAVEDataType.java),
   [`MIDIDataType.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/MIDIDataType.java),
   [`AUDataType.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/AUDataType.java),
   and [`AIFFDataType.java`](../../../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/AIFFDataType.java)
   supply the remaining magic and length rules.
+- `AIFFDataType.java` obtains the four-byte `FORM` length through
+  `MemBuffer.getInt()`. For the PE programs handled by this port, that getter
+  follows the little-endian program language, even though AIFF conventionally
+  stores this field in big-endian order.
+- `PngResource.scanContents()` rejects both CRC mismatches and missing chunk bytes.
+  The fixture now contains an IEND chunk with an invalid CRC and a truncated IEND
+  chunk; Ghidra and native analysis each retain only the separate CRC-valid PNG.
 
 ## Transferred Behavior
 
@@ -27,9 +36,22 @@ This file records the native port of **Embedded Media**. It complements
   existing native instruction or data object.
 - All media signatures from the Java analyzer are covered, including both GIF
   revisions and both AIFF form types.
-- Dynamic lengths are bounded by the containing mapped region. PNG CRCs,
+- Dynamic lengths are bounded by the containing mapped region. PNG's 10 MiB
+  per-chunk limit and CRCs,
   JPEG segment/scan markers, GIF sub-blocks, MIDI tracks, and RIFF/FORM lengths
   are validated before mutation.
+- MIDI length traversal follows `MIDIDataType.getLength()`: it counts the
+  declared `MTrk` chunks and includes bounded intervening chunks in the dynamic
+  length. The fixture's two-track case includes a `JUNK` chunk between tracks
+  and produces the same 48-byte object in Ghidra and native tests. The analyzer's
+  18-byte search pattern requires the first `MTrk` immediately after the header;
+  the native length validator preserves that boundary and rejects a pre-track
+  chunk as the Ghidra analyzer does. A truncated file that declares two tracks
+  but contains one is rejected by both implementations.
+- AIFF/AIFC `FORM` lengths match the original program-endian `getInt()` behavior:
+  the fixture's little-endian PE accepts both matching form tags and rejects a
+  standards-order big-endian length and a little-endian length that exceeds the
+  mapped region.
 - Successful matches create the model record/data object and the exact
   `Embedded Media` bookmark wording when bookmarks are enabled.
 - Repeated event scheduling is idempotent through `AnalysisContext` duplicate
@@ -51,7 +73,8 @@ This file records the native port of **Embedded Media**. It complements
 ## Verification
 
 [`tests/embedded_media_tests.cppm`](tests/embedded_media_tests.cppm) hardcodes
-the seven fixture rows from [`tests/data/test_embedded_media.md`](tests/data/test_embedded_media.md)
+the ten supported fixture rows from [`tests/data/test_embedded_media.md`](tests/data/test_embedded_media.md)
 and never reads Markdown at runtime. The executable fixture and its generator
-are in [`tests/data/`](tests/data/), with PyGhidra execution required through
+are in [`tests/data/`](tests/data/), which includes both malformed PNG negatives,
+with PyGhidra execution required through
 [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).

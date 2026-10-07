@@ -6,8 +6,9 @@ Ports `EmbeddedMediaAnalyzer.added()` and its bookmark option from
 The analyzer scans initialized mapped PE regions and validates GIF87a/GIF89a,
 PNG, JPEG/JFIF, WAVE, MIDI, AU, and AIFF/AIFC containers before adding an
 `EmbeddedMediaRecord` and a corresponding `DataObject`. Media lengths preserve
-the dynamic datatype contracts used by the original media datatypes. Analysis
-bookmarks use the original category and comment strings.
+the dynamic datatype contracts used by the original media datatypes, including
+AIFF `FORM` lengths read according to the PE program's little-endian language.
+Analysis bookmarks use the original category and comment strings.
 
 The declaration and implementation are in [`src/embedded_media.cppm`](src/embedded_media.cppm),
 the target and test registration are in [`CMakeLists.txt`](CMakeLists.txt), the
