@@ -81,6 +81,29 @@ public:
     [[nodiscard]] core::Result<ResolutionResult> resolve(ResolutionRequest request) const {
         telemetry::Span span{"hypothesis.resolver.resolve", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.hypothesis.scope", request.scope.value());
+        span.attribute("recode.hypothesis.scoring_policy", request.scoring_policy_version);
+        span.attribute("recode.hypothesis.requested_subject_count", static_cast<std::int64_t>(request.subjects.size()));
+        span.attribute("recode.hypothesis.hard_pin_count", static_cast<std::int64_t>(request.hard_pins.size()));
+        span.attribute("recode.hypothesis.ranking_signal_count",
+                       static_cast<std::int64_t>(request.ranking_scores.size()));
+        span.attribute("recode.hypothesis.maximum_selected",
+                       static_cast<std::int64_t>(request.maximum_selected_hypotheses));
+        span.attribute("recode.hypothesis.maximum_recipe_attempts",
+                       static_cast<std::int64_t>(request.maximum_recipe_attempts));
+        telemetry::log(telemetry::Severity::debug, "hypothesis", "Hypothesis resolution started",
+                       std::array{telemetry::Field{"recode.hypothesis.scope", request.scope.value()},
+                                  telemetry::Field{"recode.hypothesis.scoring_policy", request.scoring_policy_version},
+                                  telemetry::Field{"recode.hypothesis.input_subject_count",
+                                                   static_cast<std::int64_t>(request.subjects.size())},
+                                  telemetry::Field{"recode.hypothesis.hard_pin_count",
+                                                   static_cast<std::int64_t>(request.hard_pins.size())},
+                                  telemetry::Field{"recode.hypothesis.ranking_signal_count",
+                                                   static_cast<std::int64_t>(request.ranking_scores.size())},
+                                  telemetry::Field{"recode.hypothesis.maximum_selected",
+                                                   static_cast<std::int64_t>(request.maximum_selected_hypotheses)},
+                                  telemetry::Field{"recode.hypothesis.maximum_recipe_attempts",
+                                                   static_cast<std::int64_t>(request.maximum_recipe_attempts)}});
         if (request.scoring_policy_version.empty() || request.maximum_selected_hypotheses == 0 ||
             request.maximum_recipe_attempts == 0) {
             const auto error = core::Error::make(
@@ -88,6 +111,10 @@ public:
                 "A resolution requires a policy version and positive proof-closure and recipe-search limits",
                 "Provide a stable policy version and non-zero selected-hypothesis and recipe-attempt limits.");
             span.fail("Resolution request is incomplete");
+            telemetry::log(telemetry::Severity::warning, "hypothesis", "Hypothesis resolution request was rejected",
+                           std::array{telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                                      telemetry::Field{"recode.error.message", error.message},
+                                      telemetry::Field{"recode.error.remediation", error.remediation}});
             return std::unexpected(error);
         }
         std::vector<core::SubjectRef> pinned_subjects;
@@ -102,6 +129,13 @@ public:
                 core::Error::make(core::DiagnosticCode::invalid_argument, "A resolution needs at least one subject",
                                   "Request one or more stable subjects or pin an exact subject candidate.");
             span.fail("Resolution subject set is empty");
+            telemetry::log(telemetry::Severity::warning, "hypothesis", "Hypothesis resolution has no subjects",
+                           std::array{telemetry::Field{"recode.hypothesis.scope", request.scope.value()},
+                                      telemetry::Field{"recode.hypothesis.hard_pin_count",
+                                                       static_cast<std::int64_t>(request.hard_pins.size())},
+                                      telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                                      telemetry::Field{"recode.error.message", error.message},
+                                      telemetry::Field{"recode.error.remediation", error.remediation}});
             return std::unexpected(error);
         }
 
@@ -109,20 +143,44 @@ public:
         const auto eligible_values = view.eligible_hypotheses();
         const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
         std::map<core::HypothesisId, std::vector<core::DerivationRecord>> recipes_by_conclusion;
-        for (const auto& recipe_id : view.eligible_derivations()) {
+        const auto eligible_recipe_ids = view.eligible_derivations();
+        for (const auto& recipe_id : eligible_recipe_ids) {
             if (auto recipe = view.get_derivation(recipe_id))
                 recipes_by_conclusion[recipe->conclusion].push_back(std::move(*recipe));
         }
         for (auto& [_, recipes] : recipes_by_conclusion)
             std::ranges::sort(recipes, {}, &core::DerivationRecord::id);
+        span.attribute("recode.hypothesis.registry_eligible_count", static_cast<std::int64_t>(eligible.size()));
+        span.attribute("recode.hypothesis.registry_eligible_recipe_count",
+                       static_cast<std::int64_t>(eligible_recipe_ids.size()));
+        telemetry::log(telemetry::Severity::debug, "hypothesis", "Pinned hypothesis support view loaded",
+                       std::array{telemetry::Field{"recode.hypothesis.registry_eligible_count",
+                                                   static_cast<std::int64_t>(eligible.size())},
+                                  telemetry::Field{"recode.hypothesis.registry_eligible_recipe_count",
+                                                   static_cast<std::int64_t>(eligible_recipe_ids.size())}});
 
         // The resolver's read set is the requested candidate partitions plus proof dependencies they inspect.
         std::set<core::HypothesisId> read_hypotheses;
         std::set<core::DerivationId> read_derivations;
         std::deque<core::HypothesisId> pending;
         std::map<core::SubjectRef, std::vector<core::HypothesisId>> candidates_by_subject;
+        constexpr std::size_t maximum_candidate_partition_trace_count = 128U;
+        std::size_t traced_candidate_partition_count{};
         for (const auto& subject : request.subjects) {
             auto candidates = view.for_subject(subject);
+            if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
+                traced_candidate_partition_count < maximum_candidate_partition_trace_count) {
+                const auto pin = request.hard_pins.find(subject);
+                telemetry::log(
+                    telemetry::Severity::trace, "hypothesis", "Resolution candidate partition loaded",
+                    std::array{telemetry::Field{"recode.hypothesis.subject", subject.value()},
+                               telemetry::Field{"recode.hypothesis.candidate_count",
+                                                static_cast<std::int64_t>(candidates.size())},
+                               telemetry::Field{"recode.hypothesis.hard_pin_present", pin != request.hard_pins.end()},
+                               telemetry::Field{"recode.hypothesis.candidate_partition_index",
+                                                static_cast<std::int64_t>(traced_candidate_partition_count)}});
+                ++traced_candidate_partition_count;
+            }
             candidates_by_subject.emplace(subject, candidates);
             for (const auto& candidate : candidates)
                 if (read_hypotheses.insert(candidate).second)
@@ -149,11 +207,18 @@ public:
                 }
             }
         }
+        span.attribute("recode.hypothesis.read_hypothesis_count", static_cast<std::int64_t>(read_hypotheses.size()));
+        span.attribute("recode.hypothesis.read_derivation_count", static_cast<std::int64_t>(read_derivations.size()));
+        span.attribute("recode.hypothesis.candidate_partition_trace_truncated",
+                       telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
+                           request.subjects.size() > maximum_candidate_partition_trace_count);
 
         SelectionState selected;
         std::vector<ResolutionIssue> holes;
         auto recipe_attempts_remaining = request.maximum_recipe_attempts;
         bool recipe_search_exhausted{};
+        constexpr std::size_t maximum_candidate_attempt_trace_count = 256U;
+        std::size_t traced_candidate_attempt_count{};
         for (const auto& subject : request.subjects) {
             const auto pin = request.hard_pins.find(subject);
             if (const auto already = selected.by_subject.find(subject); already != selected.by_subject.end()) {
@@ -179,9 +244,35 @@ public:
                                    std::move(candidates)));
                     continue;
                 }
+                const auto attempts_before = recipe_attempts_remaining;
                 if (try_select(pin->second, request, view, eligible, recipes_by_conclusion, recipe_attempts_remaining,
                                recipe_search_exhausted, selected)) {
+                    if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
+                        traced_candidate_attempt_count < maximum_candidate_attempt_trace_count) {
+                        telemetry::log(
+                            telemetry::Severity::trace, "hypothesis", "Hard-pinned candidate proof closure selected",
+                            std::array{
+                                telemetry::Field{"recode.hypothesis.subject", subject.value()},
+                                telemetry::Field{"recode.hypothesis.candidate_id", pin->second.value()},
+                                telemetry::Field{
+                                    "recode.hypothesis.recipe_attempt_count",
+                                    static_cast<std::int64_t>(attempts_before - recipe_attempts_remaining)},
+                                telemetry::Field{"recode.hypothesis.candidate_outcome", std::string{"selected"}}});
+                        ++traced_candidate_attempt_count;
+                    }
                     continue;
+                }
+                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
+                    traced_candidate_attempt_count < maximum_candidate_attempt_trace_count) {
+                    telemetry::log(
+                        telemetry::Severity::trace, "hypothesis", "Hard-pinned candidate proof closure rejected",
+                        std::array{
+                            telemetry::Field{"recode.hypothesis.subject", subject.value()},
+                            telemetry::Field{"recode.hypothesis.candidate_id", pin->second.value()},
+                            telemetry::Field{"recode.hypothesis.recipe_attempt_count",
+                                             static_cast<std::int64_t>(attempts_before - recipe_attempts_remaining)},
+                            telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted}});
+                    ++traced_candidate_attempt_count;
                 }
                 holes.push_back(make_issue(
                     subject,
@@ -196,11 +287,53 @@ public:
             bool chosen{};
             for (const auto& candidate : candidates) {
                 SelectionState attempt = selected;
+                const auto attempts_before = recipe_attempts_remaining;
                 if (try_select(candidate, request, view, eligible, recipes_by_conclusion, recipe_attempts_remaining,
                                recipe_search_exhausted, attempt)) {
                     selected = std::move(attempt);
                     chosen = true;
+                    if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
+                        traced_candidate_attempt_count < maximum_candidate_attempt_trace_count) {
+                        const auto candidate_record = view.get(candidate);
+                        telemetry::log(
+                            telemetry::Severity::trace, "hypothesis", "Candidate proof closure selected",
+                            std::array{
+                                telemetry::Field{"recode.hypothesis.subject", subject.value()},
+                                telemetry::Field{"recode.hypothesis.candidate_id", candidate.value()},
+                                telemetry::Field{"recode.hypothesis.kind", candidate_record
+                                                                               ? candidate_record->identity.kind
+                                                                               : std::string{"missing"}},
+                                telemetry::Field{"recode.hypothesis.candidate_score",
+                                                 static_cast<std::int64_t>(request.ranking_scores.contains(candidate)
+                                                                               ? request.ranking_scores.at(candidate)
+                                                                               : 0)},
+                                telemetry::Field{
+                                    "recode.hypothesis.recipe_attempt_count",
+                                    static_cast<std::int64_t>(attempts_before - recipe_attempts_remaining)},
+                                telemetry::Field{"recode.hypothesis.candidate_outcome", std::string{"selected"}}});
+                        ++traced_candidate_attempt_count;
+                    }
                     break;
+                }
+                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
+                    traced_candidate_attempt_count < maximum_candidate_attempt_trace_count) {
+                    const auto candidate_record = view.get(candidate);
+                    telemetry::log(
+                        telemetry::Severity::trace, "hypothesis", "Candidate proof closure rejected",
+                        std::array{
+                            telemetry::Field{"recode.hypothesis.subject", subject.value()},
+                            telemetry::Field{"recode.hypothesis.candidate_id", candidate.value()},
+                            telemetry::Field{"recode.hypothesis.kind", candidate_record
+                                                                           ? candidate_record->identity.kind
+                                                                           : std::string{"missing"}},
+                            telemetry::Field{"recode.hypothesis.candidate_score",
+                                             static_cast<std::int64_t>(request.ranking_scores.contains(candidate)
+                                                                           ? request.ranking_scores.at(candidate)
+                                                                           : 0)},
+                            telemetry::Field{"recode.hypothesis.recipe_attempt_count",
+                                             static_cast<std::int64_t>(attempts_before - recipe_attempts_remaining)},
+                            telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted}});
+                    ++traced_candidate_attempt_count;
                 }
                 if (recipe_search_exhausted)
                     break;
@@ -227,7 +360,43 @@ public:
             static_cast<std::int64_t>(request.maximum_recipe_attempts - recipe_attempts_remaining);
         span.attribute("recode.hypothesis.recipe_attempts_used", recipe_attempts_used);
         span.attribute("recode.hypothesis.search_budget_exhausted", recipe_search_exhausted);
+        span.attribute("recode.hypothesis.candidate_attempt_trace_budget_reached",
+                       telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
+                           traced_candidate_attempt_count >= maximum_candidate_attempt_trace_count);
         span.result(result.holes.empty() ? "complete" : "partial");
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis")) {
+            constexpr std::size_t maximum_hole_trace_count = 64U;
+            const auto trace_count = std::min(result.holes.size(), maximum_hole_trace_count);
+            for (std::size_t index = 0U; index < trace_count; ++index) {
+                const auto& hole = result.holes[index];
+                std::vector<telemetry::Field> fields{
+                    telemetry::Field{"recode.hypothesis.subject", hole.subject.value()},
+                    telemetry::Field{"recode.hypothesis.hole_reason", hole.reason.substr(0U, 512U)},
+                    telemetry::Field{"recode.hypothesis.alternative_count",
+                                     static_cast<std::int64_t>(hole.candidates.size())},
+                    telemetry::Field{"recode.hypothesis.alternative_ids_truncated", hole.candidates.size() > 16U}};
+                const auto id_count = std::min<std::size_t>(hole.candidates.size(), 16U);
+                for (std::size_t candidate_index = 0U; candidate_index < id_count; ++candidate_index)
+                    fields.emplace_back("recode.hypothesis.alternative_id." + std::to_string(candidate_index),
+                                        hole.candidates[candidate_index].value());
+                telemetry::log(telemetry::Severity::trace, "hypothesis", "Resolution left a subject unresolved",
+                               fields);
+            }
+        }
+        if (!result.holes.empty() || recipe_search_exhausted)
+            telemetry::log(
+                telemetry::Severity::warning, "hypothesis",
+                "Hypothesis resolution completed with unresolved subjects or exhausted proof search",
+                std::array{
+                    telemetry::Field{"recode.hypothesis.requested_subject_count",
+                                     static_cast<std::int64_t>(request.subjects.size())},
+                    telemetry::Field{"recode.hypothesis.selected_count",
+                                     static_cast<std::int64_t>(result.selected_by_subject.size())},
+                    telemetry::Field{"recode.hypothesis.hole_count", static_cast<std::int64_t>(result.holes.size())},
+                    telemetry::Field{"recode.hypothesis.recipe_attempts_used", recipe_attempts_used},
+                    telemetry::Field{"recode.hypothesis.maximum_recipe_attempts",
+                                     static_cast<std::int64_t>(request.maximum_recipe_attempts)},
+                    telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted}});
         telemetry::log(
             telemetry::Severity::info, "hypothesis",
             result.holes.empty() ? "Resolved all requested hypothesis subjects"
@@ -236,7 +405,11 @@ public:
                                         static_cast<std::int64_t>(result.selected_by_subject.size())},
                        telemetry::Field{"recode.hypothesis.hole_count", static_cast<std::int64_t>(result.holes.size())},
                        telemetry::Field{"recode.hypothesis.recipe_attempts_used", recipe_attempts_used},
-                       telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted}});
+                       telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted},
+                       telemetry::Field{"recode.hypothesis.read_hypothesis_count",
+                                        static_cast<std::int64_t>(read_hypotheses.size())},
+                       telemetry::Field{"recode.hypothesis.read_derivation_count",
+                                        static_cast<std::int64_t>(read_derivations.size())}});
         return result;
     }
 

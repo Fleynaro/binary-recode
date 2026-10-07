@@ -484,28 +484,44 @@ public:
         span.attribute("recode.event.preview_count", static_cast<std::int64_t>(events.size()));
         std::shared_lock lock(mutex_);
         auto staged_hypotheses = hypotheses_->clone();
+        std::array<std::size_t, 5U> event_counts{};
+        constexpr std::size_t maximum_preview_event_trace_count = 128U;
+        span.attribute("recode.event.preview_trace_limit",
+                       static_cast<std::int64_t>(maximum_preview_event_trace_count));
         // Keep the same dependency order as durable publication so premise records exist before their recipes and tags.
-        for (const auto& event : events) {
+        for (std::size_t index = 0U; index < events.size(); ++index) {
+            const auto& event = events[index];
+            std::string_view family{"unknown"};
             const auto applied = std::visit(
                 [&](const auto& value) -> core::Result<void> {
                     using Value = std::decay_t<decltype(value)>;
                     if constexpr (std::is_same_v<Value, core::HypothesisRecord>) {
+                        family = "hypothesis_record";
+                        ++event_counts[0U];
                         const auto result = staged_hypotheses->add_hypothesis(value);
                         if (!result)
                             return std::unexpected(result.error());
                     } else if constexpr (std::is_same_v<Value, core::DerivationRecord>) {
+                        family = "derivation_record";
+                        ++event_counts[1U];
                         const auto result = staged_hypotheses->add_derivation(value);
                         if (!result)
                             return std::unexpected(result.error());
                     } else if constexpr (std::is_same_v<Value, core::events::HypothesisSupportActivation>) {
+                        family = "support_activation";
+                        ++event_counts[2U];
                         const auto result = staged_hypotheses->activate(value.derivation_id, value.activation_id);
                         if (!result)
                             return std::unexpected(result.error());
                     } else if constexpr (std::is_same_v<Value, core::events::HypothesisSupportWithdrawal>) {
+                        family = "support_withdrawal";
+                        ++event_counts[3U];
                         const auto result = staged_hypotheses->withdraw(value.activation_id);
                         if (!result)
                             return std::unexpected(result.error());
                     } else if constexpr (std::is_same_v<Value, core::events::HypothesisProducerPublicationSet>) {
+                        family = "producer_publication_set";
+                        ++event_counts[4U];
                         const auto result = staged_hypotheses->replace_producer_publication_set(value);
                         if (!result)
                             return std::unexpected(result.error());
@@ -515,11 +531,47 @@ public:
                 event);
             if (!applied) {
                 span.fail("Hypothesis preview rejected an invalid staged event");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis", "Hypothesis preview rejected a staged event",
+                    std::array{
+                        telemetry::Field{"recode.event.preview_index", static_cast<std::int64_t>(index)},
+                        telemetry::Field{"recode.event.family", std::string{family}},
+                        telemetry::Field{"recode.event.preview_count", static_cast<std::int64_t>(events.size())},
+                        telemetry::Field{"recode.error.code", static_cast<std::int64_t>(applied.error().code)},
+                        telemetry::Field{"recode.error.message", applied.error().message.substr(0U, 512U)},
+                        telemetry::Field{"recode.error.remediation", applied.error().remediation.substr(0U, 512U)}});
                 return std::unexpected(applied.error());
             }
+            // Large preview batches must not turn one diagnostic request into an unbounded per-event log stream.
+            if (index < maximum_preview_event_trace_count &&
+                telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+                telemetry::log(
+                    telemetry::Severity::trace, "hypothesis", "Hypothesis preview staged one event",
+                    std::array{telemetry::Field{"recode.event.preview_index", static_cast<std::int64_t>(index)},
+                               telemetry::Field{"recode.event.family", std::string{family}}});
         }
+        if (events.size() > maximum_preview_event_trace_count &&
+            telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+            telemetry::log(telemetry::Severity::trace, "hypothesis",
+                           "Hypothesis preview event trace reached its bounded item limit",
+                           std::array{telemetry::Field{"recode.event.preview_trace_limit",
+                                                       static_cast<std::int64_t>(maximum_preview_event_trace_count)},
+                                      telemetry::Field{"recode.event.unlogged_preview_count",
+                                                       static_cast<std::int64_t>(events.size() -
+                                                                                 maximum_preview_event_trace_count)}});
         auto preview = std::make_shared<HypothesisQuerySnapshot>(std::move(staged_hypotheses), revision_);
         span.result("staged");
+        telemetry::log(
+            telemetry::Severity::debug, "hypothesis", "Hypothesis preview snapshot was created",
+            std::array{
+                telemetry::Field{"recode.event.preview_count", static_cast<std::int64_t>(events.size())},
+                telemetry::Field{"recode.event.hypothesis_record_count", static_cast<std::int64_t>(event_counts[0U])},
+                telemetry::Field{"recode.event.derivation_record_count", static_cast<std::int64_t>(event_counts[1U])},
+                telemetry::Field{"recode.event.support_activation_count", static_cast<std::int64_t>(event_counts[2U])},
+                telemetry::Field{"recode.event.support_withdrawal_count", static_cast<std::int64_t>(event_counts[3U])},
+                telemetry::Field{"recode.event.producer_publication_count",
+                                 static_cast<std::int64_t>(event_counts[4U])},
+                telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(revision_.value)}});
         return std::shared_ptr<const core::contracts::IHypothesisQuery>{std::move(preview)};
     }
 
@@ -1156,10 +1208,42 @@ private:
             event.event_type != producer_publication_set_recorded_event_type)
             return {};
 
+        telemetry::Span span{"projection.hypothesis_event.apply", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.project.id", event.project.value());
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(event.global_sequence));
+        span.attribute("recode.event.id", event.event_id.value());
+        span.attribute("recode.event.type", event.event_type);
+        span.attribute("recode.event.schema_version", static_cast<std::int64_t>(event.schema_version));
+        span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size()));
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+            telemetry::log(
+                telemetry::Severity::trace, "hypothesis", "Applying a durable hypothesis event",
+                std::array{
+                    telemetry::Field{"recode.project.id", event.project.value()},
+                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(event.global_sequence)},
+                    telemetry::Field{"recode.event.id", event.event_id.value()},
+                    telemetry::Field{"recode.event.type", event.event_type},
+                    telemetry::Field{"recode.event.schema_version", static_cast<std::int64_t>(event.schema_version)},
+                    telemetry::Field{"recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size())}});
         auto decoded = decode_hypothesis_event_payload(event.event_type, event.schema_version, event.payload);
-        if (!decoded)
+        if (!decoded) {
+            span.fail("Durable hypothesis event payload could not be decoded");
+            telemetry::log(
+                telemetry::Severity::error, "hypothesis", "Durable hypothesis event payload failed schema decoding",
+                std::array{
+                    telemetry::Field{"recode.project.id", event.project.value()},
+                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(event.global_sequence)},
+                    telemetry::Field{"recode.event.id", event.event_id.value()},
+                    telemetry::Field{"recode.event.type", event.event_type},
+                    telemetry::Field{"recode.event.schema_version", static_cast<std::int64_t>(event.schema_version)},
+                    telemetry::Field{"recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size())},
+                    telemetry::Field{"recode.error.code", static_cast<std::int64_t>(decoded.error().code)},
+                    telemetry::Field{"recode.error.message", decoded.error().message.substr(0U, 512U)},
+                    telemetry::Field{"recode.error.remediation", decoded.error().remediation.substr(0U, 512U)}});
             return std::unexpected(decoded.error());
-        return std::visit(
+        }
+        auto applied = std::visit(
             [&](const auto& value) -> core::Result<void> {
                 using Value = std::decay_t<decltype(value)>;
                 if constexpr (std::is_same_v<Value, core::HypothesisRecord>) {
@@ -1186,6 +1270,29 @@ private:
                 return {};
             },
             *decoded);
+        if (!applied) {
+            span.fail("Durable hypothesis event failed registry validation");
+            telemetry::log(
+                telemetry::Severity::error, "hypothesis", "Durable hypothesis event failed registry validation",
+                std::array{
+                    telemetry::Field{"recode.project.id", event.project.value()},
+                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(event.global_sequence)},
+                    telemetry::Field{"recode.event.id", event.event_id.value()},
+                    telemetry::Field{"recode.event.type", event.event_type},
+                    telemetry::Field{"recode.error.code", static_cast<std::int64_t>(applied.error().code)},
+                    telemetry::Field{"recode.error.message", applied.error().message.substr(0U, 512U)},
+                    telemetry::Field{"recode.error.remediation", applied.error().remediation.substr(0U, 512U)}});
+            return std::unexpected(applied.error());
+        }
+        span.result("applied");
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+            telemetry::log(telemetry::Severity::trace, "hypothesis", "Durable hypothesis event was applied",
+                           std::array{telemetry::Field{"recode.project.id", event.project.value()},
+                                      telemetry::Field{"recode.project.revision",
+                                                       static_cast<std::int64_t>(event.global_sequence)},
+                                      telemetry::Field{"recode.event.id", event.event_id.value()},
+                                      telemetry::Field{"recode.event.type", event.event_type}});
+        return {};
     }
 
     /// Creates a borrowed read view whose references remain protected by the projection lock during each query.

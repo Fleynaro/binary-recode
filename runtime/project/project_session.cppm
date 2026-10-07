@@ -271,6 +271,89 @@ public:
     }
 
 private:
+    /// Wraps every typed/combined publication so callers receive one structured commit outcome in addition to the
+    /// inner span's detailed validation events, including publication paths initiated outside analysis runs.
+    /// @param ordinary_drafts Compatibility or native event drafts in this atomic publication.
+    /// @param input_events Typed hypothesis records, recipes, activations, withdrawals, and producer replacements.
+    /// @param expected Optional project revision that the publication must still match.
+    /// @param correlation Optional operation identity shared by the event envelopes.
+    /// @return New project revision or the exact preflight/append/projection diagnostic.
+    /// @pre The caller owns mutex_ so state and durable publication remain serialized.
+    [[nodiscard]] core::Result<core::Revision>
+    publish_analysis_batch_locked(std::span<const core::events::EventDraft> ordinary_drafts,
+                                  std::span<const core::events::HypothesisEvent> input_events,
+                                  std::optional<core::Revision> expected,
+                                  std::optional<core::CorrelationId> correlation) {
+        telemetry::Span span{"project.hypothesis.publication", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        const auto read_revision = state_.revision;
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.project.read_revision", static_cast<std::int64_t>(read_revision.value));
+        span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));
+        span.attribute("recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size()));
+        if (expected)
+            span.attribute("recode.project.expected_revision", static_cast<std::int64_t>(expected->value));
+        if (correlation)
+            span.attribute("recode.correlation.id", correlation->value());
+        telemetry::log(
+            telemetry::Severity::debug, "hypothesis", "Hypothesis publication preflight started",
+            std::array{
+                telemetry::Field{"recode.program.id", config_.id.value()},
+                telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
+                telemetry::Field{"recode.project.expected_revision",
+                                 static_cast<std::int64_t>(expected ? expected->value : 0U)},
+                telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
+                telemetry::Field{"recode.event.ordinary_input_count",
+                                 static_cast<std::int64_t>(ordinary_drafts.size())},
+                telemetry::Field{"recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size())},
+                telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}}});
+        auto result = publish_analysis_batch_locked_impl(ordinary_drafts, input_events, expected, correlation);
+        if (!result) {
+            const auto& error = result.error();
+            const bool recoverable = error.code == core::DiagnosticCode::invalid_argument ||
+                                     error.code == core::DiagnosticCode::resource_mismatch ||
+                                     error.code == core::DiagnosticCode::conflict ||
+                                     error.code == core::DiagnosticCode::project_closed;
+            span.fail("Hypothesis publication did not commit");
+            span.attribute("recode.error.code", static_cast<std::int64_t>(error.code));
+            telemetry::log(
+                recoverable ? telemetry::Severity::warning : telemetry::Severity::error, "hypothesis",
+                "Hypothesis publication failed before a revision was returned",
+                std::array{
+                    telemetry::Field{"recode.program.id", config_.id.value()},
+                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state_.revision.value)},
+                    telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
+                    telemetry::Field{"recode.project.expected_revision",
+                                     static_cast<std::int64_t>(expected ? expected->value : 0U)},
+                    telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
+                    telemetry::Field{"recode.event.ordinary_input_count",
+                                     static_cast<std::int64_t>(ordinary_drafts.size())},
+                    telemetry::Field{"recode.event.hypothesis_input_count",
+                                     static_cast<std::int64_t>(input_events.size())},
+                    telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}},
+                    telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                    telemetry::Field{"recode.error.message", error.message.substr(0U, 512U)},
+                    telemetry::Field{"recode.error.remediation", error.remediation.substr(0U, 512U)}});
+            return std::unexpected(error);
+        }
+        span.attribute("recode.project.committed_revision", static_cast<std::int64_t>(result->value));
+        span.result("committed");
+        telemetry::log(
+            telemetry::Severity::info, "hypothesis", "Hypothesis publication committed atomically",
+            std::array{
+                telemetry::Field{"recode.program.id", config_.id.value()},
+                telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
+                telemetry::Field{"recode.project.expected_revision",
+                                 static_cast<std::int64_t>(expected ? expected->value : 0U)},
+                telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
+                telemetry::Field{"recode.project.committed_revision", static_cast<std::int64_t>(result->value)},
+                telemetry::Field{"recode.event.ordinary_input_count",
+                                 static_cast<std::int64_t>(ordinary_drafts.size())},
+                telemetry::Field{"recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size())},
+                telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}}});
+        return *result;
+    }
+
     /// Validates and commits one mixed analysis result while the owning session mutation lock is already held.
     /// @param ordinary_drafts Compatibility or native event drafts that belong to the same completed analysis result.
     /// @param input_events Typed hypothesis records, recipes, assertions, withdrawals, and completed producer sets.
@@ -280,10 +363,10 @@ private:
     /// @return Revision committed for the whole result, or an error before any event in the batch is appended.
     /// @pre The caller owns mutex_; this avoids recursively locking when AnalysisCoordinator already owns the lane.
     [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch_locked(std::span<const core::events::EventDraft> ordinary_drafts,
-                                  std::span<const core::events::HypothesisEvent> input_events,
-                                  std::optional<core::Revision> expected,
-                                  std::optional<core::CorrelationId> correlation) {
+    publish_analysis_batch_locked_impl(std::span<const core::events::EventDraft> ordinary_drafts,
+                                       std::span<const core::events::HypothesisEvent> input_events,
+                                       std::optional<core::Revision> expected,
+                                       std::optional<core::CorrelationId> correlation) {
         telemetry::Span span{"project.analysis_result_publish", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
         span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));

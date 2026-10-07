@@ -58,14 +58,36 @@ public:
                                                     core::contracts::OperationContext context) {
         telemetry::Span span{"analysis.scheduler", context.operation_id, telemetry::SpanKind::internal, "analysis"};
         span.attribute("recode.program.id", snapshot.project.value());
+        span.attribute("recode.analysis.read_revision", static_cast<std::int64_t>(snapshot.revision.value));
         span.attribute("recode.analysis.input_event_count", static_cast<std::int64_t>(events.events.size()));
         auto ordered = registry_->ordered();
         if (!ordered) {
             span.fail("Analyzer dependency order could not be resolved");
+            telemetry::log(
+                telemetry::Severity::error, "analysis", "Hypothesis analysis could not order analyzers",
+                std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                           telemetry::Field{"recode.analysis.read_revision",
+                                            static_cast<std::int64_t>(snapshot.revision.value)},
+                           telemetry::Field{"recode.error.code", static_cast<std::int64_t>(ordered.error().code)},
+                           telemetry::Field{"recode.error.message", ordered.error().message.substr(0U, 512U)},
+                           telemetry::Field{"recode.error.remediation", ordered.error().remediation.substr(0U, 512U)}});
             return std::unexpected(ordered.error());
         }
+        span.attribute("recode.analysis.registered_analyzer_count", static_cast<std::int64_t>(ordered->size()));
+        telemetry::log(
+            telemetry::Severity::info, "analysis", "Dependency-aware analysis started",
+            std::array{
+                telemetry::Field{"recode.program.id", snapshot.project.value()},
+                telemetry::Field{"recode.analysis.read_revision", static_cast<std::int64_t>(snapshot.revision.value)},
+                telemetry::Field{"recode.analysis.input_event_count", static_cast<std::int64_t>(events.events.size())},
+                telemetry::Field{"recode.analysis.registered_analyzer_count",
+                                 static_cast<std::int64_t>(ordered->size())}});
         if (context.cancellation.stop_requested()) {
             span.result("cancelled");
+            telemetry::log(telemetry::Severity::info, "analysis", "Analysis was cancelled before analyzer dispatch",
+                           std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                                      telemetry::Field{"recode.analysis.read_revision",
+                                                       static_cast<std::int64_t>(snapshot.revision.value)}});
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Analysis was cancelled before scheduler execution"));
         }
@@ -80,26 +102,63 @@ public:
             }
             const auto& analyzer = registration.implementation;
             const auto& descriptor = registration.descriptor;
-            if (!triggered(descriptor, events))
+            if (!triggered(descriptor, events)) {
+                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+                    telemetry::log(telemetry::Severity::trace, "hypothesis", "Analyzer skipped by event triggers",
+                                   std::array{telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                                              telemetry::Field{"recode.analysis.read_revision",
+                                                               static_cast<std::int64_t>(snapshot.revision.value)},
+                                              telemetry::Field{"recode.analysis.input_event_count",
+                                                               static_cast<std::int64_t>(events.events.size())},
+                                              telemetry::Field{"recode.analysis.skip_reason",
+                                                               std::string{"no_matching_trigger"}}});
                 continue;
+            }
             telemetry::Span analyzer_span{"analysis.analyzer", context.operation_id, telemetry::SpanKind::internal,
                                           "analyzer"};
             analyzer_span.attribute("recode.analysis.analyzer_id", descriptor.stable_id);
+            analyzer_span.attribute("recode.analysis.read_revision",
+                                    static_cast<std::int64_t>(snapshot.revision.value));
             analyzer_span.attribute("recode.analysis.input_event_count",
                                     static_cast<std::int64_t>(events.events.size()));
+            telemetry::log(
+                telemetry::Severity::debug, "hypothesis", "Triggered analyzer execution started",
+                std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                           telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                           telemetry::Field{"recode.analysis.read_revision",
+                                            static_cast<std::int64_t>(snapshot.revision.value)},
+                           telemetry::Field{"recode.analysis.input_event_count",
+                                            static_cast<std::int64_t>(events.events.size())},
+                           telemetry::Field{"recode.analysis.producer_namespace", descriptor.producer_namespace},
+                           telemetry::Field{"recode.analysis.producer_version", descriptor.producer_version}});
             core::contracts::Task<core::Result<core::contracts::AnalyzerResult>> task;
             try {
                 task = analyzer->analyze(snapshot, events, context);
-            } catch (const std::exception&) {
+            } catch (const std::exception& error) {
                 // Analyzer entry points are plugin boundaries and must not let implementation exceptions escape.
                 analyzer_span.fail("Analyzer threw before returning its task");
                 span.fail("Scheduled analyzer threw before returning its task");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis",
+                    "Analyzer threw while creating its hypothesis result task",
+                    std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                               telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                               telemetry::Field{"recode.analysis.failure_stage", std::string{"task_creation"}},
+                               telemetry::Field{"recode.error.type", std::string{"std::exception"}},
+                               telemetry::Field{"recode.error.message", std::string{error.what()}.substr(0U, 512U)}});
                 return std::unexpected(core::Error::make(core::DiagnosticCode::unknown,
                                                          "Analyzer threw before returning its task",
                                                          "Inspect the analyzer logs, then retry analysis."));
             } catch (...) {
                 analyzer_span.fail("Analyzer threw a non-standard exception before returning its task");
                 span.fail("Scheduled analyzer threw before returning its task");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis",
+                    "Analyzer threw a non-standard exception while creating its result task",
+                    std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                               telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                               telemetry::Field{"recode.analysis.failure_stage", std::string{"task_creation"}},
+                               telemetry::Field{"recode.error.type", std::string{"non_standard_exception"}}});
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unknown, "Analyzer threw a non-standard exception before returning its task",
                     "Inspect the analyzer logs, then retry analysis."));
@@ -107,14 +166,28 @@ public:
             if (!task.valid()) {
                 analyzer_span.fail("Analyzer returned an invalid task");
                 span.fail("Scheduled analyzer returned an invalid task");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis", "Analyzer returned an invalid result task",
+                    std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                               telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                               telemetry::Field{"recode.analysis.failure_stage", std::string{"task_validation"}}});
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::invalid_argument, "Analyzer returned an invalid task"));
             }
             auto result = [&]() -> core::Result<core::contracts::AnalyzerResult> {
                 try {
                     return task.get();
-                } catch (const std::exception&) {
+                } catch (const std::exception& error) {
                     // The worker owns exception details; the project-facing diagnostic remains bounded and stable.
+                    telemetry::log(
+                        telemetry::Severity::error, "hypothesis",
+                        "Analyzer task raised an exception while producing hypotheses",
+                        std::array{
+                            telemetry::Field{"recode.program.id", snapshot.project.value()},
+                            telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                            telemetry::Field{"recode.analysis.failure_stage", std::string{"task_execution"}},
+                            telemetry::Field{"recode.error.type", std::string{"std::exception"}},
+                            telemetry::Field{"recode.error.message", std::string{error.what()}.substr(0U, 512U)}});
                     return std::unexpected(
                         core::Error::make(core::DiagnosticCode::unknown, "Analyzer task raised an exception",
                                           "Inspect the analyzer and worker logs, then retry analysis."));
@@ -136,6 +209,16 @@ public:
             if (!result) {
                 analyzer_span.fail("Analyzer returned an error");
                 span.fail("Scheduled analyzer returned an error");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis", "Analyzer failed to produce hypotheses",
+                    std::array{
+                        telemetry::Field{"recode.program.id", snapshot.project.value()},
+                        telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                        telemetry::Field{"recode.analysis.read_revision",
+                                         static_cast<std::int64_t>(snapshot.revision.value)},
+                        telemetry::Field{"recode.error.code", static_cast<std::int64_t>(result.error().code)},
+                        telemetry::Field{"recode.error.message", result.error().message.substr(0U, 512U)},
+                        telemetry::Field{"recode.error.remediation", result.error().remediation.substr(0U, 512U)}});
                 return std::unexpected(result.error());
             }
             // The coordinator can revalidate the batch later, but it cannot repair a proposal made from a different
@@ -143,6 +226,14 @@ public:
             if (result->read_revision != snapshot.revision) {
                 analyzer_span.fail("Analyzer returned proposals for a different input revision");
                 span.fail("Scheduled analyzer result did not match its pinned input revision");
+                telemetry::log(telemetry::Severity::error, "hypothesis",
+                               "Analyzer result revision did not match its pinned hypothesis inputs",
+                               std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                                          telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                                          telemetry::Field{"recode.analysis.expected_revision",
+                                                           static_cast<std::int64_t>(snapshot.revision.value)},
+                                          telemetry::Field{"recode.analysis.actual_revision",
+                                                           static_cast<std::int64_t>(result->read_revision.value)}});
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict, "Analyzer output was produced from a stale project revision",
                     "Rerun the analyzer against the current revision before publishing its proposals."));
@@ -166,12 +257,33 @@ public:
                     "Retry with a sufficient analysis budget; incomplete runs cannot replace completed producer "
                     "outputs."});
                 analyzer_span.result(completion);
+                telemetry::log(
+                    telemetry::Severity::warning, "hypothesis",
+                    "Incomplete analyzer output was discarded; prior producer output remains authoritative",
+                    std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                               telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                               telemetry::Field{"recode.analysis.completion_status", std::string{completion}},
+                               telemetry::Field{"recode.analysis.command_count",
+                                                static_cast<std::int64_t>(result->commands.size())},
+                               telemetry::Field{"recode.analysis.hypothesis_event_count",
+                                                static_cast<std::int64_t>(result->hypothesis_events.size())},
+                               telemetry::Field{"recode.analysis.diagnostic_count",
+                                                static_cast<std::int64_t>(result->diagnostics.size())}});
                 continue;
             }
             if (const auto valid = validate_read_set_and_publication_sets(descriptor, *result); !valid) {
                 analyzer_span.attribute("recode.analysis.input_validation", "rejected");
                 analyzer_span.fail("Analyzer read set or publication metadata failed validation");
                 span.fail("Scheduled analyzer input or publication metadata failed validation");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis",
+                    "Analyzer publication metadata failed its read-set contract",
+                    std::array{
+                        telemetry::Field{"recode.program.id", snapshot.project.value()},
+                        telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                        telemetry::Field{"recode.error.code", static_cast<std::int64_t>(valid.error().code)},
+                        telemetry::Field{"recode.error.message", valid.error().message.substr(0U, 512U)},
+                        telemetry::Field{"recode.error.remediation", valid.error().remediation.substr(0U, 512U)}});
                 return std::unexpected(valid.error());
             }
             analyzer_span.attribute("recode.analysis.command_count",
@@ -184,6 +296,22 @@ public:
                                     static_cast<std::int64_t>(result->input_read_set.partitions.size() +
                                                               result->input_read_set.hypotheses.size()));
             analyzer_span.result("ok");
+            telemetry::log(
+                telemetry::Severity::debug, "hypothesis", "Analyzer produced a complete result",
+                std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
+                           telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
+                           telemetry::Field{"recode.analysis.command_count",
+                                            static_cast<std::int64_t>(result->commands.size())},
+                           telemetry::Field{"recode.analysis.affected_entity_count",
+                                            static_cast<std::int64_t>(result->affected_entities.size())},
+                           telemetry::Field{"recode.analysis.hypothesis_event_count",
+                                            static_cast<std::int64_t>(result->hypothesis_events.size())},
+                           telemetry::Field{"recode.analysis.diagnostic_count",
+                                            static_cast<std::int64_t>(result->diagnostics.size())},
+                           telemetry::Field{"recode.analysis.read_partition_count",
+                                            static_cast<std::int64_t>(result->input_read_set.partitions.size())},
+                           telemetry::Field{"recode.analysis.read_hypothesis_count",
+                                            static_cast<std::int64_t>(result->input_read_set.hypotheses.size())}});
             report.executed_analyzers.push_back(descriptor.stable_id);
             report.commands.insert(report.commands.end(), result->commands.begin(), result->commands.end());
             report.diagnostics.insert(report.diagnostics.end(), result->diagnostics.begin(), result->diagnostics.end());
@@ -201,6 +329,18 @@ public:
         span.attribute("recode.analysis.hypothesis_event_count",
                        static_cast<std::int64_t>(report.hypothesis_events.size()));
         span.result("ok");
+        telemetry::log(
+            telemetry::Severity::info, "analysis", "Dependency-aware analysis completed",
+            std::array{
+                telemetry::Field{"recode.program.id", snapshot.project.value()},
+                telemetry::Field{"recode.analysis.read_revision", static_cast<std::int64_t>(snapshot.revision.value)},
+                telemetry::Field{"recode.analysis.executed_analyzer_count",
+                                 static_cast<std::int64_t>(report.executed_analyzers.size())},
+                telemetry::Field{"recode.analysis.command_count", static_cast<std::int64_t>(report.commands.size())},
+                telemetry::Field{"recode.analysis.hypothesis_event_count",
+                                 static_cast<std::int64_t>(report.hypothesis_events.size())},
+                telemetry::Field{"recode.analysis.diagnostic_count",
+                                 static_cast<std::int64_t>(report.diagnostics.size())}});
         return report;
     }
 

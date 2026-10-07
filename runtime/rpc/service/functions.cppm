@@ -23,6 +23,121 @@ using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
+/// Records one hypothesis RPC handler lifecycle without copying request values or response payloads into telemetry.
+/// The existing handler span carries operation-specific counts; this companion supplies consistent boundary logs.
+class HypothesisRpcTelemetry final {
+public:
+    /// Starts bounded TRACE logging for one handler and captures its elapsed-time baseline.
+    /// @param method Stable JSON-RPC method name; arbitrary request fields must not be passed here.
+    explicit HypothesisRpcTelemetry(std::string_view method)
+        : method_(method), started_at_(std::chrono::steady_clock::now()),
+          uncaught_on_entry_(std::uncaught_exceptions()) {
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+            telemetry::log(telemetry::Severity::trace, "hypothesis", "Hypothesis RPC handler started",
+                           std::array{telemetry::Field{"recode.rpc.method", std::string{method_}}});
+    }
+
+    /// Emits a completion summary or a fallback failure record when a handler exits unexpectedly.
+    ~HypothesisRpcTelemetry() {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at_)
+                .count();
+        if (!failure_reported_ && std::uncaught_exceptions() > uncaught_on_entry_) {
+            telemetry::log(
+                telemetry::Severity::error, "hypothesis", "Hypothesis RPC handler exited during exception unwinding",
+                std::array{telemetry::Field{"recode.rpc.method", std::string{method_}},
+                           telemetry::Field{"recode.rpc.duration_ms", static_cast<std::int64_t>(elapsed)},
+                           telemetry::Field{"recode.error.type", std::string{"unreported_exception"}},
+                           telemetry::Field{"recode.error.remediation",
+                                            std::string{"Inspect the correlated RPC span and backend logs."}}});
+            return;
+        }
+        if (!failure_reported_)
+            telemetry::log(telemetry::Severity::debug, "hypothesis", "Hypothesis RPC handler completed",
+                           std::array{telemetry::Field{"recode.rpc.method", std::string{method_}},
+                                      telemetry::Field{"recode.rpc.duration_ms", static_cast<std::int64_t>(elapsed)},
+                                      telemetry::Field{"recode.result", std::string{"ok"}}});
+    }
+
+    /// Prevents duplicate lifecycle records from copying one handler's completion ownership.
+    HypothesisRpcTelemetry(const HypothesisRpcTelemetry&) = delete;
+
+    /// Prevents duplicate lifecycle records from copying one handler's completion ownership.
+    HypothesisRpcTelemetry& operator=(const HypothesisRpcTelemetry&) = delete;
+
+    /// Logs the active handler exception with its public RPC code or bounded exception summary.
+    /// @param exception Exception currently handled by a hypothesis RPC catch block.
+    void fail(std::exception_ptr exception) noexcept {
+        failure_reported_ = true;
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at_)
+                .count();
+        try {
+            if (exception)
+                std::rethrow_exception(exception);
+            log_failure("unknown_exception", 0, "No active exception was available to the RPC diagnostic", false,
+                        elapsed);
+        } catch (const RpcError& error) {
+            // These codes describe caller-recoverable request shape, missing-project, page-budget, or stale-snapshot
+            // cases.
+            const bool expected = error.code() == -32600 || error.code() == -32601 || error.code() == -32602 ||
+                                  error.code() == -32001 || error.code() == -32002 || error.code() == -32009;
+            log_failure("rpc_error", error.code(), error.what(), expected, elapsed);
+        } catch (const std::exception& error) {
+            log_failure("std_exception", 0, error.what(), false, elapsed);
+        } catch (...) {
+            log_failure("non_standard_exception", 0, "The handler raised a non-standard exception", false, elapsed);
+        }
+    }
+
+private:
+    /// Emits one bounded failure record with severity based on recoverability.
+    /// @param type Stable exception category that does not expose implementation-specific type names.
+    /// @param code JSON-RPC code, or zero when the exception has no protocol code.
+    /// @param message Public diagnostic text or exception summary to normalize before logging.
+    /// @param expected Whether the caller can recover by correcting request bounds or restarting a snapshot.
+    /// @param elapsed Elapsed handler time in milliseconds at the failure boundary.
+    void log_failure(std::string_view type, std::int64_t code, std::string_view message, bool expected,
+                     std::int64_t elapsed) const noexcept {
+        try {
+            std::string bounded_message;
+            bounded_message.reserve(std::min<std::size_t>(message.size(), 512U));
+            for (const unsigned char character : message) {
+                if (bounded_message.size() >= 512U)
+                    break;
+                bounded_message.push_back(character < 0x20U || character == 0x7fU ? ' ' : static_cast<char>(character));
+            }
+            std::string remediation{"Inspect the correlated RPC span and backend logs before retrying."};
+            if (code == -32602)
+                remediation = "Correct the request fields or cursor and retry.";
+            else if (code == -32002)
+                remediation = "Reduce the requested page size or use the byte-paged payload endpoint.";
+            else if (code == -32009)
+                remediation = "Restart paging from its first page against the current hypothesis snapshot.";
+            const auto severity = expected ? telemetry::Severity::warning : telemetry::Severity::error;
+            telemetry::log(severity, "hypothesis",
+                           expected ? "Hypothesis RPC request was rejected" : "Hypothesis RPC handler failed",
+                           std::array{telemetry::Field{"recode.rpc.method", std::string{method_}},
+                                      telemetry::Field{"recode.rpc.duration_ms", elapsed},
+                                      telemetry::Field{"recode.error.type", std::string{type}},
+                                      telemetry::Field{"recode.error.code", code},
+                                      telemetry::Field{"recode.error.message", std::move(bounded_message)},
+                                      telemetry::Field{"recode.error.remediation", std::move(remediation)}});
+        } catch (...) {
+            // Telemetry formatting is best-effort and must never mask the endpoint's original exception.
+        }
+    }
+
+    /// Stable handler name attached to each lifecycle log, never request-provided text.
+    std::string method_;
+    /// Monotonic entry time used for duration metadata.
+    std::chrono::steady_clock::time_point started_at_;
+    /// Exception nesting depth used to detect an unreported escape during stack unwinding.
+    int uncaught_on_entry_{};
+    /// Whether a catch block already emitted the detailed failure record.
+    bool failure_reported_{};
+};
+
 /// Keeps a bounded set of immutable hypothesis query epochs alive while clients page or compare read results.
 /// Leases are intentionally process-local; durable historical reconstruction is owned by event/history storage.
 class HypothesisSnapshotLeaseRegistry final {
@@ -48,6 +163,14 @@ public:
         for (auto& [snapshot_id, lease] : leases_) {
             if (lease.revision == revision) {
                 lease.expires_at = now + idle_lifetime;
+                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+                    telemetry::log(telemetry::Severity::trace, "hypothesis",
+                                   "Reused a live hypothesis snapshot lease for the same revision",
+                                   std::array{telemetry::Field{"recode.hypothesis.snapshot_id", snapshot_id},
+                                              telemetry::Field{"recode.hypothesis.snapshot_revision",
+                                                               static_cast<std::int64_t>(revision)},
+                                              telemetry::Field{"recode.hypothesis.live_lease_count",
+                                                               static_cast<std::int64_t>(leases_.size())}});
                 return snapshot_id;
             }
         }
@@ -56,10 +179,26 @@ public:
             for (auto candidate = std::next(leases_.begin()); candidate != leases_.end(); ++candidate)
                 if (candidate->second.expires_at < oldest->second.expires_at)
                     oldest = candidate;
+            telemetry::log(
+                telemetry::Severity::debug, "hypothesis",
+                "Evicted the least-recently-used hypothesis snapshot lease at capacity",
+                std::array{
+                    telemetry::Field{"recode.hypothesis.evicted_snapshot_id", oldest->first},
+                    telemetry::Field{"recode.hypothesis.evicted_snapshot_revision",
+                                     static_cast<std::int64_t>(oldest->second.revision)},
+                    telemetry::Field{"recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision)},
+                    telemetry::Field{"recode.hypothesis.lease_capacity", static_cast<std::int64_t>(maximum_leases)}});
             leases_.erase(oldest);
         }
         const auto snapshot_id = "hsl1." + std::to_string(revision) + "." + std::to_string(next_id_++);
         leases_.emplace(snapshot_id, Lease{std::move(query), revision, now + idle_lifetime});
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+            telemetry::log(
+                telemetry::Severity::trace, "hypothesis", "Retained a hypothesis snapshot lease",
+                std::array{
+                    telemetry::Field{"recode.hypothesis.snapshot_id", snapshot_id},
+                    telemetry::Field{"recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision)},
+                    telemetry::Field{"recode.hypothesis.live_lease_count", static_cast<std::int64_t>(leases_.size())}});
         return snapshot_id;
     }
 
@@ -71,15 +210,31 @@ public:
         std::scoped_lock lock{mutex_};
         prune_expired(now);
         const auto found = leases_.find(std::string{snapshot_id});
-        if (found == leases_.end())
+        if (found == leases_.end()) {
+            telemetry::log(telemetry::Severity::debug, "hypothesis",
+                           "Hypothesis snapshot lease was unavailable during resolution",
+                           std::array{telemetry::Field{"recode.hypothesis.snapshot_id", std::string{snapshot_id}},
+                                      telemetry::Field{"recode.hypothesis.live_lease_count",
+                                                       static_cast<std::int64_t>(leases_.size())}});
             return {};
+        }
         found->second.expires_at = now + idle_lifetime;
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+            telemetry::log(telemetry::Severity::trace, "hypothesis",
+                           "Resolved and refreshed a hypothesis snapshot lease",
+                           std::array{telemetry::Field{"recode.hypothesis.snapshot_id", std::string{snapshot_id}},
+                                      telemetry::Field{"recode.hypothesis.snapshot_revision",
+                                                       static_cast<std::int64_t>(found->second.revision)}});
         return found->second.query;
     }
 
     /// Drops every lease when the backend closes or replaces its active project.
     void clear() {
         std::scoped_lock lock{mutex_};
+        if (!leases_.empty())
+            telemetry::log(telemetry::Severity::debug, "hypothesis", "Cleared retained hypothesis snapshot leases",
+                           std::array{telemetry::Field{"recode.hypothesis.cleared_lease_count",
+                                                       static_cast<std::int64_t>(leases_.size())}});
         leases_.clear();
     }
 
@@ -88,9 +243,15 @@ private:
     /// @param now Monotonic time captured once by the public operation.
     void prune_expired(std::chrono::steady_clock::time_point now) {
         for (auto lease = leases_.begin(); lease != leases_.end();) {
-            if (lease->second.expires_at <= now)
+            if (lease->second.expires_at <= now) {
+                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+                    telemetry::log(telemetry::Severity::trace, "hypothesis",
+                                   "Expired an idle hypothesis snapshot lease",
+                                   std::array{telemetry::Field{"recode.hypothesis.snapshot_id", lease->first},
+                                              telemetry::Field{"recode.hypothesis.snapshot_revision",
+                                                               static_cast<std::int64_t>(lease->second.revision)}});
                 lease = leases_.erase(lease);
-            else
+            } else
                 ++lease;
         }
     }
@@ -401,6 +562,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_get(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/get"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -470,6 +632,7 @@ public:
                            {"payloadChunkBase64", base64_encode(slice->chunk_bytes)},
                            {"nextCursor", next_cursor}});
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Hypothesis payload retrieval failed");
             throw;
         }
@@ -483,6 +646,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_graph_page(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.graph.page", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/graph/page"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -569,6 +733,7 @@ public:
                            {"items", JsonValue{std::move(items)}},
                            {"nextCursor", next_cursor}});
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Structured hypothesis graph page retrieval failed");
             throw;
         }
@@ -581,6 +746,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_endpoint_field_accesses(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.endpoint.field_accesses", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/endpoint/field-accesses"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -663,6 +829,7 @@ public:
                  {"items", JsonValue{std::move(items)}},
                  {"nextCursor", next_cursor}});
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("ABI endpoint field-access query failed");
             throw;
         }
@@ -676,6 +843,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_explain(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.explain", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/explain"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -1075,6 +1243,7 @@ public:
             span.result("completed");
             return response;
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Hypothesis support explanation failed");
             throw;
         }
@@ -1088,6 +1257,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_dependencies(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.dependencies", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/dependencies"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -1229,6 +1399,7 @@ public:
             span.result(has_more ? "page" : "complete");
             return response;
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Hypothesis dependency page retrieval failed");
             throw;
         }
@@ -1241,6 +1412,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_graph_neighborhood(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.graph.neighborhood", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/graph/neighborhood"};
         try {
             const auto focus_type = required_string(params, "focusType");
             const auto focus_id = required_string(params, "focusId");
@@ -1467,6 +1639,7 @@ public:
             span.result("completed");
             return response;
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Hypothesis graph neighborhood retrieval failed");
             throw;
         }
@@ -1480,6 +1653,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_candidates(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.candidates", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/candidates"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -1639,6 +1813,7 @@ public:
             span.result(has_more ? "page" : "complete");
             return response;
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Hypothesis candidate page retrieval failed");
             throw;
         }
@@ -1652,6 +1827,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_list(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.list", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/list"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -1957,6 +2133,7 @@ public:
             span.result(scope_truncated ? "bounded_scope" : (has_more ? "page" : "complete"));
             return response;
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Hypothesis list retrieval failed");
             throw;
         }
@@ -1969,6 +2146,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_field_nominate(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.field.nominate", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/field/nominate"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -1992,6 +2170,7 @@ public:
                            {"alreadyApplied", publication->already_applied},
                            {"revision", static_cast<std::int64_t>(publication->revision.value)}});
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Explicit stable type nomination failed");
             throw;
         }
@@ -2005,6 +2184,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_aggregate_build(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.aggregate.build", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/aggregate/build"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -2103,6 +2283,7 @@ public:
                            {"alreadyApplied", publication->already_applied},
                            {"revision", static_cast<std::int64_t>(publication->revision.value)}});
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Structure aggregate publication failed");
             throw;
         }
@@ -2115,6 +2296,7 @@ public:
     [[nodiscard]] JsonValue hypothesis_aggregate_currentness(const JsonValue& params) const {
         telemetry::Span span{"hypothesis.aggregate.currentness", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/aggregate/currentness"};
         try {
             if (!context_.facade)
                 throw RpcError{-32001, "No project is open"};
@@ -2155,6 +2337,7 @@ public:
                  {"unavailableReason",
                   currentness->unavailable_reason ? JsonValue{*currentness->unavailable_reason} : JsonValue{}}});
         } catch (...) {
+            call.fail(std::current_exception());
             span.fail("Structure aggregate currentness query failed");
             throw;
         }

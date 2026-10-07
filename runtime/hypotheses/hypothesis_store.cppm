@@ -95,13 +95,38 @@ public:
     [[nodiscard]] core::Result<HypothesisHandle> add_hypothesis(core::HypothesisRecord record) {
         telemetry::Span span{"hypothesis.registry.add", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
-        // Registry telemetry describes bounded proposition classes and payload sizes, never identity IDs or payloads.
+        // Stable IDs are useful trace metadata for finding one proposition across replay and queries; raw payloads stay
+        // private.
         const auto telemetry_kind = record.identity.kind.substr(0U, 128U);
         const auto telemetry_payload_bytes = static_cast<std::int64_t>(record.identity.payload_key.size());
         const auto telemetry_owner_count = static_cast<std::int64_t>(record.identity.required_references.size());
+        const auto telemetry_id = record.id.value();
+        const auto telemetry_subject = record.identity.subject.value();
+        const auto telemetry_scope = record.identity.scope.value();
         span.attribute("recode.hypothesis.kind", telemetry_kind);
+        span.attribute("recode.hypothesis.id", telemetry_id);
+        span.attribute("recode.hypothesis.subject", telemetry_subject);
+        span.attribute("recode.hypothesis.scope", telemetry_scope);
         span.attribute("recode.hypothesis.payload_bytes", telemetry_payload_bytes);
         span.attribute("recode.hypothesis.required_owner_count", telemetry_owner_count);
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis")) {
+            std::vector<telemetry::Field> fields{
+                telemetry::Field{"recode.hypothesis.id", telemetry_id},
+                telemetry::Field{"recode.hypothesis.kind", telemetry_kind},
+                telemetry::Field{"recode.hypothesis.subject", telemetry_subject},
+                telemetry::Field{"recode.hypothesis.scope", telemetry_scope},
+                telemetry::Field{"recode.hypothesis.payload_bytes", telemetry_payload_bytes},
+                telemetry::Field{"recode.hypothesis.required_owner_count", telemetry_owner_count}};
+            constexpr std::size_t maximum_logged_owners = 16U;
+            const auto owner_count = std::min(record.identity.required_references.size(), maximum_logged_owners);
+            for (std::size_t index = 0U; index < owner_count; ++index)
+                fields.emplace_back("recode.hypothesis.required_owner." + std::to_string(index),
+                                    record.identity.required_references[index].value());
+            fields.emplace_back("recode.hypothesis.required_owner_list_truncated",
+                                record.identity.required_references.size() > maximum_logged_owners);
+            telemetry::log(telemetry::Severity::trace, "hypothesis", "Hypothesis registration validation started",
+                           fields);
+        }
         std::unique_lock lock(mutex_);
 
         if (record.id.empty() || record.identity.kind.empty() || record.identity.subject.empty()) {
@@ -432,7 +457,16 @@ public:
                     core::DiagnosticCode::conflict, "A stable hypothesis ID maps to different canonical content",
                     "Keep both records quarantined and investigate the identity digest or event payload.");
                 span.fail("Hypothesis ID collision rejected");
-                telemetry::log(telemetry::Severity::error, "hypothesis", "Rejected a hypothesis ID collision");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis", "Rejected a hypothesis ID collision",
+                    std::array{
+                        telemetry::Field{"recode.hypothesis.id", telemetry_id},
+                        telemetry::Field{"recode.hypothesis.kind", telemetry_kind},
+                        telemetry::Field{"recode.hypothesis.subject", telemetry_subject},
+                        telemetry::Field{"recode.error.code",
+                                         static_cast<std::int64_t>(core::DiagnosticCode::conflict)},
+                        telemetry::Field{"recode.error.message",
+                                         std::string{"Stable hypothesis ID maps to different canonical content"}}});
                 return std::unexpected(error);
             }
             span.attribute("recode.hypothesis.registration_outcome", "duplicate");
@@ -440,6 +474,9 @@ public:
             telemetry::log(
                 telemetry::Severity::debug, "hypothesis", "Reused an existing immutable hypothesis",
                 std::array{telemetry::Field{"recode.hypothesis.kind", telemetry_kind},
+                           telemetry::Field{"recode.hypothesis.id", telemetry_id},
+                           telemetry::Field{"recode.hypothesis.subject", telemetry_subject},
+                           telemetry::Field{"recode.hypothesis.scope", telemetry_scope},
                            telemetry::Field{"recode.hypothesis.payload_bytes", telemetry_payload_bytes},
                            telemetry::Field{"recode.hypothesis.required_owner_count", telemetry_owner_count}});
             return HypothesisHandle{existing->second, handle_epoch_};
@@ -921,6 +958,9 @@ public:
         span.result("inserted");
         telemetry::log(telemetry::Severity::info, "hypothesis", "Registered an immutable hypothesis",
                        std::array{telemetry::Field{"recode.hypothesis.kind", telemetry_kind},
+                                  telemetry::Field{"recode.hypothesis.id", telemetry_id},
+                                  telemetry::Field{"recode.hypothesis.subject", telemetry_subject},
+                                  telemetry::Field{"recode.hypothesis.scope", telemetry_scope},
                                   telemetry::Field{"recode.hypothesis.payload_bytes", telemetry_payload_bytes},
                                   telemetry::Field{"recode.hypothesis.required_owner_count", telemetry_owner_count},
                                   telemetry::Field{"recode.hypothesis.registry_size",
@@ -935,7 +975,29 @@ public:
     [[nodiscard]] core::Result<core::DerivationId> add_derivation(core::DerivationRecord record) {
         telemetry::Span span{"hypothesis.registry.derivation.add", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
-        // A bounded recipe-family label makes field aggregation traces inspectable without exposing IDs or payloads.
+        span.attribute("recode.hypothesis.derivation_id", record.id.value());
+        span.attribute("recode.hypothesis.conclusion_id", record.conclusion.value());
+        span.attribute("recode.hypothesis.recipe_key", record.recipe_key.substr(0U, 128U));
+        span.attribute("recode.hypothesis.scope", record.scope.value());
+        span.attribute("recode.hypothesis.premise_count", static_cast<std::int64_t>(record.premises.size()));
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis")) {
+            std::vector<telemetry::Field> fields{
+                telemetry::Field{"recode.hypothesis.derivation_id", record.id.value()},
+                telemetry::Field{"recode.hypothesis.conclusion_id", record.conclusion.value()},
+                telemetry::Field{"recode.hypothesis.recipe_key", record.recipe_key.substr(0U, 128U)},
+                telemetry::Field{"recode.hypothesis.scope", record.scope.value()},
+                telemetry::Field{"recode.hypothesis.premise_count", static_cast<std::int64_t>(record.premises.size())}};
+            constexpr std::size_t maximum_logged_premises = 16U;
+            const auto premise_count = std::min(record.premises.size(), maximum_logged_premises);
+            for (std::size_t index = 0U; index < premise_count; ++index)
+                fields.emplace_back("recode.hypothesis.premise." + std::to_string(index),
+                                    record.premises[index].value());
+            fields.emplace_back("recode.hypothesis.premise_list_truncated",
+                                record.premises.size() > maximum_logged_premises);
+            telemetry::log(telemetry::Severity::trace, "hypothesis", "Derivation validation started", fields);
+        }
+        // The bounded family label describes reducer behavior; detailed identity is separate metadata and payloads stay
+        // private.
         if (record.recipe_key.starts_with(core::struct_field_same_type_lift_rule_version))
             span.attribute("recode.hypothesis.recipe_family", "same_type_struct_field_lift");
         if (record.recipe_key.starts_with(core::type_aggregate_observed_fields_rule_version))
@@ -985,6 +1047,13 @@ public:
                 return std::unexpected(error);
             }
             span.result("duplicate");
+            telemetry::log(
+                telemetry::Severity::debug, "hypothesis", "Reused an identical derivation recipe",
+                std::array{telemetry::Field{"recode.hypothesis.derivation_id", record.id.value()},
+                           telemetry::Field{"recode.hypothesis.conclusion_id", record.conclusion.value()},
+                           telemetry::Field{"recode.hypothesis.recipe_key", record.recipe_key.substr(0U, 128U)},
+                           telemetry::Field{"recode.hypothesis.premise_count",
+                                            static_cast<std::int64_t>(record.premises.size())}});
             return record.id;
         }
         if (core::derivation_id_for(record.conclusion, record.recipe_key, record.premises, record.scope) != record.id) {
@@ -1312,9 +1381,16 @@ public:
         }
         derivations_.push_back(std::move(record));
         span.result("inserted");
-        telemetry::log(telemetry::Severity::info, "hypothesis", "Registered a sufficient derivation recipe",
-                       std::array{telemetry::Field{"recode.hypothesis.premise_count",
-                                                   static_cast<std::int64_t>(dependencies.size())}});
+        telemetry::log(
+            telemetry::Severity::info, "hypothesis", "Registered a sufficient derivation recipe",
+            std::array{
+                telemetry::Field{"recode.hypothesis.derivation_id", derivations_.back().id.value()},
+                telemetry::Field{"recode.hypothesis.conclusion_id", derivations_.back().conclusion.value()},
+                telemetry::Field{"recode.hypothesis.recipe_key", derivations_.back().recipe_key.substr(0U, 128U)},
+                telemetry::Field{"recode.hypothesis.scope", derivations_.back().scope.value()},
+                telemetry::Field{"recode.hypothesis.premise_count", static_cast<std::int64_t>(dependencies.size())},
+                telemetry::Field{"recode.hypothesis.validation_dependency_count",
+                                 static_cast<std::int64_t>(dependencies.size())}});
         return derivations_.back().id;
     }
 
@@ -1326,6 +1402,8 @@ public:
                                               const core::SupportActivationId& activation_id) {
         telemetry::Span span{"hypothesis.registry.activate", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.hypothesis.derivation_id", derivation_id.value());
+        span.attribute("recode.hypothesis.activation_id", activation_id.value());
         std::unique_lock lock(mutex_);
         if (activation_id.empty() || !derivation_slots_.contains(derivation_id)) {
             const auto error =
@@ -1333,6 +1411,12 @@ public:
                                   "A support activation requires an existing recipe and a non-empty tag",
                                   "Publish the derivation first and provide a fresh stable activation ID.");
             span.fail("Support activation target is missing");
+            telemetry::log(telemetry::Severity::warning, "hypothesis", "Support activation target is unavailable",
+                           std::array{telemetry::Field{"recode.hypothesis.derivation_id", derivation_id.value()},
+                                      telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()},
+                                      telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                                      telemetry::Field{"recode.error.message", error.message},
+                                      telemetry::Field{"recode.error.remediation", error.remediation}});
             return std::unexpected(error);
         }
         if (const auto prior = activation_derivations_.find(activation_id); prior != activation_derivations_.end()) {
@@ -1341,6 +1425,15 @@ public:
                                                      "A support activation ID is already bound to another recipe",
                                                      "Use a unique activation ID for each independent assertion.");
                 span.fail("Support activation ID collision rejected");
+                telemetry::log(
+                    telemetry::Severity::error, "hypothesis",
+                    "Support activation identity collides with another recipe",
+                    std::array{telemetry::Field{"recode.hypothesis.derivation_id", derivation_id.value()},
+                               telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()},
+                               telemetry::Field{"recode.hypothesis.existing_derivation_id", prior->second.value()},
+                               telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                               telemetry::Field{"recode.error.message", error.message},
+                               telemetry::Field{"recode.error.remediation", error.remediation}});
                 return std::unexpected(error);
             }
             if (withdrawn_activations_.contains(activation_id)) {
@@ -1348,16 +1441,28 @@ public:
                     core::DiagnosticCode::conflict, "A withdrawn support activation cannot be replayed as new evidence",
                     "Publish a new activation ID for a new causal assertion.");
                 span.fail("Withdrawn support activation replay rejected");
+                telemetry::log(telemetry::Severity::warning, "hypothesis",
+                               "A withdrawn support activation was replayed as new evidence",
+                               std::array{telemetry::Field{"recode.hypothesis.derivation_id", derivation_id.value()},
+                                          telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()},
+                                          telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                                          telemetry::Field{"recode.error.message", error.message},
+                                          telemetry::Field{"recode.error.remediation", error.remediation}});
                 return std::unexpected(error);
             }
             span.result("duplicate");
+            telemetry::log(telemetry::Severity::debug, "hypothesis", "Support activation retry was idempotent",
+                           std::array{telemetry::Field{"recode.hypothesis.derivation_id", derivation_id.value()},
+                                      telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()}});
             return false;
         }
         activation_derivations_.emplace(activation_id, derivation_id);
         active_activations_[derivation_id].insert(activation_id);
         span.result("activated");
         telemetry::log(telemetry::Severity::info, "hypothesis", "Activated a derivation support recipe",
-                       std::array{telemetry::Field{"recode.hypothesis.active_recipe_count",
+                       std::array{telemetry::Field{"recode.hypothesis.derivation_id", derivation_id.value()},
+                                  telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()},
+                                  telemetry::Field{"recode.hypothesis.active_recipe_count",
                                                    static_cast<std::int64_t>(active_activations_.size())}});
         return true;
     }
@@ -1368,6 +1473,7 @@ public:
     [[nodiscard]] core::Result<bool> withdraw(const core::SupportActivationId& activation_id) {
         telemetry::Span span{"hypothesis.registry.withdraw", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.hypothesis.activation_id", activation_id.value());
         std::unique_lock lock(mutex_);
         const auto found = activation_derivations_.find(activation_id);
         if (activation_id.empty() || found == activation_derivations_.end()) {
@@ -1375,10 +1481,18 @@ public:
                 core::DiagnosticCode::resource_mismatch, "The support activation to withdraw is not known",
                 "Refresh the snapshot and provide an activation observed by this registry.");
             span.fail("Support activation is unknown");
+            telemetry::log(telemetry::Severity::warning, "hypothesis", "Unknown support activation withdrawal",
+                           std::array{telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()},
+                                      telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                                      telemetry::Field{"recode.error.message", error.message},
+                                      telemetry::Field{"recode.error.remediation", error.remediation}});
             return std::unexpected(error);
         }
         if (withdrawn_activations_.contains(activation_id)) {
             span.result("duplicate");
+            telemetry::log(telemetry::Severity::debug, "hypothesis", "Support withdrawal retry was idempotent",
+                           std::array{telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()},
+                                      telemetry::Field{"recode.hypothesis.derivation_id", found->second.value()}});
             return false;
         }
         withdrawn_activations_.insert(activation_id);
@@ -1388,7 +1502,9 @@ public:
             active_activations_.erase(found->second);
         span.result("withdrawn");
         telemetry::log(telemetry::Severity::info, "hypothesis", "Withdrew one derivation activation",
-                       std::array{telemetry::Field{"recode.hypothesis.active_recipe_count",
+                       std::array{telemetry::Field{"recode.hypothesis.activation_id", activation_id.value()},
+                                  telemetry::Field{"recode.hypothesis.derivation_id", found->second.value()},
+                                  telemetry::Field{"recode.hypothesis.active_recipe_count",
                                                    static_cast<std::int64_t>(active_activations_.size())}});
         return true;
     }
@@ -1402,14 +1518,57 @@ public:
     replace_producer_publication_set(const core::events::HypothesisProducerPublicationSet& publication) {
         telemetry::Span span{"hypothesis.registry.replace_producer_publication_set", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.hypothesis.producer.id", publication.producer_id);
+        span.attribute("recode.hypothesis.producer.version", publication.producer_version);
+        span.attribute("recode.hypothesis.scope", publication.scope.value());
+        span.attribute("recode.hypothesis.read_set_fingerprint", publication.read_set_fingerprint);
         span.attribute("recode.hypothesis.producer.output_count",
                        static_cast<std::int64_t>(publication.activations.size()));
+        telemetry::log(
+            telemetry::Severity::debug, "hypothesis", "Producer publication reconciliation started",
+            std::array{telemetry::Field{"recode.hypothesis.producer.id", publication.producer_id},
+                       telemetry::Field{"recode.hypothesis.producer.version", publication.producer_version},
+                       telemetry::Field{"recode.hypothesis.scope", publication.scope.value()},
+                       telemetry::Field{"recode.hypothesis.read_set_fingerprint", publication.read_set_fingerprint},
+                       telemetry::Field{"recode.hypothesis.producer.output_count",
+                                        static_cast<std::int64_t>(publication.activations.size())}});
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis")) {
+            constexpr std::size_t maximum_logged_publication_entries = 32U;
+            const auto logged_count = std::min(publication.activations.size(), maximum_logged_publication_entries);
+            for (std::size_t index = 0U; index < logged_count; ++index) {
+                const auto& activation = publication.activations[index];
+                telemetry::log(
+                    telemetry::Severity::trace, "hypothesis", "Producer proposed an output activation",
+                    std::array{telemetry::Field{"recode.hypothesis.producer.id", publication.producer_id},
+                               telemetry::Field{"recode.hypothesis.scope", publication.scope.value()},
+                               telemetry::Field{"recode.hypothesis.derivation_id", activation.derivation_id.value()},
+                               telemetry::Field{"recode.hypothesis.activation_id", activation.activation_id.value()},
+                               telemetry::Field{"recode.hypothesis.output_index", static_cast<std::int64_t>(index)}});
+            }
+            if (publication.activations.size() > logged_count)
+                telemetry::log(telemetry::Severity::trace, "hypothesis",
+                               "Producer output activation trace reached its bounded item limit",
+                               std::array{telemetry::Field{"recode.hypothesis.producer.id", publication.producer_id},
+                                          telemetry::Field{"recode.hypothesis.unlogged_output_count",
+                                                           static_cast<std::int64_t>(publication.activations.size() -
+                                                                                     logged_count)}});
+        }
         if (publication.producer_id.empty() || publication.producer_version.empty() ||
             publication.scope.value().empty() || publication.read_set_fingerprint.empty()) {
             span.fail("Completed producer publication identity is incomplete");
-            return std::unexpected(core::Error::make(
+            const auto error = core::Error::make(
                 core::DiagnosticCode::invalid_argument,
-                "A completed producer publication requires producer, version, scope, and read-set fingerprint"));
+                "A completed producer publication requires producer, version, scope, and read-set fingerprint");
+            telemetry::log(
+                telemetry::Severity::warning, "hypothesis", "Incomplete producer publication rejected",
+                std::array{telemetry::Field{"recode.hypothesis.producer.id", publication.producer_id},
+                           telemetry::Field{"recode.hypothesis.producer.version", publication.producer_version},
+                           telemetry::Field{"recode.hypothesis.scope", publication.scope.value()},
+                           telemetry::Field{"recode.hypothesis.producer.output_count",
+                                            static_cast<std::int64_t>(publication.activations.size())},
+                           telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
+                           telemetry::Field{"recode.error.message", error.message}});
+            return std::unexpected(error);
         }
 
         auto proposed = publication.activations;
@@ -1510,6 +1669,17 @@ public:
                                    previous->second.activations == proposed && retained_count == proposed.size();
         if (identical_set) {
             span.result("unchanged");
+            telemetry::log(
+                telemetry::Severity::debug, "hypothesis",
+                "Producer publication is unchanged at the current read-set fingerprint",
+                std::array{
+                    telemetry::Field{"recode.hypothesis.producer.id", publication.producer_id},
+                    telemetry::Field{"recode.hypothesis.producer.version", publication.producer_version},
+                    telemetry::Field{"recode.hypothesis.scope", publication.scope.value()},
+                    telemetry::Field{"recode.hypothesis.read_set_fingerprint", publication.read_set_fingerprint},
+                    telemetry::Field{"recode.hypothesis.producer.output_count",
+                                     static_cast<std::int64_t>(proposed.size())},
+                    telemetry::Field{"recode.hypothesis.retained_count", static_cast<std::int64_t>(retained_count)}});
             return false;
         }
 
@@ -1551,15 +1721,20 @@ public:
         span.attribute("recode.hypothesis.producer.activated_count", static_cast<std::int64_t>(activated_count));
         span.attribute("recode.hypothesis.producer.withdrawn_count", static_cast<std::int64_t>(withdrawn_count));
         span.result("replaced");
-        telemetry::log(telemetry::Severity::info, "hypothesis", "Replaced a completed producer publication set",
-                       std::array{telemetry::Field{"recode.hypothesis.producer.output_count",
-                                                   static_cast<std::int64_t>(proposed.size())},
-                                  telemetry::Field{"recode.hypothesis.producer.retained_count",
-                                                   static_cast<std::int64_t>(retained_count)},
-                                  telemetry::Field{"recode.hypothesis.producer.activated_count",
-                                                   static_cast<std::int64_t>(activated_count)},
-                                  telemetry::Field{"recode.hypothesis.producer.withdrawn_count",
-                                                   static_cast<std::int64_t>(withdrawn_count)}});
+        telemetry::log(
+            telemetry::Severity::info, "hypothesis", "Replaced a completed producer publication set",
+            std::array{
+                telemetry::Field{"recode.hypothesis.producer.output_count", static_cast<std::int64_t>(proposed.size())},
+                telemetry::Field{"recode.hypothesis.producer.id", publication.producer_id},
+                telemetry::Field{"recode.hypothesis.producer.version", publication.producer_version},
+                telemetry::Field{"recode.hypothesis.scope", publication.scope.value()},
+                telemetry::Field{"recode.hypothesis.read_set_fingerprint", publication.read_set_fingerprint},
+                telemetry::Field{"recode.hypothesis.producer.retained_count",
+                                 static_cast<std::int64_t>(retained_count)},
+                telemetry::Field{"recode.hypothesis.producer.activated_count",
+                                 static_cast<std::int64_t>(activated_count)},
+                telemetry::Field{"recode.hypothesis.producer.withdrawn_count",
+                                 static_cast<std::int64_t>(withdrawn_count)}});
         return true;
     }
 
