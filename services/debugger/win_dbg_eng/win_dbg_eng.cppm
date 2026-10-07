@@ -44,7 +44,10 @@ namespace telemetry = recode::runtime::telemetry;
 
 namespace detail {
 
-/// Builds a diagnostic that retains native information without exposing it in a contract type.
+/// Builds a boundary-safe diagnostic for a failed DbgEng or Win32 operation.
+/// @param operation Short operation name included in the message; callers should not pass target data or secrets.
+/// @param detail Sanitized native failure detail, usually an HRESULT or Win32 error description.
+/// @return A resource-unavailable error with remediation guidance and no native handle ownership.
 [[nodiscard]] inline core::Error native_error(std::string_view operation, std::string detail) {
     return core::Error::make(
         core::DiagnosticCode::resource_unavailable,
@@ -52,14 +55,19 @@ namespace detail {
         "Verify that the Windows debugging tools are installed and that the target is accessible.");
 }
 
-/// Returns a stable error for a backend unavailable on the current platform.
+/// Returns the shared diagnostic used by non-Windows stubs and Windows-only entry points on unsupported builds.
+/// @return An unsupported-operation error explaining the platform requirement and backend alternative.
 [[nodiscard]] inline core::Error unsupported_platform() {
     return core::Error::make(core::DiagnosticCode::unsupported,
                              "WinDbgEng is available only on Windows builds with DbgEng installed.",
                              "Use a debugger backend appropriate for the current platform.");
 }
 
-/// Returns an error for a lifecycle operation that cannot run in the current state.
+/// Creates a conflict diagnostic when a session lifecycle transition is invalid.
+/// @param state Cached lifecycle state observed by the caller; the value is rendered numerically for stable
+/// diagnostics.
+/// @param operation Verb describing the requested transition, such as `launch` or `detach`.
+/// @return A conflict error that directs the caller to finish or terminate the active debugger operation.
 [[nodiscard]] inline core::Error invalid_state(model::SessionState state, std::string_view operation) {
     return core::Error::make(core::DiagnosticCode::conflict,
                              "WinDbgEng cannot " + std::string(operation) + " in session state " +
@@ -83,8 +91,9 @@ public:
         return event;
     }
 
-    /// Drains retained events while excluding asynchronous process-output readers.
-    /// @return Events in sequence order, leaving the bounded history empty.
+    /// Atomically transfers the retained event history to one polling consumer.
+    /// @return Events in assigned sequence order; the internal queue is empty on return, while the live sink remains
+    /// installed.
     [[nodiscard]] std::vector<model::DebugEvent> drain() {
         const std::scoped_lock lock(mutex_);
         std::vector<model::DebugEvent> result;
@@ -103,8 +112,8 @@ public:
         sink_ = std::move(sink);
     }
 
-    /// Copies the current subscriber so user callbacks run without holding event-history state.
-    /// @return A callable snapshot, or an empty callback when no subscriber is installed.
+    /// Takes a synchronized subscriber snapshot so invocation can happen after releasing the queue lock.
+    /// @return A copy of the installed callback, or an empty callback when polling is the only delivery mode.
     [[nodiscard]] api::DebugEventSink sink() const {
         const std::scoped_lock lock(mutex_);
         return sink_;
@@ -137,14 +146,21 @@ inline constexpr std::uint32_t execution_step_over = 0;
 
 #ifdef _WIN32
 
-/// Converts an HRESULT to an English diagnostic while preserving its numeric value.
+/// Converts a failed HRESULT into a diagnostic that preserves the hexadecimal status for native troubleshooting.
+/// @param operation DbgEng or COM operation whose failure is being reported.
+/// @param result Native HRESULT returned by that operation; callers use this helper only for failed statuses.
+/// @return A resource-unavailable diagnostic that carries the operation name and hexadecimal HRESULT.
 [[nodiscard]] inline core::Error hresult_error(std::string_view operation, HRESULT result) {
     std::ostringstream text;
     text << "HRESULT 0x" << std::hex << static_cast<unsigned long>(result);
     return native_error(operation, text.str());
 }
 
-/// Converts validated UTF-8 launch arguments to UTF-16 for DbgEng's wide process-creation API.
+/// Validates a launch string and converts it to the UTF-16 representation required by DbgEng's wide APIs.
+/// @param value UTF-8 bytes from a launch request; embedded NULs are rejected because Win32 strings are terminated.
+/// @param field Human-readable request field name used in diagnostics, never interpreted as path or argument data.
+/// @return The converted wide string, including an empty value for empty input, or an invalid-argument error for
+/// malformed UTF-8.
 [[nodiscard]] inline core::Result<std::wstring> utf8_to_wide(std::string_view value, std::string_view field) {
     if (value.find('\0') != std::string_view::npos)
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -164,7 +180,9 @@ inline constexpr std::uint32_t execution_step_over = 0;
     return result;
 }
 
-/// Converts a Windows executable path to UTF-8 for the portable debugger contract.
+/// Converts a Windows wide string to strict UTF-8 before it crosses the portable debugger boundary.
+/// @param value Native UTF-16 text whose length must fit the Win32 conversion API's signed-int limit.
+/// @return UTF-8 text when every code unit is valid, or no value for empty, oversized, or malformed input.
 [[nodiscard]] inline std::optional<std::string> wide_to_utf8(std::wstring_view value) {
     if (value.empty() || value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
         return std::nullopt;
@@ -180,13 +198,15 @@ inline constexpr std::uint32_t execution_step_over = 0;
     return result;
 }
 
-/// Owns one COM-like DbgEng interface and releases it exactly once.
+/// Owns one COM-style DbgEng interface on the engine thread and balances its reference count exactly once.
+/// Copying is disabled because a raw interface pointer has one explicit owner; moves transfer that ownership.
+/// @tparam Interface DbgEng interface type exposing the COM `Release` operation.
 template <class Interface> class NativePtr final {
 public:
     /// Constructs an empty native interface owner.
     NativePtr() = default;
 
-    /// Releases the owned interface at scope exit.
+    /// Releases the owned interface at scope exit; an empty owner is a no-op.
     ~NativePtr() {
         reset();
     }
@@ -197,10 +217,13 @@ public:
     /// Prevents accidental interface copying.
     NativePtr& operator=(const NativePtr&) = delete;
 
-    /// Transfers interface ownership from another owner.
+    /// Transfers the sole interface reference and leaves the source empty.
+    /// @param other Owner whose interface reference is stolen; no `AddRef` is performed.
     NativePtr(NativePtr&& other) noexcept : pointer_(std::exchange(other.pointer_, nullptr)) {}
 
-    /// Releases the current interface and takes ownership from another owner.
+    /// Releases any current interface and then takes the source owner's reference.
+    /// @param other Owner whose reference is transferred; self-move leaves this owner unchanged.
+    /// @return This owner after the transfer.
     NativePtr& operator=(NativePtr&& other) noexcept {
         if (this != &other) {
             reset();
@@ -209,18 +232,21 @@ public:
         return *this;
     }
 
-    /// Returns the raw interface pointer for an engine-thread-only call.
+    /// Borrows the interface for a call that must remain on the DbgEng engine thread.
+    /// @return The owned pointer, or null when this owner is empty; ownership is not transferred.
     [[nodiscard]] Interface* get() const noexcept {
         return pointer_;
     }
 
-    /// Provides a pointer slot for native factory/query calls.
+    /// Clears the current reference before exposing a slot to a COM factory or `QueryInterface` call.
+    /// @return Address of the owned pointer slot; the native call must initialize it with one owned reference.
     [[nodiscard]] Interface** put() noexcept {
         reset();
         return &pointer_;
     }
 
-    /// Releases the interface and clears this owner.
+    /// Releases the current COM reference and returns the owner to its empty state.
+    /// @post `get()` returns null, so repeated calls and destruction are safe.
     void reset() noexcept {
         if (pointer_ != nullptr) {
             pointer_->Release();
@@ -228,19 +254,23 @@ public:
         }
     }
 
-    /// Reports whether an interface is currently owned.
+    /// Tests whether this object currently owns a non-null interface reference.
+    /// @return True exactly when `get()` is non-null.
     [[nodiscard]] explicit operator bool() const noexcept {
         return pointer_ != nullptr;
     }
 
 private:
+    /// Sole owned COM reference; only the engine thread may invoke methods through this pointer.
     Interface* pointer_{};
 };
 
-/// Owns a Windows kernel handle used only inside the debugger service boundary.
+/// Owns one Windows kernel handle inside the debugger boundary and closes it unless ownership is released.
+/// The invalid sentinel and null are both treated as empty, matching the different failure conventions of Win32 APIs.
 class ScopedHandle final {
 public:
-    /// Takes exclusive ownership of the supplied kernel handle.
+    /// Adopts a handle returned by a Win32 API without duplicating it.
+    /// @param handle Handle to own; null and `INVALID_HANDLE_VALUE` represent an empty owner.
     explicit ScopedHandle(HANDLE handle = nullptr) noexcept : handle_(handle) {}
 
     /// Closes the owned handle once when the scope ends.
@@ -254,10 +284,13 @@ public:
     /// Prevents copying native handle ownership.
     ScopedHandle& operator=(const ScopedHandle&) = delete;
 
-    /// Transfers ownership without closing the handle.
+    /// Transfers the handle and leaves the source empty so only one destructor can close it.
+    /// @param other Owner whose handle is stolen.
     ScopedHandle(ScopedHandle&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
 
-    /// Closes the current handle and transfers ownership from another object.
+    /// Closes the current handle before adopting the source handle; self-move is harmless.
+    /// @param other Owner whose handle is transferred.
+    /// @return This owner after transfer.
     ScopedHandle& operator=(ScopedHandle&& other) noexcept {
         if (this != &other) {
             reset();
@@ -266,33 +299,40 @@ public:
         return *this;
     }
 
-    /// Returns the native handle without transferring ownership.
+    /// Borrows the raw handle for a Win32 call while retaining responsibility for closing it.
+    /// @return The stored handle, which may be null or `INVALID_HANDLE_VALUE` when empty.
     [[nodiscard]] HANDLE get() const noexcept {
         return handle_;
     }
 
-    /// Releases ownership and returns the raw handle.
+    /// Transfers the raw handle to a caller that will assume responsibility for closing it.
+    /// @return The previous handle; this owner becomes empty and will not close it.
     [[nodiscard]] HANDLE release() noexcept {
         return std::exchange(handle_, nullptr);
     }
 
-    /// Closes the current handle and clears ownership.
+    /// Closes the current valid handle before adopting a replacement.
+    /// @param handle Replacement handle to own; the default clears ownership. Passing the currently owned raw value is
+    /// not supported.
     void reset(HANDLE handle = nullptr) noexcept {
         if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE)
             static_cast<void>(CloseHandle(handle_));
         handle_ = handle;
     }
 
-    /// Reports whether the handle is valid for Windows API calls.
+    /// Tests whether the stored value can be passed as an owned Win32 handle.
+    /// @return False for null and `INVALID_HANDLE_VALUE`; true for every other handle value.
     [[nodiscard]] explicit operator bool() const noexcept {
         return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
     }
 
 private:
+    /// Sole owned kernel handle; closing it is the destructor's only resource-release responsibility.
     HANDLE handle_{};
 };
 
-/// Serializes process-global standard-handle changes made around DbgEng process creation.
+/// Supplies the process-wide lock required because Win32 standard handles are global to this backend process.
+/// @return A function-local mutex shared by every session that temporarily redirects child standard streams.
 [[nodiscard]] inline std::mutex& process_standard_handle_mutex() noexcept {
     static std::mutex mutex;
     return mutex;
@@ -301,7 +341,8 @@ private:
 /// Temporarily gives DbgEng private child standard handles without inheriting backend RPC pipe handles.
 class ScopedStandardHandleRedirect final {
 public:
-    /// Redirects standard input/output/error while retaining each original handle's inheritance flag.
+    /// Temporarily installs child-only standard streams while saving original handles and their inherit bits.
+    /// The process-wide lock spans DbgEng creation so concurrent sessions cannot cross-wire their redirected pipes.
     /// @param input Inheritable NUL handle used so the debuggee cannot consume backend RPC input.
     /// @param output Inheritable pipe write handle for the debuggee's standard output.
     /// @param error Inheritable pipe write handle for the debuggee's standard error.
@@ -335,7 +376,8 @@ public:
         redirected_ = true;
     }
 
-    /// Restores the backend's original standard handles before the next RPC write.
+    /// Restores the backend's standard-handle slots and inheritance bits before releasing the process-wide lock.
+    /// Idempotent restoration supports both partial-construction failure and normal destruction.
     ~ScopedStandardHandleRedirect() {
         restore();
     }
@@ -353,7 +395,7 @@ public:
     }
 
 private:
-    /// Checks whether a standard handle's inheritance metadata has already been saved.
+    /// Avoids saving and modifying the same kernel handle twice when standard streams alias one handle.
     /// @param handle Handle whose identity is compared against previously saved originals.
     /// @return True when the handle is already represented in the restoration arrays.
     [[nodiscard]] bool contains(HANDLE handle) const noexcept {
@@ -364,7 +406,8 @@ private:
         return false;
     }
 
-    /// Restores process handles once, including partially prepared constructor failures.
+    /// Restores every original standard-handle slot and each successfully saved inherit bit exactly once.
+    /// Partial construction is supported: only metadata captured before a preparation failure is restored.
     void restore() noexcept {
         if (restored_)
             return;
@@ -385,7 +428,7 @@ private:
     std::array<HANDLE, 3U> inherited_handles_{};
     /// Original inheritance bits aligned with the saved handle list.
     std::array<DWORD, 3U> inheritance_flags_{};
-    /// Number of original handle flags saved for restoration.
+    /// Prefix length of the aligned restoration arrays; never exceeds their three standard-stream slots.
     std::size_t inherited_count_{};
     /// Win32 error captured before restoration can change last-error state.
     DWORD error_{};
@@ -396,16 +439,16 @@ private:
 };
 
 /// Owns both ends of one anonymous pipe used for a child standard stream.
-/// The read end is private to the backend; the write end is inherited temporarily by the debuggee.
+/// The read end stays private to the backend; the write end is inherited temporarily by the debuggee.
 struct ProcessOutputPipe final {
-    /// Non-inheritable parent read end consumed by the asynchronous stream reader.
+    /// Non-inheritable parent read end transferred to the detached stream reader after launch succeeds.
     ScopedHandle reader;
-    /// Inheritable child write end assigned through the standard-handle table.
+    /// Inheritable child write end installed only during process creation, then closed in the parent to permit EOF.
     ScopedHandle writer;
 };
 
 /// Creates an anonymous stream pipe while keeping its read end private to the debugger process.
-/// @param stream Standard stream name used to produce an actionable creation diagnostic.
+/// @param stream Stable stream label (`stdout` or `stderr`) used only in an actionable creation diagnostic.
 /// @return The owned reader and writer handles, or a resource error with a remediation hint.
 [[nodiscard]] inline core::Result<ProcessOutputPipe> create_process_output_pipe(std::string_view stream) {
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -429,7 +472,8 @@ struct ProcessOutputPipe final {
 }
 
 /// Decodes complete UTF-8 sequences while preserving an incomplete trailing character for the next pipe read.
-/// Invalid byte sequences are replaced so DAP consumers always receive valid UTF-8 text.
+/// Invalid byte sequences are replaced so DAP consumers always receive valid UTF-8 text. `consumed` marks only bytes
+/// that can be erased safely, allowing a multibyte code point split across pipe reads to be reconstructed.
 /// @param input Pending bytes not yet emitted to the Debug Console.
 /// @param flush_incomplete True when end-of-stream requires replacing an unfinished multibyte sequence.
 /// @param consumed Receives the byte count that can be erased from the caller's pending buffer.
@@ -488,7 +532,8 @@ struct ProcessOutputPipe final {
     return output;
 }
 
-/// Reads a standard-stream pipe, repairs invalid UTF-8, and publishes chunks without logging target text.
+/// Owns a parent pipe reader until EOF, repairs invalid UTF-8, and publishes chunks without logging target text.
+/// The shared event channel may outlive the session, so this worker does not capture a raw session pointer.
 /// @param pipe Parent read handle whose lifetime ends when the child closes its stream.
 /// @param delivery Shared sequencer and subscriber state that can outlive a detached session.
 /// @param stream Distinguishes stdout from stderr in RPC and DAP events.
@@ -560,7 +605,7 @@ inline void read_process_output(ScopedHandle pipe, std::shared_ptr<EventDelivery
                               telemetry::Field{"recode.debugger.output_error", static_cast<std::int64_t>(read_error)}});
 }
 
-/// Starts one reader whose shared event channel can outlive a detached target process.
+/// Starts a detached reader whose shared event channel can outlive the session after the target closes its pipe.
 /// @param pipe Parent read handle transferred to the new thread.
 /// @param delivery Shared sequence/history/sink state for the owning debugger session.
 /// @param stream Standard stream identity attached to each emitted text chunk.
@@ -603,13 +648,18 @@ inline void read_process_output(ScopedHandle pipe, std::shared_ptr<EventDelivery
     }
 }
 
-/// Carries the base and image size of a process module discovered from Toolhelp.
+/// Carries a target module's address range after path-based Toolhelp enumeration.
+/// This is target-space metadata, so its base must never be reused as a local module address.
 struct RemoteModule final {
+    /// Target-process base address used as the starting point for a checked export RVA.
     std::uintptr_t base{};
+    /// Target image extent; export RVAs outside this range are rejected before address arithmetic.
     std::size_t size{};
 };
 
-/// Canonicalizes a Windows path for case-insensitive module identity checks.
+/// Expands a bounded Windows path into a stable absolute spelling for path-based module identity checks.
+/// @param path Candidate local image path; empty or beyond the Win32 maximum path buffer is rejected.
+/// @return Canonical absolute path, or no value when Win32 normalization fails or the result is truncated.
 [[nodiscard]] inline std::optional<std::wstring> canonical_path(std::wstring_view path) {
     if (path.empty() || path.size() >= 32'768U)
         return std::nullopt;
@@ -622,7 +672,10 @@ struct RemoteModule final {
     return result;
 }
 
-/// Compares canonical Windows paths without treating case as significant.
+/// Compares two already-normalized Windows paths using ordinal, case-insensitive semantics.
+/// @param left First canonical path; its length must fit the Win32 signed-int comparison API.
+/// @param right Second canonical path under the same length constraint.
+/// @return True only when `CompareStringOrdinal` reports equality; invalid or oversized inputs compare false.
 [[nodiscard]] inline bool same_path(std::wstring_view left, std::wstring_view right) noexcept {
     return left.size() <= static_cast<std::size_t>((std::numeric_limits<int>::max)()) &&
            right.size() <= static_cast<std::size_t>((std::numeric_limits<int>::max)()) &&
@@ -630,7 +683,10 @@ struct RemoteModule final {
                                 static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
 }
 
-/// Finds one target-process module by canonical image path without assuming matching virtual addresses.
+/// Finds a target module by canonical image path, using the target snapshot's base rather than a local address.
+/// @param process_id Local Windows process ID whose module list is snapshotted.
+/// @param image_path Local path used as the identity key after absolute-path normalization.
+/// @return Target base and image size for an exact path match, or no value when enumeration or matching fails.
 [[nodiscard]] inline std::optional<RemoteModule> find_remote_module(DWORD process_id, std::wstring_view image_path) {
     const auto wanted = canonical_path(image_path);
     if (!wanted)
@@ -650,7 +706,10 @@ struct RemoteModule final {
     return std::nullopt;
 }
 
-/// Resolves a local Windows function in the matching target-process module using its export RVA.
+/// Maps a local system-function pointer into the matching target module using a checked export-relative offset.
+/// @param process_id Target process whose corresponding system image must already be loaded.
+/// @param function Local function pointer returned by a Windows loader lookup; null is rejected.
+/// @return Target-process address when module identity and RVA bounds agree, or no value on any mismatch.
 [[nodiscard]] inline std::optional<std::uintptr_t> resolve_remote_system_function(DWORD process_id, FARPROC function) {
     if (function == nullptr)
         return std::nullopt;
@@ -674,7 +733,10 @@ struct RemoteModule final {
     return module->base + rva;
 }
 
-/// Resolves one patch export RVA without running the DLL's DllMain or static initializers in the backend.
+/// Reads one patch export RVA without running the candidate DLL's `DllMain` or static initializers in the backend.
+/// @param image_path Canonical local library path opened with `DONT_RESOLVE_DLL_REFERENCES`.
+/// @param symbol Bounded NUL-free export name to look up; it is not evaluated as an expression.
+/// @return RVA relative to the temporary local image base, or no value when load, lookup, or range checks fail.
 [[nodiscard]] inline std::optional<std::uintptr_t> resolve_library_export_rva(const std::wstring& image_path,
                                                                               std::string_view symbol) {
     if (symbol.empty() || symbol.size() > 512U || symbol.find('\0') != std::string_view::npos)
@@ -694,12 +756,17 @@ struct RemoteModule final {
     return value >= base ? std::optional<std::uintptr_t>{value - base} : std::nullopt;
 }
 
-/// Detects a loaded module by exact normalized path for idempotent patch requests.
+/// Detects whether the selected process already maps the requested normalized library path.
+/// @param process_id Target process to inspect.
+/// @param image_path Normalized library path used for exact case-insensitive identity matching.
+/// @return Existing target base and size, or no value when the image is absent or cannot be enumerated.
 [[nodiscard]] inline std::optional<RemoteModule> find_loaded_library(DWORD process_id, const std::wstring& image_path) {
     return find_remote_module(process_id, image_path);
 }
 
-/// Converts a checked numeric process identity to a Win32 process ID.
+/// Parses a portable process identity only when it is a complete, nonzero decimal local PID.
+/// @param value Opaque contract identity text; signs, suffixes, overflow, and zero are rejected.
+/// @return Native `DWORD` PID for a complete valid decimal value, or no value on parse failure.
 [[nodiscard]] inline std::optional<DWORD> parse_process_id(std::string_view value) noexcept {
     DWORD process_id{};
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), process_id);
@@ -708,7 +775,9 @@ struct RemoteModule final {
     return process_id;
 }
 
-/// Reads the PE machine field without mapping or executing the candidate runtime library.
+/// Reads the PE COFF machine field from disk without mapping or executing the candidate library.
+/// @param image_path File path to inspect; the file is opened read-only and shared with readers/deleters.
+/// @return Machine identifier for a reachable PE header, or no value for I/O or header validation failure.
 [[nodiscard]] inline std::optional<WORD> read_image_machine(const std::wstring& image_path) noexcept {
     ScopedHandle file{CreateFileW(image_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
@@ -733,6 +802,8 @@ struct RemoteModule final {
 }
 
 /// Reads the x64 PE entry-point RVA needed to stop a launched target before application code runs.
+/// @param image_path Executable path; only AMD64 PE32+ headers with a nonzero entry point are accepted.
+/// @return Entry-point RVA, or no value when the file is inaccessible, malformed, non-x64, or has no entry point.
 [[nodiscard]] inline std::optional<std::uint32_t> read_x64_entrypoint_rva(const std::wstring& image_path) noexcept {
     ScopedHandle file{CreateFileW(image_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
@@ -760,7 +831,9 @@ struct RemoteModule final {
     return optional.AddressOfEntryPoint;
 }
 
-/// Reports whether a target process uses the x64 ABI supported by this loader implementation.
+/// Checks the effective process machine reported by Windows before applying this loader's x64 ABI assumptions.
+/// @param process Open process handle with rights sufficient for `IsWow64Process2`.
+/// @return True only for an AMD64 target; query failures and other architectures return false.
 [[nodiscard]] inline bool is_x64_process(HANDLE process) noexcept {
     USHORT process_machine{};
     USHORT native_machine{};
@@ -770,7 +843,11 @@ struct RemoteModule final {
     return effective_machine == IMAGE_FILE_MACHINE_AMD64;
 }
 
-/// Returns a structured runtime-library failure that never exposes native handles or binary contents.
+/// Packages a sanitized loader failure in the runtime-library result channel.
+/// @param code Stable failure category consumed by callers; do not encode a native pointer or handle here.
+/// @param message User-safe explanation of the failed stage, without binary contents or secrets.
+/// @param remediation Concrete next action that can help the caller retry or diagnose the failure.
+/// @return An unexpected runtime-library outcome owning the supplied message and remediation.
 [[nodiscard]] inline core::RuntimeLibraryLoadOutcome library_failure(core::RuntimeLibraryLoadErrorCode code,
                                                                      std::string message, std::string remediation) {
     return std::unexpected(core::RuntimeLibraryLoadFailure{code, std::move(message), std::move(remediation)});
@@ -788,17 +865,20 @@ public:
     /// Prevents copying callback state.
     CallbackBase& operator=(const CallbackBase&) = delete;
 
-    /// Increments the COM-style callback reference count.
+    /// Adds one COM-style lifetime reference without transferring ownership of the containing member object.
+    /// @return The new reference count observed by DbgEng.
     ULONG AddRef() noexcept {
         return ++references_;
     }
 
-    /// Decrements the COM-style callback reference count without deleting the member object.
+    /// Drops one DbgEng reference while leaving deletion to the session's owning `unique_ptr`.
+    /// @return Remaining reference count, clamped at zero for defensive tolerance of duplicate releases.
     ULONG Release() noexcept {
         return references_ > 0 ? --references_ : 0;
     }
 
 private:
+    /// COM-compatible count initialized for the session owner; atomic because DbgEng may adjust it on another thread.
     std::atomic<ULONG> references_{1};
 };
 
@@ -806,10 +886,17 @@ private:
 
 } // namespace detail
 
-/// Implements one backend-independent debugger session on a dedicated DbgEng thread.
+/// Implements the portable debugger-session contract around one DbgEng client and one serialized engine thread.
+/// All ordinary DbgEng interfaces are engine-thread-owned; only the documented interrupt path and process-output
+/// readers run elsewhere. Callback code captures values and defers user code until `WaitForEvent` returns.
 class WinDbgEngSession final : public api::IDebugSession {
 public:
-    /// Starts DbgEng on its dedicated engine thread and validates initialization before returning.
+    /// Creates a session, starts its engine-owned DbgEng thread, and waits until native initialization succeeds or
+    /// fails.
+    /// @param id Stable portable identity assigned to this session by the debugger factory.
+    /// @param options Target description and behavior controls retained for the session lifetime.
+    /// @throws std::runtime_error when engine-thread startup or native initialization fails; no partially initialized
+    /// session escapes.
     explicit WinDbgEngSession(model::SessionId id, model::SessionOptions options)
         : id_(id), options_(std::move(options)) {
         std::promise<core::Result<void>> ready;
@@ -824,7 +911,8 @@ public:
 #endif
     }
 
-    /// Requests the engine thread to stop and releases DbgEng after all callbacks are unregistered.
+    /// Requests both worker threads to stop, interrupts a blocked DbgEng wait, and joins before releasing session
+    /// state. Native callbacks are unregistered on the engine thread before their owner objects are destroyed.
     ~WinDbgEngSession() override {
         stopping_.store(true, std::memory_order_release);
         queue_condition_.notify_all();
@@ -850,17 +938,22 @@ public:
     /// Prevents copying a thread-owning debugger session.
     WinDbgEngSession& operator=(const WinDbgEngSession&) = delete;
 
-    /// Returns the stable session identity.
+    /// Returns the immutable portable identity assigned when this session was created.
+    /// @return The session ID; this query does not enter DbgEng or mutate lifecycle state.
     [[nodiscard]] model::SessionId identity() const noexcept override {
         return id_;
     }
 
-    /// Returns the cached lifecycle state without entering DbgEng from the caller thread.
+    /// Reads the atomically cached lifecycle state without entering DbgEng from the caller thread.
+    /// @return The most recently published state; it may advance after this snapshot is read.
     [[nodiscard]] model::SessionState state() const noexcept override {
         return state_.load(std::memory_order_acquire);
     }
 
-    /// Queues launch and completes only after DbgEng has delivered its initial stop event.
+    /// Queues process creation and resolves only after DbgEng returns from the launch's initial stop event.
+    /// @param request Executable, arguments, working directory, and environment policy for the child process.
+    /// @param context Cancellation and operation identity propagated through queueing and stop completion.
+    /// @return A task yielding the launched process snapshot, or a structured validation/native failure.
     [[nodiscard]] api::Task<core::Result<model::Process>> launch(model::LaunchRequest request,
                                                                  api::OperationContext context) override {
         return enqueue_wait<model::Process>([this, request = std::move(request)] { return begin_launch(request); },
@@ -868,7 +961,10 @@ public:
                                             std::move(context));
     }
 
-    /// Queues attach and completes only after WaitForEvent has returned the attach stop.
+    /// Queues attachment to a local process and resolves after DbgEng reports its initial attach stop.
+    /// @param request Process identity and attach policy supplied by the portable debugger contract.
+    /// @param context Cancellation and operation identity propagated through queueing and stop completion.
+    /// @return A task yielding the attached process snapshot, or a structured validation/native failure.
     [[nodiscard]] api::Task<core::Result<model::Process>> attach(model::AttachRequest request,
                                                                  api::OperationContext context) override {
         return enqueue_wait<model::Process>([this, request] { return begin_attach(request); },
@@ -876,7 +972,9 @@ public:
                                             std::move(context));
     }
 
-    /// Requests GO and completes after the engine reports a real stop event.
+    /// Queues a GO request and leaves the task pending until the engine reports the next target stop.
+    /// @param context Cancellation and operation identity for this execution interval.
+    /// @return A task containing the translated stop reason, or an error if execution cannot begin or wait safely.
     [[nodiscard]] api::Task<core::Result<model::StopReason>>
     continue_execution(api::OperationContext context) override {
         return enqueue_wait<model::StopReason>(
@@ -885,7 +983,9 @@ public:
             std::move(context));
     }
 
-    /// Requests a break and completes after the target has actually stopped.
+    /// Requests a target break, including through the documented interrupt path when DbgEng is already waiting.
+    /// @param context Cancellation and operation identity for this pause request.
+    /// @return A task containing the resulting stop reason, or an error if the pause conflicts with session state.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> pause(api::OperationContext context) override {
 #ifdef _WIN32
         if (state() == model::SessionState::running) {
@@ -896,7 +996,9 @@ public:
         return enqueue_pause(std::move(context));
     }
 
-    /// Requests a single instruction step into operation.
+    /// Requests DbgEng's instruction-level step-into status and waits for its resulting stop event.
+    /// @param context Cancellation and operation identity for this execution interval.
+    /// @return A task containing the translated step stop, or a structured error when stepping cannot start.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> step_into(api::OperationContext context) override {
         return enqueue_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_step_into, model::StopReasonKind::step_complete); },
@@ -904,7 +1006,9 @@ public:
             std::move(context));
     }
 
-    /// Requests a single step-over operation.
+    /// Requests DbgEng's instruction-level step-over status and waits for its resulting stop event.
+    /// @param context Cancellation and operation identity for this execution interval.
+    /// @return A task containing the translated step stop, or a structured error when stepping cannot start.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> step_over(api::OperationContext context) override {
         return enqueue_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_step_over, model::StopReasonKind::step_complete); },
@@ -912,9 +1016,10 @@ public:
             std::move(context));
     }
 
-    /// Requests one PDB source-line step while retaining the engine's prior code interpretation level.
-    /// @param step_into Whether DbgEng enters called source functions during this step.
-    /// @param context Operation context carrying cancellation and logical identity into this work.
+    /// Requests one PDB source-line step and restores the engine's prior interpretation level when the stop returns.
+    /// @param step_into True to enter a called source function; false to run over it.
+    /// @param context Cancellation and operation identity propagated through the queued wait.
+    /// @return Task containing the translated stop reason or a validation/native execution error.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> step_source_line(bool step_into,
                                                                               api::OperationContext context) override {
         return enqueue_wait<model::StopReason>(
@@ -923,7 +1028,11 @@ public:
             std::move(context));
     }
 
-    /// Implements step-out with a temporary return-address breakpoint because DbgEng has no generic step-out status.
+    /// Implements step-out with a temporary caller return-address breakpoint because DbgEng has no generic step-out
+    /// status.
+    /// @param context Cancellation and operation identity for the wait that begins after the return breakpoint is
+    /// armed.
+    /// @return A task containing the stop at the caller, or an error when no caller frame or breakpoint is available.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> step_out(api::OperationContext context) override {
         return enqueue_wait<model::StopReason>(
             [this] { return begin_step_out(); },
@@ -933,9 +1042,10 @@ public:
 
     /// Reads scoped native PDB variables or one expression's direct children on the DbgEng engine thread.
     /// @param thread Thread whose stack contains the requested frame.
-    /// @param frame_level Zero-based frame depth returned by stack_trace for that thread.
+    /// @param frame_level Zero-based frame depth returned by `stack_trace` for that thread.
     /// @param scope Selects locals, arguments, or direct children of an expression.
-    /// @param expression Parent expression required when scope selects children.
+    /// @param expression Parent expression required for child scope; absent is valid for locals and arguments.
+    /// @return Bounded portable variable records; PDB/frame errors do not retain native symbol handles.
     [[nodiscard]] core::Result<std::vector<model::NativeVariable>>
     native_frame_variables(model::ThreadId thread, std::uint32_t frame_level, model::NativeVariableScope scope,
                            std::optional<std::string> expression) const override {
@@ -948,8 +1058,10 @@ public:
 
     /// Evaluates a C++ expression with DbgEng in the selected frame's PDB scope.
     /// @param thread Thread whose stack contains the requested frame.
-    /// @param frame_level Zero-based frame depth returned by stack_trace for that thread.
-    /// @param expression C++ expression to evaluate.
+    /// @param frame_level Zero-based frame depth returned by `stack_trace` for that thread.
+    /// @param expression C++ expression to evaluate in that frame's current symbol scope.
+    /// @return Portable type/value/child-count metadata and an optional storage address, or a thread/PDB evaluation
+    /// error.
     [[nodiscard]] core::Result<model::NativeVariable>
     evaluate_native_expression(model::ThreadId thread, std::uint32_t frame_level,
                                std::string_view expression) const override {
@@ -960,63 +1072,79 @@ public:
         });
     }
 
-    /// Detaches synchronously through the engine thread and resumes the target as required by DbgEng.
+    /// Detaches synchronously through the engine thread and lets DbgEng apply its detach/resume semantics.
+    /// @return Success after native detach, or a lifecycle/native error; an active loader is completed as abandoned.
     [[nodiscard]] core::Result<void> detach() override {
         return invoke_sync<void>([this] { return detach_native(); });
     }
 
-    /// Terminates synchronously through the engine thread and waits for the client to end its target.
+    /// Terminates every process owned by this DbgEng client and updates the cached session state.
+    /// @return Success after DbgEng accepts termination, or a lifecycle/native error.
     [[nodiscard]] core::Result<void> terminate() override {
         return invoke_sync<void>([this] { return terminate_native(); });
     }
 
-    /// Returns the current process snapshot through the engine thread.
+    /// Queries the selected target process on the engine thread.
+    /// @return A portable process snapshot or the native query error.
     [[nodiscard]] core::Result<model::Process> process() const override {
         return invoke_sync<model::Process>([this] { return current_process_native(); });
     }
 
-    /// Enumerates all processes represented by the DbgEng client.
+    /// Enumerates process identities known to the DbgEng client and enriches the selected process when possible.
+    /// @return Process snapshots; enumeration failures are returned as structured native errors.
     [[nodiscard]] core::Result<std::vector<model::Process>> processes() const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<std::vector<model::Process>>([self] { return self->processes_native(); });
     }
 
-    /// Selects a process context through IDebugSystemObjects without exposing engine indexes.
+    /// Selects a target by its portable system PID while keeping DbgEng's transient engine index private.
+    /// @param process Decimal local process identity; opaque remote locators are unsupported by this backend.
+    /// @return Success when the PID is present and selected, or an invalid-identity/native error.
     [[nodiscard]] core::Result<void> select_process(model::ProcessId process) override {
         return invoke_sync<void>([this, process] { return select_process_native(process); });
     }
 
-    /// Returns the selected process identity.
+    /// Reads and caches the selected target's operating-system process identity.
+    /// @return Decimal local PID or the native system-object query error.
     [[nodiscard]] core::Result<model::ProcessId> current_process_id() const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<model::ProcessId>([self] { return self->current_process_id_native(); });
     }
 
-    /// Enumerates all target threads without exposing DbgEng thread indexes.
+    /// Enumerates target thread identities without exposing DbgEng's transient thread indexes.
+    /// @return Thread snapshots with the cached current selection marked, or a native enumeration error.
     [[nodiscard]] core::Result<std::vector<model::Thread>> threads() const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<std::vector<model::Thread>>([self] { return self->threads_native(); });
     }
 
-    /// Selects a target thread through the dedicated engine thread.
+    /// Selects a target thread by portable system ID on the engine thread.
+    /// @param thread Decimal local operating-system thread identity; IDs absent from the selected process are rejected.
+    /// @return Success when the thread is present and selected, or an invalid-identity/native error.
     [[nodiscard]] core::Result<void> select_thread(model::ThreadId thread) override {
         return invoke_sync<void>([this, thread] { return select_thread_native(thread); });
     }
 
-    /// Returns the selected operating-system thread identity.
+    /// Reads and caches the selected target thread's operating-system identity.
+    /// @return Decimal local thread ID or the native system-object query error.
     [[nodiscard]] core::Result<model::ThreadId> current_thread() const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<model::ThreadId>([self] { return self->current_thread_native(); });
     }
 
-    /// Enumerates the register descriptors reported by the target architecture.
+    /// Enumerates register descriptors for the requested thread context and derives portable role flags from names.
+    /// @param thread Optional system thread ID to select before querying; an empty value keeps the current selection.
+    /// @return Register metadata for entries DbgEng can describe, or a selection/enumeration error.
     [[nodiscard]] core::Result<std::vector<model::Register>>
     registers(std::optional<model::ThreadId> thread) const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<std::vector<model::Register>>([self, thread] { return self->registers_native(thread); });
     }
 
-    /// Reads one register through IDebugRegisters on the engine thread.
+    /// Reads one named register through `IDebugRegisters` on the engine thread.
+    /// @param name Portable register spelling; `RFLAGS` is mapped to DbgEng's `efl` alias when needed.
+    /// @param thread Optional system thread ID to select first; an empty value reads the current thread context.
+    /// @return Register descriptor and little-endian bytes, or a selection/name/value error.
     [[nodiscard]] core::Result<model::RegisterValue>
     read_register(std::string_view name, std::optional<model::ThreadId> thread) const override {
         const std::string requested{name};
@@ -1025,7 +1153,9 @@ public:
             [self, requested, thread] { return self->read_register_native(requested, thread); });
     }
 
-    /// Reads all available register values through IDebugRegisters.
+    /// Reads each describable register while retaining successful values if individual registers cannot be read.
+    /// @param thread Optional system thread ID whose context is selected for the query.
+    /// @return Successfully read register values, or an error if context selection or descriptor enumeration fails.
     [[nodiscard]] core::Result<std::vector<model::RegisterValue>>
     read_registers(std::optional<model::ThreadId> thread) const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
@@ -1033,14 +1163,19 @@ public:
             [self, thread] { return self->read_registers_native(thread); });
     }
 
-    /// Reads the instruction pointer from the selected target context.
+    /// Reads the instruction offset from the requested or currently selected target thread.
+    /// @param thread Optional system thread ID to select before reading.
+    /// @return Address in this session's process address space, or a selection/native register error.
     [[nodiscard]] core::Result<core::Address>
     instruction_pointer(std::optional<model::ThreadId> thread) const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<core::Address>([self, thread] { return self->instruction_pointer_native(thread); });
     }
 
-    /// Reads target virtual memory through IDebugDataSpaces.
+    /// Reads a bounded range from target virtual memory without assuming a full transfer.
+    /// @param address Target address and address-space identity; the native request uses its offset.
+    /// @param size Requested byte count, bounded by DbgEng's native transfer width.
+    /// @return Requested and transferred sizes plus the bytes read, including valid partial reads.
     [[nodiscard]] core::Result<model::MemoryReadResult> read_memory(core::Address address,
                                                                     std::size_t size) const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
@@ -1048,20 +1183,27 @@ public:
             [self, address, size] { return self->read_memory_native(address, size); });
     }
 
-    /// Writes target virtual memory through IDebugDataSpaces.
+    /// Writes a copied byte range to target virtual memory on the engine thread.
+    /// @param address Target address and address-space identity; the native request uses its offset.
+    /// @param bytes Immutable source view copied before the asynchronous engine-thread handoff.
+    /// @return Success only for a complete write, or an argument/native/partial-transfer error.
     [[nodiscard]] core::Result<void> write_memory(core::Address address, core::BytesView bytes) override {
         std::vector<core::Byte> copy(bytes.span().begin(), bytes.span().end());
         return invoke_sync<void>(
             [this, address, copy = std::move(copy)] { return write_memory_native(address, copy); });
     }
 
-    /// Enumerates virtual memory regions where the backend exposes mappings.
+    /// Enumerates committed target virtual-memory mappings, stopping at the first unqueryable or invalid range.
+    /// @return Portable region permissions and extents; DbgEng query failure ends the best-effort scan.
     [[nodiscard]] core::Result<std::vector<model::MemoryRegion>> memory_regions() const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<std::vector<model::MemoryRegion>>([self] { return self->memory_regions_native(); });
     }
 
-    /// Walks a target stack and resolves best-effort symbol names.
+    /// Walks the requested thread's native stack and enriches frames with best-effort symbols and source locations.
+    /// @param thread Optional system thread ID to select before walking; empty uses the current thread.
+    /// @param maximum_frames Caller limit, clamped to the backend's 256-frame safety bound.
+    /// @return Frames in stack order, or a selection/DbgEng stack-walk error.
     [[nodiscard]] core::Result<std::vector<model::StackFrame>> stack_trace(std::optional<model::ThreadId> thread,
                                                                            std::size_t maximum_frames) const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
@@ -1073,6 +1215,7 @@ public:
     /// @param path Source path supplied by the DAP source identity.
     /// @param line One-based line number from the native source file.
     /// @param module_base Optional runtime base used to disambiguate duplicate source paths.
+    /// @return Matching native source addresses, or an empty successful result when no line-table entry matches.
     [[nodiscard]] core::Result<std::vector<model::NativeSourceAddress>>
     resolve_native_source_line(std::string_view path, std::uint32_t line,
                                std::optional<core::Address> module_base) const override {
@@ -1083,60 +1226,84 @@ public:
         });
     }
 
-    /// Enumerates loaded modules and their base/size metadata.
+    /// Enumerates loaded module identities, extents, and whether usable symbols are currently available.
+    /// @return Modules returned by DbgEng; native enumeration failure is reported as an error.
     [[nodiscard]] core::Result<std::vector<model::Module>> modules() const override {
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<std::vector<model::Module>>([self] { return self->modules_native(); });
     }
 
-    /// Resolves a symbol using the backend's symbol provider without exposing its naming rules.
+    /// Resolves a name through DbgEng's current symbol provider.
+    /// @param name Symbol spelling accepted by DbgEng; it is copied before the engine-thread handoff.
+    /// @return Resolved process-space address, or a native symbol lookup error.
     [[nodiscard]] core::Result<core::Address> resolve_symbol(std::string_view name) const override {
         const std::string requested{name};
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<core::Address>([self, requested] { return self->resolve_symbol_native(requested); });
     }
 
-    /// Installs a code breakpoint through IDebugControl::AddBreakpoint.
+    /// Installs a code breakpoint and maintains the mapping between portable and DbgEng breakpoint IDs.
+    /// @param address Target code address in this session's process space.
+    /// @param kind Portable breakpoint kind retained in the model; native DbgEng currently installs a code breakpoint.
+    /// @param one_shot Whether the event path removes this breakpoint after its first hit.
+    /// @return Installed portable breakpoint record, or a native configuration error.
     [[nodiscard]] core::Result<model::Breakpoint> add_breakpoint(core::Address address, model::BreakpointKind kind,
                                                                  bool one_shot) override {
         return invoke_sync<model::Breakpoint>(
             [this, address, kind, one_shot] { return add_breakpoint_native(address, kind, one_shot); });
     }
 
-    /// Enables or disables one installed code breakpoint.
+    /// Changes the enabled flag of an installed portable code breakpoint.
+    /// @param id Portable breakpoint identity returned by `add_breakpoint`.
+    /// @param enabled True to arm the native breakpoint; false to keep it installed but inactive.
+    /// @return Success after native and cached states agree, or an unknown-ID/native error.
     [[nodiscard]] core::Result<void> enable_breakpoint(model::BreakpointId id, bool enabled) override {
         return invoke_sync<void>([this, id, enabled] { return set_breakpoint_enabled_native(id, enabled); });
     }
 
-    /// Removes one installed code breakpoint.
+    /// Removes the native code breakpoint and all portable-to-native lookup entries.
+    /// @param id Portable breakpoint identity returned by `add_breakpoint`.
+    /// @return Success after removal, or an unknown-ID/native error.
     [[nodiscard]] core::Result<void> remove_breakpoint(model::BreakpointId id) override {
         return invoke_sync<void>([this, id] { return remove_breakpoint_native(id); });
     }
 
-    /// Installs a data breakpoint/watchpoint with DbgEng access flags.
+    /// Installs a native data breakpoint for the requested read/write access mode.
+    /// @param address First watched target byte in this session's process space.
+    /// @param size Watched byte width accepted by DbgEng's data-breakpoint API.
+    /// @param access Read, write, or read/write mode; execute-only access is unsupported here.
+    /// @return Installed portable watchpoint, or an unsupported-size/native configuration error.
     [[nodiscard]] core::Result<model::Watchpoint> add_watchpoint(core::Address address, std::size_t size,
                                                                  model::WatchpointAccess access) override {
         return invoke_sync<model::Watchpoint>(
             [this, address, size, access] { return add_watchpoint_native(address, size, access); });
     }
 
-    /// Enables or disables one installed data breakpoint/watchpoint.
+    /// Toggles the native enabled flag for an installed data breakpoint.
+    /// @param id Portable watchpoint identity returned by `add_watchpoint`.
+    /// @param enabled True to observe accesses; false to retain the mapping while disarmed.
+    /// @return Success after native and cached state update, or an unknown-ID/native error.
     [[nodiscard]] core::Result<void> enable_watchpoint(model::WatchpointId id, bool enabled) override {
         return invoke_sync<void>([this, id, enabled] { return set_watchpoint_enabled_native(id, enabled); });
     }
 
-    /// Removes one installed data breakpoint/watchpoint.
+    /// Removes the native data breakpoint and all portable-to-native lookup entries.
+    /// @param id Portable watchpoint identity returned by `add_watchpoint`.
+    /// @return Success after removal, or an unknown-ID/native error.
     [[nodiscard]] core::Result<void> remove_watchpoint(model::WatchpointId id) override {
         return invoke_sync<void>([this, id] { return remove_watchpoint_native(id); });
     }
 
-    /// Drains translated events without exposing callback implementation details.
+    /// Drains the bounded translated-event history for polling clients.
+    /// @return Events in global delivery-sequence order; draining does not uninstall a live subscriber.
     [[nodiscard]] core::Result<std::vector<model::DebugEvent>> poll_events() override {
         return invoke_sync<std::vector<model::DebugEvent>>(
             [this] { return core::Result<std::vector<model::DebugEvent>>{event_delivery_->drain()}; });
     }
 
-    /// Installs a callback that receives already-captured generic events.
+    /// Installs or clears the live callback used after native event callbacks have returned.
+    /// @param sink Callback invoked with immutable generic events; an empty callback switches to polling-only delivery.
+    /// @return Success after the synchronized subscriber snapshot changes, or a queue/shutdown error.
     [[nodiscard]] core::Result<void> set_event_sink(api::DebugEventSink sink) override {
         return invoke_sync<void>([this, sink = std::move(sink)]() mutable {
             event_delivery_->set_sink(std::move(sink));
@@ -1145,6 +1312,11 @@ public:
     }
 
     /// Loads a library into the selected stopped process and waits for its requested initializer to finish.
+    /// @param request Session/process identity, library path, and initializer policy validated before remote work
+    /// begins.
+    /// @param context Cancellation token and operation identity propagated through helper-thread and event completion.
+    /// @return A task with the loaded module/initializer outcome, or a structured validation, loader, cancellation, or
+    /// timeout failure.
     [[nodiscard]] api::Task<core::Result<core::RuntimeLibraryLoadOutcome>>
     load_runtime_library(core::RuntimeLibraryLoadRequest request, api::OperationContext context) override {
         using Outcome = core::RuntimeLibraryLoadOutcome;
@@ -1220,63 +1392,117 @@ public:
 private:
     using Command = std::function<void()>;
 
-    /// Identifies the remote thread lifecycle callback currently expected by the loader state machine.
-    enum class RuntimeLibraryStage : std::uint8_t { waiting_for_entrypoint, loading, initializing };
+    /// Identifies which asynchronous loader boundary is currently awaited by the remote-load state machine.
+    /// The stage determines how a stop, timeout, and remote thread exit are interpreted.
+    enum class RuntimeLibraryStage : std::uint8_t {
+        /// The launched process must reach its PE entry point before its library loader is invoked.
+        waiting_for_entrypoint,
+        /// A remote `LoadLibraryW` call is in progress and owns the remote UTF-16 path allocation.
+        loading,
+        /// The selected exported initializer is executing in a remote thread.
+        initializing
+    };
 
-    /// Captures a thread callback payload until WaitForEvent returns to the engine thread.
-    enum class ThreadEventKind : std::uint8_t { none, created, exited };
+    /// Identifies the most recent callback payload buffered until `WaitForEvent` returns to the engine thread.
+    enum class ThreadEventKind : std::uint8_t {
+        /// No lifecycle callback is pending; reset paths return the buffer to this value.
+        none,
+        /// A thread-create callback is pending and its start address may identify the remote loader thread.
+        created,
+        /// A thread-exit callback is pending and its OS thread handle may provide the authoritative exit code.
+        exited
+    };
 
-    /// Transfers a remote-thread handle or Win32 failure from the helper thread to the DbgEng owner thread.
+    /// Transfers remote-thread creation state from the Win32 helper to the DbgEng owner thread.
+    /// The mutex protects every payload field; `completed` is published before notification, and an abandoned result
+    /// must close a late thread handle in the helper instead of transferring it to a session being torn down.
     struct RemoteThreadCreationResult final {
+        /// Protects the payload and the `completed`/`abandoned` handoff decision shared by both threads.
         std::mutex mutex;
+        /// Wakes an engine-thread waiter after the helper has published success or failure.
         std::condition_variable condition;
+        /// Created remote thread handle transferred to the operation, or null when creation failed or was abandoned.
         HANDLE thread{};
+        /// System thread ID paired with `thread`; meaningful only after successful creation.
         DWORD thread_id{};
+        /// Win32 error captured immediately after a failed `CreateRemoteThread` call.
         DWORD error{};
+        /// Set under `mutex` after all result fields have been written.
         bool completed{};
+        /// Set under `mutex` during operation cleanup so a late helper result is closed locally.
         bool abandoned{};
     };
 
-    /// Owns the resources and portable completion state for one in-flight remote load.
+    /// Owns request state, completion signaling, and native resources for one in-flight remote load.
+    /// All mutation occurs on the engine thread except the explicitly synchronized `remote_thread_creation` handoff.
     struct RuntimeLibraryOperation final {
+        /// Original contract request retained for its process identity and final result construction.
         core::RuntimeLibraryLoadRequest request;
+        /// Promise completed exactly once when the operation succeeds, fails safely, or is explicitly abandoned.
         std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>> promise;
+        /// Cancellation/status control shared with the task returned to the caller.
         std::shared_ptr<api::OperationControl> control;
+        /// Captured logical operation context restored around later callback-driven completion.
         telemetry::ContextSnapshot context;
+        /// Loader phase used to interpret callbacks, timeouts, and the expected remote thread exit.
         RuntimeLibraryStage stage{RuntimeLibraryStage::loading};
+        /// Canonical UTF-16 path passed to target `LoadLibraryW` and retained through its completion.
         std::wstring library_path;
+        /// Export name to invoke after load; empty means the request is load-only.
         std::string initializer_symbol;
 #ifdef _WIN32
+        /// Local PID matching the currently selected DbgEng process; used for Toolhelp and thread matching.
         DWORD process_id{};
+        /// Owned process handle with thread/query/VM rights needed for injection and result inspection.
         HANDLE process{};
+        /// Owned remote call thread handle, retained until its exit is observed and queried.
         HANDLE thread{};
-        /// Keeps the launched entry-point thread paused until the patch initializer completes.
+        /// Holds the launched application thread at its PE entry point while patch setup runs.
         HANDLE suspended_entrypoint_thread{};
+        /// System ID of the remote loader or initializer thread, learned from the helper result.
         DWORD remote_thread_id{};
+        /// Diagnostic count of thread-create callbacks observed during the remote call.
         std::uint32_t remote_thread_create_events{};
+        /// Diagnostic count of thread-exit callbacks observed during the remote call.
         std::uint32_t remote_thread_exit_events{};
+        /// Start address from the most recently buffered thread callback for loader diagnostics.
         std::uintptr_t last_thread_event_start{};
+        /// String form of the most recently mapped event-thread system ID for sanitized diagnostics.
         std::string last_thread_event_id;
+        /// Cross-thread result slot whose mutex governs CreateRemoteThread handle ownership transfer.
         std::shared_ptr<RemoteThreadCreationResult> remote_thread_creation;
+        /// Target allocation containing the UTF-16 path; freed only after LoadLibraryW no longer reads it.
         void* remote_path{};
+        /// Exact function address expected for the next remote thread create callback.
         std::uintptr_t expected_thread_start{};
 #else
+        /// Portable process identity retained by the non-Windows stub representation.
         std::string process_id;
 #endif
+        /// Temporary breakpoint used to defer injection until the launched image entry point.
         std::optional<model::BreakpointId> entrypoint_breakpoint_id;
+        /// Primary failure held until DbgEng produces a visible stop at a safe cleanup boundary.
         std::optional<core::RuntimeLibraryLoadOutcome> deferred_failure;
+        /// Target module base used to compute the initializer's remote address.
         std::uint64_t module_base{};
+        /// Records that the exact image path was present before this request began.
         bool already_loaded{};
+        /// Prevents double completion when the caller is failed before the remote thread can be reaped.
         bool caller_completed{};
     };
 
-    /// Keeps a captured runtime-library result separate from ordinary debugger stop completions.
+    /// Couples a runtime-library promise with its task control while keeping it separate from stop waiters.
     struct RuntimeLibraryCompletion final {
+        /// Caller-facing result promise completed when the loader reaches a safe final boundary.
         std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>> promise;
+        /// Shared cancellation and lifecycle status object returned in the task handle.
         std::shared_ptr<api::OperationControl> control;
     };
 
-    /// Resolves one immediate runtime-library result and updates its operation status.
+    /// Resolves an immediate runtime-library result exactly once and synchronizes task status with its outcome.
+    /// @param promise Caller-facing promise that receives either the load outcome or its structured failure.
+    /// @param control Shared task state updated to `completed` or `failed` before notification.
+    /// @param outcome Owned success/failure value moved into the promise; success means no remote work remains pending.
     static void
     complete_library_task(const std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>>& promise,
                           const std::shared_ptr<api::OperationControl>& control,
@@ -1286,7 +1512,8 @@ private:
         promise->set_value(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)});
     }
 
-    /// Releases operation resources and resumes a held launch thread after the loader has reached a safe boundary.
+    /// Releases operation-owned remote resources after their last possible use and resumes a held launch thread.
+    /// Freeing the remote path is conditional because a timed-out `LoadLibraryW` may still be reading it.
     /// @param operation Owns the target process, remote thread, remote path, and optional entry-point thread handles.
     /// @param release_remote_path Whether the remote path allocation is no longer in use by LoadLibraryW.
     /// @return The Win32 error from a failed entry-point resume, if a live target thread could not be resumed.
@@ -1336,9 +1563,9 @@ private:
 #endif
     }
 
-    /// Completes and removes an active loader state after its remote thread reached a safe exit.
-    /// @param outcome Load result or the primary failure that should be reported to the caller.
-    /// @param release_remote_path Whether the remote loader path can be freed after thread completion.
+    /// Completes and removes the active loader state after a safe boundary permits resource cleanup.
+    /// @param outcome Final load result or primary failure to deliver; cleanup failures may replace or augment it.
+    /// @param release_remote_path True only after the remote loader can no longer read its path allocation.
     void finish_runtime_library(core::RuntimeLibraryLoadOutcome outcome, bool release_remote_path = true) {
         if (!runtime_library_load_)
             return;
@@ -1374,7 +1601,9 @@ private:
         }
     }
 
-    /// Reports failure but retains an in-flight remote thread until it reaches a safe cleanup event.
+    /// Reports a caller-visible failure but retains handles and remote memory until the thread reaches a safe cleanup
+    /// event.
+    /// @param outcome Structured failure to deliver now; later target callbacks still own native-resource cleanup.
     void abandon_runtime_library(core::RuntimeLibraryLoadOutcome outcome) {
         if (!runtime_library_load_ || runtime_library_load_->caller_completed)
             return;
@@ -1384,7 +1613,15 @@ private:
         operation.promise->set_value(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)});
     }
 
-    /// Validates a portable request, detects an existing image, and prepares its first remote operation stage.
+    /// Validates the request, verifies the selected target and image architecture, and starts the first loader stage.
+    /// A successful return can mean an immediate result was completed or an asynchronous operation is stored in the
+    /// session.
+    /// @param request Request to consume; its process and path are checked before remote memory is touched.
+    /// @param promise Caller completion channel for immediate validation results and later callback-driven completion.
+    /// @param control Shared cancellation and task-status state.
+    /// @param context Captured operation context propagated to subsequent loader events and telemetry.
+    /// @return Success when accepted or completed through the loader result channel; an error for direct setup
+    /// failures.
     [[nodiscard]] core::Result<void> begin_runtime_library_load(
         core::RuntimeLibraryLoadRequest request,
         const std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>>& promise,
@@ -1528,7 +1765,8 @@ private:
 #endif
     }
 
-    /// Runs a launched program to its PE entry point before injecting, after static loader initialization ends.
+    /// Continues a new process to its PE entry point so Windows static loader initialization finishes before injection.
+    /// @return Success after arming the private breakpoint and starting the wait, or a state/path/breakpoint error.
     [[nodiscard]] core::Result<void> start_runtime_entrypoint_wait() {
 #ifndef _WIN32
         return std::unexpected(detail::unsupported_platform());
@@ -1556,7 +1794,9 @@ private:
 #endif
     }
 
-    /// Starts a suspended remote LoadLibraryW thread using the matching system-module RVA.
+    /// Allocates the target path and starts `LoadLibraryW` at the matching target system-module RVA.
+    /// @return Success once the remote call is scheduled; setup failures are completed through the active load
+    /// operation.
     [[nodiscard]] core::Result<void> start_runtime_load_thread() {
 #ifndef _WIN32
         return std::unexpected(detail::unsupported_platform());
@@ -1647,7 +1887,8 @@ private:
 #endif
     }
 
-    /// Resolves and starts the patch initializer after the target has loaded the library.
+    /// Resolves the requested export RVA and starts the patch initializer in a remote thread.
+    /// @return Success once scheduled; missing exports or address overflow complete the load as structured failures.
     [[nodiscard]] core::Result<void> start_runtime_initializer() {
 #ifndef _WIN32
         return std::unexpected(detail::unsupported_platform());
@@ -1678,7 +1919,11 @@ private:
 #endif
     }
 
-    /// Starts a remote function call and arms DbgEng to process only its expected thread events internally.
+    /// Starts a remote function call on a helper thread while DbgEng owns engine calls and stop-event processing.
+    /// Expected start and wait state are armed first so callback matching cannot race the helper's create event.
+    /// @param start Target-process function address using the supported x64 thread-start ABI.
+    /// @param parameter Optional target-process argument; for `LoadLibraryW` it points to the remote path allocation.
+    /// @return Success after helper scheduling, or a setup diagnostic; later thread failure is deferred to a safe stop.
     [[nodiscard]] core::Result<void> start_runtime_remote_thread(std::uintptr_t start, void* parameter) {
 #ifndef _WIN32
         static_cast<void>(start);
@@ -1753,20 +1998,33 @@ private:
 #endif
     }
 
-    /// Couples a queued command with a rejection action used during shutdown.
+    /// Stores engine-thread work with the completion path used if shutdown rejects it before execution.
     struct QueuedCommand {
+        /// Work item run by the engine thread while the session accepts commands.
         Command execute;
+        /// Work item that resolves the caller promise with a shutdown error if execution never starts.
         Command reject;
     };
 
-    /// Stores a pending wait operation until DbgEng returns from WaitForEvent.
+    /// Stores one caller completion while DbgEng blocks waiting for the next translated stop.
+    /// Only the engine thread consumes or clears a pending wait, preventing competing execution completions.
     struct PendingWait {
+        /// Operation state updated for completion, cancellation, or failure.
         std::shared_ptr<api::OperationControl> control;
+        /// Callback that turns a stop reason into the requested value and fulfills its promise.
         std::function<void(const model::StopReason&)> complete;
+        /// Callback that fulfills the promise with an error when waiting cannot produce a normal stop.
         std::function<void(core::Error)> fail;
     };
 
-    /// Creates the type-erased completion callback shared by execution and pause waiters.
+    /// Builds stop/failure callbacks that adapt one typed promise to the common pending-wait representation.
+    /// @tparam Value Result type ultimately delivered to the caller's promise.
+    /// @tparam Finish Callable that converts a stop reason into `core::Result<Value>`.
+    /// @param promise Shared result channel owned by the returned callbacks.
+    /// @param control Cancellation and status state updated as the stop is processed.
+    /// @param finish Operation-specific projection from a generic stop reason to the requested result.
+    /// @param context Captured trace context restored when the engine later resolves the wait.
+    /// @return Move-ready callbacks that complete or fail the same promise exactly once.
     template <class Value, class Finish>
     [[nodiscard]] PendingWait make_pending_wait(std::shared_ptr<std::promise<core::Result<Value>>> promise,
                                                 std::shared_ptr<api::OperationControl> control, Finish finish,
@@ -1809,7 +2067,14 @@ private:
             }};
     }
 
-    /// Enqueues a command that resolves only after a translated stop event.
+    /// Queues an execution command and keeps its task pending until a translated stop event arrives.
+    /// @tparam Value Value produced after the target stops.
+    /// @tparam Begin Callable that starts the operation on the engine thread and returns a structured result.
+    /// @tparam Finish Callable that maps the observed stop reason to `Value`.
+    /// @param begin Operation-specific DbgEng start action; never runs on the caller thread.
+    /// @param finish Result conversion executed after `WaitForEvent` returns.
+    /// @param context Cancellation control and logical identity propagated through the wait.
+    /// @return Task fulfilled at stop, cancellation, timeout, shutdown, or start failure.
     template <class Value, class Begin, class Finish>
     [[nodiscard]] api::Task<core::Result<Value>> enqueue_wait(Begin begin, Finish finish,
                                                               api::OperationContext context) {
@@ -1858,7 +2123,10 @@ private:
         return api::Task<core::Result<Value>>{std::move(future), std::move(control)};
     }
 
-    /// Enqueues pause as an interrupt that can target an already-running wait.
+    /// Queues a pause request and attaches it to an existing DbgEng wait when the target is already running.
+    /// @param context Cancellation control and logical identity for this pause operation.
+    /// @return Task containing the resulting stop reason, including an immediate pause result for an already-stopped
+    /// target.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> enqueue_pause(api::OperationContext context) {
         const auto current_operation_id =
             context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
@@ -1933,7 +2201,11 @@ private:
         return api::Task<core::Result<model::StopReason>>{std::move(future), std::move(control)};
     }
 
-    /// Enqueues an immediate command and waits synchronously for its result.
+    /// Runs a small query through the engine queue and blocks the caller until its task resolves.
+    /// @tparam Value Result value returned by the callable.
+    /// @tparam Callable Engine-thread operation returning `core::Result<Value>`.
+    /// @param callable Operation to move into the queue; it must not call DbgEng from the caller thread.
+    /// @return Callable result or queue/cancellation failure. This wrapper is synchronous by contract.
     template <class Value, class Callable> [[nodiscard]] core::Result<Value> invoke_sync(Callable callable) const {
         auto* self = const_cast<WinDbgEngSession*>(this);
         api::OperationContext context;
@@ -1941,7 +2213,12 @@ private:
         return task.get();
     }
 
-    /// Wraps an immediate command in the repository Task result type.
+    /// Queues a non-waiting engine-thread command and exposes its completion through the repository task type.
+    /// @tparam Value Result value produced by the operation.
+    /// @tparam Callable Engine-thread operation returning `core::Result<Value>`.
+    /// @param callable Work item moved into the queue and invoked after cancellation checks.
+    /// @param context Cancellation and telemetry context associated with the caller.
+    /// @return Task fulfilled after the operation runs or is rejected/cancelled.
     template <class Value, class Callable>
     [[nodiscard]] api::Task<core::Result<Value>> enqueue_immediate(Callable callable, api::OperationContext context) {
         const auto current_operation_id =
@@ -1984,7 +2261,11 @@ private:
         return api::Task<core::Result<Value>>{std::move(future), std::move(control)};
     }
 
-    /// Places a command on the engine queue or resolves its promise with a queue error.
+    /// Places work on the serialized engine queue and installs a shutdown rejection that cannot strand its promise.
+    /// @tparam ResultType Exact type stored in the caller's promise, normally `core::Result<T>`.
+    /// @param command Engine-thread action to append after checking the session is still accepting commands.
+    /// @param promise Caller completion channel resolved immediately if shutdown has already begun.
+    /// @param context Captured telemetry context attached to the queued rejection path.
     template <class ResultType>
     void enqueue(Command command, const std::shared_ptr<std::promise<ResultType>>& promise,
                  telemetry::ContextSnapshot context = telemetry::capture_context()) {
@@ -2009,7 +2290,8 @@ private:
         queue_condition_.notify_one();
     }
 
-    /// Resolves active waiters with cancellation before native interfaces are released.
+    /// Cancels active execution and pause waiters before native interfaces and callback state are released.
+    /// Their completion callbacks receive a synthetic shutdown stop under each caller's captured operation context.
     void cancel_pending_waits() noexcept {
         clear_deadline();
         const model::StopReason shutdown_reason{model::StopReasonKind::unknown,     {}, {}, {}, {},
@@ -2028,7 +2310,8 @@ private:
         }
     }
 
-    /// Rejects commands that were queued but never reached the engine thread.
+    /// Atomically removes queued commands during shutdown and invokes each command's rejection completion outside the
+    /// queue lock.
     void reject_queued_commands() noexcept {
         std::deque<QueuedCommand> queued;
         {
@@ -2039,7 +2322,7 @@ private:
             command.reject();
     }
 
-    /// Arms the watchdog that prevents a DbgEng wait from hanging forever.
+    /// Starts one operation deadline for a blocking wait; repeated stage updates preserve the original deadline.
     void arm_deadline() noexcept {
 #ifdef _WIN32
         if (options_.operation_timeout.count() <= 0)
@@ -2051,7 +2334,7 @@ private:
 #endif
     }
 
-    /// Clears the active execution watchdog after a stop or terminal operation.
+    /// Removes the current wait deadline and clears its timeout latch after a stop or terminal transition.
     void clear_deadline() noexcept {
 #ifdef _WIN32
         std::scoped_lock lock(interrupt_mutex_);
@@ -2061,7 +2344,8 @@ private:
 #endif
     }
 
-    /// Fails active waiters with an explicit timeout diagnostic.
+    /// Fails every active wait task with one timeout diagnostic and clears pause state after the DbgEng wait is
+    /// interrupted.
     void fail_pending_timeout() noexcept {
         clear_deadline();
         const auto error = core::Error::make(
@@ -2080,7 +2364,11 @@ private:
         pause_requested_ = false;
     }
 
-    /// Runs the engine thread, initializes native interfaces, and owns every DbgEng call.
+    /// Initializes native interfaces and serially owns DbgEng calls, event pumping, and queued commands for the session
+    /// lifetime.
+    /// @param stop Stop token requested by the session destructor; the interrupt worker releases any blocking native
+    /// wait.
+    /// @param ready Startup promise fulfilled once initialization succeeds or its failure is known.
     void engine_loop(std::stop_token stop, std::promise<core::Result<void>> ready) {
         try {
 #ifdef _WIN32
@@ -2156,7 +2444,10 @@ private:
         }
     }
 
-    /// Starts a process on Windows or returns an explicit unsupported result elsewhere.
+    /// Validates and starts a child process, arranging private stdin/stdout/stderr handles before asking DbgEng to
+    /// create it.
+    /// @param request Portable launch settings; strings are converted and validated before the native call.
+    /// @return Success after process creation and output readers are scheduled, or an argument/resource/DbgEng error.
     [[nodiscard]] core::Result<void> begin_launch(const model::LaunchRequest& request) {
 #ifndef _WIN32
         static_cast<void>(request);
@@ -2266,7 +2557,9 @@ private:
 #endif
     }
 
-    /// Attaches to a process and relies on WaitForEvent for the initial attach event.
+    /// Attaches to one numeric local PID and leaves initial target-state discovery to `WaitForEvent`.
+    /// @param request Portable process locator; this backend rejects opaque or empty identities.
+    /// @return Success after DbgEng accepts attach and event pumping is armed, or an identity/native error.
     [[nodiscard]] core::Result<void> begin_attach(const model::AttachRequest& request) {
 #ifndef _WIN32
         static_cast<void>(request);
@@ -2296,7 +2589,10 @@ private:
 #endif
     }
 
-    /// Sets DbgEng execution status; actual execution begins only in pump_event's WaitForEvent call.
+    /// Sets the requested native execution status and records the expected stop classification for the next wait.
+    /// @param status DbgEng status such as GO, BREAK, step-into, or step-over.
+    /// @param expected Portable stop category to use only when callbacks do not provide a more specific cause.
+    /// @return Success after status is accepted, or a lifecycle/platform/DbgEng error.
     [[nodiscard]] core::Result<void> begin_execution(std::uint32_t status, model::StopReasonKind expected) {
 #ifndef _WIN32
         static_cast<void>(status);
@@ -2317,7 +2613,8 @@ private:
 #endif
     }
 
-    /// Creates a temporary breakpoint at the caller's return address for generic step-out behavior.
+    /// Uses the second stack frame's instruction address as a one-shot return breakpoint for generic step-out behavior.
+    /// @return Success after the breakpoint and execution wait are armed, or an error when no caller frame exists.
     [[nodiscard]] core::Result<void> begin_step_out() {
 #ifndef _WIN32
         return std::unexpected(detail::unsupported_platform());
@@ -2337,7 +2634,9 @@ private:
 #endif
     }
 
-    /// Detaches through IDebugClient and updates the cached lifecycle state.
+    /// Detaches all processes owned by the DbgEng client and resolves any loader task as abandoned.
+    /// @return Success after native detach, or a lifecycle/DbgEng error; target state may already have changed if
+    /// DbgEng failed late.
     [[nodiscard]] core::Result<void> detach_native() {
 #ifndef _WIN32
         return std::unexpected(detail::unsupported_platform());
@@ -2362,7 +2661,8 @@ private:
 #endif
     }
 
-    /// Terminates all target processes through DbgEng's client-level operation.
+    /// Terminates all processes owned by the client and fails any in-flight runtime-library request.
+    /// @return Success after DbgEng accepts termination, or a lifecycle/native error.
     [[nodiscard]] core::Result<void> terminate_native() {
 #ifndef _WIN32
         return std::unexpected(detail::unsupported_platform());
@@ -2385,7 +2685,8 @@ private:
     }
 
 #ifdef _WIN32
-    /// Initializes DbgEng interfaces and registers callbacks on this engine thread only.
+    /// Initializes COM and all DbgEng interfaces, configures symbol behavior, and registers session-owned callbacks.
+    /// @return Success when every required interface and callback is ready, or the first native initialization failure.
     [[nodiscard]] core::Result<void> initialize_native() {
         const HRESULT com_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         com_initialized_ = SUCCEEDED(com_result);
@@ -2436,7 +2737,7 @@ private:
         return {};
     }
 
-    /// Signals the documented cross-thread DbgEng interrupt path.
+    /// Sets the interrupt-worker request bit and wakes its condition variable; it performs no DbgEng call itself.
     void request_interrupt() noexcept {
         {
             std::scoped_lock lock(interrupt_mutex_);
@@ -2445,7 +2746,8 @@ private:
         interrupt_condition_.notify_one();
     }
 
-    /// Waits for an interrupt request and calls only the DbgEng method documented as cross-thread safe.
+    /// Waits for pause, timeout, or shutdown and invokes only `SetInterrupt`, the DbgEng call permitted off-thread.
+    /// @param stop Stop token used to end the helper after the engine thread has joined.
     void interrupt_loop(std::stop_token stop) noexcept {
         std::unique_lock lock(interrupt_mutex_);
         while (!stop.stop_requested()) {
@@ -2493,7 +2795,9 @@ private:
         }
     }
 
-    /// Unregisters callbacks before releasing native interfaces and COM state.
+    /// Ends owned targets when needed, unregisters callbacks, releases interfaces in dependency order, and balances COM
+    /// initialization. Callback owners outlive client release because DbgEng may retain a reference while unwinding its
+    /// final event.
     void shutdown_native() noexcept {
         if (client_) {
             const auto current = state();
@@ -2527,7 +2831,9 @@ private:
         com_initialized_ = false;
     }
 
-    /// Waits for one stop while the interrupt/watchdog thread bounds the otherwise blocking DbgEng call.
+    /// Waits for one DbgEng event, translates its callback payload, resolves waiters, and dispatches user sinks after
+    /// callbacks return. The interrupt/watchdog thread bounds this otherwise blocking call; callback paths only capture
+    /// immutable data.
     void pump_event() {
         if (pending_ && pending_->control->cancellation().stop_requested())
             request_interrupt();
@@ -2728,7 +3034,9 @@ private:
         dispatch_sink_events();
     }
 
-    /// Consumes thread events while allowing unrelated target threads to run during remote library loading.
+    /// Consumes the buffered thread callback and either advances the matching loader thread or resumes unrelated target
+    /// activity.
+    /// @return True when the event was consumed internally and normal stop publication should be skipped.
     [[nodiscard]] bool consume_runtime_library_thread_event() {
         if (!runtime_library_load_ || !thread_event_pending_)
             return false;
@@ -2839,7 +3147,9 @@ private:
 #endif
     }
 
-    /// Continues unrelated target thread events while keeping the remote library operation pending.
+    /// Resumes execution after an unrelated thread callback while preserving the active remote-load state.
+    /// @return True when DbgEng accepted GO and event pumping should continue; false when the operation must be
+    /// abandoned.
     [[nodiscard]] bool resume_runtime_library_after_thread_event() {
         last_stop_reason_ = model::StopReason{};
         expected_stop_kind_ = model::StopReasonKind::unknown;
@@ -2858,7 +3168,10 @@ private:
         return true;
     }
 
-    /// Transfers the helper's completed CreateRemoteThread result to the DbgEng-owned operation state.
+    /// Waits briefly for, then atomically transfers, the helper's CreateRemoteThread result to the engine-owned
+    /// operation.
+    /// @param wait Maximum condition-variable wait; zero performs a nonblocking readiness check.
+    /// @return True only when a thread handle was transferred successfully; failure is stored for later stop handling.
     [[nodiscard]] bool adopt_remote_thread_creation_result(std::chrono::milliseconds wait) {
         if (!runtime_library_load_ || runtime_library_load_->remote_thread_creation == nullptr)
             return false;
@@ -2893,7 +3206,8 @@ private:
         return false;
     }
 
-    /// Requests a visible debuggee stop before reporting a remote-call setup failure.
+    /// Stores a remote-call setup failure and asks DbgEng for a visible stop before reporting it to the caller.
+    /// @param failure Structured failure retained until the target reaches the cleanup boundary.
     void defer_runtime_library_failure_until_stop(core::RuntimeLibraryLoadOutcome failure) {
         if (!runtime_library_load_)
             return;
@@ -2904,7 +3218,9 @@ private:
         arm_deadline();
     }
 
-    /// Consumes the private entry-point breakpoint used to wait out launch-time Windows loader initialization.
+    /// Handles the private launch-entry breakpoint, holds the application thread, and starts runtime-library work.
+    /// @return True when this stop belonged to the internal entry-point wait and was consumed; false for ordinary
+    /// stops.
     [[nodiscard]] bool consume_runtime_library_entrypoint_breakpoint() {
         if (!runtime_library_load_ || runtime_library_load_->stage != RuntimeLibraryStage::waiting_for_entrypoint ||
             !runtime_library_load_->entrypoint_breakpoint_id ||
@@ -2946,7 +3262,8 @@ private:
 #endif
     }
 
-    /// Emits the final stopped notification after an internal loader thread event is consumed.
+    /// Publishes a synthetic stopped notification after an internal loader-thread event has been consumed.
+    /// @param description User-facing reason attached to the stop; must not include target memory or native handles.
     void emit_runtime_library_stop(std::string description) {
         clear_deadline();
         const model::StopReason reason{
@@ -2967,7 +3284,8 @@ private:
         expected_stop_kind_ = model::StopReasonKind::unknown;
     }
 
-    /// Updates portable process/thread identities after a DbgEng wait returns.
+    /// Refreshes cached portable process and thread IDs after DbgEng has left its wait call; failed individual queries
+    /// leave prior IDs intact.
     void refresh_context_ids() {
         ULONG process{};
         ULONG thread{};
@@ -2977,7 +3295,7 @@ private:
             current_thread_id_ = model::ThreadId{std::to_string(thread)};
     }
 
-    /// Captures the operating-system thread that generated the last DbgEng event, independently of selection state.
+    /// Maps DbgEng's event-thread engine index to a system thread ID without changing the selected thread context.
     void refresh_event_thread_system_id() {
 #ifdef _WIN32
         event_thread_system_id_.reset();
@@ -3001,7 +3319,8 @@ private:
 #endif
     }
 
-    /// Captures a callback breakpoint without calling application code or waiting from the callback.
+    /// Captures one native breakpoint hit, updates its generic hit count, and defers user event delivery.
+    /// @param native_id DbgEng breakpoint ID used to resolve the private-to-portable code/watchpoint mapping.
     void on_breakpoint(ULONG native_id) {
         const auto code = native_to_breakpoint_.find(native_id);
         if (code != native_to_breakpoint_.end()) {
@@ -3044,7 +3363,10 @@ private:
         }
     }
 
-    /// Captures an exception record into a portable value before DbgEng may invalidate it.
+    /// Copies the native exception code and address into a portable event before DbgEng may invalidate the callback
+    /// record.
+    /// @param record Callback-owned exception structure; only scalar code/address values are retained.
+    /// @param first_chance Nonzero when Windows is reporting the first-chance notification.
     void on_exception(const EXCEPTION_RECORD64& record, ULONG first_chance) {
         if (process_created_pending_ && !initial_system_breakpoint_seen_ && first_chance != 0 &&
             record.ExceptionCode == EXCEPTION_BREAKPOINT) {
@@ -3071,12 +3393,13 @@ private:
                                      }});
     }
 
-    /// Captures a process callback and defers snapshot queries until WaitForEvent has returned.
+    /// Marks process creation so the engine thread can query and publish a snapshot after `WaitForEvent` returns.
     void on_process_created() {
         process_created_pending_ = true;
     }
 
-    /// Captures process termination without re-entering DbgEng from the callback.
+    /// Records the process exit code and emits an immutable exit event without re-entering DbgEng from the callback.
+    /// @param code Native process exit status copied into the portable signed result field.
     void on_process_exited(ULONG code) {
         process_exited_ = true;
         last_stop_reason_ = model::StopReason{
@@ -3087,7 +3410,8 @@ private:
                                      }});
     }
 
-    /// Captures a thread callback for later enumeration refresh.
+    /// Buffers a thread-create notification until event-thread identity can be refreshed outside the callback.
+    /// @param start_offset Target start address supplied by DbgEng; used to recognize an expected remote loader thread.
     void on_thread_created(ULONG64 start_offset) {
         thread_event_pending_ = true;
         thread_event_kind_ = ThreadEventKind::created;
@@ -3097,7 +3421,9 @@ private:
                 model::StopReasonKind::thread_event, {}, {}, current_thread_id_, {}, "Thread created"};
     }
 
-    /// Captures a thread exit callback until WaitForEvent refreshes the event thread identity.
+    /// Buffers a thread-exit notification until `WaitForEvent` returns and the event thread can be mapped to its system
+    /// ID.
+    /// @param code Native thread exit status, later replaced by the owned thread handle's result when available.
     void on_thread_exited(ULONG code) {
         thread_event_pending_ = true;
         thread_event_kind_ = ThreadEventKind::exited;
@@ -3107,7 +3433,8 @@ private:
                 model::StopReason{model::StopReasonKind::thread_event, {}, {}, current_thread_id_, {}, "Thread exited"};
     }
 
-    /// Emits one captured thread-exit event after the event thread identity has been refreshed.
+    /// Publishes a captured thread-exit event after the engine thread has refreshed the exiting system-thread identity.
+    /// @param code Thread exit status copied from the callback payload.
     void emit_thread_exit_event(ULONG code) {
         emit_event(model::DebugEvent{0U, model::EventKind::thread_exited, model::ThreadExitedEvent {
                                          current_process_id_,
@@ -3116,7 +3443,11 @@ private:
                                      }});
     }
 
-    /// Captures a loaded module from callback parameters without performing symbol work in the callback.
+    /// Captures loaded-image identity and range from callback-owned strings without querying symbols reentrantly.
+    /// @param base Target image base address supplied by DbgEng.
+    /// @param size Loaded image extent in target bytes.
+    /// @param name DbgEng module label; null is normalized to an empty string before retention.
+    /// @param image Native image name/path; null falls back to the module label.
     void on_module_loaded(ULONG64 base, ULONG size, PCSTR name, PCSTR image) {
         const std::string module_name = name != nullptr ? name : "";
         const std::string module_path = image != nullptr ? image : module_name;
@@ -3135,7 +3466,9 @@ private:
                 model::StopReason{model::StopReasonKind::module_event, {}, {}, current_thread_id_, {}, "Module loaded"};
     }
 
-    /// Captures a module unload callback as an immutable generic event.
+    /// Converts a module-unload callback into an immutable generic event without symbol queries.
+    /// @param base Target image base being unloaded.
+    /// @param name Callback-owned base image name; null is normalized to empty text before retention.
     void on_module_unloaded(ULONG64 base, PCSTR name) {
         emit_event(
             model::DebugEvent{0U, model::EventKind::module_unloaded,
@@ -3143,13 +3476,16 @@ private:
                                                          name != nullptr ? name : ""}});
     }
 
-    /// Appends an event and defers sink delivery until after native callback return.
+    /// Assigns the shared cross-thread sequence and queues an event for post-callback sink delivery.
+    /// @param event Generic payload whose sequence is replaced by `EventDelivery`; the owned sequenced copy is
+    /// retained.
     void emit_event(model::DebugEvent event) {
         event = event_delivery_->record(std::move(event));
         sink_events_.push_back(event);
     }
 
-    /// Delivers captured events after WaitForEvent has returned to the engine loop.
+    /// Drains callback events in sequence order and invokes a copied sink only after leaving native callback context.
+    /// Sink exceptions are swallowed so user code cannot unwind through the engine loop.
     void dispatch_sink_events() {
         while (!sink_events_.empty()) {
             auto event = std::move(sink_events_.front());
@@ -3165,7 +3501,8 @@ private:
         }
     }
 
-    /// Emits the final stop event after WaitForEvent returns, preserving callback-before-stop ordering.
+    /// Appends the stop notification after all callback payloads from the same wait, preserving event ordering.
+    /// @param reason Translated stop classification and optional breakpoint, thread, or exception details.
     void emit_execution_stopped(const model::StopReason& reason) {
         emit_event(
             model::DebugEvent{0U, model::EventKind::execution_stopped, model::ExecutionStoppedEvent {
@@ -3174,7 +3511,9 @@ private:
                               }});
     }
 
-    /// Quotes one UTF-16 command-line token using the Windows backslash-and-quote parsing rules.
+    /// Quotes one UTF-16 argument token using Windows command-line backslash/quote rules, including trailing slashes.
+    /// @param value Unquoted token; it is treated as one argument even when empty or containing spaces/quotes.
+    /// @return A quoted token suitable for appending to the command line passed to DbgEng.
     [[nodiscard]] static std::wstring quote_command_line(std::wstring_view value) {
         std::wstring result{L"\""};
         std::size_t backslashes{};
@@ -3195,7 +3534,10 @@ private:
         return result;
     }
 
-    /// Builds a sorted UTF-16 environment block while applying validated per-launch overrides.
+    /// Builds the double-NUL-terminated UTF-16 environment block, optionally inheriting and case-folding overrides.
+    /// @param request Launch environment policy and UTF-8 name/value overrides to validate and convert.
+    /// @return Sorted native block ready for `CreateProcess2Wide`, or a structured error for invalid text or OS lookup
+    /// failure.
     [[nodiscard]] static core::Result<std::wstring> make_environment_block(const model::LaunchRequest& request) {
         using EnvironmentEntry = std::pair<std::wstring, std::wstring>;
         std::map<std::wstring, EnvironmentEntry, std::less<>> entries;
@@ -3255,7 +3597,9 @@ private:
 
 #endif
 
-    /// Converts a native register value into endian-preserving portable bytes.
+    /// Copies the active DbgEng scalar/vector union member into byte storage without numeric reinterpretation.
+    /// @param value Native register value whose `Type` selects the valid union member.
+    /// @return Bytes in the target's reported little-endian storage order, or empty bytes for an unsupported type.
 #ifdef _WIN32
     [[nodiscard]] static core::Bytes register_bytes(const DEBUG_VALUE& value) {
         const auto copy = [](const void* source, std::size_t size) {
@@ -3286,7 +3630,10 @@ private:
         }
     }
 
-    /// Maps a register name to the generic descriptor roles used by consumers.
+    /// Derives generic register roles from a DbgEng name while preserving the caller's spelling in the descriptor.
+    /// @param name Register spelling supplied by DbgEng or the portable request.
+    /// @param bits Width assigned by the caller from DbgEng's register description/value kind.
+    /// @return Descriptor with instruction, stack, frame, flags, and vector roles inferred from normalized spelling.
     [[nodiscard]] static model::Register register_descriptor(std::string name, std::uint32_t bits) {
         const auto upper = [&] {
             std::string result = name;
@@ -3305,7 +3652,9 @@ private:
         return descriptor;
     }
 
-    /// Resolves a native breakpoint object by its DbgEng identifier.
+    /// Obtains a temporary COM owner for a native breakpoint referenced by its DbgEng ID.
+    /// @param native_id DbgEng-local breakpoint ID from the private mapping table.
+    /// @return Owned interface reference, or the native `GetBreakpointById` failure.
     [[nodiscard]] core::Result<detail::NativePtr<IDebugBreakpoint>> breakpoint_object(ULONG native_id) {
         detail::NativePtr<IDebugBreakpoint> result;
         const HRESULT status = control_.get()->GetBreakpointById(native_id, result.put());
@@ -3314,14 +3663,16 @@ private:
         return result;
     }
 
-    /// Refreshes one portable process snapshot from the current DbgEng target.
+    /// Returns the selected process snapshot through the engine-owned query path.
+    /// @return Portable process metadata or an unsupported/native query error.
     [[nodiscard]] core::Result<model::Process> current_process_native() const {
         if (!system_objects_)
             return std::unexpected(detail::unsupported_platform());
         return const_cast<WinDbgEngSession*>(this)->query_current_process();
     }
 
-    /// Queries the current process on the engine thread.
+    /// Reads the selected process identity, executable label, and execution state while updating the cached PID.
+    /// @return Current process snapshot, or the first required system-object query failure.
     [[nodiscard]] core::Result<model::Process> query_current_process() {
         ULONG system_id{};
         if (const HRESULT status = system_objects_.get()->GetCurrentProcessSystemId(&system_id); FAILED(status))
@@ -3342,7 +3693,8 @@ private:
         return model::Process{current_process_id_, image, {}, process_state, std::nullopt, options_.target_description};
     }
 
-    /// Enumerates process IDs and returns portable process snapshots.
+    /// Enumerates DbgEng system PIDs and enriches the selected one when a current-process query succeeds.
+    /// @return All enumerated processes with unknown state for nonselected entries, or an enumeration error.
     [[nodiscard]] core::Result<std::vector<model::Process>> processes_native() {
         ULONG count{};
         if (const HRESULT status = system_objects_.get()->GetNumberProcesses(&count); FAILED(status))
@@ -3374,7 +3726,9 @@ private:
         return result;
     }
 
-    /// Converts an opaque local process identity to a DbgEng process index and selects it.
+    /// Resolves a decimal PID to its current DbgEng engine index, then selects that index without exposing it publicly.
+    /// @param process Portable process identity; nonnumeric, partial, or absent identities are rejected.
+    /// @return Success after selection and cache update, or unsupported/invalid/native error.
     [[nodiscard]] core::Result<void> select_process_native(model::ProcessId process) {
         ULONG native_process_id{};
         const auto [end, error] =
@@ -3407,7 +3761,8 @@ private:
         return {};
     }
 
-    /// Reads the selected process's opaque identity from DbgEng system objects.
+    /// Reads and caches the selected local process PID from DbgEng's system-object interface.
+    /// @return Decimal portable process identity, or the DbgEng query error.
     [[nodiscard]] core::Result<model::ProcessId> current_process_id_native() {
         ULONG native_process_id{};
         if (const HRESULT status = system_objects_.get()->GetCurrentProcessSystemId(&native_process_id); FAILED(status))
@@ -3416,7 +3771,8 @@ private:
         return current_process_id_;
     }
 
-    /// Enumerates system thread IDs and identifies the selected thread without changing other contexts.
+    /// Enumerates system thread IDs and marks the cached selection without changing DbgEng's thread context.
+    /// @return Portable thread snapshots, or a native enumeration failure.
     [[nodiscard]] core::Result<std::vector<model::Thread>> threads_native() {
         ULONG count{};
         if (const HRESULT status = system_objects_.get()->GetNumberThreads(&count); FAILED(status))
@@ -3440,7 +3796,9 @@ private:
         return result;
     }
 
-    /// Converts a system thread identity to an engine thread index and selects it.
+    /// Resolves a decimal system TID to its current DbgEng engine index and selects that index.
+    /// @param thread Portable thread identity; opaque locators and IDs outside the current process are rejected.
+    /// @return Success after selection/cache update, or unsupported/invalid/native error.
     [[nodiscard]] core::Result<void> select_thread_native(model::ThreadId thread) {
         ULONG count{};
         if (const HRESULT status = system_objects_.get()->GetNumberThreads(&count); FAILED(status))
@@ -3472,7 +3830,8 @@ private:
         return {};
     }
 
-    /// Reads the currently selected system thread identity.
+    /// Reads and caches the selected system thread ID from DbgEng.
+    /// @return Decimal portable thread identity, or the DbgEng query error.
     [[nodiscard]] core::Result<model::ThreadId> current_thread_native() {
         ULONG id{};
         if (const HRESULT status = system_objects_.get()->GetCurrentThreadSystemId(&id); FAILED(status))
@@ -3481,7 +3840,9 @@ private:
         return current_thread_id_;
     }
 
-    /// Enumerates register descriptions and derives portable role flags from names.
+    /// Enumerates selected-context register descriptions and derives portable role flags from DbgEng names.
+    /// @param thread Optional system TID to select before querying; absence preserves the current selected thread.
+    /// @return Descriptors for native registers DbgEng can describe, or a selection/count-query error.
     [[nodiscard]] core::Result<std::vector<model::Register>> registers_native(std::optional<model::ThreadId> thread) {
         if (thread) {
             auto selected = select_thread_native(*thread);
@@ -3506,7 +3867,10 @@ private:
         return result;
     }
 
-    /// Reads one native register and converts its scalar/vector bytes.
+    /// Selects the requested context, resolves one native register name, and copies its active scalar/vector bytes.
+    /// @param name Register spelling passed to DbgEng; the `RFLAGS` alias is retried as `efl` for compatibility.
+    /// @param thread Optional system TID whose register context is selected first.
+    /// @return Portable descriptor and little-endian bytes, or selection/name/value failure.
     [[nodiscard]] core::Result<model::RegisterValue> read_register_native(const std::string& name,
                                                                           std::optional<model::ThreadId> thread) {
         if (thread) {
@@ -3535,7 +3899,9 @@ private:
         return model::RegisterValue{std::move(descriptor), register_bytes(value), model::ByteOrder::little};
     }
 
-    /// Reads every available register, preserving partial descriptions as a best-effort query.
+    /// Reads every descriptor and keeps successful values even when an individual register read fails.
+    /// @param thread Optional system TID selected once before descriptor enumeration.
+    /// @return Best-effort values, or an error if context selection or initial enumeration fails.
     [[nodiscard]] core::Result<std::vector<model::RegisterValue>>
     read_registers_native(std::optional<model::ThreadId> thread) {
         auto descriptions = registers_native(thread);
@@ -3551,7 +3917,9 @@ private:
         return result;
     }
 
-    /// Reads the instruction offset reported by IDebugControl.
+    /// Reads the selected thread's instruction offset from DbgEng's register context.
+    /// @param thread Optional system TID selected before the instruction register is queried.
+    /// @return Target-space instruction address, or thread-selection/register-query error.
     [[nodiscard]] core::Result<core::Address> instruction_pointer_native(std::optional<model::ThreadId> thread) {
         if (thread) {
             auto selected = select_thread_native(*thread);
@@ -3564,7 +3932,10 @@ private:
         return core::Address{process_space_, offset};
     }
 
-    /// Reads a bounded virtual range while preserving requested and transferred sizes.
+    /// Reads one bounded target virtual range and preserves short reads instead of claiming the request was complete.
+    /// @param address Target address whose offset is passed to `ReadVirtual`.
+    /// @param size Requested byte count, rejected if it cannot fit DbgEng's `ULONG` transfer argument.
+    /// @return Requested size, actual bytes, and transferred count; a zero-byte native failure is returned as an error.
     [[nodiscard]] core::Result<model::MemoryReadResult> read_memory_native(core::Address address, std::size_t size) {
         if (size > (std::numeric_limits<ULONG>::max)())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -3581,7 +3952,10 @@ private:
         return model::MemoryReadResult{address, size, core::Bytes{std::move(result)}, transferred};
     }
 
-    /// Writes a bounded virtual range and rejects partial writes as a generic I/O failure.
+    /// Writes one target virtual range and treats any short native transfer as a failed write.
+    /// @param address Target address whose offset is passed to `WriteVirtual`.
+    /// @param bytes Owned source bytes; the caller copied any borrowed view before this engine-thread call.
+    /// @return Success only when every requested byte was written, otherwise an argument/native/I/O error.
     [[nodiscard]] core::Result<void> write_memory_native(core::Address address, const std::vector<core::Byte>& bytes) {
         if (bytes.size() > (std::numeric_limits<ULONG>::max)())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -3595,7 +3969,10 @@ private:
         return {};
     }
 
-    /// Queries virtual memory mappings page by page through IDebugDataSpaces.
+    /// Walks target virtual mappings from address zero with a hard iteration cap and stops on invalid/unqueryable
+    /// ranges.
+    /// @return Committed regions and their coarse read/write/execute permissions; a query failure ends the best-effort
+    /// scan.
     [[nodiscard]] core::Result<std::vector<model::MemoryRegion>> memory_regions_native() {
         std::vector<model::MemoryRegion> result;
         ULONG64 address{};
@@ -3691,7 +4068,7 @@ private:
         return {};
     }
 
-    /// Restores DbgEng's previous instruction/source interpretation after a source-level step stops.
+    /// Restores the saved DbgEng code level once the source-step wait ends; no-op for instruction-level operations.
     void restore_code_level_after_step() noexcept {
         if (!previous_code_level_)
             return;
@@ -3699,7 +4076,10 @@ private:
         previous_code_level_.reset();
     }
 
-    /// Walks native stack frames and resolves symbols by offset where available.
+    /// Walks at most the requested number of native frames and adds best-effort symbol, module, and PDB source data.
+    /// @param thread Optional system TID selected before walking; absent preserves the current context.
+    /// @param maximum_frames Requested frame count, clamped to 256 before allocating native frame storage.
+    /// @return Portable frames in native stack order, or a thread-selection/DbgEng stack-walk error.
     [[nodiscard]] core::Result<std::vector<model::StackFrame>> stack_trace_native(std::optional<model::ThreadId> thread,
                                                                                   std::size_t maximum_frames) {
         if (thread) {
@@ -3747,7 +4127,9 @@ private:
         return result;
     }
 
-    /// Enumerates DbgEng module metadata and symbol availability.
+    /// Enumerates loaded module names, paths, ranges, and symbol readiness, repairing executable aliases when DbgEng
+    /// reports only a basename.
+    /// @return Portable loaded-module records, or an error from the required module-count query.
     [[nodiscard]] core::Result<std::vector<model::Module>> modules_native() {
         ULONG loaded{};
         ULONG unloaded{};
@@ -3763,7 +4145,10 @@ private:
         const auto executable_stem_utf8 =
             executable_path ? detail::wide_to_utf8(std::filesystem::path{*executable_path}.stem().wstring())
                             : std::nullopt;
-        /// Compares DbgEng's ASCII module identifiers without changing non-ASCII path bytes.
+        /// Compares DbgEng's ASCII module identifiers without changing bytes outside ASCII case-folding.
+        /// @param left First DbgEng identifier or executable name.
+        /// @param right Second identifier; byte length and ASCII-insensitive spelling must match.
+        /// @return True when both identifiers are equal under ASCII case-insensitive comparison.
         const auto equal_ignoring_ascii_case = [](std::string_view left, std::string_view right) {
             return left.size() == right.size() &&
                    std::ranges::equal(left, right, [](unsigned char left_character, unsigned char right_character) {
@@ -3802,7 +4187,8 @@ private:
         return result;
     }
 
-    /// Gets the selected local target's absolute executable path when Windows permits process queries.
+    /// Queries Windows for the selected local process's absolute image path using a temporary query-only handle.
+    /// @return Full UTF-16 path when the PID, access check, and path query succeed; otherwise no value.
     [[nodiscard]] std::optional<std::wstring> current_process_image_path_native() {
         ULONG process_id{};
         if (!system_objects_ || FAILED(system_objects_.get()->GetCurrentProcessSystemId(&process_id)))
@@ -3820,7 +4206,9 @@ private:
         return image_path;
     }
 
-    /// Resolves one symbol through IDebugSymbols::GetOffsetByName.
+    /// Resolves a symbol through DbgEng's current module/symbol search context.
+    /// @param name NUL-terminated symbol spelling copied from the portable request.
+    /// @return Target process-space address, or the native symbol lookup failure.
     [[nodiscard]] core::Result<core::Address> resolve_symbol_native(const std::string& name) {
         ULONG64 offset{};
         const HRESULT status = symbols_.get()->GetOffsetByName(name.c_str(), &offset);
@@ -3829,7 +4217,12 @@ private:
         return core::Address{process_space_, offset};
     }
 
-    /// Installs and records one code breakpoint while keeping its native ID private.
+    /// Installs one enabled native code breakpoint and records both directions of its private ID mapping.
+    /// @param address Target instruction address; only the offset is passed to DbgEng.
+    /// @param kind Portable classification retained in the model even where native kinds map to code breakpoints.
+    /// @param one_shot Whether event processing should remove this record after its first hit.
+    /// @return Portable breakpoint record, or a native creation/configuration error; partial native setup is released
+    /// by RAII.
     [[nodiscard]] core::Result<model::Breakpoint> add_breakpoint_native(core::Address address,
                                                                         model::BreakpointKind kind, bool one_shot) {
         ULONG native_type = DEBUG_BREAKPOINT_CODE;
@@ -3854,7 +4247,10 @@ private:
         return value;
     }
 
-    /// Converts a generic breakpoint ID to a native enabled flag update.
+    /// Updates the DbgEng enable bit and then mirrors the committed state in the portable breakpoint record.
+    /// @param id Backend-owned breakpoint identity that must still have a native mapping.
+    /// @param enabled Desired armed/disarmed state; unrelated native flag bits are preserved.
+    /// @return Success after both native and cached updates, or unknown-ID/interface/DbgEng error.
     [[nodiscard]] core::Result<void> set_breakpoint_enabled_native(model::BreakpointId id, bool enabled) {
         const auto iterator = breakpoint_native_.find(id);
         if (iterator == breakpoint_native_.end())
@@ -3876,7 +4272,9 @@ private:
         return {};
     }
 
-    /// Removes a native breakpoint and all generic lookup mappings.
+    /// Removes one DbgEng breakpoint and erases its portable record plus both identity mappings.
+    /// @param id Backend-owned breakpoint identity; unknown or already removed IDs are rejected.
+    /// @return Success after native removal and mapping cleanup, or an ID/native removal error.
     [[nodiscard]] core::Result<void> remove_breakpoint_native(model::BreakpointId id) {
         const auto iterator = breakpoint_native_.find(id);
         if (iterator == breakpoint_native_.end())
@@ -3893,7 +4291,11 @@ private:
         return {};
     }
 
-    /// Installs a DbgEng data breakpoint and maps the generic access semantics.
+    /// Installs a data breakpoint with DbgEng read/write access flags and records its portable identity mappings.
+    /// @param address First watched target byte; the address space is represented by this session's process context.
+    /// @param size Watched width passed to DbgEng; hardware/provider limits are reported by native setup failure.
+    /// @param access Requested read/write mode; execute-only cannot be represented by a data breakpoint.
+    /// @return Portable watchpoint record, or unsupported/native setup error.
     [[nodiscard]] core::Result<model::Watchpoint> add_watchpoint_native(core::Address address, std::size_t size,
                                                                         model::WatchpointAccess access) {
         if (access == model::WatchpointAccess::execute)
@@ -3926,7 +4328,10 @@ private:
         return value;
     }
 
-    /// Updates a data breakpoint enabled flag using the same native mechanism as code breakpoints.
+    /// Changes the native enable bit for one data breakpoint while preserving unrelated DbgEng flags.
+    /// @param id Backend-owned watchpoint identity that must still have a native mapping.
+    /// @param enabled Desired armed/disarmed state.
+    /// @return Success after the cached record is updated, or an unknown-ID/interface/DbgEng error.
     [[nodiscard]] core::Result<void> set_watchpoint_enabled_native(model::WatchpointId id, bool enabled) {
         const auto iterator = watchpoint_native_.find(id);
         if (iterator == watchpoint_native_.end())
@@ -3948,7 +4353,9 @@ private:
         return {};
     }
 
-    /// Removes a native data breakpoint and its generic mappings.
+    /// Removes one DbgEng data breakpoint and erases its portable record and identity mappings.
+    /// @param id Backend-owned watchpoint identity; unknown or already removed IDs are rejected.
+    /// @return Success after native removal and mapping cleanup, or an ID/native removal error.
     [[nodiscard]] core::Result<void> remove_watchpoint_native(model::WatchpointId id) {
         const auto iterator = watchpoint_native_.find(id);
         if (iterator == watchpoint_native_.end())
@@ -3968,10 +4375,15 @@ private:
     /// Receives DbgEng event callbacks and captures only immutable values before returning.
     class EventCallbacks final : public IDebugEventCallbacks, public detail::CallbackBase {
     public:
-        /// Associates callbacks with one engine-thread-owned session.
+        /// Binds callbacks to the session whose mutable state is owned by the engine thread.
+        /// @param owner Non-owning session pointer; the session retains this object until after the client releases it.
         explicit EventCallbacks(WinDbgEngSession* owner) : owner_(owner) {}
 
-        /// Supports the COM identity query required by DbgEng callback registration.
+        /// Implements the COM identity query used by DbgEng callback registration.
+        /// @param identifier Requested interface IID.
+        /// @param object Receives the supported interface pointer or null on failure; must be non-null.
+        /// @return `S_OK` with an added reference for supported IIDs, `E_INVALIDARG` for a null slot, or
+        /// `E_NOINTERFACE`.
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID identifier, PVOID* object) override {
             if (object == nullptr)
                 return E_INVALIDARG;
@@ -3984,17 +4396,22 @@ private:
             return E_NOINTERFACE;
         }
 
-        /// Adds one DbgEng callback reference.
+        /// Adds one COM reference when DbgEng retains this callback object.
+        /// @return Updated reference count; object deletion remains owned by the session.
         ULONG STDMETHODCALLTYPE AddRef() override {
             return CallbackBase::AddRef();
         }
 
-        /// Releases one DbgEng callback reference.
+        /// Drops one DbgEng-held COM reference without deleting the session-owned callback object.
+        /// @return Remaining reference count, clamped to zero by the shared callback base.
         ULONG STDMETHODCALLTYPE Release() override {
             return CallbackBase::Release();
         }
 
-        /// Requests all target and engine events needed for generic translation.
+        /// Supplies the event mask for lifecycle, breakpoint, exception, and state notifications translated by this
+        /// adapter.
+        /// @param mask Required output slot for the event-category bitmask; null is rejected.
+        /// @return `S_OK` after writing the mask, or `E_INVALIDARG` for a null output pointer.
         HRESULT STDMETHODCALLTYPE GetInterestMask(PULONG mask) override {
             if (mask == nullptr)
                 return E_INVALIDARG;
@@ -4006,7 +4423,9 @@ private:
             return S_OK;
         }
 
-        /// Captures a code or data breakpoint ID and returns a stop status.
+        /// Captures the native breakpoint ID for portable lookup and asks DbgEng to stop at the hit.
+        /// @param breakpoint Callback-scoped breakpoint interface; null still produces a break status.
+        /// @return `DEBUG_STATUS_BREAK` so the engine returns to wait-loop processing.
         HRESULT STDMETHODCALLTYPE Breakpoint(PDEBUG_BREAKPOINT breakpoint) override {
             if (breakpoint != nullptr) {
                 ULONG id{};
@@ -4016,36 +4435,73 @@ private:
             return DEBUG_STATUS_BREAK;
         }
 
-        /// Ignores debuggee-state notifications because the explicit wait result owns stop completion.
-        HRESULT STDMETHODCALLTYPE ChangeDebuggeeState(ULONG, ULONG64) override {
+        /// Ignores fine-grained debuggee-state changes because the completed wait publishes one coherent stop.
+        /// @param flags Native state-change bitmask, intentionally not translated into separate public events.
+        /// @param argument Native change-specific value, not retained beyond this callback.
+        /// @return `DEBUG_STATUS_NO_CHANGE`; this callback does not alter target execution.
+        HRESULT STDMETHODCALLTYPE ChangeDebuggeeState([[maybe_unused]] ULONG flags,
+                                                      [[maybe_unused]] ULONG64 argument) override {
             return DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Ignores engine-state notifications that do not represent a target event.
-        HRESULT STDMETHODCALLTYPE ChangeEngineState(ULONG, ULONG64) override {
+        /// Ignores engine configuration changes that do not represent a target stop or lifecycle event.
+        /// @param flags Native engine-state bitmask, intentionally not exposed by the portable contract.
+        /// @param argument Native change-specific value, not retained beyond this callback.
+        /// @return `DEBUG_STATUS_NO_CHANGE`; event completion remains owned by the wait loop.
+        HRESULT STDMETHODCALLTYPE ChangeEngineState([[maybe_unused]] ULONG flags,
+                                                    [[maybe_unused]] ULONG64 argument) override {
             return DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Ignores symbol-state notifications; module snapshots are refreshed on demand.
-        HRESULT STDMETHODCALLTYPE ChangeSymbolState(ULONG, ULONG64) override {
+        /// Ignores symbol-cache changes because portable module and source metadata are refreshed on demand.
+        /// @param flags Native symbol-state bitmask, intentionally not retained.
+        /// @param argument Native change-specific value, intentionally not retained.
+        /// @return `DEBUG_STATUS_NO_CHANGE`; no target stop is requested.
+        HRESULT STDMETHODCALLTYPE ChangeSymbolState([[maybe_unused]] ULONG flags,
+                                                    [[maybe_unused]] ULONG64 argument) override {
             return DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Marks process creation for snapshot emission after WaitForEvent returns.
-        HRESULT STDMETHODCALLTYPE CreateProcess(ULONG64, ULONG64, ULONG64, ULONG, PCSTR, PCSTR, ULONG, ULONG, ULONG64,
-                                                ULONG64, ULONG64) override {
+        /// Marks process creation for a safe process snapshot query after the current wait returns.
+        /// @param image_file_handle Native image-file handle value, not retained by this adapter.
+        /// @param process_handle Native process handle value, not retained because the client owns target lifetime.
+        /// @param base_offset Target image base captured later by process/module queries.
+        /// @param module_size Image extent; module details are emitted through the dedicated module callback.
+        /// @param module_name DbgEng module label, not copied by this lifecycle callback.
+        /// @param image_name Native image name, not copied by this lifecycle callback.
+        /// @param checksum PE checksum metadata not exposed by the generic process-created event.
+        /// @param time_date_stamp PE timestamp metadata not exposed by the generic process-created event.
+        /// @param initial_thread_handle Native initial-thread handle value left under DbgEng ownership.
+        /// @param thread_data_offset Target thread-data address not needed for the generic snapshot.
+        /// @param start_offset Target initial-thread start address not needed for process identity publication.
+        /// @return `DEBUG_STATUS_NO_CHANGE`; snapshot work is deferred until after callback return.
+        HRESULT STDMETHODCALLTYPE CreateProcess(
+            [[maybe_unused]] ULONG64 image_file_handle, [[maybe_unused]] ULONG64 process_handle,
+            [[maybe_unused]] ULONG64 base_offset, [[maybe_unused]] ULONG module_size,
+            [[maybe_unused]] PCSTR module_name, [[maybe_unused]] PCSTR image_name, [[maybe_unused]] ULONG checksum,
+            [[maybe_unused]] ULONG time_date_stamp, [[maybe_unused]] ULONG64 initial_thread_handle,
+            [[maybe_unused]] ULONG64 thread_data_offset, [[maybe_unused]] ULONG64 start_offset) override {
             owner_->on_process_created();
             return DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Marks thread creation for later enumeration refresh.
-        HRESULT STDMETHODCALLTYPE CreateThread(ULONG64, ULONG64, ULONG64 start_offset) override {
+        /// Buffers thread creation so its identity can be refreshed after `WaitForEvent` returns.
+        /// @param handle Native thread handle value owned by DbgEng, not retained by the session.
+        /// @param data_offset Target thread data address not needed for portable thread identity.
+        /// @param start_offset Thread start address used to recognize the expected remote loader call.
+        /// @return Break during internal loading or when configured to stop on thread events; otherwise no change.
+        HRESULT STDMETHODCALLTYPE CreateThread([[maybe_unused]] ULONG64 handle, [[maybe_unused]] ULONG64 data_offset,
+                                               ULONG64 start_offset) override {
             owner_->on_thread_created(start_offset);
             return (owner_->runtime_library_load_ || owner_->options_.stop_on_thread_events) ? DEBUG_STATUS_BREAK
                                                                                              : DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Captures exception code/address before DbgEng invalidates the record.
+        /// Copies exception code/address before DbgEng invalidates the callback record and applies stop policy.
+        /// @param exception Callback-owned exception record; null is tolerated and creates no copied payload.
+        /// @param first_chance Nonzero for first-chance delivery; policy may continue ordinary first-chance exceptions.
+        /// @return Break for the initial system breakpoint, a second-chance exception, or configured first-chance
+        /// stops.
         HRESULT STDMETHODCALLTYPE Exception(PEXCEPTION_RECORD64 exception, ULONG first_chance) override {
             if (exception != nullptr)
                 owner_->on_exception(*exception, first_chance);
@@ -4055,20 +4511,32 @@ private:
                        : DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Captures process exit code without querying DbgEng reentrantly.
+        /// Captures process exit status without querying DbgEng reentrantly.
+        /// @param exit_code Native process exit code copied into the pending exit event.
+        /// @return `DEBUG_STATUS_BREAK` so the engine loop can publish the terminal state.
         HRESULT STDMETHODCALLTYPE ExitProcess(ULONG exit_code) override {
             owner_->on_process_exited(exit_code);
             return DEBUG_STATUS_BREAK;
         }
 
-        /// Captures thread exit code and selected thread identity.
+        /// Captures thread exit status until post-wait event-thread mapping is available.
+        /// @param exit_code Native thread exit code retained for the portable exit event.
+        /// @return Break during remote loading or when configured to stop on thread events; otherwise no change.
         HRESULT STDMETHODCALLTYPE ExitThread(ULONG exit_code) override {
             owner_->on_thread_exited(exit_code);
             return (owner_->runtime_library_load_ || owner_->options_.stop_on_thread_events) ? DEBUG_STATUS_BREAK
                                                                                              : DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Captures loaded module metadata for the generic event queue.
+        /// Copies module identity and range into the generic queue without symbol queries in callback context.
+        /// @param image_file_handle Native file handle value, ignored because path metadata is sufficient here.
+        /// @param base_offset Target image base copied into the module event.
+        /// @param module_size Target image extent copied into the module event.
+        /// @param module_name DbgEng module name; null handling occurs in the owner callback.
+        /// @param image_name DbgEng image name/path; null handling occurs in the owner callback.
+        /// @param checksum PE checksum not represented by the portable module contract.
+        /// @param time_date_stamp PE timestamp not represented by the portable module contract.
+        /// @return Break only when shared-library events are configured to stop outside an internal load.
         HRESULT STDMETHODCALLTYPE LoadModule(ULONG64 image_file_handle, ULONG64 base_offset, ULONG module_size,
                                              PCSTR module_name, PCSTR image_name, ULONG checksum,
                                              ULONG time_date_stamp) override {
@@ -4081,18 +4549,26 @@ private:
                        : DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Captures unloaded module identity without symbol queries.
+        /// Captures an unload event using callback values only; it does not query symbols after unload.
+        /// @param image_base_name Callback-owned module label copied by the session before return.
+        /// @param base_offset Target base address of the image that has just unloaded.
+        /// @return `DEBUG_STATUS_NO_CHANGE`; module unload alone does not force a stop.
         HRESULT STDMETHODCALLTYPE UnloadModule(PCSTR image_base_name, ULONG64 base_offset) override {
             owner_->on_module_unloaded(base_offset, image_base_name);
             return DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Ignores session notifications that do not carry a target stop reason.
-        HRESULT STDMETHODCALLTYPE SessionStatus(ULONG) override {
+        /// Ignores session bookkeeping statuses that do not identify a portable target stop.
+        /// @param status Native DbgEng session status, intentionally not surfaced as a target lifecycle event.
+        /// @return `DEBUG_STATUS_NO_CHANGE`; the wait loop owns stop completion.
+        HRESULT STDMETHODCALLTYPE SessionStatus([[maybe_unused]] ULONG status) override {
             return DEBUG_STATUS_NO_CHANGE;
         }
 
-        /// Converts system errors into a diagnostic event without throwing from the callback.
+        /// Converts a DbgEng system error into a generic exception event using scalar callback data only.
+        /// @param error Native system error recorded as the portable exception code.
+        /// @param level Native severity level, not represented in the portable exception model.
+        /// @return `DEBUG_STATUS_BREAK` so the caller can inspect the reported system error.
         HRESULT STDMETHODCALLTYPE SystemError(ULONG error, ULONG level) override {
             model::DebugException exception{error, core::Address{owner_->process_space_, 0}, false,
                                             "DbgEng system error"};
@@ -4106,16 +4582,21 @@ private:
         }
 
     private:
+        /// Non-owning callback target; session teardown releases the client before destroying this adapter.
         WinDbgEngSession* owner_;
     };
 
-    /// Suppresses DbgEng diagnostic output so native text cannot leak into the generic API.
+    /// Suppresses DbgEng diagnostic output so native text cannot leak into the generic debugger API.
     class OutputCallbacks final : public IDebugOutputCallbacks, public detail::CallbackBase {
     public:
-        /// Constructs a sink that intentionally discards engine output.
+        /// Constructs a sink that intentionally discards engine output so only target stdout/stderr reach clients.
         OutputCallbacks() = default;
 
-        /// Supports the COM identity query required by DbgEng callback registration.
+        /// Implements the COM identity query used by DbgEng output-callback registration.
+        /// @param identifier Requested interface IID.
+        /// @param object Receives the supported interface pointer or null on failure; must be non-null.
+        /// @return `S_OK` with an added reference for supported IIDs, `E_INVALIDARG` for a null slot, or
+        /// `E_NOINTERFACE`.
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID identifier, PVOID* object) override {
             if (object == nullptr)
                 return E_INVALIDARG;
@@ -4128,234 +4609,377 @@ private:
             return E_NOINTERFACE;
         }
 
-        /// Adds one output callback reference.
+        /// Adds one COM reference when DbgEng retains this output callback object.
+        /// @return Updated reference count; object deletion remains owned by the session.
         ULONG STDMETHODCALLTYPE AddRef() override {
             return CallbackBase::AddRef();
         }
 
-        /// Releases one output callback reference.
+        /// Drops one DbgEng-held COM reference without deleting the session-owned callback object.
+        /// @return Remaining reference count, clamped to zero by the shared callback base.
         ULONG STDMETHODCALLTYPE Release() override {
             return CallbackBase::Release();
         }
 
-        /// Discards output while keeping callback execution lightweight.
-        HRESULT STDMETHODCALLTYPE Output(ULONG, PCSTR) override {
+        /// Discards native engine output because target stdout/stderr use private pipes at the portable boundary.
+        /// @param mask DbgEng output-category flags, ignored because native engine text is not forwarded.
+        /// @param text Callback-scoped diagnostic text; intentionally neither retained nor logged.
+        /// @return `S_OK` to allow DbgEng output processing to continue.
+        HRESULT STDMETHODCALLTYPE Output([[maybe_unused]] ULONG mask, [[maybe_unused]] PCSTR text) override {
             return S_OK;
         }
     };
 #else
     /// Reports that process queries are unavailable on non-Windows builds.
+    /// @return The shared unsupported-platform error; no target data is available.
     [[nodiscard]] core::Result<model::Process> current_process_native() const {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that process enumeration is unavailable on non-Windows builds.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<std::vector<model::Process>> processes_native() {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that thread enumeration is unavailable on non-Windows builds.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<std::vector<model::Thread>> threads_native() {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that thread selection is unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<void> select_thread_native(model::ThreadId) {
+    /// @param thread Requested portable thread identity; ignored because this build has no native DbgEng provider.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<void> select_thread_native([[maybe_unused]] model::ThreadId thread) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that current-thread queries are unavailable on non-Windows builds.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<model::ThreadId> current_thread_native() {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that register enumeration is unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<std::vector<model::Register>> registers_native(std::optional<model::ThreadId>) {
+    /// @param thread Optional context selector; ignored because this build has no target register provider.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<std::vector<model::Register>>
+    registers_native([[maybe_unused]] std::optional<model::ThreadId> thread) {
         return std::unexpected(detail::unsupported_platform());
     }
 
-    /// Reports that register reads are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<model::RegisterValue> read_register_native(const std::string&,
-                                                                          std::optional<model::ThreadId>) {
+    /// Reports that single-register reads are unavailable on non-Windows builds.
+    /// @param name Requested register spelling; ignored because no native register interface exists here.
+    /// @param thread Optional target thread context; ignored on this unsupported platform.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<model::RegisterValue>
+    read_register_native([[maybe_unused]] const std::string& name,
+                         [[maybe_unused]] std::optional<model::ThreadId> thread) {
         return std::unexpected(detail::unsupported_platform());
     }
 
-    /// Reports that register reads are unavailable on non-Windows builds.
+    /// Reports that bulk register reads are unavailable on non-Windows builds.
+    /// @param thread Optional target thread context; ignored because no native register interface exists here.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<std::vector<model::RegisterValue>>
-    read_registers_native(std::optional<model::ThreadId>) {
+    read_registers_native([[maybe_unused]] std::optional<model::ThreadId> thread) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that instruction-pointer queries are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<core::Address> instruction_pointer_native(std::optional<model::ThreadId>) {
+    /// @param thread Optional target thread context; ignored because no native register interface exists here.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<core::Address>
+    instruction_pointer_native([[maybe_unused]] std::optional<model::ThreadId> thread) {
         return std::unexpected(detail::unsupported_platform());
     }
 
-    /// Reports that memory reads are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<model::MemoryReadResult> read_memory_native(core::Address, std::size_t) {
+    /// Reports that target-memory reads are unavailable on non-Windows builds.
+    /// @param address Target address requested by the caller; it cannot be inspected on this platform.
+    /// @param size Requested transfer length, ignored because the provider is unavailable.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<model::MemoryReadResult> read_memory_native([[maybe_unused]] core::Address address,
+                                                                           [[maybe_unused]] std::size_t size) {
         return std::unexpected(detail::unsupported_platform());
     }
 
-    /// Reports that memory writes are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<void> write_memory_native(core::Address, const std::vector<core::Byte>&) {
+    /// Reports that target-memory writes are unavailable on non-Windows builds.
+    /// @param address Target address requested by the caller; no memory is modified.
+    /// @param bytes Requested immutable payload; it is not read or copied on this platform.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<void> write_memory_native([[maybe_unused]] core::Address address,
+                                                         [[maybe_unused]] const std::vector<core::Byte>& bytes) {
         return std::unexpected(detail::unsupported_platform());
     }
 
-    /// Reports that memory-region enumeration is unavailable on non-Windows builds.
+    /// Reports that target memory-region enumeration is unavailable on non-Windows builds.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<std::vector<model::MemoryRegion>> memory_regions_native() {
         return std::unexpected(detail::unsupported_platform());
     }
 
-    /// Reports that stack walking is unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<std::vector<model::StackFrame>> stack_trace_native(std::optional<model::ThreadId>,
-                                                                                  std::size_t) {
+    /// Reports that target stack walking is unavailable on non-Windows builds.
+    /// @param thread Optional target thread selector, ignored on this platform.
+    /// @param maximum_frames Requested frame cap, ignored because no stack provider is available.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<std::vector<model::StackFrame>>
+    stack_trace_native([[maybe_unused]] std::optional<model::ThreadId> thread,
+                       [[maybe_unused]] std::size_t maximum_frames) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that native source lookup is unavailable without the Windows DbgEng provider.
+    /// @param path Requested source path; no symbol search occurs in this stub.
+    /// @param line One-based source line requested by the caller.
+    /// @param module_base Optional disambiguating module address, ignored on this platform.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<std::vector<model::NativeSourceAddress>>
-    resolve_native_source_line_native(const std::string&, std::uint32_t, std::optional<core::Address>) {
+    resolve_native_source_line_native([[maybe_unused]] const std::string& path, [[maybe_unused]] std::uint32_t line,
+                                      [[maybe_unused]] std::optional<core::Address> module_base) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that native frame variables are unavailable without Windows PDB scope services.
+    /// @param thread Thread owning the requested frame; no context selection occurs in this stub.
+    /// @param frame_level Zero-based stack depth requested by the caller.
+    /// @param scope Requested locals/arguments/children view, unsupported without a PDB scope.
+    /// @param expression Optional parent expression for child enumeration; it is not evaluated here.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<std::vector<model::NativeVariable>>
-    native_frame_variables_native(const model::ThreadId&, std::uint32_t, model::NativeVariableScope,
-                                  const std::optional<std::string>&) {
+    native_frame_variables_native([[maybe_unused]] const model::ThreadId& thread,
+                                  [[maybe_unused]] std::uint32_t frame_level,
+                                  [[maybe_unused]] model::NativeVariableScope scope,
+                                  [[maybe_unused]] const std::optional<std::string>& expression) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that native expression evaluation is unavailable without Windows PDB scope services.
+    /// @param thread Thread owning the requested frame; no context selection occurs in this stub.
+    /// @param frame_level Zero-based stack depth requested by the caller.
+    /// @param expression C++ expression that is not evaluated on this platform.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<model::NativeVariable>
-    evaluate_native_expression_native(const model::ThreadId&, std::uint32_t, const std::string&) {
+    evaluate_native_expression_native([[maybe_unused]] const model::ThreadId& thread,
+                                      [[maybe_unused]] std::uint32_t frame_level,
+                                      [[maybe_unused]] const std::string& expression) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that native source stepping is unavailable without the Windows DbgEng provider.
-    [[nodiscard]] core::Result<void> begin_source_line_step(bool) {
+    /// @param step_into Requested source-level call behavior; no target execution is started here.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<void> begin_source_line_step([[maybe_unused]] bool step_into) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that module enumeration is unavailable on non-Windows builds.
+    /// @return The shared unsupported-platform error.
     [[nodiscard]] core::Result<std::vector<model::Module>> modules_native() {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that symbol resolution is unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<core::Address> resolve_symbol_native(const std::string&) {
+    /// @param name Requested symbol spelling; no symbol provider is available in this stub.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<core::Address> resolve_symbol_native([[maybe_unused]] const std::string& name) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that code breakpoints are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<model::Breakpoint> add_breakpoint_native(core::Address, model::BreakpointKind, bool) {
+    /// @param address Requested target instruction address; no breakpoint is installed.
+    /// @param kind Portable code-breakpoint category that cannot be mapped without DbgEng.
+    /// @param one_shot Requested removal policy, ignored on this unsupported platform.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<model::Breakpoint> add_breakpoint_native([[maybe_unused]] core::Address address,
+                                                                        [[maybe_unused]] model::BreakpointKind kind,
+                                                                        [[maybe_unused]] bool one_shot) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that code breakpoint updates are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<void> set_breakpoint_enabled_native(model::BreakpointId, bool) {
+    /// @param id Portable breakpoint identity requested for update.
+    /// @param enabled Desired armed state; no native or cached state changes here.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<void> set_breakpoint_enabled_native([[maybe_unused]] model::BreakpointId id,
+                                                                   [[maybe_unused]] bool enabled) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that code breakpoint removal is unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<void> remove_breakpoint_native(model::BreakpointId) {
+    /// @param id Portable breakpoint identity requested for removal; no mapping is changed here.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<void> remove_breakpoint_native([[maybe_unused]] model::BreakpointId id) {
         return std::unexpected(detail::unsupported_platform());
     }
 
-    /// Reports that watchpoints are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<model::Watchpoint> add_watchpoint_native(core::Address, std::size_t,
-                                                                        model::WatchpointAccess) {
+    /// Reports that data watchpoints are unavailable on non-Windows builds.
+    /// @param address First requested target byte; no data breakpoint is installed.
+    /// @param size Requested watched width, ignored without a provider.
+    /// @param access Requested read/write access mode, unsupported on this platform.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<model::Watchpoint>
+    add_watchpoint_native([[maybe_unused]] core::Address address, [[maybe_unused]] std::size_t size,
+                          [[maybe_unused]] model::WatchpointAccess access) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that watchpoint updates are unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<void> set_watchpoint_enabled_native(model::WatchpointId, bool) {
+    /// @param id Portable watchpoint identity requested for update.
+    /// @param enabled Desired armed state; no native or cached state changes here.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<void> set_watchpoint_enabled_native([[maybe_unused]] model::WatchpointId id,
+                                                                   [[maybe_unused]] bool enabled) {
         return std::unexpected(detail::unsupported_platform());
     }
 
     /// Reports that watchpoint removal is unavailable on non-Windows builds.
-    [[nodiscard]] core::Result<void> remove_watchpoint_native(model::WatchpointId) {
+    /// @param id Portable watchpoint identity requested for removal; no mapping is changed here.
+    /// @return The shared unsupported-platform error.
+    [[nodiscard]] core::Result<void> remove_watchpoint_native([[maybe_unused]] model::WatchpointId id) {
         return std::unexpected(detail::unsupported_platform());
     }
 #endif
 
+    /// Immutable identity used to reject runtime-library requests aimed at another session.
     model::SessionId id_;
+    /// Launch and stop behavior retained for the lifetime of this target session.
     model::SessionOptions options_;
+    /// Lock-free lifecycle snapshot published to API callers without entering DbgEng.
     std::atomic<model::SessionState> state_{model::SessionState::created};
+    /// Stops queue admission and both worker loops during destruction.
     std::atomic_bool stopping_{};
+    /// Sole owner of DbgEng interfaces and serialized native target operations.
     std::jthread engine_;
 #ifdef _WIN32
+    /// Worker allowed to interrupt a blocking DbgEng wait from outside the engine thread.
     std::jthread interrupt_;
+    /// Protects interrupt requests and the optional wait deadline shared with the interrupt worker.
     std::mutex interrupt_mutex_;
+    /// Wakes the interrupt worker for pause, timeout changes, or shutdown.
     std::condition_variable interrupt_condition_;
+    /// Coalesced cross-thread request consumed by the interrupt worker.
     bool interrupt_requested_{};
+    /// Deadline for the current execution wait; absent means no watchdog is armed.
     std::optional<std::chrono::steady_clock::time_point> deadline_;
+    /// Cross-thread timeout latch consumed after `WaitForEvent` returns to its owner thread.
     std::atomic_bool timeout_requested_{};
 #endif
+    /// Protects queue admission and command transfer between API callers and the engine thread.
     mutable std::mutex queue_mutex_;
+    /// Wakes the engine thread when a command arrives or shutdown begins.
     std::condition_variable queue_condition_;
+    /// FIFO commands whose native work must remain serialized on `engine_`.
     std::deque<QueuedCommand> commands_;
+    /// Events captured by native callbacks and awaiting safe, post-callback sink dispatch.
     std::deque<model::DebugEvent> sink_events_;
+    /// Shared event sequence/history/sink state; output readers may keep it alive after session teardown.
     std::shared_ptr<detail::EventDelivery> event_delivery_{std::make_shared<detail::EventDelivery>()};
+    /// Sole pending run/step task completed by the next translated target stop.
     std::optional<PendingWait> pending_;
+    /// Separate pause waiter that may join an already active DbgEng wait.
     std::optional<PendingWait> pause_pending_;
+    /// Engine-thread flag indicating that `pump_event` must consume the next native event.
     bool waiting_for_event_{};
+    /// Engine-thread pause state applied when the next wait returns.
     bool pause_requested_{};
+    /// Atomic hint set by API callers so callback handling can classify an interrupt as a user pause.
     std::atomic_bool pause_requested_hint_{};
+    /// Fallback stop kind used when the native callback supplied no more specific reason.
     model::StopReasonKind expected_stop_kind_{model::StopReasonKind::unknown};
+    /// Last callback-derived stop payload accumulated before event pumping finalizes the stop.
     model::StopReason last_stop_reason_;
+    /// Reserved snapshot for target-context lifecycle restoration; no current transition writes this field.
     model::SessionState state_before_target_{};
+    /// Defers the process-created snapshot query until callbacks have returned from DbgEng.
     bool process_created_pending_{};
+    /// Distinguishes the launch-time system breakpoint from an application breakpoint.
     bool initial_system_breakpoint_seen_{};
+    /// Buffered process-exit signal used to classify the final execution state and stop reason.
     bool process_exited_{};
+    /// Indicates that one create/exit thread callback is buffered for post-wait processing.
     bool thread_event_pending_{};
+    /// Kind of the currently buffered thread lifecycle callback.
     ThreadEventKind thread_event_kind_{ThreadEventKind::none};
+    /// Start offset attached to a buffered thread-create callback for remote-loader matching.
     std::uintptr_t thread_event_start_{};
+    /// Exit status attached to a buffered thread-exit callback.
     std::uint32_t thread_exit_code_{};
 #ifdef _WIN32
+    /// System thread ID mapped from DbgEng's most recent event-thread engine index.
     std::optional<DWORD> event_thread_system_id_;
 #endif
+    /// Active asynchronous injection state and the native resources retained through safe completion.
     std::optional<RuntimeLibraryOperation> runtime_library_load_;
+    /// Executable path used to locate the launched image's on-disk PE entry-point RVA.
     std::filesystem::path launch_program_path_;
+    /// Marks a new launch whose loader initialization must finish before runtime injection.
     bool launch_entrypoint_pending_{};
+    /// Temporary caller-return breakpoint identity used to implement step-out.
     std::optional<model::BreakpointId> temporary_step_out_breakpoint_;
+    /// One-shot breakpoint IDs removed after the corresponding stop has been published.
     std::vector<model::BreakpointId> temporary_breakpoints_to_remove_;
+    /// Next backend-owned portable breakpoint identity; zero is never assigned.
     std::uint64_t next_breakpoint_id_{1};
+    /// Next backend-owned portable watchpoint identity; zero is never assigned.
     std::uint64_t next_watchpoint_id_{1};
+    /// Cached selected process identity used by events that cannot safely query DbgEng in callbacks.
     model::ProcessId current_process_id_;
+    /// Cached selected thread identity used by stop reasons and callback translation.
     model::ThreadId current_thread_id_;
+    /// Address-space label attached to all target virtual addresses emitted by this session.
     core::AddressSpaceId process_space_{"process"};
+    /// Portable code-breakpoint records keyed by backend-owned IDs.
     std::unordered_map<model::BreakpointId, model::Breakpoint> breakpoints_;
+    /// Mapping from portable code-breakpoint IDs to DbgEng's session-local IDs.
     std::unordered_map<model::BreakpointId, ULONG> breakpoint_native_;
+    /// Reverse mapping used by native breakpoint callbacks to find portable records.
     std::unordered_map<ULONG, model::BreakpointId> native_to_breakpoint_;
+    /// Portable data-breakpoint records keyed by backend-owned IDs.
     std::unordered_map<model::WatchpointId, model::Watchpoint> watchpoints_;
+    /// Mapping from portable watchpoint IDs to DbgEng's session-local IDs.
     std::unordered_map<model::WatchpointId, ULONG> watchpoint_native_;
+    /// Reverse mapping used by native data-breakpoint callbacks to find portable records.
     std::unordered_map<ULONG, model::WatchpointId> native_to_watchpoint_;
 
 #ifdef _WIN32
+    /// True only when this thread successfully entered the COM multithreaded apartment.
     bool com_initialized_{};
     /// Previous DbgEng code level restored after one source-line stepping operation.
     std::optional<ULONG> previous_code_level_;
     /// Resolves source, module, and frame values through the session-owned symbol interface on this engine thread.
     PdbSymbolReader pdb_symbols_;
+    /// Base client interface owning the session's native DbgEng connection.
     detail::NativePtr<IDebugClient> client_;
+    /// Execution-control interface used for waits, stepping, status, and breakpoint management.
     detail::NativePtr<IDebugControl2> control_;
+    /// Register interface used to enumerate and read target register values.
     detail::NativePtr<IDebugRegisters> registers_;
+    /// Data-space interface used to read/write target memory and query virtual mappings.
     detail::NativePtr<IDebugDataSpaces2> data_spaces_;
+    /// Symbol interface borrowed by `pdb_symbols_` and used for modules, names, and source metadata.
     detail::NativePtr<IDebugSymbols3> symbols_;
+    /// System-object interface for process/thread enumeration and selection.
     detail::NativePtr<IDebugSystemObjects> system_objects_;
+    /// Extended system-object interface for event-thread identification.
     detail::NativePtr<IDebugSystemObjects2> system_objects2_;
+    /// Event callback owner retained until the DbgEng client has released all callback references.
     std::unique_ptr<EventCallbacks> event_callbacks_;
+    /// Output callback owner that suppresses native diagnostic text from the portable API.
     std::unique_ptr<OutputCallbacks> output_callbacks_;
 #endif
 };
 
-/// Provides the first concrete implementation of the generic debugger service.
+/// Factory for portable debugger sessions backed by the Windows DbgEng engine.
+/// Each created session owns its own client, callback set, engine thread, and process/thread identity mappings.
 class WinDbgEngDebugger final : public api::IDebugger {
 public:
     /// Creates an empty backend factory; DbgEng is initialized per session.
     WinDbgEngDebugger() = default;
 
-    /// Creates a session with an isolated dedicated engine thread.
+    /// Allocates a unique session and starts its isolated engine thread.
+    /// @param options Target description and behavior options moved into the new session.
+    /// @return Shared portable session interface, or a structured diagnostic when initialization fails.
     [[nodiscard]] core::Result<std::shared_ptr<api::IDebugSession>>
     create_session(model::SessionOptions options) override {
         try {
@@ -4370,7 +4994,8 @@ public:
     }
 };
 
-/// Constructs the concrete DbgEng service without exposing native initialization details.
+/// Constructs the Windows DbgEng service behind the backend-independent debugger interface.
+/// @return A debugger factory on Windows, or the shared unsupported-platform diagnostic elsewhere.
 [[nodiscard]] inline core::Result<std::shared_ptr<api::IDebugger>> create_win_dbg_eng() {
 #ifndef _WIN32
     return std::unexpected(detail::unsupported_platform());
