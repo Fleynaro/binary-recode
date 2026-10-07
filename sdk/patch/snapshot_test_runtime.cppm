@@ -152,14 +152,17 @@ public:
         if (has_run_)
             throw std::runtime_error{"A snapshot runtime can execute its invocation only once."};
         has_run_ = true;
+        clear_snapshot_trampoline_error();
         ScopedSnapshotTestContext scope{*this};
         if constexpr (std::is_void_v<Return>) {
             invoke_with_materialized_arguments<FunctionPointer>(function,
                                                                 std::make_index_sequence<Traits::argument_count>{});
+            rethrow_snapshot_trampoline_error();
             finish_and_compare(nullptr, 0U, false);
         } else {
             Return result = invoke_with_materialized_arguments<FunctionPointer>(
                 function, std::make_index_sequence<Traits::argument_count>{});
+            rethrow_snapshot_trampoline_error();
             finish_and_compare(std::addressof(result), sizeof(Return), std::is_pointer_v<Return>);
             return result;
         }
@@ -192,19 +195,63 @@ public:
         return result;
     }
 
-    /// Dispatches an indirect edited call by its next trace occurrence without resolving a process-local target.
-    /// @param arguments Actual values supplied by the edited indirect callsite.
-    /// @param return_type Static return type expected by the compiled expression.
-    /// @return Canonical result bytes or a normalized arena pointer from the next mock record.
-    /// @throws std::runtime_error When no mock remains, callee identity is unavailable, or the result is incompatible.
-    [[nodiscard]] SnapshotDispatchResult invoke_next_function(std::span<const SnapshotDispatchArgument> arguments,
-                                                              const std::type_info& return_type) override {
-        static_cast<void>(arguments);
-        static_cast<void>(return_type);
-        // The deferred call body is intentionally omitted in snapshot mode, so occurrence and arguments alone
-        // cannot prove that edited code selected the trace's concrete destination.
-        throw std::runtime_error{
-            "Snapshot test cannot verify this indirect callee identity; use an identity-aware indirect-call helper."};
+    /// Dispatches a relocated trampoline by original target, optionally checking ABI arguments before applying its
+    /// recorded result and effects.
+    /// @param target_index Cached target token embedded in the selected executable thunk.
+    /// @param frame Captured Windows x64 argument state with result registers filled on success.
+    /// @throws std::runtime_error When the target or call record is stale or any value/effect is incompatible.
+    void invoke_trampoline(std::uint64_t target_index, SnapshotIndirectCallFrame& frame) override {
+        static_assert(offsetof(SnapshotIndirectCallFrame, integer_arguments) == 0U);
+        static_assert(offsetof(SnapshotIndirectCallFrame, floating_arguments) == 0x20U);
+        static_assert(offsetof(SnapshotIndirectCallFrame, entry_stack_pointer) == 0x60U);
+        static_assert(offsetof(SnapshotIndirectCallFrame, integer_result) == 0x68U);
+        static_assert(offsetof(SnapshotIndirectCallFrame, floating_result) == 0x70U);
+        if (target_index >= trampoline_targets_.size())
+            throw std::runtime_error{"Snapshot trampoline target token is outside its invocation-local table."};
+        const auto& calls = snapshot_.at("mockCalls");
+        if (next_mock_ >= calls.size())
+            throw std::runtime_error{"Edited function called an indirect target absent from this snapshot."};
+        const auto& expected = calls.at(next_mock_);
+        const auto& target = trampoline_targets_[static_cast<std::size_t>(target_index)];
+        const auto& expected_target = expected.at("callee");
+        if (!module_matches(expected_target.at("module"), target.module) ||
+            snapshot_runtime_detail::unsigned_field(expected_target, "relativeEntry") != target.relative_entry)
+            throw std::runtime_error{"Edited function selected an unexpected indirect callee or changed call order."};
+        // The source-level function-pointer expression may intentionally omit recovered callee parameters; in that
+        // case the trampoline must not mistake residual volatile registers for arguments written by the caller.
+        auto arguments = expected.value("verifyArguments", true) ? read_trampoline_arguments(expected, frame)
+                                                                 : std::vector<SnapshotDispatchArgument>{};
+        verify_call_arguments(expected, arguments);
+        active_mock_arguments_ = arguments;
+        active_mock_ordinal_ =
+            static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
+        // Restore only recorded callee-owned changes before returning its value to the unchanged call expression.
+        apply_memory_values(expected.at("effects"), arguments);
+        const auto result = expected.at("result");
+        frame.integer_result = 0U;
+        frame.floating_result.fill(0U);
+        if (!result.is_null()) {
+            const auto kind = result.at("kind").get<std::string>();
+            if (kind == "object_pointer") {
+                frame.integer_result = reinterpret_cast<std::uintptr_t>(value_pointer(result));
+            } else if (kind == "scalar" || kind == "opaque_bytes") {
+                const auto bytes = snapshot_runtime_detail::byte_array(result.at("bytes"));
+                const auto type = result.at("typeFingerprint").get<std::string>();
+                if (bytes.size() > sizeof(frame.integer_result))
+                    throw std::runtime_error{"Snapshot indirect scalar result exceeds the Windows x64 return width."};
+                if (type.starts_with("type.float")) {
+                    if (bytes.size() != sizeof(float) && bytes.size() != sizeof(double))
+                        throw std::runtime_error{"Snapshot floating-point result has an unsupported width."};
+                    std::memcpy(frame.floating_result.data(), bytes.data(), bytes.size());
+                } else if (!bytes.empty()) {
+                    std::memcpy(std::addressof(frame.integer_result), bytes.data(), bytes.size());
+                }
+            } else if (kind != "null_pointer") {
+                throw std::runtime_error{"Snapshot indirect result kind is not supported by the Windows x64 ABI."};
+            }
+        }
+        ++next_mock_;
+        active_mock_arguments_ = {};
     }
 
     /// Resolves a generated data reference into an isolated module-global allocation alias.
@@ -262,6 +309,22 @@ private:
         std::size_t alignment{};
     };
 
+    /// Releases one page of executable trampoline code after the invocation has finished.
+    struct ExecutableMemoryDeleter {
+        /// Returns a VirtualAlloc reservation to the process after no snapshot slot can call it.
+        /// @param address Executable page owned by one runtime trampoline.
+        void operator()(void* address) const noexcept {
+            if (address != nullptr)
+                static_cast<void>(VirtualFree(address, 0U, MEM_RELEASE));
+        }
+    };
+
+    /// Owns one ABI-preserving machine-code bridge to the shared mock dispatcher.
+    struct RuntimeTrampoline {
+        /// Executable address embedded into relocated snapshot function-pointer slots.
+        std::unique_ptr<void, ExecutableMemoryDeleter> memory{nullptr};
+    };
+
     /// Parses, validates, allocates, and initializes input memory for one invocation.
     /// @param snapshot_file JSON input retained only for concise diagnostics.
     /// @param target_identity Stable snapshot identity metadata, never a call target.
@@ -274,6 +337,144 @@ private:
         // Pointer paths must resolve into the allocated graph before ordinary entry bytes are restored.
         apply_pointer_edges();
         apply_memory_values(snapshot_.at("inputs"), {});
+        apply_function_pointer_relocations();
+    }
+
+    /// Reads actual positional arguments from the raw register frame and caller stack using the recorded ABI kinds.
+    /// @param expected Ordered mock record whose argument kinds and widths describe the callee contract.
+    /// @param frame Trampoline capture containing four GP/XMM positions and the original entry RSP.
+    /// @return Transient arguments suitable for existing pointer checks and mock-effect path resolution.
+    /// @throws std::runtime_error When the recorded argument shape exceeds the supported x64 scalar ABI.
+    [[nodiscard]] std::vector<SnapshotDispatchArgument>
+    read_trampoline_arguments(const snapshot_runtime_detail::Json& expected,
+                              const SnapshotIndirectCallFrame& frame) const {
+        const auto& values = expected.at("arguments");
+        std::vector<SnapshotDispatchArgument> arguments;
+        arguments.reserve(values.size());
+        for (std::size_t index = 0U; index < values.size(); ++index) {
+            const auto& value = values.at(index);
+            const auto kind = value.at("kind").get<std::string>();
+            const bool pointer = kind == "object_pointer" || kind == "null_pointer";
+            const auto expected_bytes =
+                pointer ? std::vector<std::uint8_t>{} : snapshot_runtime_detail::byte_array(value.at("bytes"));
+            const auto width = pointer ? sizeof(std::uintptr_t) : expected_bytes.size();
+            if (width == 0U || width > sizeof(std::uint64_t))
+                throw std::runtime_error{"Snapshot trampoline argument has an unsupported scalar width."};
+            const auto type = value.at("typeFingerprint").get<std::string>();
+            const bool floating = !pointer && type.starts_with("type.float");
+            std::vector<std::uint8_t> representation(width);
+            if (index < frame.integer_arguments.size()) {
+                const auto* source =
+                    floating ? frame.floating_arguments[index].data()
+                             : reinterpret_cast<const std::uint8_t*>(std::addressof(frame.integer_arguments[index]));
+                std::memcpy(representation.data(), source, width);
+            } else {
+                const auto stack_index = index - frame.integer_arguments.size();
+                constexpr std::uintptr_t first_stack_argument_offset = 0x28U;
+                if (stack_index > (std::numeric_limits<std::uintptr_t>::max() - first_stack_argument_offset) /
+                                      sizeof(std::uint64_t) ||
+                    frame.entry_stack_pointer > std::numeric_limits<std::uintptr_t>::max() -
+                                                    first_stack_argument_offset - stack_index * sizeof(std::uint64_t))
+                    throw std::runtime_error{"Snapshot trampoline stack argument address overflows the x64 width."};
+                const auto* source = reinterpret_cast<const std::uint8_t*>(
+                    frame.entry_stack_pointer + first_stack_argument_offset + stack_index * sizeof(std::uint64_t));
+                std::memcpy(representation.data(), source, width);
+            }
+            SnapshotDispatchArgument argument{.type = std::type_index{typeid(void)},
+                                              .representation = std::move(representation),
+                                              .is_pointer_value = pointer};
+            if (pointer) {
+                std::uintptr_t pointer_value{};
+                std::memcpy(std::addressof(pointer_value), argument.representation.data(), sizeof(pointer_value));
+                argument.pointer_value = reinterpret_cast<const void*>(pointer_value);
+                argument.mutable_pointee = reinterpret_cast<void*>(pointer_value);
+            }
+            arguments.push_back(std::move(argument));
+        }
+        return arguments;
+    }
+
+    /// Adds a little-endian immediate to the machine-code byte stream without relying on host endianness.
+    /// @param code Mutable trampoline instruction stream.
+    /// @param value Immediate address or target token encoded in the Windows x64 stub.
+    static void append_trampoline_immediate(std::vector<std::uint8_t>& code, std::uint64_t value) {
+        for (std::size_t byte = 0U; byte < sizeof(value); ++byte)
+            code.push_back(static_cast<std::uint8_t>((value >> (byte * 8U)) & 0xffU));
+    }
+
+    /// Allocates one W^X Windows x64 thunk that saves arguments, calls the shared bridge, and restores the result.
+    /// @param target_index Invocation-local identity token passed to the shared mock dispatcher.
+    /// @return Owned RX code page whose entry obeys the ordinary Windows x64 function-call convention.
+    /// @throws std::runtime_error When executable memory cannot be allocated, protected, or flushed.
+    [[nodiscard]] RuntimeTrampoline create_runtime_trampoline(std::uint64_t target_index) const {
+        static_assert(sizeof(void*) == 8U, "Snapshot indirect trampolines require Windows x64.");
+        std::vector<std::uint8_t> code{
+            0x48U, 0x81U, 0xecU, 0xa8U, 0x00U, 0x00U, 0x00U,        // sub rsp, 0xa8; aligned frame plus shadow space
+            0x48U, 0x89U, 0x4cU, 0x24U, 0x20U,                      // save rcx
+            0x48U, 0x89U, 0x54U, 0x24U, 0x28U,                      // save rdx
+            0x4cU, 0x89U, 0x44U, 0x24U, 0x30U,                      // save r8
+            0x4cU, 0x89U, 0x4cU, 0x24U, 0x38U,                      // save r9
+            0xf3U, 0x0fU, 0x7fU, 0x44U, 0x24U, 0x40U,               // save xmm0
+            0xf3U, 0x0fU, 0x7fU, 0x4cU, 0x24U, 0x50U,               // save xmm1
+            0xf3U, 0x0fU, 0x7fU, 0x54U, 0x24U, 0x60U,               // save xmm2
+            0xf3U, 0x0fU, 0x7fU, 0x5cU, 0x24U, 0x70U,               // save xmm3
+            0x4cU, 0x8dU, 0x94U, 0x24U, 0xa8U, 0x00U, 0x00U, 0x00U, // r10 = original entry rsp
+            0x4cU, 0x89U, 0x94U, 0x24U, 0x80U, 0x00U, 0x00U, 0x00U, // save entry rsp
+            0x48U, 0x8dU, 0x4cU, 0x24U, 0x20U,                      // rcx = frame address
+            0x48U, 0xbaU,                                           // rdx = target index
+        };
+        append_trampoline_immediate(code, target_index);
+        code.insert(code.end(), {0x48U, 0xb8U}); // rax = shared C ABI bridge
+        append_trampoline_immediate(
+            code, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&snapshot_indirect_call_bridge)));
+        code.insert(code.end(), {0xffU, 0xd0U,                                                  // call rax
+                                 0x48U, 0x8bU, 0x84U, 0x24U, 0x88U, 0x00U, 0x00U, 0x00U,        // restore rax
+                                 0xf3U, 0x0fU, 0x6fU, 0x84U, 0x24U, 0x90U, 0x00U, 0x00U, 0x00U, // restore xmm0
+                                 0x48U, 0x81U, 0xc4U, 0xa8U, 0x00U, 0x00U, 0x00U, 0xc3U});
+        RuntimeTrampoline trampoline;
+        trampoline.memory.reset(VirtualAlloc(nullptr, code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!trampoline.memory)
+            throw std::runtime_error{"Windows could not allocate isolated indirect-call trampoline memory."};
+        std::memcpy(trampoline.memory.get(), code.data(), code.size());
+        DWORD previous_protection{};
+        if (VirtualProtect(trampoline.memory.get(), code.size(), PAGE_EXECUTE_READ, &previous_protection) == 0)
+            throw std::runtime_error{"Windows could not mark an isolated indirect-call trampoline executable."};
+        if (FlushInstructionCache(GetCurrentProcess(), trampoline.memory.get(), code.size()) == 0)
+            throw std::runtime_error{"Windows could not flush generated indirect-call trampoline instructions."};
+        return trampoline;
+    }
+
+    /// Replaces each trace executable pointer with a cached trampoline while leaving all other arena bytes untouched.
+    /// @throws std::runtime_error When slot metadata is invalid or an executable bridge cannot be created.
+    void apply_function_pointer_relocations() {
+        if (!snapshot_.contains("functionPointers"))
+            return;
+        const auto& references = snapshot_.at("functionPointers");
+        if (!references.is_array())
+            throw std::runtime_error{"Snapshot executable pointer relocation collection must be an array."};
+        for (const auto& reference : references) {
+            auto& source = allocation(snapshot_runtime_detail::unsigned_field(reference, "sourceObjectId"));
+            const auto offset = snapshot_runtime_detail::unsigned_field(reference, "sourceOffset");
+            if (offset > source.size || sizeof(void*) > source.size - offset)
+                throw std::runtime_error{"Snapshot executable pointer relocation exceeds its source object."};
+            const auto& target = reference.at("target");
+            const auto module = target.at("module").get<std::string>();
+            const auto relative_entry = snapshot_runtime_detail::unsigned_field(target, "relativeEntry");
+            const auto key = std::pair{snapshot_runtime_detail::normalize_snapshot_module_name(module), relative_entry};
+            auto target_index = trampoline_target_indexes_.find(key);
+            if (target_index == trampoline_target_indexes_.end()) {
+                const auto index = static_cast<std::uint64_t>(trampoline_targets_.size());
+                auto trampoline = create_runtime_trampoline(index);
+                trampoline_targets_.push_back(
+                    SnapshotFunctionIdentity{.module = module, .relative_entry = relative_entry});
+                runtime_trampolines_.push_back(std::move(trampoline));
+                target_index = trampoline_target_indexes_.emplace(key, index).first;
+            }
+            void* trampoline_address =
+                runtime_trampolines_.at(static_cast<std::size_t>(target_index->second)).memory.get();
+            std::memcpy(source.bytes.get() + static_cast<std::size_t>(offset), std::addressof(trampoline_address),
+                        sizeof(trampoline_address));
+        }
     }
 
     /// Reads one bounded JSON document without exposing parser payloads in diagnostics.
@@ -327,6 +528,8 @@ private:
         for (const auto field : {"objects", "inputs", "mockCalls", "expectedOutputs", "pointerEdges"})
             if (!snapshot_.at(field).is_array())
                 throw std::runtime_error{"Snapshot is missing a required schema-v1 collection."};
+        if (snapshot_.contains("functionPointers") && !snapshot_.at("functionPointers").is_array())
+            throw std::runtime_error{"Snapshot executable pointer relocations must be an array."};
     }
 
     /// Compares a persisted module-relative identity with an SDK target descriptor.
@@ -531,7 +734,7 @@ private:
     }
 
     /// Resolves a portable memory path root and ordered relative steps into test-arena storage.
-    /// @param path Canonical path from an argument, module global, or active mock pointer argument.
+    /// @param path Canonical path from an argument, module global, mock argument, or mock pointer result.
     /// @param mock_arguments Actual call arguments, or an empty span for a lifted zero-argument call.
     /// @return Resolved path address, proven to be inside a known arena allocation.
     /// @throws std::runtime_error When the root is unsupported, missing, or escapes bounded memory.
@@ -600,6 +803,19 @@ private:
                                 "arguments.",
                                 ordinal, index, mock_arguments.size())};
             }
+        } else if (root_kind == "mock_return") {
+            const auto ordinal = snapshot_runtime_detail::unsigned_field(root, "callOrdinal");
+            const auto& calls = snapshot_.at("mockCalls");
+            const auto expected_call = std::ranges::find_if(calls, [ordinal](const auto& candidate) {
+                return snapshot_runtime_detail::unsigned_field(candidate, "callOrdinal") == ordinal;
+            });
+            if (expected_call == calls.end() || expected_call->at("result").is_null() ||
+                expected_call->at("result").at("kind") != "object_pointer")
+                throw std::runtime_error{std::format(
+                    "Snapshot mock-return root call ordinal {} has no normalized pointer result.", ordinal)};
+            // A mock may produce a pointer to memory that did not exist in the target's entry object graph. Its
+            // result allocation is the isolated root used both to seed observed bytes and to compare later writes.
+            base = static_cast<std::byte*>(value_pointer(expected_call->at("result")));
         } else {
             throw std::runtime_error{"Snapshot TLS or unknown memory roots are unsupported by this runtime."};
         }
@@ -767,7 +983,10 @@ private:
     /// @throws std::runtime_error When a call is missing or an output differs from the trace.
     void finish_and_compare(const void* actual_return, std::size_t return_size, bool is_pointer) {
         if (next_mock_ != snapshot_.at("mockCalls").size())
-            throw std::runtime_error{"Edited function returned before every recorded external call was dispatched."};
+            throw std::runtime_error{"Edited function returned before every recorded external call was dispatched "
+                                     "(dispatched " +
+                                     std::to_string(next_mock_) + " of " +
+                                     std::to_string(snapshot_.at("mockCalls").size()) + ")."};
         compare_return(actual_return, return_size, is_pointer);
         compare_memory_values(snapshot_.at("expectedOutputs"));
     }
@@ -842,6 +1061,12 @@ private:
     std::uint32_t active_mock_ordinal_{};
     /// Actual call arguments for one synchronous mock-effects boundary.
     std::span<const SnapshotDispatchArgument> active_mock_arguments_;
+    /// Cached target identities embedded in trampoline stubs, indexed independently for each loaded snapshot.
+    std::vector<SnapshotFunctionIdentity> trampoline_targets_;
+    /// Executable code pages whose index matches the cached target identity token.
+    std::vector<RuntimeTrampoline> runtime_trampolines_;
+    /// Normalized module/RVA keys ensure repeated function-pointer slots reuse one executable thunk.
+    std::map<std::pair<std::string, std::uint64_t>, std::uint64_t> trampoline_target_indexes_;
     /// Prevents replaying this invocation more than once.
     bool has_run_{};
 };

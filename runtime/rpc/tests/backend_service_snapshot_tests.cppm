@@ -128,11 +128,48 @@ namespace {
     return false;
 }
 
+/// Finds one root-relative snapshot memory record without assuming its trace-observed bytes.
+/// @param snapshot Snapshot JSON object containing the requested collection.
+/// @param collection Snapshot memory collection such as `inputs` or `expectedOutputs`.
+/// @param root_kind Stable root selector expected for the global or function argument.
+/// @param module Module name carried by a module-global root, or empty for argument roots.
+/// @param relative_address Module-relative root address, or zero for argument roots.
+/// @param byte_offset Offset from the portable root to the recorded memory range.
+/// @return The matching record owned by the snapshot, or null when the requested path is absent.
+[[nodiscard]] const JsonValue* snapshot_memory_record(const JsonValue& snapshot, std::string_view collection,
+                                                      std::string_view root_kind, std::string_view module,
+                                                      std::int64_t relative_address, std::int64_t byte_offset) {
+    const auto* records = snapshot.find(collection);
+    if (records == nullptr || !records->is_array())
+        return nullptr;
+    for (const auto& record : records->array()) {
+        const auto* path = record.find("path");
+        if (path == nullptr || !path->is_object())
+            continue;
+        const auto* root = path->find("root");
+        const auto* steps = path->find("steps");
+        if (root == nullptr || !root->is_object() || steps == nullptr || !steps->is_array() || !steps->array().empty())
+            continue;
+        if (root->at("kind").string() == root_kind && root->at("module").string() == module &&
+            root->at("relativeAddress").integer() == relative_address &&
+            path->at("byteOffset").integer() == byte_offset)
+            return std::addressof(record);
+    }
+    return nullptr;
+}
+
 /// Supplies the snapshot-selected helper identity to the compiled local reimplementation without a fixed fixture RVA.
 thread_local std::uint64_t snapshot_eight_argument_callee_rva{};
 
-/// Supplies the observed callback table identities to the local reimplementation for stable per-call validation.
-thread_local std::array<std::uint64_t, 4> snapshot_callback_rvas{};
+/// Names the captured module-global slot selected by the current callback snapshot.
+thread_local std::uint64_t snapshot_callback_slot_rva{};
+/// Keeps the module name alive while lazy data references resolve callback slots in one snapshot run.
+thread_local std::wstring snapshot_callback_module;
+
+/// Keeps the target image identity alive while the FUN_1400012B0 reimplementation accesses its global.
+thread_local std::wstring snapshot_fun_1400012b0_module;
+/// Records the two slot addresses after snapshot materialization has replaced code pointers with thunks.
+thread_local std::array<std::uintptr_t, 2> snapshot_fun_1400012b0_trampolines{};
 
 /// Reimplements the eight-argument caller while replacing its direct helper with the ordered identity-checked mock.
 /// @param first First positional scalar passed to the edited target.
@@ -176,21 +213,17 @@ thread_local std::array<std::uint64_t, 4> snapshot_callback_rvas{};
     return helper(first, second, third, fourth, fifth, sixth, seventh, eighth) + 2U;
 }
 
-/// Reimplements the indexed callback caller and validates its selected table entry against the recorded destination.
+/// Reimplements the indexed callback caller through the untouched C++ function-pointer call form.
 /// @param index Original table selector retained in the target ABI; the snapshot already records its selected callee.
 /// @param value Scalar argument forwarded to the recorded callback.
 /// @return The callback result captured for this invocation.
-/// @throws std::runtime_error If the selected identity/arguments differ from the snapshot or live callback runs.
+/// @throws std::runtime_error If the relocated slot is absent or the dispatcher rejects its identity/arguments.
 [[nodiscard]] unsigned int snapshot_indirect_callback_reimplementation(unsigned int index, unsigned int value) {
-    const auto selected_index = static_cast<std::size_t>(index & 3U);
-    return recode::patch::invoke_indirect_call(
-        recode::patch::TargetAddress::named_module(L"test_analyzers_integration.exe",
-                                                   snapshot_callback_rvas[selected_index]),
-        [](auto&&... arguments) -> unsigned int {
-            static_cast<void>(sizeof...(arguments));
-            throw std::runtime_error{"The live callback body must remain deferred during snapshot replay."};
-        },
-        value);
+    static_cast<void>(index);
+    using code = unsigned int(unsigned int);
+    auto slot = recode::patch::data_reference<std::uintptr_t>(
+        recode::patch::TargetAddress::named_module(snapshot_callback_module, snapshot_callback_slot_rva));
+    return (**(code**)&slot)(value);
 }
 
 /// Deliberately changes the callback result so RPC-created snapshots reject an incorrect edited implementation.
@@ -201,6 +234,52 @@ thread_local std::array<std::uint64_t, 4> snapshot_callback_rvas{};
 [[nodiscard]] unsigned int snapshot_bad_indirect_callback_reimplementation(unsigned int index, unsigned int value) {
     const auto callback_result = snapshot_indirect_callback_reimplementation(index, value);
     return callback_result + 1U;
+}
+
+/// Replays FUN_1400012B0 with its recovered pointer expressions and named global reference unchanged.
+/// @param param_1 Object-shaped root whose first qword points at the two captured function-pointer slots.
+/// @return The first mock's low 32-bit result, matching the decompiler's final mask.
+/// @throws std::runtime_error After returning when either trampoline dispatch rejects recorded identity or effects.
+[[nodiscard]] std::uint64_t snapshot_fun_1400012b0_reimplementation(std::int64_t* param_1) {
+    using code = std::uint64_t(...);
+    std::uint32_t uVar1{};
+    char* pcVar2{};
+    std::uint64_t uVar3{};
+
+    const auto table_address = static_cast<std::uintptr_t>(*param_1);
+    const auto* table = reinterpret_cast<const std::uintptr_t*>(table_address);
+    snapshot_fun_1400012b0_trampolines[0] = table[0];
+    snapshot_fun_1400012b0_trampolines[1] = table[1];
+    uVar1 = static_cast<std::uint32_t>((**(code**)*param_1)());
+    uVar3 = static_cast<std::uint64_t>(uVar1);
+    pcVar2 = reinterpret_cast<char*>((**(code**)(*param_1 + 8))(param_1));
+    auto global = recode::patch::data_reference<std::int32_t>(
+        recode::patch::TargetAddress::named_module(snapshot_fun_1400012b0_module, 0x302cU));
+    global.get() = global.get() ^ static_cast<std::int32_t>(*pcVar2);
+    return uVar3 & 0xffffffffULL;
+}
+
+/// Resolves a function-pointer relocation back to its module-global RVA for direct-call test source.
+/// @param snapshot Portable snapshot containing objects and function-pointer slot records.
+/// @param function_pointer_index Zero-based relocation record selected for this invocation.
+/// @return Module-relative RVA of the eight-byte code-pointer slot.
+/// @throws std::runtime_error If the slot is not rooted directly in a module-global object.
+[[nodiscard]] std::uint64_t snapshot_global_function_pointer_rva(const JsonValue& snapshot,
+                                                                 std::size_t function_pointer_index) {
+    const auto& relocation = snapshot.at("functionPointers").array().at(function_pointer_index);
+    const auto source_object_id = relocation.at("sourceObjectId").integer();
+    const auto source_offset = relocation.at("sourceOffset").integer();
+    for (const auto& object : snapshot.at("objects").array()) {
+        if (object.at("objectId").integer() != source_object_id)
+            continue;
+        for (const auto& alias : object.at("aliases").array()) {
+            const auto& root = alias.at("root");
+            if (root.at("kind").string() == "module_global" && alias.at("steps").array().empty())
+                return static_cast<std::uint64_t>(root.at("relativeAddress").integer() +
+                                                  alias.at("byteOffset").integer() + source_offset);
+        }
+    }
+    throw std::runtime_error{"The callback function-pointer slot is not rooted at a module global."};
 }
 
 /// Copies the SDK source into an isolated generated project without following linked files outside the checkout.
@@ -420,7 +499,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     const std::array<std::uint64_t, 4> callback_table_rvas{
         callback_relative_entry("callback_add"), callback_relative_entry("callback_rotate"),
         callback_relative_entry("callback_mask"), callback_relative_entry("callback_add")};
-    snapshot_callback_rvas = callback_table_rvas;
 
     // Snapshot RPC accepts only traces registered to this project, so use a copy owned by the fixture project.
     const auto trace_directory = project_root_ / "recode" / "traces";
@@ -469,6 +547,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     std::array<bool, 4> observed_table_indices{};
     std::optional<recode::patch::SnapshotFunctionIdentity> snapshot_identity;
     std::string snapshot_prototype_fingerprint;
+    std::vector<std::filesystem::path> callback_snapshot_files;
     for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
         auto snapshot_path = std::filesystem::path{snapshot_file.string()};
         if (!snapshot_path.is_absolute())
@@ -479,7 +558,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
                                         std::istreambuf_iterator<char>{}};
         const auto snapshot = JsonValue::parse(snapshot_text);
         EXPECT_TRUE(snapshot.at("inputs").array().empty()) << snapshot.stringify();
-        EXPECT_TRUE(snapshot.at("objects").array().empty()) << snapshot.stringify();
+        ASSERT_EQ(snapshot.at("functionPointers").array().size(), 1U) << snapshot.stringify();
         ASSERT_EQ(snapshot.at("mockCalls").array().size(), 1U) << snapshot.stringify();
         const auto& mock = snapshot.at("mockCalls").array().front();
         ASSERT_EQ(mock.at("callee").at("module").string(), fixture_path_.filename().string()) << snapshot.stringify();
@@ -515,21 +594,33 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
             };
             snapshot_prototype_fingerprint = snapshot.at("abi").at("prototypeFingerprint").string();
         }
+        callback_snapshot_files.push_back(snapshot_path);
     }
     EXPECT_TRUE(std::ranges::all_of(observed_table_indices, [](bool observed) { return observed; }));
     EXPECT_EQ(observed_callees.size(), 3U);
 
     ASSERT_TRUE(snapshot_identity);
-    const auto snapshot_directory = function_test_directory / "snapshots";
-    const auto generated_runner_count =
-        recode::patch::test::run_all_snapshots<&snapshot_indirect_callback_reimplementation>(
-            snapshot_directory, *snapshot_identity, snapshot_prototype_fingerprint);
-    EXPECT_EQ(generated_runner_count, static_cast<std::size_t>(target.at("snapshotsCreated").integer()));
-    // The same generated runner must report a deliberately wrong edited implementation instead of repairing it.
-    EXPECT_THROW(
-        (static_cast<void>(recode::patch::test::run_all_snapshots<&snapshot_bad_indirect_callback_reimplementation>(
-            snapshot_directory, *snapshot_identity, snapshot_prototype_fingerprint))),
-        std::runtime_error);
+    EXPECT_EQ(callback_snapshot_files.size(), static_cast<std::size_t>(target.at("snapshotsCreated").integer()));
+    for (const auto& snapshot_path : callback_snapshot_files) {
+        std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+        ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+        const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream},
+                                        std::istreambuf_iterator<char>{}};
+        const auto snapshot = JsonValue::parse(snapshot_text);
+        snapshot_callback_module = std::filesystem::path{snapshot.at("targetFunction").at("module").string()}.wstring();
+        snapshot_callback_slot_rva = snapshot_global_function_pointer_rva(snapshot, 0U);
+        const auto expected_return = read_u32(snapshot.at("expectedReturn").at("bytes"));
+        auto runtime =
+            recode::patch::SnapshotTestRuntime::open(snapshot_path, *snapshot_identity, snapshot_prototype_fingerprint);
+        EXPECT_EQ(runtime->run(&snapshot_indirect_callback_reimplementation), expected_return) << snapshot.stringify();
+
+        // The same relocated slot must reject edited callback behavior instead of repairing its result.
+        auto wrong_runtime =
+            recode::patch::SnapshotTestRuntime::open(snapshot_path, *snapshot_identity, snapshot_prototype_fingerprint);
+        EXPECT_THROW(static_cast<void>(wrong_runtime->run(&snapshot_bad_indirect_callback_reimplementation)),
+                     std::runtime_error)
+            << snapshot.stringify();
+    }
 #endif
 }
 
@@ -1717,12 +1808,14 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     const auto image = service().handle("workspace/load", object({})).at("image");
     const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
     const auto fixture_module = fixture_path_.filename().string();
-    const std::array<std::pair<std::string_view, std::uint64_t>, 6> requested_targets{
+    const std::array<std::pair<std::string_view, std::uint64_t>, 7> requested_targets{
         std::pair{"FUN_140001C60", std::uint64_t{0x1C60}}, std::pair{"FUN_140001C10", std::uint64_t{0x1C10}},
         std::pair{"callback_mask", std::uint64_t{0x1100}}, std::pair{"FUN_140001390", std::uint64_t{0x1390}},
         std::pair{"FUN_140001C20", std::uint64_t{0x1C20}}, std::pair{"FUN_140001180", std::uint64_t{0x1180}},
+        std::pair{"FUN_1400012B0", std::uint64_t{0x12B0}},
     };
     std::map<std::uint64_t, std::vector<JsonValue>> snapshots_by_entry;
+    std::map<std::uint64_t, std::vector<std::filesystem::path>> snapshot_files_by_entry;
 
     for (const auto& [function_name, relative_entry] : requested_targets) {
         // Entry lookup uses the analyzed image base, keeping the test independent of the fixture's preferred VA.
@@ -1761,6 +1854,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         ASSERT_EQ(target.at("snapshotsCreated").integer(),
                   static_cast<std::int64_t>(target.at("snapshotFiles").array().size()))
             << target.stringify();
+        if (relative_entry == 0x12B0)
+            ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer())
+                << "FUN_1400012B0 must produce one complete snapshot for every observed invocation: "
+                << target.stringify();
 
         // Load every output path because the trace may produce multiple snapshots for the same function.
         for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
@@ -1775,6 +1872,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             ASSERT_EQ(static_cast<std::uint64_t>(snapshot.at("targetFunction").at("relativeEntry").integer()),
                       relative_entry)
                 << snapshot.stringify();
+            snapshot_files_by_entry[relative_entry].push_back(snapshot_path);
             snapshots_by_entry[relative_entry].push_back(std::move(snapshot));
         }
     }
@@ -1908,6 +2006,153 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {7, 0, 0, 0});
     })) << "No FUN_140001180 snapshot matched its recursive FUN_1400011B0 result and caller return";
+
+    // This checked snapshot locks down the observed ABI, both executable slots, each mock's key value, the returned
+    // byte, and the final global/return values. Raw diagnostic addresses and trace positions stay unconstrained.
+    const auto fun_1400012b0_snapshot_matches = [&](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        const auto& objects = snapshot.at("objects").array();
+        const auto& mock_calls = snapshot.at("mockCalls").array();
+        const auto& function_pointers = snapshot.at("functionPointers").array();
+        if (snapshot.at("schemaVersion").at("major").integer() != 1 ||
+            snapshot.at("schemaVersion").at("minor").integer() != 1 ||
+            snapshot.at("targetFunction").at("module").string() != fixture_module ||
+            snapshot.at("targetFunction").at("relativeEntry").integer() != 0x12B0 ||
+            snapshot.at("abi").at("prototypeFingerprint").string() != "fnv1a64:58c0739e44dada78" ||
+            arguments.size() != 1U || arguments.front().at("kind").string() != "object_pointer" ||
+            arguments.front().at("object").at("objectId").integer() != 1 ||
+            arguments.front().at("object").at("offset").integer() != 0 || objects.size() != 5U ||
+            objects[0].at("objectId").integer() != 1 || objects[0].at("byteSize").integer() != 8 ||
+            objects[1].at("objectId").integer() != 2 || objects[1].at("byteSize").integer() != 4 ||
+            objects[2].at("objectId").integer() != 3 || objects[2].at("byteSize").integer() != 17 ||
+            mock_calls.size() != 2U || function_pointers.size() != 2U ||
+            snapshot.at("abi").at("callingConvention").string() != "windows-x64" ||
+            snapshot.at("invocation").at("completion").string() != "normal_return" ||
+            !snapshot.at("invocation").at("hermetic").boolean())
+            return false;
+        for (std::size_t ordinal = 0U; ordinal < mock_calls.size(); ++ordinal) {
+            const auto& mock = mock_calls[ordinal];
+            const auto& function_pointer = function_pointers[ordinal];
+            if (mock.at("callOrdinal").integer() != static_cast<std::int64_t>(ordinal) ||
+                function_pointer.at("target").at("module").string() != mock.at("callee").at("module").string() ||
+                function_pointer.at("target").at("relativeEntry").integer() !=
+                    mock.at("callee").at("relativeEntry").integer() ||
+                function_pointer.at("sourceObjectId").integer() !=
+                    function_pointers.front().at("sourceObjectId").integer())
+                return false;
+        }
+        const auto& first_call = mock_calls[0];
+        const auto& second_call = mock_calls[1];
+        const auto& first_result = first_call.at("result");
+        const auto& first_result_bytes = first_result.at("bytes");
+        const auto& second_result = second_call.at("result");
+        const auto& second_arguments = second_call.at("arguments").array();
+        const auto returned_pointer_effect =
+            std::ranges::find_if(second_call.at("effects").array(), [](const JsonValue& effect) {
+                const auto& root = effect.at("path").at("root");
+                return root.at("kind").string() == "mock_return" && root.at("callOrdinal").integer() == 1 &&
+                       effect.at("path").at("byteOffset").integer() == 0 && effect.at("bytes").array().size() == 1U;
+            });
+        const auto global_output =
+            snapshot_memory_record(snapshot, "expectedOutputs", "module_global", fixture_module, 12332, 0);
+        // The mock's global value is the caller's pre-XOR state: 85 XOR the returned byte 80 yields output 5.
+        const auto global_mock_effect =
+            std::ranges::find_if(second_call.at("effects").array(), [](const JsonValue& effect) {
+                const auto& root = effect.at("path").at("root");
+                return root.at("kind").string() == "module_global" && root.at("relativeAddress").integer() == 12332 &&
+                       snapshot_bytes_equal(effect.at("bytes"), {85, 0, 0, 0});
+            });
+        if (global_output == nullptr || returned_pointer_effect == second_call.at("effects").array().end() ||
+            global_mock_effect == second_call.at("effects").array().end() ||
+            global_output->at("bytes").array().size() != 4U ||
+            returned_pointer_effect->at("bytes").array().size() != 1U || first_result_bytes.array().size() != 4U)
+            return false;
+        const auto first_result_value = snapshot_u32(first_result_bytes);
+        const auto& snapshot_return_bytes = snapshot.at("expectedReturn").at("bytes").array();
+        bool return_matches_first_result =
+            snapshot_return_bytes.size() == 8U && first_result_bytes.array().size() == 4U;
+        for (std::size_t index = 0U; return_matches_first_result && index < first_result_bytes.array().size(); ++index)
+            return_matches_first_result =
+                snapshot_return_bytes[index].integer() == first_result_bytes.array()[index].integer();
+        for (std::size_t index = 4U; return_matches_first_result && index < snapshot_return_bytes.size(); ++index)
+            return_matches_first_result = snapshot_return_bytes[index].integer() == 0;
+        const auto expected_return =
+            first_result_value ? std::optional<std::uint32_t>{*first_result_value} : std::nullopt;
+        const auto returned_character =
+            static_cast<std::int8_t>(returned_pointer_effect->at("bytes").array().front().integer());
+        const auto global_before_caller_write = snapshot_u32(global_mock_effect->at("bytes"));
+        const auto expected_global_after =
+            global_before_caller_write
+                ? std::optional<std::uint32_t>{*global_before_caller_write ^
+                                               static_cast<std::uint32_t>(
+                                                   static_cast<std::int32_t>(returned_character))}
+                : std::nullopt;
+        return function_pointers[0].at("sourceOffset").integer() == 0 &&
+               function_pointers[1].at("sourceOffset").integer() == 8 && !first_call.at("verifyArguments").boolean() &&
+               function_pointers[0].at("target").at("relativeEntry").integer() == 7344 &&
+               function_pointers[1].at("target").at("relativeEntry").integer() == 7120 &&
+               first_call.at("callee").at("relativeEntry").integer() == 7344 &&
+               second_call.at("callee").at("relativeEntry").integer() == 7120 &&
+               !second_call.at("verifyArguments").boolean() && first_call.at("arguments").array().size() == 2U &&
+               first_call.at("arguments").array()[1].at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(first_call.at("arguments").array()[1].at("bytes"), {4, 0, 0, 0}) &&
+               first_result.at("kind").string() == "scalar" && first_result_bytes.is_array() &&
+               first_result.at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(first_result_bytes, {180, 0, 0, 0}) && second_arguments.empty() &&
+               second_result.at("kind").string() == "object_pointer" &&
+               second_result.at("object").at("objectId").integer() == 3 &&
+               second_result.at("object").at("offset").integer() == 16 &&
+               returned_pointer_effect != second_call.at("effects").array().end() &&
+               snapshot_bytes_equal(returned_pointer_effect->at("bytes"), {80}) &&
+               global_mock_effect != second_call.at("effects").array().end() && global_output != nullptr &&
+               snapshot_bytes_equal(global_output->at("bytes"), {5, 0, 0, 0}) && expected_global_after &&
+               snapshot_u32(global_output->at("bytes")) == expected_global_after &&
+               snapshot.at("expectedReturn").at("kind").string() == "scalar" &&
+               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.uint8" && expected_return &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}) &&
+               return_matches_first_result;
+    };
+    EXPECT_TRUE(has_matching_snapshot(0x12B0, fun_1400012b0_snapshot_matches))
+        << "No FUN_1400012B0 snapshot contains both executable slot relocations, ordered mock calls, "
+           "the returned-pointer byte effect, the DAT_14000302c input/output, and the expected return";
+
+    const auto fun_1400012b0_snapshots = snapshots_by_entry.find(0x12B0);
+    const auto fun_1400012b0_files = snapshot_files_by_entry.find(0x12B0);
+    ASSERT_NE(fun_1400012b0_snapshots, snapshots_by_entry.end());
+    ASSERT_NE(fun_1400012b0_files, snapshot_files_by_entry.end());
+    ASSERT_EQ(fun_1400012b0_snapshots->second.size(), fun_1400012b0_files->second.size());
+    const auto matching_fun_1400012b0 =
+        std::ranges::find_if(fun_1400012b0_snapshots->second, fun_1400012b0_snapshot_matches);
+    ASSERT_NE(matching_fun_1400012b0, fun_1400012b0_snapshots->second.end());
+    const auto sample_index =
+        static_cast<std::size_t>(std::distance(fun_1400012b0_snapshots->second.begin(), matching_fun_1400012b0));
+    const auto& sample_file = fun_1400012b0_files->second[sample_index];
+    const auto& sample = *matching_fun_1400012b0;
+    snapshot_fun_1400012b0_module = std::filesystem::path{sample.at("targetFunction").at("module").string()}.wstring();
+    snapshot_fun_1400012b0_trampolines = {};
+    const recode::patch::SnapshotFunctionIdentity fun_1400012b0_identity{
+        .module = sample.at("targetFunction").at("module").string(),
+        .relative_entry = static_cast<std::uint64_t>(sample.at("targetFunction").at("relativeEntry").integer()),
+    };
+    auto runtime = recode::patch::SnapshotTestRuntime::open(sample_file, fun_1400012b0_identity,
+                                                            sample.at("abi").at("prototypeFingerprint").string());
+    const auto actual_return = runtime->run(&snapshot_fun_1400012b0_reimplementation);
+    EXPECT_EQ(actual_return, [&] {
+        std::uint64_t value{};
+        const auto& bytes = sample.at("expectedReturn").at("bytes").array();
+        for (std::size_t index = 0U; index < bytes.size(); ++index)
+            value |= static_cast<std::uint64_t>(bytes[index].integer()) << (index * 8U);
+        return value;
+    }()) << sample.stringify();
+    for (const auto address : snapshot_fun_1400012b0_trampolines) {
+        ASSERT_NE(address, 0U) << sample.stringify();
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION memory{};
+        ASSERT_NE(VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)), 0U);
+        EXPECT_EQ(memory.Type, MEM_PRIVATE) << sample.stringify();
+        EXPECT_EQ(memory.Protect & 0xffU, PAGE_EXECUTE_READ) << sample.stringify();
+#endif
+    }
 #endif
 }
 

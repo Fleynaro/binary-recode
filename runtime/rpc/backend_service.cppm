@@ -1311,6 +1311,8 @@ private:
                        static_cast<std::int64_t>(extracted->invocations_scanned));
         span.attribute("recode.trace_test_snapshot.created_count",
                        static_cast<std::int64_t>(extracted->snapshots_created));
+        span.attribute("recode.trace_test_snapshot.function_pointer_slots_captured",
+                       static_cast<std::int64_t>(extracted->function_pointer_slots_captured));
         span.attribute("recode.trace_test_snapshot.unsupported_count",
                        static_cast<std::int64_t>(extracted->invocations_unsupported));
         span.attribute("recode.trace_test_snapshot.unsupported_target_count",
@@ -1351,6 +1353,8 @@ private:
                                         static_cast<std::int64_t>(extracted->targets_processed)},
                        telemetry::Field{"recode.trace_test_snapshot.created_count",
                                         static_cast<std::int64_t>(extracted->snapshots_created)},
+                       telemetry::Field{"recode.trace_test_snapshot.function_pointer_slots_captured",
+                                        static_cast<std::int64_t>(extracted->function_pointer_slots_captured)},
                        telemetry::Field{"recode.trace_test_snapshot.unsupported_count",
                                         static_cast<std::int64_t>(extracted->invocations_unsupported)},
                        telemetry::Field{"recode.trace_test_snapshot.unsupported_target_count",

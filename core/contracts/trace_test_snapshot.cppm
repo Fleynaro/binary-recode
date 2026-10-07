@@ -124,6 +124,8 @@ struct TraceTestSnapshotBatchResult {
     std::uint64_t invocations_scanned{};
     /// Number of invocation records serialized as hermetic JSON files.
     std::uint64_t snapshots_created{};
+    /// Number of executable function-pointer slots preserved for runtime trampoline relocation.
+    std::uint64_t function_pointer_slots_captured{};
     /// Number of invocations skipped because their behavior is unsupported.
     std::uint64_t invocations_unsupported{};
     /// Number of target-level failures, including path and serialization errors.

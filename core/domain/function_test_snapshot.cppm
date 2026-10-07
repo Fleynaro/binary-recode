@@ -29,6 +29,8 @@ enum class SnapshotRootKind : std::uint8_t {
     thread_local_storage = 4,
     /// Resolves to an object passed to one mocked call by pointer or reference.
     mock_argument = 5,
+    /// Resolves to the normalized object returned by one mocked call.
+    mock_return = 6,
 };
 
 /// Describes one normalization step from a stable root toward a memory object.
@@ -113,7 +115,7 @@ struct SnapshotPosition {
     friend auto operator<=>(const SnapshotPosition&, const SnapshotPosition&) = default;
 };
 
-/// Describes one portable argument, global, TLS, or mock-argument memory root.
+/// Describes one portable argument, global, TLS, mock-argument, or mock-return memory root.
 struct SnapshotMemoryRoot {
     /// Selects which stable identity fields are meaningful for this root.
     SnapshotRootKind kind{SnapshotRootKind::function_argument};
@@ -233,7 +235,18 @@ struct SnapshotPointerEdge {
     std::optional<SnapshotObjectReference> target;
 };
 
-/// Records one expected external call and its immediate result plus observable memory effects.
+/// Relocates one observed executable function pointer from trace memory to an isolated runtime trampoline.
+struct SnapshotFunctionPointer {
+    /// Invocation-local object containing the executable pointer slot.
+    std::uint64_t source_object_id{};
+    /// Byte offset of the function-pointer slot within its source object.
+    std::uint64_t source_offset{};
+    /// Stable original callee identity used by the snapshot dispatcher.
+    SnapshotFunctionIdentity target;
+};
+
+/// Records one expected external call, its immediate result, and observable memory effects. Captured callee-entry
+/// arguments remain available as metadata/effect roots even when the edited indirect-call syntax cannot validate them.
 struct SnapshotMockCall {
     /// Stable module-relative identity of the external callee or SDK reference.
     SnapshotFunctionIdentity callee;
@@ -245,6 +258,8 @@ struct SnapshotMockCall {
     std::optional<std::uint64_t> diagnostic_callsite_address;
     /// Normalized callee arguments used as optional compatibility checks.
     std::vector<SnapshotValue> arguments;
+    /// Whether replay can compare the source call's arguments with the captured callee-entry values.
+    bool verify_arguments{true};
     /// Return value made available immediately when the mock is dispatched.
     std::optional<SnapshotValue> result;
     /// Completion class when a supported external call throws or does not return.
@@ -276,7 +291,7 @@ struct FunctionTestSnapshot {
     /// Major schema version; incompatible required fields use a new major number.
     std::uint16_t schema_major{1U};
     /// Minor schema version for backward-compatible optional additions.
-    std::uint16_t schema_minor{};
+    std::uint16_t schema_minor{1U};
     /// Sanitized trace identity used only for provenance, never for replay addressing.
     std::string trace_identity;
     /// Stable identity of the tested function.
@@ -311,6 +326,8 @@ struct FunctionTestSnapshot {
     std::vector<SnapshotObject> objects;
     /// Pointer relationships, including null edges and shared aliases.
     std::vector<SnapshotPointerEdge> pointer_edges;
+    /// Function-pointer slots redirected to runtime trampolines during isolated materialization.
+    std::vector<SnapshotFunctionPointer> function_pointers;
     /// Read-before-definition memory captured at the function entry boundary.
     std::vector<SnapshotMemoryValue> inputs;
     /// External calls that the edited function must dispatch through the SDK.
@@ -412,6 +429,20 @@ struct FunctionTestSnapshot {
                                                "Regenerate the snapshot after rebuilding its bounded object graph."));
     }
 
+    // Executable pointer slots are distinct from object edges: they must resolve to code trampolines, never data.
+    std::set<std::pair<std::uint64_t, std::uint64_t>> function_pointer_slots;
+    for (const auto& reference : snapshot.function_pointers) {
+        const auto source = std::ranges::find(snapshot.objects, reference.source_object_id, &SnapshotObject::object_id);
+        if (source == snapshot.objects.end() || reference.source_offset > source->byte_size ||
+            snapshot.pointer_width / 8U > source->byte_size - reference.source_offset ||
+            reference.target.module.empty() ||
+            !function_pointer_slots.emplace(reference.source_object_id, reference.source_offset).second)
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
+                            "Snapshot executable pointer is duplicated or outside its source object",
+                            "Regenerate the snapshot with one bounded function-pointer relocation per storage slot."));
+    }
+
     // Stable per-invocation call order is what lets mocks distinguish repeated calls to the same callee.
     std::set<std::uint32_t> call_ordinals;
     for (const auto& call : snapshot.mock_calls) {
@@ -468,6 +499,24 @@ struct FunctionTestSnapshot {
                     return Error::make(DiagnosticCode::invalid_argument,
                                        "Snapshot mock-argument root does not resolve to a pointer argument",
                                        "Regenerate the snapshot with a valid pointer passed to the mocked call.");
+            }
+            if (value.path.root.kind == SnapshotRootKind::mock_return) {
+                const auto call = std::ranges::find(snapshot.mock_calls, value.path.root.call_ordinal,
+                                                    &SnapshotMockCall::call_ordinal);
+                if (call == snapshot.mock_calls.end() || !call->result ||
+                    call->result->kind != SnapshotValueKind::object_pointer || !call->result->object ||
+                    !object_ids.contains(call->result->object->object_id))
+                    return Error::make(DiagnosticCode::invalid_argument,
+                                       "Snapshot mock-return root does not resolve to a normalized call result",
+                                       "Regenerate the snapshot with a captured object pointer returned by the mock.");
+                const auto object =
+                    std::ranges::find(snapshot.objects, call->result->object->object_id, &SnapshotObject::object_id);
+                if (!value.path.steps.empty() || call->result->object->offset > object->byte_size ||
+                    value.path.byte_offset > object->byte_size - call->result->object->offset ||
+                    value.bytes.size() > object->byte_size - call->result->object->offset - value.path.byte_offset)
+                    return Error::make(DiagnosticCode::invalid_argument,
+                                       "Snapshot mock-return range escapes its bounded result object",
+                                       "Regenerate with memory ranges contained in the captured mock pointer result.");
             }
         }
         return std::nullopt;

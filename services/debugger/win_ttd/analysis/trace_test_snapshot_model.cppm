@@ -131,6 +131,8 @@ struct SnapshotMockCallPlan {
     bool tail_call{};
     /// Whether TTD supplies the concrete callee identity for this indirect CALL or terminal indirect tail JMP.
     bool indirect_call{};
+    /// Whether the edited source preserves a call ABI precise enough to compare arguments at replay.
+    bool verify_arguments{true};
     /// Stable callee identity used by function_reference in the generated test.
     core::SnapshotFunctionIdentity callee;
     /// Parameter ordinals whose eight-byte values caller p-code proves alias a captured object/global root.
@@ -139,6 +141,50 @@ struct SnapshotMockCallPlan {
     std::map<std::uint32_t, std::vector<SnapshotMemoryRangePlan>> effects_by_argument;
     /// Caller-observed module-global bytes keyed by their stable image-relative root RVA.
     std::map<std::uint64_t, std::vector<SnapshotMemoryRangePlan>> effects_by_global;
+};
+
+/// Classifies the caller-observable return value of an indirect call when TTD's destination has no prototype.
+enum class SnapshotIndirectResultKind : std::uint8_t {
+    /// No value from the return registers is consumed before they are overwritten or the target returns.
+    ignored = 1,
+    /// Low P-code consumes an integer-like value from RAX/EAX/AX/AL.
+    integer_scalar = 2,
+    /// Low P-code consumes a scalar from XMM0.
+    floating_scalar = 3,
+    /// Low P-code uses RAX as a memory address or stores its pointer-sized value.
+    object_pointer = 4,
+};
+
+/// Holds caller-side evidence needed to replay an indirect return without inventing a callee prototype.
+struct SnapshotIndirectCallResultPlan {
+    /// Caller-observed category, inferred from the first executed use after CALLIND.
+    SnapshotIndirectResultKind kind{SnapshotIndirectResultKind::ignored};
+    /// Stable unknown-width type fingerprint used only when analyzed callee metadata is unavailable.
+    std::string type_fingerprint;
+    /// Meaningful scalar or pointer register width; zero for an ignored return value.
+    std::uint32_t size{};
+    /// Minimum pointee extent observed at the callsite; pointer effects may expand it during replay.
+    std::uint32_t pointee_size{};
+};
+
+/// Describes caller-observed memory reached through one pointer-valued mock result in dynamic call order.
+struct SnapshotMockReturnMemoryPlan {
+    /// Stable callsite RVA used to reconcile this observed call result with its analyzed candidate.
+    std::uint64_t call_site_rva{};
+    /// Exact callee identity whose result supplies the root pointer.
+    core::SnapshotFunctionIdentity callee;
+    /// Bytes read through the result pointer before the caller overwrites them, captured at mock return.
+    std::vector<SnapshotMemoryRangePlan> input_ranges;
+    /// Bytes written through the result pointer by the caller, compared after the tested function returns.
+    std::vector<SnapshotMemoryRangePlan> output_ranges;
+};
+
+/// Describes a P-code-proven access to the function's own entry-RSP-relative stack storage.
+struct SnapshotStackMemoryRangePlan {
+    /// Signed byte displacement from the selected function's entry RSP, including caller-provided shadow space.
+    std::int64_t entry_stack_displacement{};
+    /// Exact access width proven by the corresponding Low-P-code LOAD or STORE.
+    std::uint32_t size{};
 };
 
 /// Represents one Windows x64 register ABI shape and its conservative memory-access proof.
@@ -181,6 +227,12 @@ struct ScalarAbiPlan {
     std::vector<SnapshotGlobalMemoryPlan> global_memory;
     /// Direct callsites and only those pointee bytes later observed by the caller before a local overwrite.
     std::vector<SnapshotMockCallPlan> mock_calls;
+    /// Caller-observed return-register use, keyed by the module-relative CALLIND address.
+    std::map<std::uint64_t, SnapshotIndirectCallResultPlan> indirect_call_results;
+    /// Stack-local and shadow-space ranges used by the original machine body but private to isolated C++ execution.
+    std::vector<SnapshotStackMemoryRangePlan> stack_memory_ranges;
+    /// Observed-path result-pointer memory indexed by the invocation-local mock call ordinal.
+    std::vector<SnapshotMockReturnMemoryPlan> mock_return_memory;
     /// Whether the analyzed return type is void and therefore has no RAX expectation.
     bool returns_void{};
     /// Whether the analyzed return type is a normalized pointer into the captured object graph.
@@ -243,6 +295,8 @@ struct PendingDynamicMockEffectCapture {
     std::uint32_t thread_identity{};
     /// Position captured at the mock's own return, before the caller resumes.
     TTD::Replay::Position return_position{TTD::Replay::Position::Invalid};
+    /// Trace-local pointer returned by the mock, used only to read bounded observed pointee bytes.
+    std::uint64_t result_pointer_address{};
     /// Original pointer argument values retained only for querying effect bytes at the saved boundary.
     std::vector<std::uint64_t> pointer_argument_addresses;
 };
@@ -255,6 +309,18 @@ struct SnapshotDynamicInstructionObservation final {
     core::SnapshotPosition position;
     /// Concrete Low-P-code memory accesses evaluated from the callback's current registers and memory.
     std::vector<SnapshotPcodeMemoryAccess> memory_accesses;
+};
+
+/// Retains the source slot and observed callee value needed to build a portable trampoline relocation.
+struct SnapshotExecutableReferenceObservation final {
+    /// Trace address of the memory slot that supplied the indirect-call target.
+    std::uint64_t slot_address{};
+    /// Loaded trace address of the executable destination, retained only during extraction.
+    std::uint64_t target_address{};
+    /// Stable analyzed destination identity used by the generated snapshot dispatcher.
+    core::SnapshotFunctionIdentity target;
+    /// Module-relative CALL instruction that consumed this slot.
+    std::uint64_t call_site_rva{};
 };
 
 /// Carries one active target interval for a trace thread until its matching dynamic return instruction is seen.
@@ -289,6 +355,8 @@ struct ActiveInvocation {
     /// Exact execute-watchpoint positions and concrete Low-P-code memory operations, kept in replay order so proof
     /// can carry only facts established by an earlier executed operation; never persisted in JSON.
     std::vector<SnapshotDynamicInstructionObservation> dynamic_instruction_observations;
+    /// Concrete code-pointer slot reads paired with the TTD-resolved indirect callees; never serialized as addresses.
+    std::vector<SnapshotExecutableReferenceObservation> executable_reference_observations;
     /// First concrete evaluator failure, retained until the path proof chooses whether the operation is relevant.
     std::optional<SnapshotPcodeInterpreterFailure> dynamic_pcode_failure;
     /// Mock return positions retained until the observed path proves caller-visible effect ranges for each callsite.
@@ -417,6 +485,8 @@ struct ReplayRun {
     core::SnapshotPosition latest_progress;
     /// Aggregate number of distinct dynamic target instruction positions interpreted during this replay.
     std::uint64_t dynamic_instruction_observation_count{};
+    /// Number of selected-target entries discovered by execute watchpoints when no call event opened the frame.
+    std::uint64_t execute_observed_target_entry_count{};
     /// Aggregate number of concrete P-code LOAD/STORE accesses read from those positions.
     std::uint64_t dynamic_memory_access_observation_count{};
     /// Aggregate number of instruction observations whose memory operation could not be concretely evaluated.

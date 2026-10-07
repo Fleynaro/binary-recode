@@ -356,94 +356,6 @@ private:
         return address_suffix(name, "FUN_");
     }
 
-    /// Rewrites indirect calls to use ordered snapshot mock dispatch while preserving live call arguments.
-    /// @param body Target body text without braces.
-    /// @param aliases Function/global names already converted to stable SDK references.
-    /// @return Body with recognized function-pointer calls routed through the Patch SDK.
-    [[nodiscard]] static std::string
-    transform_indirect_calls(std::string_view body,
-                             const std::map<std::string, std::pair<bool, std::uint64_t>, std::less<>>& aliases) {
-        const auto tokens = tokenize(body);
-        std::vector<TextEdit> edits;
-        const std::set<std::string, std::less<>> keywords{
-            "if",       "for",      "while",       "switch",           "return",     "sizeof",       "alignof",
-            "decltype", "noexcept", "static_cast", "reinterpret_cast", "const_cast", "dynamic_cast", "throw",
-            "catch",    "new",      "delete"};
-        for (std::size_t open = 1U; open < tokens.size(); ++open) {
-            if (tokens[open].text != "(")
-                continue;
-            const auto& previous = tokens[open - 1U];
-            std::size_t callee_start = open;
-            bool indirect = false;
-            if (previous.kind == TokenKind::identifier) {
-                if (keywords.contains(previous.text) || aliases.contains(previous.text) ||
-                    std::isupper(static_cast<unsigned char>(previous.text.front())))
-                    continue;
-                callee_start = open - 1U;
-                indirect = true;
-            } else if (previous.text == "]" || previous.text == ")") {
-                int depth = 0;
-                std::size_t start = open - 1U;
-                for (;; --start) {
-                    if (tokens[start].text == ")")
-                        ++depth;
-                    else if (tokens[start].text == "(" && --depth == 0)
-                        break;
-                    if (start == 0U) {
-                        start = tokens.size();
-                        break;
-                    }
-                }
-                if (start >= tokens.size())
-                    continue;
-                for (std::size_t item = start; item < open; ++item)
-                    if (tokens[item].text == "*" || tokens[item].text == "->" || tokens[item].text == "]")
-                        indirect = true;
-                if (!indirect)
-                    continue;
-                callee_start = start;
-            } else {
-                continue;
-            }
-            int depth = 0;
-            std::size_t close = open;
-            for (; close < tokens.size(); ++close) {
-                if (tokens[close].text == "(")
-                    ++depth;
-                else if (tokens[close].text == ")" && --depth == 0)
-                    break;
-            }
-            if (close >= tokens.size())
-                continue;
-            const auto callee_begin = tokens[callee_start].start;
-            const auto callee_end = tokens[open - 1U].end;
-            const auto args_begin = tokens[open].end;
-            const auto args_end = tokens[close].start;
-            const auto callee = std::string{body.substr(callee_begin, callee_end - callee_begin)};
-            const auto arguments = std::string{body.substr(args_begin, args_end - args_begin)};
-            auto replacement = "recode::patch::invoke_indirect_call(\n"
-                               "      [&](auto&&... recode_snapshot_call_args) -> decltype(auto) { return " +
-                               callee +
-                               "(std::forward<decltype(recode_snapshot_call_args)>(recode_snapshot_call_args)...); }";
-            if (!arguments.empty())
-                replacement += ", " + arguments;
-            replacement += ")";
-            edits.push_back(TextEdit{callee_begin, tokens[close].end, std::move(replacement)});
-        }
-        if (edits.empty())
-            return std::string{body};
-        std::ranges::sort(edits, std::greater{}, &TextEdit::start);
-        std::string result{body};
-        std::size_t right_boundary = result.size();
-        for (const auto& edit : edits) {
-            if (edit.end > right_boundary)
-                continue;
-            result.replace(edit.start, edit.end - edit.start, edit.replacement);
-            right_boundary = edit.start;
-        }
-        return result;
-    }
-
     /// Emits a call-through implementation that invokes the original trampoline.
     /// @param function Backend-derived function and prototype metadata.
     /// @param source Translation unit with the Patch SDK preamble.
@@ -549,11 +461,7 @@ private:
         const auto rewritten = find_definition(tokens, function.function_name);
         if (!rewritten)
             throw RpcError{-32001, "The transformed function declaration could not be located."};
-        const auto body_begin = tokens[rewritten->open_brace].end;
-        const auto body_end = tokens[rewritten->close_brace].start;
-        source.replace(
-            body_begin, body_end - body_begin,
-            transform_indirect_calls(std::string_view{source}.substr(body_begin, body_end - body_begin), aliases));
+        // The recovered function body stays unchanged; snapshot mode relocates its observed code-pointer slots.
         tokens = tokenize(source);
         const auto final_definition = find_definition(tokens, function.function_name);
         if (!final_definition)

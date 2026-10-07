@@ -45,6 +45,22 @@ struct SnapshotDispatchResult {
     bool is_pointer_value{};
 };
 
+/// Captures the Windows x64 volatile argument registers and return registers at a relocated function pointer.
+/// The hand-emitted trampoline owns this layout, so offsets are asserted in the SDK runtime before machine code uses
+/// it.
+struct SnapshotIndirectCallFrame final {
+    /// First four positional integer or pointer arguments in RCX, RDX, R8, and R9 order.
+    std::array<std::uint64_t, 4> integer_arguments{};
+    /// First four positional floating-point argument registers, each retained at its full XMM width.
+    std::array<std::array<std::uint8_t, 16>, 4> floating_arguments{};
+    /// Caller stack pointer at indirect-function entry, used to read positional arguments after the fourth.
+    std::uintptr_t entry_stack_pointer{};
+    /// Integer or pointer result to restore into RAX before returning to the edited function.
+    std::uint64_t integer_result{};
+    /// Floating-point result to restore into XMM0 before returning to the edited function.
+    std::array<std::uint8_t, 16> floating_result{};
+};
+
 /// Owns type-erased mock dispatch and arena-backed data resolution for one test invocation.
 class SnapshotTestContext {
 public:
@@ -61,13 +77,11 @@ public:
                                                                  std::span<const SnapshotDispatchArgument> arguments,
                                                                  const std::type_info& return_type) = 0;
 
-    /// Dispatches the next ordered mock when edited code has no portable concrete callee pointer.
-    /// @param arguments Decayed call-site values used to validate the recorded positional mock arguments.
-    /// @param return_type Static return type expected by the edited indirect call expression.
-    /// @return The recorded typed result after applying only this mock's caller-observed effects.
-    /// @throws std::runtime_error When no mock remains or its arguments/result are incompatible.
-    virtual SnapshotDispatchResult invoke_next_function(std::span<const SnapshotDispatchArgument> arguments,
-                                                        const std::type_info& return_type) = 0;
+    /// Dispatches one raw Windows x64 trampoline frame using its cached original-target table index.
+    /// @param target_index Invocation-local identity token embedded in the runtime trampoline.
+    /// @param frame Captured argument registers/stack and writable return registers for this native call.
+    /// @throws std::runtime_error When target identity, arguments, call order, result, or effects are invalid.
+    virtual void invoke_trampoline(std::uint64_t target_index, SnapshotIndirectCallFrame& frame) = 0;
 
     /// Resolves a referenced global into this invocation's isolated memory arena.
     /// @param target Stable module-relative identity of the referenced global.
@@ -86,8 +100,49 @@ namespace detail {
 inline std::atomic_size_t snapshot_test_scope_count{};
 /// Stores the test context for the current thread and restores nested contexts in LIFO order.
 inline thread_local SnapshotTestContext* thread_snapshot_test_context{};
+/// Preserves dispatcher errors until the generated C++ function has returned from the non-unwindable thunk.
+inline thread_local std::exception_ptr thread_snapshot_trampoline_error;
 
 } // namespace detail
+
+/// Forward declaration keeps the C ABI bridge independent of scope implementation order.
+[[nodiscard]] inline SnapshotTestContext& require_current_snapshot_test_context();
+
+/// Clears an earlier trampoline error before a new isolated invocation begins.
+inline void clear_snapshot_trampoline_error() noexcept {
+    detail::thread_snapshot_trampoline_error = nullptr;
+}
+
+/// Rethrows any dispatcher failure after control has safely returned from a generated trampoline.
+/// @throws The original exception captured by the ABI bridge, when one occurred.
+inline void rethrow_snapshot_trampoline_error() {
+    auto error = std::exchange(detail::thread_snapshot_trampoline_error, nullptr);
+    if (error)
+        std::rethrow_exception(error);
+}
+
+/// C ABI bridge used by generated Windows x64 stubs; errors are retained instead of unwinding through raw code.
+/// @param frame Captured volatile arguments and writable result registers.
+/// @param target_index Invocation-local identity token embedded in the trampoline's second Windows x64 argument.
+extern "C" inline void snapshot_indirect_call_bridge(SnapshotIndirectCallFrame* frame,
+                                                     std::uint64_t target_index) noexcept {
+    if (frame == nullptr)
+        return;
+    // Once one call fails, let the edited function unwind normally and preserve that first error for run().
+    if (detail::thread_snapshot_trampoline_error) {
+        frame->integer_result = 0U;
+        frame->floating_result.fill(0U);
+        return;
+    }
+    try {
+        require_current_snapshot_test_context().invoke_trampoline(target_index, *frame);
+    } catch (...) {
+        if (!detail::thread_snapshot_trampoline_error)
+            detail::thread_snapshot_trampoline_error = std::current_exception();
+        frame->integer_result = 0U;
+        frame->floating_result.fill(0U);
+    }
+}
 
 /// Reports whether any isolated snapshot test is active in this process.
 /// @return True while at least one scoped test context is alive on any thread.
@@ -217,48 +272,6 @@ ReturnType invoke_snapshot_test_function(TargetAddress target, Arguments&&... ar
             }
         }
         throw std::runtime_error{"Snapshot mock result type or width does not match the compiled function reference."};
-    }
-}
-
-/// Dispatches an indirect edited call by recorded occurrence without resolving its trace-process function pointer.
-/// @tparam ReturnType Static return type inferred from the edited indirect-call expression.
-/// @tparam Arguments Static call-site argument types before forwarding.
-/// @param arguments Values supplied at this callsite and checked against the next recorded mock.
-/// @return The typed recorded result, or no value for a void-returning call.
-/// @throws std::runtime_error When no thread context exists or the next mock result has an incompatible type/width.
-template <class ReturnType, class... Arguments>
-ReturnType invoke_snapshot_test_next_function(Arguments&&... arguments) {
-    static_assert(!std::is_reference_v<ReturnType>,
-                  "Snapshot indirect references with reference return types require an explicit generated adapter.");
-    std::array<SnapshotDispatchArgument, sizeof...(Arguments)> boxed{
-        box_snapshot_argument(std::forward<Arguments>(arguments))...};
-    auto& context = require_current_snapshot_test_context();
-    auto result = context.invoke_next_function(std::span<const SnapshotDispatchArgument>{boxed}, typeid(ReturnType));
-    if constexpr (std::is_void_v<ReturnType>) {
-        return;
-    } else {
-        if (result.type_erased_value.has_value()) {
-            try {
-                return std::any_cast<ReturnType>(std::move(result.type_erased_value));
-            } catch (const std::bad_any_cast&) {
-                throw std::runtime_error{"Snapshot indirect mock result type does not match the compiled call."};
-            }
-        }
-        if constexpr (std::is_pointer_v<ReturnType>) {
-            if (!result.is_pointer_value)
-                throw std::runtime_error{"Snapshot indirect mock result is not a normalized pointer value."};
-            return reinterpret_cast<ReturnType>(result.object_pointer);
-        } else if (result.is_pointer_value) {
-            throw std::runtime_error{"Snapshot indirect mock returned a pointer for a non-pointer call."};
-        }
-        if constexpr (std::is_trivially_copyable_v<ReturnType>) {
-            if (result.representation.size() == sizeof(ReturnType)) {
-                ReturnType value{};
-                std::memcpy(std::addressof(value), result.representation.data(), sizeof(ReturnType));
-                return value;
-            }
-        }
-        throw std::runtime_error{"Snapshot indirect mock result type or width does not match the compiled call."};
     }
 }
 

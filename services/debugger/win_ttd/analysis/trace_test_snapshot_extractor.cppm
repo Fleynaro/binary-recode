@@ -78,6 +78,8 @@ public:
                                       static_cast<std::int64_t>(result->invocations_scanned));
                 worker_span.attribute("recode.trace_test_snapshot.created_count",
                                       static_cast<std::int64_t>(result->snapshots_created));
+                worker_span.attribute("recode.trace_test_snapshot.function_pointer_slots_captured",
+                                      static_cast<std::int64_t>(result->function_pointer_slots_captured));
                 worker_span.attribute("recode.trace_test_snapshot.unsupported_count",
                                       static_cast<std::int64_t>(result->invocations_unsupported));
                 std::size_t unsupported_target_count{};
@@ -140,6 +142,9 @@ public:
                                                        static_cast<std::int64_t>(unsupported_target_count)},
                             operation_telemetry::Field{"recode.trace_test_snapshot.failed_target_count",
                                                        static_cast<std::int64_t>(failed_target_count)},
+                            operation_telemetry::Field{
+                                "recode.trace_test_snapshot.function_pointer_slots_captured",
+                                static_cast<std::int64_t>(result->function_pointer_slots_captured)},
                             operation_telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_code",
                                                        diagnostic_code},
                             operation_telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_ordinal",

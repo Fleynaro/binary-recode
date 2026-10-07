@@ -45,6 +45,8 @@ using Json = nlohmann::ordered_json;
             return "thread_local_storage";
         case core::SnapshotRootKind::mock_argument:
             return "mock_argument";
+        case core::SnapshotRootKind::mock_return:
+            return "mock_return";
     }
     return "unknown";
 }
@@ -201,6 +203,15 @@ using Json = nlohmann::ordered_json;
         {"sourceObjectId", edge.source_object_id}, {"sourceOffset", edge.source_offset}, {"target", std::move(target)}};
 }
 
+/// Encodes one function-pointer slot and its stable executable destination.
+/// @param reference Object slot and module-relative target captured from one observed indirect call.
+/// @return JSON object that the SDK uses to patch the slot to a runtime trampoline.
+[[nodiscard]] inline Json function_pointer_json(const core::SnapshotFunctionPointer& reference) {
+    return Json{{"sourceObjectId", reference.source_object_id},
+                {"sourceOffset", reference.source_offset},
+                {"target", function_identity_json(reference.target)}};
+}
+
 /// Encodes a structured unsupported or non-hermetic diagnostic.
 /// @param diagnostic Stable category, bounded user-facing reason, and remediation guidance.
 /// @return JSON object safe to persist without raw trace payloads.
@@ -211,7 +222,7 @@ using Json = nlohmann::ordered_json;
 }
 
 /// Encodes one expected callee, preserving call order separately from callee repetition count.
-/// @param call Stable callee identity, ordinal, arguments, result, completion, and caller-observed effects.
+/// @param call Stable callee identity, ordinal, argument-validation policy, result, completion, and caller effects.
 /// @return JSON object representing one invocation-local mock expectation.
 [[nodiscard]] inline Json mock_call_json(const core::SnapshotMockCall& call) {
     Json arguments = Json::array();
@@ -231,6 +242,7 @@ using Json = nlohmann::ordered_json;
                 {"calleeOccurrence", call.callee_occurrence},
                 {"diagnosticCallsiteAddress", std::move(callsite)},
                 {"arguments", std::move(arguments)},
+                {"verifyArguments", call.verify_arguments},
                 {"result", std::move(result)},
                 {"completion", completion_kind_name(call.completion)},
                 {"exceptionType", call.exception_type},
@@ -250,6 +262,9 @@ using Json = nlohmann::ordered_json;
     Json pointer_edges = Json::array();
     for (const auto& edge : snapshot.pointer_edges)
         pointer_edges.push_back(pointer_edge_json(edge));
+    Json function_pointers = Json::array();
+    for (const auto& reference : snapshot.function_pointers)
+        function_pointers.push_back(function_pointer_json(reference));
     Json inputs = Json::array();
     for (const auto& input : snapshot.inputs)
         inputs.push_back(memory_value_json(input));
@@ -283,6 +298,7 @@ using Json = nlohmann::ordered_json;
                 {"arguments", std::move(arguments)},
                 {"objects", std::move(objects)},
                 {"pointerEdges", std::move(pointer_edges)},
+                {"functionPointers", std::move(function_pointers)},
                 {"inputs", std::move(inputs)},
                 {"mockCalls", std::move(mock_calls)},
                 {"expectedOutputs", std::move(outputs)},

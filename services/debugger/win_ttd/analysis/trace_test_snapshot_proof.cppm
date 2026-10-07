@@ -15,6 +15,127 @@ namespace snapshot_detail {
 /// Identifies a p-code varnode by its address space, offset, and exact width for conservative pointer-origin flow.
 using PcodeStorageKey = std::tuple<std::string, std::uint64_t, std::uint32_t>;
 
+/// Checks whether one concrete P-code varnode overlaps a return-register alias carried by the local use scan.
+/// @param storage P-code location read or written by the current operation.
+/// @param alias Previously observed location carrying the indirect return value.
+/// @return True when both locations name at least one shared byte in the same address space.
+[[nodiscard]] inline bool pcode_storage_overlaps(const core::StorageLocation& storage, const PcodeStorageKey& alias) {
+    const auto& [space, offset, size] = alias;
+    if (storage.space.name() != space || storage.size == 0U || size == 0U ||
+        storage.offset > std::numeric_limits<std::uint64_t>::max() - storage.size ||
+        offset > std::numeric_limits<std::uint64_t>::max() - size)
+        return false;
+    return storage.offset < offset + size && offset < storage.offset + storage.size;
+}
+
+/// Infers only how the caller consumes an indirect return, leaving missing callee parameters explicitly unknown.
+/// @param target Decoded body containing the indirect call and following Low-P-code uses.
+/// @param call_site_address Absolute analyzed instruction address whose CALLIND has no known destination prototype.
+/// @return Caller-observed scalar, pointer, floating, or ignored return shape; no value if the callsite is absent.
+/// @post Pointer results are recognized only when the caller uses RAX as a memory address or stores its full value.
+[[nodiscard]] inline std::optional<SnapshotIndirectCallResultPlan>
+infer_indirect_call_result_use(const std::vector<core::Instruction>& target, std::uint64_t call_site_address) {
+    std::vector<const core::Instruction*> ordered;
+    ordered.reserve(target.size());
+    for (const auto& instruction : target)
+        ordered.push_back(std::addressof(instruction));
+    std::ranges::sort(ordered, {},
+                      [](const core::Instruction* instruction) { return instruction->key.address.offset; });
+    const auto call = std::ranges::find_if(ordered, [&](const core::Instruction* instruction) {
+        return instruction->key.address.offset == call_site_address;
+    });
+    if (call == ordered.end())
+        return std::nullopt;
+
+    std::set<PcodeStorageKey> integer_aliases{{"register", 0U, static_cast<std::uint32_t>(sizeof(std::uint64_t))}};
+    std::set<PcodeStorageKey> floating_aliases{
+        {"register", 0x1200U, static_cast<std::uint32_t>(sizeof(std::uint64_t))}};
+    for (auto instruction = std::next(call); instruction != ordered.end(); ++instruction) {
+        for (const auto& operation : (*instruction)->pcode.operations) {
+            // Another call or a return ends the local value's lifetime; a later RAX value belongs to that boundary.
+            if (operation.opcode == core::PcodeOpcode::call || operation.opcode == core::PcodeOpcode::call_ind ||
+                operation.opcode == core::PcodeOpcode::call_other || operation.opcode == core::PcodeOpcode::return_op)
+                return SnapshotIndirectCallResultPlan{};
+
+            bool propagated_alias{};
+            for (std::size_t input_index = 0U; input_index < operation.inputs.size(); ++input_index) {
+                const auto& input = operation.inputs[input_index];
+                const auto integer_alias = std::ranges::find_if(integer_aliases, [&](const PcodeStorageKey& alias) {
+                    return pcode_storage_overlaps(input, alias);
+                });
+                const auto floating_alias = std::ranges::find_if(floating_aliases, [&](const PcodeStorageKey& alias) {
+                    return pcode_storage_overlaps(input, alias);
+                });
+                if (integer_alias == integer_aliases.end() && floating_alias == floating_aliases.end())
+                    continue;
+
+                // Normalized P-code stores the effective address as LOAD/STORE input zero; using it as memory
+                // location proves an object-pointer result rather than an integer merely sharing RAX's width.
+                const bool is_memory_address = (operation.opcode == core::PcodeOpcode::load && input_index == 0U) ||
+                                               (operation.opcode == core::PcodeOpcode::store && input_index == 0U);
+                const bool is_stored_pointer = operation.opcode == core::PcodeOpcode::store && input_index == 1U &&
+                                               input.size == sizeof(std::uint64_t);
+                if (integer_alias != integer_aliases.end() && (is_memory_address || is_stored_pointer)) {
+                    const auto pointee_size =
+                        operation.opcode == core::PcodeOpcode::load && operation.output ? operation.output->size : 1U;
+                    return SnapshotIndirectCallResultPlan{
+                        .kind = SnapshotIndirectResultKind::object_pointer,
+                        .type_fingerprint = "type.undefined8",
+                        .size = static_cast<std::uint32_t>(sizeof(std::uint64_t)),
+                        .pointee_size = std::max<std::uint32_t>(pointee_size, 1U),
+                    };
+                }
+
+                // Preserve an eight-byte value through simple address arithmetic and full-width copies so a later
+                // dereference remains recognizable; narrowing or arithmetic use is an observable scalar instead.
+                const bool full_width_alias = input.size == sizeof(std::uint64_t);
+                const bool propagates_integer_address =
+                    integer_alias != integer_aliases.end() && full_width_alias && operation.output &&
+                    operation.output->size == sizeof(std::uint64_t) &&
+                    (operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::int_zext ||
+                     operation.opcode == core::PcodeOpcode::int_sext || operation.opcode == core::PcodeOpcode::int_add);
+                if (propagates_integer_address) {
+                    integer_aliases.emplace(operation.output->space.name(), operation.output->offset,
+                                            operation.output->size);
+                    propagated_alias = true;
+                    break;
+                }
+                if (floating_alias != floating_aliases.end()) {
+                    if (input.size != sizeof(float) && input.size != sizeof(double))
+                        return std::nullopt;
+                    return SnapshotIndirectCallResultPlan{
+                        .kind = SnapshotIndirectResultKind::floating_scalar,
+                        .type_fingerprint = std::format("type.float{}", input.size),
+                        .size = input.size,
+                    };
+                }
+                if (input.size == 0U || input.size > sizeof(std::uint64_t))
+                    return std::nullopt;
+                return SnapshotIndirectCallResultPlan{
+                    .kind = SnapshotIndirectResultKind::integer_scalar,
+                    .type_fingerprint = std::format("type.undefined{}", input.size),
+                    .size = input.size,
+                };
+            }
+
+            if (!operation.output)
+                continue;
+            const auto output_is_alias = [&](const std::set<PcodeStorageKey>& aliases) {
+                return std::ranges::any_of(aliases, [&](const PcodeStorageKey& alias) {
+                    return pcode_storage_overlaps(*operation.output, alias);
+                });
+            };
+            if (propagated_alias)
+                continue;
+            // An unrelated write to a return register kills the earlier value before it is consumed.
+            if (output_is_alias(integer_aliases) || output_is_alias(floating_aliases))
+                return SnapshotIndirectCallResultPlan{};
+        }
+    }
+    // A discarded return needs no portable value, even if the native callee happened to leave bits in RAX/XMM0.
+    return SnapshotIndirectCallResultPlan{};
+}
+
 /// Carries one function-argument pointer origin through supported address arithmetic.
 struct PointerOrigin {
     /// Zero-based ABI argument whose pointer is the only proven base.
@@ -29,6 +150,8 @@ struct PointerOrigin {
     std::vector<std::uint64_t> pointer_path;
     /// Optional scalar-parameter expression that selects an array-like offset from this root.
     std::optional<SnapshotDynamicOffsetPlan> dynamic_offset;
+    /// Dynamic mock-call ordinal when this pointer came from a pointer-valued call result.
+    std::optional<std::uint32_t> mock_return_call_ordinal;
     /// Ordered p-code operation that most recently established this fact on the observed execution path.
     SnapshotPcodeExecutionIndex execution_index{};
 };
@@ -209,10 +332,12 @@ pcode_proven_opaque_pointer_arguments(const core::contracts::TraceTestSnapshotTa
 /// @param target Analyzed prototype and ordered Sleigh/p-code body for one requested function.
 /// @param plan ABI layout whose pointer parameters receive the resulting input/output range sets.
 /// @param dynamic_execution_ordered True when instructions are an observed invocation path in execution order.
+/// @param observed_mock_calls Concrete call results observed for this invocation, in dispatch order.
 /// @return Success after rejecting unresolved calls, unrooted memory, unsupported globals, or unknown origins.
 [[nodiscard]] inline std::expected<void, core::SnapshotDiagnostic>
 analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& target, ScalarAbiPlan& plan,
-                                std::uint64_t module_size, bool dynamic_execution_ordered = false) {
+                                std::uint64_t module_size, bool dynamic_execution_ordered = false,
+                                std::span<const core::SnapshotMockCall> observed_mock_calls = {}) {
     struct ByteState {
         /// Whether the trace-entry byte is required because a target read occurred before any target store.
         bool input{};
@@ -279,6 +404,7 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
     using RoutedByteState = std::map<SnapshotPointerRoute, PathByteState>;
     std::vector<RoutedByteState> accessed(plan.pointer_pointee_sizes.size());
     std::map<std::uint64_t, RoutedByteState> accessed_globals;
+    std::map<std::uint32_t, RoutedByteState> accessed_mock_returns;
     std::vector<std::map<std::uint32_t, RoutedByteState>> mock_effect_bytes(plan.mock_calls.size());
     std::vector<std::map<std::uint64_t, RoutedByteState>> mock_global_effect_bytes(plan.mock_calls.size());
     std::map<PcodeStorageKey, SnapshotDynamicOffsetPlan> scalar_index_origins;
@@ -298,6 +424,10 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
     };
     std::vector<MockPointerOrigin> prior_mock_pointer_origins;
     std::optional<std::size_t> latest_call_plan_index;
+    std::uint32_t dynamic_mock_call_ordinal{};
+    plan.mock_return_memory.clear();
+    if (dynamic_execution_ordered)
+        plan.mock_return_memory.resize(observed_mock_calls.size());
     if (target.function.key.entry.offset < target.identity.relative_entry)
         return unsupported("The target entry cannot be normalized to the analyzed image base.");
     const auto preferred_image_base = target.function.key.entry.offset - target.identity.relative_entry;
@@ -353,9 +483,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         std::ranges::sort(ordered_instructions, {},
                           [](const core::Instruction* instruction) { return instruction->key.address.offset; });
 
-    // TTD turns the value consumed by an indirect transfer into a stable module/RVA callee identity. Walk backward
-    // through its Low-P-code definitions so both the function slot and the vtable pointer used to reach that slot stay
-    // trace-only dispatch metadata instead of becoming portable input bytes.
+    // Only the terminal executable value is trace-only. Address inputs of its LOADs remain in the ordinary provenance
+    // proof so object and vtable pointers are captured and can be relocated independently of the code pointer slot.
     std::set<PcodeStorageKey> indirect_dispatch_targets;
     for (const auto* instruction : ordered_instructions)
         for (const auto& operation : instruction->pcode.operations)
@@ -376,9 +505,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 if (!indirect_dispatch_targets.contains(output_key))
                     continue;
                 if (operation.opcode == core::PcodeOpcode::load && operation.inputs.size() == 1U) {
-                    const auto& address = operation.inputs.front();
-                    dispatch_dependency_changed |=
-                        indirect_dispatch_targets.emplace(address.space.name(), address.offset, address.size).second;
+                    // The loaded destination is not serialized as scalar bytes. Its effective address is still
+                    // analyzed below, which preserves pointer provenance for the containing table object.
                     continue;
                 }
                 const bool scalar_address_operation =
@@ -556,7 +684,7 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
 
             if (operation.opcode == core::PcodeOpcode::call_ind) {
                 if (!planned_indirect_call)
-                    return unsupported("An executed indirect CALL has no analyzed same-image ABI candidate.");
+                    return unsupported("An executed indirect CALL has no analyzed callsite plan.");
                 auto first_candidate = plan.mock_calls.end();
                 for (auto candidate = plan.mock_calls.begin(); candidate != plan.mock_calls.end(); ++candidate) {
                     if (!candidate->indirect_call || candidate->call_site_rva != instruction_rva)
@@ -624,6 +752,30 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 if (first_candidate == plan.mock_calls.end())
                     return unsupported("An indirect CALL has no validated callsite-specific mock plan.");
                 latest_call_plan_index = static_cast<std::size_t>(first_candidate - plan.mock_calls.begin());
+                // CALLIND does not describe its return varnode or require an analyzed callee. The caller's observed
+                // return-register use supplies the result class; the concrete TTD target supplies only its stable RVA.
+                std::optional<PointerOrigin> mock_return_origin;
+                if (dynamic_execution_ordered && dynamic_mock_call_ordinal < observed_mock_calls.size() &&
+                    dynamic_mock_call_ordinal < plan.mock_return_memory.size()) {
+                    const auto& observed_call = observed_mock_calls[dynamic_mock_call_ordinal];
+                    const auto caller_result = plan.indirect_call_results.find(instruction_rva);
+                    const bool same_image_target =
+                        module_identity(observed_call.callee.module) == module_identity(target.identity.module) &&
+                        observed_call.callee.relative_entry < module_size;
+                    if (observed_call.call_ordinal == dynamic_mock_call_ordinal && same_image_target &&
+                        caller_result != plan.indirect_call_results.end() &&
+                        caller_result->second.kind == SnapshotIndirectResultKind::object_pointer &&
+                        observed_call.result && observed_call.result->kind == core::SnapshotValueKind::object_pointer) {
+                        plan.mock_return_memory[dynamic_mock_call_ordinal] = SnapshotMockReturnMemoryPlan{
+                            .call_site_rva = instruction_rva,
+                            .callee = observed_call.callee,
+                        };
+                        mock_return_origin = PointerOrigin{.mock_return_call_ordinal = dynamic_mock_call_ordinal,
+                                                           .execution_index = execution_index};
+                    }
+                }
+                if (dynamic_mock_call_ordinal != std::numeric_limits<std::uint32_t>::max())
+                    ++dynamic_mock_call_ordinal;
                 // Calls preserve only Windows x64 nonvolatile GPR origins; caller-visible writes are attributed to
                 // this exact mock boundary when later executed instructions read the affected bytes.
                 std::erase_if(origins, [&](const auto& item) {
@@ -631,6 +783,12 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     return space == "register" &&
                            (size != sizeof(std::uint64_t) || !is_windows_x64_nonvolatile_integer_register(offset));
                 });
+                // The call overwrites volatile registers, including RAX; install its proven return origin only
+                // after invalidating caller-saved state so the new pointer fact survives the boundary.
+                if (mock_return_origin)
+                    origins.insert_or_assign(
+                        PcodeStorageKey{"register", 0U, static_cast<std::uint32_t>(sizeof(std::uint64_t))},
+                        *mock_return_origin);
                 continue;
             }
 
@@ -732,16 +890,14 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                         size == sizeof(std::uint64_t) && is_windows_x64_nonvolatile_integer_register(offset);
                     return !preserved_register;
                 });
+                // A normal direct call is still one ordered mock record, even when its return is not a pointer.
+                // Tail transfers have no subsequent caller instructions and do not consume a returning ordinal.
+                if (dynamic_execution_ordered && !is_proven_direct_tail_call &&
+                    dynamic_mock_call_ordinal != std::numeric_limits<std::uint32_t>::max())
+                    ++dynamic_mock_call_ordinal;
             }
 
             if (is_load || is_store) {
-                if (is_load && operation.output &&
-                    indirect_dispatch_targets.contains(
-                        {operation.output->space.name(), operation.output->offset, operation.output->size})) {
-                    // The replay test dispatches by stable callee identity; retaining a process-local function or
-                    // vtable pointer as a global input would make the snapshot depend on the original image layout.
-                    continue;
-                }
                 const auto expected_input_count = is_load ? 1U : 2U;
                 if (operation.inputs.size() != expected_input_count || !operation.memory_space ||
                     operation.memory_space->name() != "ram")
@@ -778,6 +934,15 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     continue;
                 }
                 if (stack_memory_displacement) {
+                    // The original machine frame is not part of the isolated C++ test input. Record only this exact
+                    // Low-P-code-proven stack interval so replay can distinguish private frame traffic from an
+                    // unmodeled heap or global access without accepting arbitrary stack-looking addresses.
+                    if (width != 0U && width <= std::numeric_limits<std::uint32_t>::max() &&
+                        std::ranges::none_of(plan.stack_memory_ranges, [&](const auto& range) {
+                            return range.entry_stack_displacement == *stack_memory_displacement && range.size == width;
+                        }))
+                        plan.stack_memory_ranges.push_back({.entry_stack_displacement = *stack_memory_displacement,
+                                                            .size = static_cast<std::uint32_t>(width)});
                     if (is_store) {
                         const auto stored_origin = origin_for(operation.inputs.back());
                         if (stored_origin)
@@ -801,22 +966,49 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                (plan.pointer_pointee_sizes[origin->argument_index] != 0U ||
                                                 (origin->argument_index < plan.opaque_pointer_root_arguments.size() &&
                                                  plan.opaque_pointer_root_arguments[origin->argument_index]))));
-                if (!supported_memory_root || width == 0U || width > 8U)
+                const bool mock_return_root = origin && origin->mock_return_call_ordinal.has_value();
+                if ((!supported_memory_root && !mock_return_root) || width == 0U || width > 8U) {
+                    std::string return_context;
+                    if (dynamic_execution_ordered && dynamic_mock_call_ordinal != 0U &&
+                        dynamic_mock_call_ordinal <= observed_mock_calls.size()) {
+                        const auto call_ordinal = dynamic_mock_call_ordinal - 1U;
+                        const auto& call = observed_mock_calls[call_ordinal];
+                        const auto has_root = call_ordinal < plan.mock_return_memory.size() &&
+                                              plan.mock_return_memory[call_ordinal].call_site_rva != 0U;
+                        const auto result_kind =
+                            !call.result                                                   ? "missing"
+                            : call.result->kind == core::SnapshotValueKind::scalar         ? "scalar"
+                            : call.result->kind == core::SnapshotValueKind::null_pointer   ? "null_pointer"
+                            : call.result->kind == core::SnapshotValueKind::object_pointer ? "object_pointer"
+                                                                                           : "opaque_bytes";
+                        return_context = std::format(
+                            " Last observed mock call #{} returned {} '{}' ({} inline bytes); its caller-side "
+                            "mock-return pointer root is {}.",
+                            call_ordinal, result_kind, call.result ? call.result->type_fingerprint : "unknown",
+                            call.result ? call.result->bytes.size() : 0U, has_root ? "registered" : "not registered");
+                    }
                     return unsupported(std::format(
                         "A load or store is not rooted in a resolved pointer, a p-code-proven positional address "
                         "value, or a direct module-global address (instruction 0x{:X}, address space '{}', "
-                        "offset 0x{:X}, width {}).",
+                        "offset 0x{:X}, width {}).{}",
                         instruction->key.address.offset, operation.inputs.front().space.name(),
-                        operation.inputs.front().offset, width));
+                        operation.inputs.front().offset, width, return_context));
+                }
                 if (origin->offset > maximum_object_extent || width > maximum_object_extent - origin->offset)
                     return unsupported("A pointer access exceeds the bounded 64 KiB per-object snapshot extent.");
                 if (origin->module_global && (origin->global_relative_address >= module_size ||
                                               origin->offset > module_size - origin->global_relative_address ||
                                               width > module_size - origin->global_relative_address - origin->offset))
                     return unsupported("A direct global access extends beyond the loaded module image.");
-                const bool pointer_edge = is_load && width == target.pointer_width / 8U && operation.output &&
-                                          address_values.contains({operation.output->space.name(),
-                                                                   operation.output->offset, operation.output->size});
+                const PcodeStorageKey loaded_value_key =
+                    operation.output ? PcodeStorageKey{operation.output->space.name(), operation.output->offset,
+                                                       operation.output->size}
+                                     : PcodeStorageKey{};
+                const bool pointer_edge =
+                    is_load && width == target.pointer_width / 8U && operation.output &&
+                    (address_values.contains(loaded_value_key) || indirect_dispatch_targets.contains(loaded_value_key));
+                // Loads that feed CALLIND remain rooted in their containing object. Mark their values as pointer
+                // edges so vtable pointers become captured objects and executable slots are relocated separately.
                 if (origin->dynamic_offset && !origin->pointer_path.empty())
                     return unsupported("Dynamic indexes below a nested pointer field cannot yet be represented as a "
                                        "stable pointer-edge path.");
@@ -825,16 +1017,20 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                        "element identity.");
                 const SnapshotPointerRoute route{.pointer_path = origin->pointer_path,
                                                  .dynamic_offset = origin->dynamic_offset};
-                auto& bytes = origin->module_global ? accessed_globals[origin->global_relative_address][route]
-                                                    : accessed[origin->argument_index][route];
+                if (mock_return_root && (!dynamic_execution_ordered ||
+                                         *origin->mock_return_call_ordinal >= plan.mock_return_memory.size() ||
+                                         !origin->pointer_path.empty()))
+                    return unsupported("A mock-return pointer is used outside its observed invocation or through an "
+                                       "unmodeled nested pointer edge.");
+                auto& bytes = mock_return_root
+                                  ? accessed_mock_returns[*origin->mock_return_call_ordinal][route]
+                                  : (origin->module_global ? accessed_globals[origin->global_relative_address][route]
+                                                           : accessed[origin->argument_index][route]);
                 for (std::uint64_t offset = origin->offset; offset < origin->offset + width; ++offset) {
                     auto& state = bytes[offset];
                     if (pointer_edge && state.written)
                         return unsupported("The target loads a pointer field after defining it locally; output pointer "
                                            "graph changes are not yet safely normalizable.");
-                    if (pointer_edge && latest_call_plan_index)
-                        return unsupported("A mock changes a pointer edge that the caller later dereferences; pointer "
-                                           "graph effects need an explicit call-boundary alias proof.");
                     if (is_store && state.pointer_edge)
                         return unsupported("The target writes through a pointer slot after using it as an object edge; "
                                            "pointer-field output comparison is not yet supported.");
@@ -843,6 +1039,13 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     if (pointer_edge && offset == origin->offset)
                         state.pointer_edge_start = true;
                     if (is_load && !pointer_edge) {
+                        if (mock_return_root) {
+                            // The bytes are produced by the mock before the caller resumes, so they belong to the
+                            // call's return effect and must not be sampled as target-entry memory.
+                            if (!state.written)
+                                state.input = true;
+                            continue;
+                        }
                         const bool target_redefined_after_latest_call =
                             state.written && state.last_target_write_after_call == latest_call_plan_index;
                         std::optional<MockPointerOrigin> mock_origin;
@@ -1114,8 +1317,18 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 operation.output &&
                 indirect_dispatch_targets.contains(
                     {operation.output->space.name(), operation.output->offset, operation.output->size});
+            // The earlier access pass owns these bounded bytes; the loaded scalar must not inherit its pointer root.
+            const bool reads_mock_return_bytes = operation.opcode == core::PcodeOpcode::load &&
+                                                 operation.inputs.size() == 1U && operation.output &&
+                                                 operation.output->size < sizeof(std::uint64_t) &&
+                                                 std::ranges::any_of(
+                                                     operation.inputs,
+                                                     [&](const core::StorageLocation& input) {
+                                                         const auto origin = origin_for(input);
+                                                         return origin && origin->mock_return_call_ordinal.has_value();
+                                                     });
             // TTD resolves this backward-sliced table value to a stable callee identity; it is not object memory.
-            if (!propagated && output_is_address && !output_is_dispatch_target &&
+            if (!propagated && output_is_address && !output_is_dispatch_target && !reads_mock_return_bytes &&
                 std::ranges::any_of(operation.inputs, [&](const core::StorageLocation& input) {
                     return input.space.name() != "const" && origin_for(input).has_value();
                 }))
@@ -1150,7 +1363,10 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 const auto end = offset + size;
                 return output_begin < end && offset < output_end;
             });
-            if (propagated && !output_is_dispatch_target) {
+            // Low-P-code reuses temporary slots between instructions. A dispatch-related LOAD may therefore also
+            // define an intermediate vtable pointer that is later used as another LOAD's effective address; keep
+            // that rooted edge while leaving terminal-only CALLIND values unrooted as object pointers.
+            if (propagated && (!output_is_dispatch_target || output_is_address)) {
                 propagated->execution_index = execution_index;
                 origins.insert_or_assign(PcodeStorageKey{output.space.name(), output.offset, output.size}, *propagated);
             }
@@ -1235,6 +1451,27 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             global.pointer_edges.insert(global.pointer_edges.end(), edges.begin(), edges.end());
         }
         plan.global_memory.push_back(std::move(global));
+    }
+    // A pointer result is a separate mock boundary root: its pointee bytes are unavailable at target entry and must
+    // be captured at the corresponding call return, then replayed before the unchanged call expression resumes.
+    for (const auto& [call_ordinal, routed_bytes] : accessed_mock_returns) {
+        if (call_ordinal >= plan.mock_return_memory.size())
+            return unsupported("Observed mock-return memory has no matching ordered mock call.");
+        auto& mock_return = plan.mock_return_memory[call_ordinal];
+        for (const auto& [route, bytes] : routed_bytes) {
+            if (!route.pointer_path.empty())
+                return unsupported("A mock-return pointer is followed through an unmodeled nested pointer edge.");
+            const auto append_ranges = [&](auto predicate) {
+                auto ranges = merge_memory_ranges(bytes, predicate);
+                for (auto& range : ranges)
+                    range.dynamic_offset = route.dynamic_offset;
+                return ranges;
+            };
+            auto inputs = append_ranges([](const ByteState& state) { return state.input; });
+            auto outputs = append_ranges([](const ByteState& state) { return state.output; });
+            mock_return.input_ranges.insert(mock_return.input_ranges.end(), inputs.begin(), inputs.end());
+            mock_return.output_ranges.insert(mock_return.output_ranges.end(), outputs.begin(), outputs.end());
+        }
     }
     // An unresolved return is portable only when the final RAX value still carries a proven captured-object origin.
     // This handles pointer-shaped decompiler output whose data-type table retained only the eight-byte base type.
@@ -2501,6 +2738,14 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             if (call_site_rva > module_size || instruction.length > module_size - call_site_rva)
                 return unsupported("An indirect callsite extends beyond the analyzed image boundary.");
 
+            const auto observed_result =
+                infer_indirect_call_result_use(target.instructions, instruction.key.address.offset);
+            if (!observed_result)
+                return unsupported(std::format(
+                    "Indirect CALL at instruction 0x{:X} (RVA 0x{:X}) has no caller-side return-use boundary.",
+                    instruction.key.address.offset, call_site_rva));
+            plan.indirect_call_results.insert_or_assign(call_site_rva, *observed_result);
+
             std::size_t supported_candidate_count{};
             for (const auto& callee : target.call_targets) {
                 if (callee.identity == target.identity ||
@@ -2514,13 +2759,23 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
                     .call_site_rva = call_site_rva,
                     .return_rva = call_site_rva + instruction.length,
                     .indirect_call = true,
+                    // Decompiled CALLIND expressions can omit parameters that remain in volatile registers. Their
+                    // captured values still describe TTD's callee boundary, but are not reliable source arguments.
+                    .verify_arguments = false,
                     .callee = callee.identity,
                 });
                 ++supported_candidate_count;
             }
-            if (supported_candidate_count == 0U)
-                return unsupported("The indirect CALL has no same-image function candidate with a supported "
-                                   "Windows x64 scalar or normalized-pointer ABI.");
+            if (supported_candidate_count == 0U) {
+                // The trace can identify a same-image executable target even when analysis has no function record
+                // for it. Keep the callsite eligible; replay supplies its stable RVA and this caller-side result ABI.
+                plan.mock_calls.push_back(SnapshotMockCallPlan{
+                    .call_site_rva = call_site_rva,
+                    .return_rva = call_site_rva + instruction.length,
+                    .indirect_call = true,
+                    .verify_arguments = false,
+                });
+            }
         } else if (is_indirect_tail_call) {
             const auto branch_indirect_count =
                 std::ranges::count_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
@@ -2605,7 +2860,14 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
                               operation.opcode == core::PcodeOpcode::cbranch;
                    });
         });
-    plan.requires_dynamic_memory_plan = has_memory_access && has_non_tail_control_flow_branch;
+    const bool has_indirect_call = std::ranges::any_of(target.instructions, [](const core::Instruction& instruction) {
+        return std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::call_ind;
+        });
+    });
+    // A call can return a pointer whose pointee is read only after the call boundary. That provenance is concrete
+    // only in TTD, so defer this memory proof even when the target body has no branch or loop.
+    plan.requires_dynamic_memory_plan = has_memory_access && (has_non_tail_control_flow_branch || has_indirect_call);
     if (has_memory_access && !plan.requires_dynamic_memory_plan) {
         if (const auto memory_plan = analyze_pointer_memory_accesses(target, plan, module_size); !memory_plan)
             return std::unexpected(memory_plan.error());

@@ -1942,6 +1942,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
                    entry.at("name").string() == "lol";
         }));
     }
+
+    // This suite shares one analyzed project, so restore the deliberately edited symbol before later source tests run.
+    const auto restored_name =
+        service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", original_name}}));
+    EXPECT_EQ(restored_name.at("entityId").string(), global_id);
+    const auto restored_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
+    EXPECT_EQ(restored_type.at("entityId").string(), global_id);
 }
 
 /// Verifies generated type and bit-field width tokens resolve to exact editable identities.
@@ -2886,12 +2894,11 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     std::ifstream editable_file{editable_path, std::ios::binary};
     ASSERT_TRUE(editable_file) << editable_path.string();
     const std::string editable_source{std::istreambuf_iterator<char>{editable_file}, std::istreambuf_iterator<char>{}};
-    const auto first_indirect_dispatch = editable_source.find("recode::patch::invoke_indirect_call");
-    ASSERT_NE(first_indirect_dispatch, std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("recode::patch::invoke_indirect_call", first_indirect_dispatch + 1U),
-              std::string::npos)
-        << "Both callback invocations must be mockable by the isolated snapshot runner.\n"
+    EXPECT_NE(editable_source.find("uVar1 = (**(code **)*param_1)();"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("pcVar2 = (char *)(**(code **)(*param_1 + 8))(param_1);"), std::string::npos)
         << editable_source;
+    EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("data_reference<decltype(DAT_14000302c)>"), std::string::npos)
         << "The module-global write must use a stable backend-generated data reference.\n"
         << editable_source;
