@@ -168,10 +168,9 @@ public:
         constexpr std::array<std::string_view, 2> function_extensions{".cpp", ".h"};
         constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
         if (!context.function_materialization_pending && context.function_generation.errors.empty())
-            append_removed(removed_files,
-                           GeneratedSourceRepository::remove_stale_files(root, root / "functions", function_extensions,
-                                                                         active_function_paths, true,
-                                                                         user_owned_function_directories));
+            append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
+                                              root, root / "functions", function_extensions, active_function_paths,
+                                              true, user_owned_function_directories));
 
         for (const auto& function : context.functions) {
             const auto relative_source = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
