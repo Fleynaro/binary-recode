@@ -9,6 +9,10 @@ if(NOT DEFINED RECODE_PATCH_BUILD_TESTS)
     set(RECODE_PATCH_BUILD_TESTS "${BUILD_TESTING}")
 endif()
 
+if(NOT DEFINED RECODE_PATCH_BUILD_TEST_RUNTIME)
+    set(RECODE_PATCH_BUILD_TEST_RUNTIME "${RECODE_PATCH_BUILD_TESTS}")
+endif()
+
 if(NOT WIN32)
     message(STATUS "ReCode Patch runtime currently supports Windows targets only")
     return()
@@ -44,6 +48,7 @@ target_sources(recode_patch_sdk PUBLIC
         hook_descriptor.cppm
         hook_registry.cppm
         hook_registration.cppm
+        snapshot_test_context.cppm
         patch_runtime.cppm
         patch.cppm
 )
@@ -55,6 +60,20 @@ target_include_directories(recode_patch_sdk PUBLIC
     "$<INSTALL_INTERFACE:include>"
 )
 target_link_libraries(recode_patch_sdk PUBLIC ReCode::Std minhook::minhook)
+
+# Keep JSON parsing and snapshot setup out of the injected DLL unless a test executable requests it.
+if(RECODE_PATCH_BUILD_TEST_RUNTIME)
+    find_package(nlohmann_json CONFIG REQUIRED)
+    add_library(recode_patch_test_runtime STATIC)
+    target_sources(recode_patch_test_runtime PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+        FILES snapshot_test_runtime.cppm
+    )
+    add_library(ReCode::PatchTestRuntime ALIAS recode_patch_test_runtime)
+    target_compile_features(recode_patch_test_runtime PUBLIC cxx_std_23)
+    target_link_libraries(recode_patch_test_runtime PUBLIC ReCode::PatchSDK ReCode::Std nlohmann_json::nlohmann_json)
+endif()
 
 if(RECODE_PATCH_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests)

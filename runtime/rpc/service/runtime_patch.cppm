@@ -1,0 +1,737 @@
+// Module purpose: This module owns backend-side creation of editable runtime-patch sources and snapshot-test adapters.
+// It derives output paths from the active project, resolves SDK assets from the backend checkout, and preserves
+// user-authored files so the VS Code extension only selects a style and opens the returned artifact.
+module;
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+
+export module recode.runtime.rpc.service.runtime_patch;
+
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
+import std;
+
+export namespace recode::runtime::rpc::service {
+
+/// Selects the initial implementation emitted for an editable hook replacement.
+enum class RuntimePatchImplementation {
+    /// Keeps the recovered behavior and replaces address-backed symbols with lazy SDK references.
+    replacement,
+    /// Replaces the recovered body with a typed call to the original-function trampoline.
+    hook_only,
+};
+
+/// Supplies backend-derived source identity and ABI metadata for one generated function.
+struct RuntimePatchFunctionSource final {
+    /// Canonical C++ function name declared by the generated header.
+    std::string function_name;
+    /// Address-derived function directory and file stem.
+    std::string function_stem;
+    /// Header include path relative to the generated ReCode source root.
+    std::string canonical_header_relative_path;
+    /// Complete generated C++ source used as the initial implementation.
+    std::string canonical_source;
+    /// Preferred-image virtual address of this function's entry.
+    std::uint64_t entry_address{};
+    /// Preferred-image base used to produce stable RVAs.
+    std::uint64_t preferred_image_base{};
+    /// Main executable module basename embedded in the snapshot identity.
+    std::string module_name;
+    /// Module-relative entry represented as decimal text for full uint64 precision.
+    std::string relative_entry;
+    /// Backend-computed prototype and ABI fingerprint.
+    std::string prototype_fingerprint;
+    /// Recovered C++ return type for a call-through body.
+    std::string return_type;
+    /// Parameter identifiers in declaration order for a call-through body.
+    std::vector<std::string> parameter_names;
+    /// Analyzed function names and preferred-image entries used by replacement aliases.
+    std::vector<std::pair<std::string, std::uint64_t>> function_addresses;
+};
+
+/// Creates editable function sources and isolated snapshot adapters under the active project.
+class RuntimePatchArtifactService final {
+public:
+    /// Inspects or creates an editable function source without overwriting existing user work.
+    /// @param function Backend-derived canonical source, signature, and image identity.
+    /// @param project_root Active workspace root that owns the generated ReCode directory.
+    /// @param sdk_source_root Patch SDK source tree compiled with the selected backend.
+    /// @param implementation Optional first-use choice; absent requests that the UI ask the user.
+    /// @param failure_stage Optional caller-owned diagnostic slot updated with bounded stage names before each phase.
+    /// @return Status plus the backend-derived editable source path.
+    /// @throws RpcError when identity, SDK, filesystem, or generated-path validation fails.
+    [[nodiscard]] static JsonValue edit_function(const RuntimePatchFunctionSource& function,
+                                                 const std::filesystem::path& project_root,
+                                                 const std::filesystem::path& sdk_source_root,
+                                                 std::optional<RuntimePatchImplementation> implementation,
+                                                 std::string_view* failure_stage = nullptr) {
+        set_failure_stage(failure_stage, "validate_function_identity");
+        validate_function(function);
+        const auto recode_root = project_root / "recode";
+        const auto source_path =
+            recode_root / "functions" / function.function_stem / "build" / (function.function_stem + ".cpp");
+        set_failure_stage(failure_stage, "validate_editable_source_path");
+        reject_symlink_components(recode_root, source_path);
+        set_failure_stage(failure_stage, "inspect_editable_source");
+        std::error_code error;
+        const auto source_status = std::filesystem::status(source_path, error);
+        bool source_exists = !error && std::filesystem::exists(source_status);
+        // A not-yet-created build folder is the normal first-use state, not a filesystem failure.
+        if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory) {
+            error.clear();
+            source_exists = false;
+        }
+        if (error)
+            throw RpcError{-32001, "Unable to inspect the editable function source: " + error.message()};
+        if (source_exists && std::filesystem::is_regular_file(source_status)) {
+            set_failure_stage(failure_stage, "complete");
+            return object({{"status", "existing"}, {"sourcePath", source_path.string()}, {"createdSource", false}});
+        }
+        if (source_exists)
+            throw RpcError{-32001,
+                           "The editable function path exists but is not a regular file: " + source_path.string()};
+        if (!implementation) {
+            set_failure_stage(failure_stage, "complete");
+            return object({{"status", "implementation-required"},
+                           {"sourcePath", source_path.string()},
+                           {"createdSource", false}});
+        }
+
+        prepare_sdk(recode_root, sdk_source_root, failure_stage);
+        set_failure_stage(failure_stage, "render_editable_source");
+        const auto rendered = transform_function(function, *implementation);
+        set_failure_stage(failure_stage, "create_editable_source_directory");
+        std::filesystem::create_directories(source_path.parent_path(), error);
+        if (error)
+            throw RpcError{-32001, "Unable to create the editable function directory: " + error.message()};
+        set_failure_stage(failure_stage, "publish_editable_source");
+        if (!write_new_file(source_path, rendered, failure_stage)) {
+            set_failure_stage(failure_stage, "complete");
+            return object({{"status", "existing"}, {"sourcePath", source_path.string()}, {"createdSource", false}});
+        }
+        set_failure_stage(failure_stage, "complete");
+        return object({{"status", "created"}, {"sourcePath", source_path.string()}, {"createdSource", true}});
+    }
+
+    /// Creates the replacement source, test adapter, and snapshots directory for one function.
+    /// @param function Backend-derived canonical source, signature, and image identity.
+    /// @param project_root Active workspace root that owns the generated ReCode directory.
+    /// @param sdk_source_root Patch SDK source tree compiled with the selected backend.
+    /// @param failure_stage Optional caller-owned diagnostic slot updated with bounded stage names before each phase.
+    /// @return Source and adapter paths plus creation outcomes.
+    /// @throws RpcError when the SDK is missing or an existing adapter is unsafe.
+    [[nodiscard]] static JsonValue create_tests(const RuntimePatchFunctionSource& function,
+                                                const std::filesystem::path& project_root,
+                                                const std::filesystem::path& sdk_source_root,
+                                                std::string_view* failure_stage = nullptr) {
+        set_failure_stage(failure_stage, "validate_function_identity");
+        validate_function(function);
+        const auto recode_root = project_root / "recode";
+        prepare_sdk(recode_root, sdk_source_root, failure_stage);
+        const auto source_result = edit_function(function, project_root, sdk_source_root,
+                                                 RuntimePatchImplementation::replacement, failure_stage);
+        const auto source_path = std::filesystem::path{source_result.at("sourcePath").string()};
+        // Keep the adapter beside the editable implementation because the generated SDK project is rooted at build/.
+        const auto tests_directory = source_path.parent_path() / "tests";
+        const auto snapshots_directory = tests_directory / "snapshots";
+        const auto adapter_path = tests_directory / (function.function_stem + "_snapshot_tests.cppm");
+        set_failure_stage(failure_stage, "validate_snapshot_adapter_path");
+        reject_symlink_components(recode_root, adapter_path);
+        set_failure_stage(failure_stage, "create_snapshot_directories");
+        std::error_code error;
+        std::filesystem::create_directories(snapshots_directory, error);
+        if (error)
+            throw RpcError{-32001, "Unable to create the function snapshot directory: " + error.message()};
+
+        bool created_adapter = false;
+        set_failure_stage(failure_stage, "inspect_snapshot_adapter");
+        if (!std::filesystem::exists(adapter_path, error)) {
+            if (error)
+                throw RpcError{-32001, "Unable to inspect the snapshot adapter path: " + error.message()};
+            set_failure_stage(failure_stage, "render_snapshot_adapter");
+            const auto adapter_source = render_snapshot_adapter(function);
+            set_failure_stage(failure_stage, "publish_snapshot_adapter");
+            created_adapter = write_new_file(adapter_path, adapter_source, failure_stage);
+        } else {
+            if (error)
+                throw RpcError{-32001, "Unable to inspect the snapshot adapter path: " + error.message()};
+            const auto status = std::filesystem::symlink_status(adapter_path, error);
+            if (error || std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status))
+                throw RpcError{-32001,
+                               "The existing snapshot adapter must be a regular file inside the function folder."};
+            // Existing adapter text may contain user edits, so the backend reports and preserves it.
+        }
+        set_failure_stage(failure_stage, "complete");
+        return object({{"sourcePath", source_path.string()},
+                       {"adapterPath", adapter_path.string()},
+                       {"createdSource", source_result.at("createdSource").boolean()},
+                       {"createdAdapter", created_adapter}});
+    }
+
+private:
+    /// Updates the optional stable stage label before an operation can fail.
+    /// @param failure_stage Caller-owned stage slot, or null when stage diagnostics are not requested.
+    /// @param stage Bounded compile-time label identifying the operation about to run.
+    static void set_failure_stage(std::string_view* failure_stage, std::string_view stage) noexcept {
+        if (failure_stage != nullptr)
+            *failure_stage = stage;
+    }
+
+    /// Classifies lexical tokens so comments and literals cannot be treated as executable symbol names.
+    enum class TokenKind {
+        /// A C++ identifier eligible to match a generated function or global symbol.
+        identifier,
+        /// A punctuation token retained only to recognize expression and declaration boundaries.
+        punctuation,
+    };
+
+    /// Retains one token spelling and its byte interval in the source string.
+    struct Token final {
+        /// Whether this token may name a function or global symbol.
+        TokenKind kind{TokenKind::punctuation};
+        /// Exact token text copied from the source.
+        std::string text;
+        /// Inclusive start byte offset.
+        std::size_t start{};
+        /// Exclusive end byte offset.
+        std::size_t end{};
+    };
+
+    /// Identifies a function definition body inside one tokenized translation unit.
+    struct Definition final {
+        /// Token index naming the function.
+        std::size_t name_index{};
+        /// Token index of its opening brace.
+        std::size_t open_brace{};
+        /// Token index of its matching closing brace.
+        std::size_t close_brace{};
+    };
+
+    /// Describes an exact source edit collected before offsets are changed.
+    struct TextEdit final {
+        /// Inclusive beginning of the replaced interval.
+        std::size_t start{};
+        /// Exclusive end of the replaced interval.
+        std::size_t end{};
+        /// Replacement text, which may be empty.
+        std::string replacement;
+    };
+
+    /// Tokenizes identifiers and punctuation while skipping comments and quoted literals.
+    /// @param source Complete C++ source text to inspect.
+    /// @return Tokens retaining offsets into the unchanged source.
+    [[nodiscard]] static std::vector<Token> tokenize(std::string_view source) {
+        std::vector<Token> tokens;
+        for (std::size_t cursor = 0; cursor < source.size();) {
+            const auto current = source[cursor];
+            if (std::isspace(static_cast<unsigned char>(current))) {
+                ++cursor;
+                continue;
+            }
+            if (current == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto newline = source.find('\n', cursor + 2U);
+                if (newline == std::string_view::npos)
+                    break;
+                cursor = newline + 1U;
+                continue;
+            }
+            if (current == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto close = source.find("*/", cursor + 2U);
+                cursor = close == std::string_view::npos ? source.size() : close + 2U;
+                continue;
+            }
+            if (current == '"' || current == '\'') {
+                const auto quote = current;
+                ++cursor;
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(cursor + 2U, source.size());
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            const auto start = cursor;
+            if (std::isalpha(static_cast<unsigned char>(current)) || current == '_') {
+                ++cursor;
+                while (cursor < source.size() &&
+                       (std::isalnum(static_cast<unsigned char>(source[cursor])) || source[cursor] == '_'))
+                    ++cursor;
+                tokens.push_back(
+                    Token{TokenKind::identifier, std::string{source.substr(start, cursor - start)}, start, cursor});
+            } else {
+                ++cursor;
+                if (cursor < source.size()) {
+                    const auto pair = source.substr(start, 2U);
+                    if (pair == "->" || pair == "::" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" ||
+                        pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "<<" || pair == ">>" ||
+                        pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=")
+                        ++cursor;
+                }
+                tokens.push_back(
+                    Token{TokenKind::punctuation, std::string{source.substr(start, cursor - start)}, start, cursor});
+            }
+        }
+        return tokens;
+    }
+
+    /// Locates the named function by balancing its signature and body.
+    /// @param tokens Lexical tokens for one translation unit.
+    /// @param name Exact C++ function name to locate.
+    /// @return Definition boundaries, or empty when the source has no complete body.
+    [[nodiscard]] static std::optional<Definition> find_definition(const std::vector<Token>& tokens,
+                                                                   std::string_view name) {
+        for (std::size_t index = 0; index + 1U < tokens.size(); ++index) {
+            if (tokens[index].kind != TokenKind::identifier || tokens[index].text != name ||
+                tokens[index + 1U].text != "(")
+                continue;
+            int parentheses = 0;
+            std::size_t cursor = index + 1U;
+            for (; cursor < tokens.size(); ++cursor) {
+                if (tokens[cursor].text == "(")
+                    ++parentheses;
+                else if (tokens[cursor].text == ")" && --parentheses == 0)
+                    break;
+            }
+            if (cursor >= tokens.size())
+                return std::nullopt;
+            while (++cursor < tokens.size() && tokens[cursor].text != "{" && tokens[cursor].text != ";") {
+            }
+            if (cursor >= tokens.size() || tokens[cursor].text != "{")
+                continue;
+            int braces = 0;
+            for (std::size_t end = cursor; end < tokens.size(); ++end) {
+                if (tokens[end].text == "{")
+                    ++braces;
+                else if (tokens[end].text == "}" && --braces == 0)
+                    return Definition{index, cursor, end};
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    /// Applies original-offset edits in descending order without invalidating later replacements.
+    /// @param source Mutable source buffer.
+    /// @param edits Token-aligned edits collected from the unchanged source.
+    static void apply_edits(std::string& source, std::vector<TextEdit> edits) {
+        std::ranges::sort(edits, std::greater{}, &TextEdit::start);
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+    }
+
+    /// Parses a hexadecimal address suffix from an address-named symbol.
+    /// @param name Candidate C++ identifier.
+    /// @param prefix Expected address-backed name prefix.
+    /// @return Parsed full-width address, or empty when the identifier does not match.
+    [[nodiscard]] static std::optional<std::uint64_t> address_suffix(std::string_view name, std::string_view prefix) {
+        if (!name.starts_with(prefix) || name.size() == prefix.size())
+            return std::nullopt;
+        std::uint64_t value{};
+        const auto digits = name.substr(prefix.size());
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value, 16);
+        if (error != std::errc{} || end != digits.data() + digits.size())
+            return std::nullopt;
+        return value;
+    }
+
+    /// Resolves a token to a known function entry or an encoded FUN address.
+    /// @param function Backend-provided function identities and preferred-image base.
+    /// @param name Token found in the recovered function body.
+    /// @return Preferred-image function entry, or empty for a local or unrelated identifier.
+    [[nodiscard]] static std::optional<std::uint64_t> function_address(const RuntimePatchFunctionSource& function,
+                                                                       std::string_view name) {
+        for (const auto& [candidate, address] : function.function_addresses)
+            if (candidate == name)
+                return address;
+        return address_suffix(name, "FUN_");
+    }
+
+    /// Emits a call-through implementation that invokes the original trampoline.
+    /// @param function Backend-derived function and prototype metadata.
+    /// @param source Translation unit with the Patch SDK preamble.
+    /// @param tokens Source tokens locating the original body.
+    /// @param definition Original definition boundaries.
+    /// @param rva Preferred-image-relative address of the hook target.
+    /// @return Hook-only source with the recovered body replaced and hook registration appended.
+    [[nodiscard]] static std::string render_hook_only(const RuntimePatchFunctionSource& function, std::string source,
+                                                      const std::vector<Token>& tokens, const Definition& definition,
+                                                      std::uint64_t rva) {
+        std::string arguments;
+        for (std::size_t index = 0; index < function.parameter_names.size(); ++index) {
+            if (index != 0U)
+                arguments += ", ";
+            arguments += function.parameter_names[index];
+        }
+        const auto result_name = unique_identifier("recode_original_result", tokens);
+        const auto body_begin = tokens[definition.open_brace].end;
+        const auto body_end = tokens[definition.close_brace].start;
+        const auto replacement =
+            function.return_type == "void"
+                ? "\n    original_" + function.function_name + "(" + arguments + ");\n    return;\n"
+                : "\n    decltype(auto) " + result_name + " = original_" + function.function_name + "(" + arguments +
+                      ");\n    return " + result_name + ";\n";
+        source.replace(body_begin, body_end - body_begin, replacement);
+        const auto current_tokens = tokenize(source);
+        const auto current_definition = find_definition(current_tokens, function.function_name);
+        if (!current_definition)
+            throw RpcError{-32001, "The hook-only function declaration could not be located."};
+        const auto insertion = line_start(source, current_tokens[current_definition->name_index].start);
+        const auto imports = "import std;\nimport recode.patch;\nusing recode::patch::original_reference;\n"
+                             "static constexpr auto original_" +
+                             function.function_name + " = recode::patch::original_reference<decltype(&" +
+                             function.function_name + ")>(" + hex_literal(rva) + ");\n";
+        source.insert(insertion, imports);
+        source += "\nRECODE_REGISTER_HOOK_OFFSET(" + function.function_name + ", " + hex_literal(rva) + ");\n";
+        return source;
+    }
+
+    /// Finds a non-conflicting local identifier for a generated call-through result.
+    /// @param base Preferred result identifier.
+    /// @param tokens Identifiers already used by the user's source.
+    /// @return The base name or a numbered variant not present in the file.
+    [[nodiscard]] static std::string unique_identifier(std::string_view base, const std::vector<Token>& tokens) {
+        auto candidate = std::string{base};
+        for (std::uint64_t suffix = 1U; std::ranges::any_of(
+                 tokens,
+                 [&](const auto& token) { return token.kind == TokenKind::identifier && token.text == candidate; });
+             ++suffix)
+            candidate = std::string{base} + "_" + std::to_string(suffix);
+        return candidate;
+    }
+
+    /// Transforms a recovered function body and adds SDK references for functions and globals.
+    /// @param function Backend-derived source and address metadata.
+    /// @param implementation Selected initial edit style.
+    /// @return Standalone source code for the editable hook replacement.
+    /// @throws RpcError when the original definition or an address mapping is unavailable.
+    [[nodiscard]] static std::string transform_function(const RuntimePatchFunctionSource& function,
+                                                        RuntimePatchImplementation implementation) {
+        auto source = std::string{"// ReCode runtime patch transformation\n#include <recode/patch.hpp>\n"} +
+                      function.canonical_source;
+        auto tokens = tokenize(source);
+        const auto definition = find_definition(tokens, function.function_name);
+        if (!definition)
+            throw RpcError{-32001, "The generated function definition could not be located for " +
+                                       function.function_name + "."};
+        const auto rva = function.entry_address - function.preferred_image_base;
+        if (implementation == RuntimePatchImplementation::hook_only)
+            return render_hook_only(function, std::move(source), tokens, *definition, rva);
+
+        std::map<std::string, std::pair<bool, std::uint64_t>, std::less<>> aliases;
+        std::vector<TextEdit> edits;
+        for (std::size_t index = definition->open_brace + 1U; index < definition->close_brace; ++index) {
+            const auto& token = tokens[index];
+            if (token.kind != TokenKind::identifier || token.text == function.function_name)
+                continue;
+            if (const auto absolute = function_address(function, token.text)) {
+                if (*absolute < function.preferred_image_base)
+                    throw RpcError{-32001, "Function reference " + token.text +
+                                               " is below the preferred image base and cannot become an RVA."};
+                aliases[token.text] = {true, *absolute - function.preferred_image_base};
+                edits.push_back(TextEdit{token.start, token.end, token.text + "_"});
+            } else if (const auto absolute = address_suffix(token.text, "DAT_")) {
+                if (*absolute < function.preferred_image_base)
+                    throw RpcError{-32001, "Global reference " + token.text +
+                                               " is below the preferred image base and cannot become an RVA."};
+                aliases[token.text] = {false, *absolute - function.preferred_image_base};
+                edits.push_back(TextEdit{token.start, token.end, token.text + "_"});
+            }
+        }
+        for (std::size_t index = definition->name_index; index > 0U; --index) {
+            const auto& token = tokens[index - 1U];
+            if (token.kind == TokenKind::identifier && token.text == "default") {
+                edits.push_back(TextEdit{token.start, tokens[definition->name_index].start, {}});
+                break;
+            }
+            if (token.text == ";" || token.text == "}" || token.text == "{")
+                break;
+        }
+        apply_edits(source, std::move(edits));
+        tokens = tokenize(source);
+        const auto rewritten = find_definition(tokens, function.function_name);
+        if (!rewritten)
+            throw RpcError{-32001, "The transformed function declaration could not be located."};
+        // The recovered function body stays unchanged; snapshot mode relocates its observed code-pointer slots.
+        tokens = tokenize(source);
+        const auto final_definition = find_definition(tokens, function.function_name);
+        if (!final_definition)
+            throw RpcError{-32001, "The transformed function body could not be located."};
+
+        std::string imports{"import std;\nimport recode.patch;\n"};
+        if (!aliases.empty())
+            imports += "using recode::patch::function_reference;\nusing recode::patch::data_reference;\n";
+        imports += "using recode::patch::original_reference;\n";
+        std::string declarations;
+        for (const auto& [name, alias] : aliases) {
+            if (alias.first)
+                declarations += "static constexpr auto " + name + "_ = recode::patch::function_reference<decltype(&" +
+                                name + ")>(" + hex_literal(alias.second) + ");\n";
+            else
+                declarations += "static auto " + name + "_ = recode::patch::data_reference<decltype(" + name + ")>(" +
+                                hex_literal(alias.second) + ");\n";
+        }
+        const auto insertion = line_start(source, tokens[final_definition->name_index].start);
+        source.insert(insertion, imports + declarations);
+        source += "\nRECODE_REGISTER_HOOK_OFFSET(" + function.function_name + ", " + hex_literal(rva) + ");\n";
+        return source;
+    }
+
+    /// Renders the GoogleTest module that delegates execution and comparison to the standalone Patch SDK.
+    /// @param function Function identity, canonical header, and prototype fingerprint.
+    /// @return One-module source file containing a single snapshot replay test.
+    [[nodiscard]] static std::string render_snapshot_adapter(const RuntimePatchFunctionSource& function) {
+        const auto rva = function.entry_address - function.preferred_image_base;
+        const auto suffix = module_identifier(function.function_stem);
+        return "// Module purpose: This generated test module replays every recorded invocation of " +
+               function.function_name +
+               " through the standalone Patch SDK.\nmodule;\n#include <gtest/gtest.h>\n#include \"" +
+               function.canonical_header_relative_path + "\"\nexport module recode.generated.snapshot_tests." + suffix +
+               ";\nimport std;\nimport recode.patch;\nimport recode.patch.snapshot_test_runtime;\n\n"
+               "/// Runs the recorded invocations through the standalone SDK and reports the first semantic mismatch.\n"
+               "TEST(" +
+               suffix +
+               ", MatchesRecordedExecutions) {\n    try {\n"
+               "        const auto snapshot_count = recode::patch::test::run_all_snapshots<&" +
+               function.function_name +
+               ">(\n            std::filesystem::path{__FILE__}.parent_path() / \"snapshots\",\n"
+               "            recode::patch::SnapshotFunctionIdentity{" +
+               cpp_string(function.module_name) + ", " + hex_literal(rva) + "}, " +
+               cpp_string(function.prototype_fingerprint) +
+               ");\n        EXPECT_GT(snapshot_count, 0U);\n"
+               "    } catch (const std::exception& error) {\n        FAIL() << error.what();\n    }\n}\n";
+    }
+
+    /// Copies missing SDK files and the base CMake project from the source tree compiled into this backend.
+    /// @param recode_root Active generated-source root receiving the editable SDK copy.
+    /// @param sdk_source_root Backend build's SDK source directory.
+    /// @param failure_stage Optional caller-owned diagnostic slot updated with bounded stage names before each phase.
+    /// @throws RpcError for missing source assets, unsafe symlinks, or failed filesystem operations.
+    static void prepare_sdk(const std::filesystem::path& recode_root, const std::filesystem::path& sdk_source_root,
+                            std::string_view* failure_stage) {
+        set_failure_stage(failure_stage, "validate_sdk_source");
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(sdk_source_root / "VERSION", error) || error)
+            throw RpcError{-32001, "The Patch SDK for this backend build is unavailable. Rebuild the backend from a "
+                                   "complete source checkout."};
+        const auto sdk_target = recode_root / "sdk" / "patch";
+        set_failure_stage(failure_stage, "validate_sdk_target_path");
+        reject_symlink_components(recode_root, sdk_target);
+        set_failure_stage(failure_stage, "create_sdk_target_directory");
+        std::filesystem::create_directories(sdk_target, error);
+        if (error)
+            throw RpcError{-32001, "Unable to create the generated Patch SDK directory: " + error.message()};
+        // Keep one bounded stage for the copy batch rather than emitting per-asset telemetry.
+        set_failure_stage(failure_stage, "copy_sdk_assets");
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(sdk_source_root)) {
+            const auto relative = std::filesystem::relative(entry.path(), sdk_source_root, error);
+            if (error)
+                throw RpcError{-32001, "Unable to resolve a Patch SDK asset path: " + error.message()};
+            const auto destination = sdk_target / relative;
+            reject_symlink_components(recode_root, destination);
+            if (entry.is_symlink(error))
+                throw RpcError{-32001, "The backend Patch SDK contains an unsupported symbolic link."};
+            if (entry.is_directory(error)) {
+                std::filesystem::create_directories(destination, error);
+                if (error)
+                    throw RpcError{-32001, "Unable to create a generated Patch SDK folder: " + error.message()};
+            } else if (entry.is_regular_file(error) && !std::filesystem::exists(destination, error)) {
+                std::filesystem::copy_file(entry.path(), destination, std::filesystem::copy_options::none, error);
+                if (error && error != std::errc::file_exists)
+                    throw RpcError{-32001, "Unable to copy Patch SDK asset " + relative.generic_string() + ": " +
+                                               error.message()};
+                error.clear();
+            }
+        }
+        set_failure_stage(failure_stage, "verify_sdk_copy");
+        if (!std::filesystem::is_regular_file(sdk_target / "VERSION", error) || error)
+            throw RpcError{-32001, "The generated Patch SDK copy is incomplete because VERSION is missing."};
+        const auto project_template = sdk_target / "runtime_patch_project.cmake.in";
+        const auto build_cmake = recode_root / "build" / "CMakeLists.txt";
+        set_failure_stage(failure_stage, "validate_runtime_patch_build_path");
+        reject_symlink_components(recode_root, build_cmake);
+        set_failure_stage(failure_stage, "create_runtime_patch_build_directory");
+        std::filesystem::create_directories(build_cmake.parent_path(), error);
+        if (error)
+            throw RpcError{-32001, "Unable to create runtime-patch build metadata directory: " + error.message()};
+        set_failure_stage(failure_stage, "publish_runtime_patch_build_metadata");
+        if (!std::filesystem::exists(build_cmake, error)) {
+            std::filesystem::copy_file(project_template, build_cmake, std::filesystem::copy_options::none, error);
+            if (error && error != std::errc::file_exists)
+                throw RpcError{-32001, "Unable to create runtime-patch CMake project metadata: " + error.message()};
+        }
+    }
+
+    /// Verifies that function and snapshot identity fields are safe for generated C++ and project paths.
+    /// @param function Backend-derived function source and ABI metadata.
+    /// @throws RpcError when a name, RVA, include path, or parameter cannot be represented safely.
+    static void validate_function(const RuntimePatchFunctionSource& function) {
+        if (!std::regex_match(function.function_name, std::regex{"[A-Za-z_][A-Za-z0-9_]*"}) ||
+            !std::regex_match(function.function_stem, std::regex{"FUN_[0-9A-Fa-f]+"}))
+            throw RpcError{-32602, "The selected function has no supported address-backed generated C++ identity."};
+        if (function.entry_address < function.preferred_image_base)
+            throw RpcError{-32602, "The function entry is below the preferred image base."};
+        if (function.module_name.empty() || function.prototype_fingerprint.empty())
+            throw RpcError{-32602, "The backend did not provide stable snapshot function identity metadata."};
+        const auto header = std::filesystem::path{function.canonical_header_relative_path};
+        if (header.empty() || header.is_absolute() || header.generic_string().starts_with("../") ||
+            header.generic_string().find("/../") != std::string::npos)
+            throw RpcError{-32602, "The canonical generated header path is not a safe project-relative include."};
+        for (std::size_t index = 0; index < function.parameter_names.size(); ++index) {
+            const auto& parameter = function.parameter_names[index];
+            if (!std::regex_match(parameter, std::regex{"[A-Za-z_][A-Za-z0-9_]*"}))
+                throw RpcError{-32602, "Function prototype parameter " + std::to_string(index) + " ('" + parameter +
+                                           "') is not a valid C++ identifier."};
+        }
+    }
+
+    /// Rejects symbolic links and path escapes under the active generated-source root.
+    /// @param root ReCode source root owned by the current project.
+    /// @param destination Backend-derived function or SDK destination.
+    /// @throws RpcError when a path escapes root or an existing component is a symbolic link.
+    static void reject_symlink_components(const std::filesystem::path& root, const std::filesystem::path& destination) {
+        std::error_code error;
+        const auto normalized_root = std::filesystem::weakly_canonical(root, error);
+        if (error)
+            throw RpcError{-32001, "Unable to resolve active generated-source root: " + error.message()};
+        const auto normalized_destination = std::filesystem::absolute(destination).lexically_normal();
+        // Windows treats drive-letter case as insignificant, while lexically_relative compares root names exactly.
+        // Align only the root-name spelling so normal component checks still reject paths outside this project root.
+        auto destination_for_relative = normalized_destination;
+#if defined(_WIN32)
+        const auto destination_root_name = normalized_destination.root_name().native();
+        const auto root_name = normalized_root.root_name().native();
+        if (destination_root_name.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+            root_name.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+            CompareStringOrdinal(destination_root_name.data(), static_cast<int>(destination_root_name.size()),
+                                 root_name.data(), static_cast<int>(root_name.size()), TRUE) == CSTR_EQUAL) {
+            auto component = normalized_destination.begin();
+            if (component != normalized_destination.end())
+                ++component; // Skip the drive or UNC root name now that the canonical spelling is substituted.
+            destination_for_relative = normalized_root.root_name();
+            if (component != normalized_destination.end() && *component == normalized_destination.root_directory()) {
+                destination_for_relative /= *component;
+                ++component;
+            }
+            for (; component != normalized_destination.end(); ++component)
+                destination_for_relative /= *component;
+        }
+#endif
+        const auto relative = destination_for_relative.lexically_relative(normalized_root);
+        if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")
+            throw RpcError{-32001, "The generated runtime-patch path escapes the active ReCode source root."};
+        auto current = normalized_root;
+        for (const auto& component : relative) {
+            current /= component;
+            const auto status = std::filesystem::symlink_status(current, error);
+            if (error == std::errc::no_such_file_or_directory) {
+                error.clear();
+                break;
+            }
+            if (error)
+                throw RpcError{-32001, "Unable to inspect a generated runtime-patch path: " + error.message()};
+            if (std::filesystem::is_symlink(status))
+                throw RpcError{-32001,
+                               "A generated runtime-patch path contains a symbolic link; remove it before retrying."};
+        }
+    }
+
+    /// Publishes a complete file only if no prior user-owned file exists at the destination.
+    /// @param path Backend-derived output path.
+    /// @param contents Complete UTF-8 file contents.
+    /// @param failure_stage Optional caller-owned diagnostic slot updated with bounded publication stages.
+    /// @return True when newly created, false when an existing file must be preserved.
+    /// @throws RpcError when staging or publication fails.
+    [[nodiscard]] static bool write_new_file(const std::filesystem::path& path, std::string_view contents,
+                                             std::string_view* failure_stage = nullptr) {
+        set_failure_stage(failure_stage, "inspect_output_file");
+        std::error_code error;
+        if (std::filesystem::exists(path, error))
+            return false;
+        if (error)
+            throw RpcError{-32001, "Unable to inspect generated runtime-patch file: " + error.message()};
+        const auto temporary = path.string() + ".recode-tmp";
+        set_failure_stage(failure_stage, "open_staged_output_file");
+        std::ofstream staged(temporary, std::ios::binary | std::ios::out | std::ios::trunc);
+        if (!staged)
+            throw RpcError{-32001, "Unable to stage generated runtime-patch file: " + temporary};
+        set_failure_stage(failure_stage, "write_staged_output_file");
+        staged.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        staged.close();
+        if (!staged) {
+            std::filesystem::remove(temporary, error);
+            throw RpcError{-32001, "Unable to write generated runtime-patch file: " + temporary};
+        }
+        set_failure_stage(failure_stage, "rename_staged_output_file");
+        std::filesystem::rename(temporary, path, error);
+        if (error) {
+            const auto message = error.message();
+            std::filesystem::remove(temporary, error);
+            if (std::filesystem::exists(path))
+                return false;
+            throw RpcError{-32001, "Unable to publish generated runtime-patch file: " + message};
+        }
+        return true;
+    }
+
+    /// Produces a stable hexadecimal C++ literal for an image-relative address.
+    /// @param value Full-width address to render.
+    /// @return Lowercase hexadecimal value with an unsigned-long-long suffix.
+    [[nodiscard]] static std::string hex_literal(std::uint64_t value) {
+        std::ostringstream text;
+        text << "0x" << std::hex << std::nouppercase << value << "ULL";
+        return text.str();
+    }
+
+    /// Sanitizes an address-derived filename for use in an exported module name.
+    /// @param stem Function source stem.
+    /// @return Module suffix containing only C++ identifier characters.
+    [[nodiscard]] static std::string module_identifier(std::string_view stem) {
+        std::string result;
+        for (const auto character : stem)
+            result.push_back(std::isalnum(static_cast<unsigned char>(character)) || character == '_' ? character : '_');
+        return result;
+    }
+
+    /// Escapes a value for use in an ordinary C++ string literal.
+    /// @param value UTF-8 string embedded in generated test code.
+    /// @return Quoted C++ literal with control and quote characters escaped.
+    [[nodiscard]] static std::string cpp_string(std::string_view value) {
+        std::string result{"\""};
+        for (const auto character : value) {
+            if (character == '\\' || character == '"')
+                result.push_back('\\');
+            if (character == '\n') {
+                result += "\\n";
+                continue;
+            }
+            if (character == '\r') {
+                result += "\\r";
+                continue;
+            }
+            result.push_back(character);
+        }
+        result.push_back('"');
+        return result;
+    }
+
+    /// Locates the declaration line for import and alias insertion.
+    /// @param source Full generated translation unit.
+    /// @param offset Token byte offset.
+    /// @return Byte offset immediately after the preceding newline, or zero at file start.
+    [[nodiscard]] static std::size_t line_start(std::string_view source, std::size_t offset) {
+        const auto newline = source.rfind('\n', offset);
+        return newline == std::string_view::npos ? 0U : newline + 1U;
+    }
+};
+
+} // namespace recode::runtime::rpc::service

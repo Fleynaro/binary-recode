@@ -1,9 +1,14 @@
+# File purpose: This template configures the generated Windows runtime-patch project from the SDK source tree. It
+# preserves the existing injected-DLL target and adds an opt-in standalone GoogleTest workflow for isolated snapshots.
 cmake_minimum_required(VERSION 3.28)
 
 # Match x64-windows-static so MinHook and the patch DLL use the same static MSVC runtime.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 project(ReCodeRuntimePatch LANGUAGES CXX)
+
+include(CTest)
+option(RECODE_BUILD_RUNTIME_PATCH_TESTS "Build standalone GTest snapshot tests for editable functions" OFF)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,7 +19,9 @@ if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "ReCode runtime patch DLLs currently require Windows and the MSVC C++ toolchain.")
 endif()
 
+# Generated snapshot tests need the JSON runtime but not the SDK's independent fixture executables.
 set(RECODE_PATCH_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(RECODE_PATCH_BUILD_TEST_RUNTIME "${RECODE_BUILD_RUNTIME_PATCH_TESTS}" CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../sdk/patch" "${CMAKE_CURRENT_BINARY_DIR}/patch-sdk")
 
 set(RECODE_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
@@ -54,6 +61,9 @@ foreach(configuration Debug Release RelWithDebInfo MinSizeRel)
         "COMPILE_PDB_OUTPUT_DIRECTORY_${configuration_upper}" "${CMAKE_CURRENT_LIST_DIR}/bin"
     )
 endforeach()
+
+# ReCode managed snapshot test target include
+include("${CMAKE_CURRENT_LIST_DIR}/../sdk/patch/runtime_patch_test_targets.cmake")
 
 # ReCode managed runtime-patch debugger symbols
 # Keep source lines and local symbols for the injected replacement code, and place its linker PDB beside the DLL.

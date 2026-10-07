@@ -129,7 +129,9 @@ reconstruction remains part of event/history storage.
   offsets because generated type descriptors do not encode methods or class
   inheritance. The existing `types/player.h` stays bound to the default Player
   types. Existing projects with saved type state retain their declarations and
-  only receive missing primitive aliases.
+  only receive missing primitive aliases. The generated `types/primitives.h`
+  also defines the decompiler-compatible `code` function type so unprototyped
+  indirect-call expressions compile without source rewriting.
 - [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
   deterministic, conservative JSON-graph contraction pass for single-use
   temporary/register COPY chains. It retains stable surviving IDs and attaches
@@ -138,9 +140,11 @@ reconstruction remains part of event/history storage.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   covers source-address mapping and concurrent live launch/attach/breakpoint
   behavior using the checked-in debugger fixture and an attach target, including
-  the bounded line-step RPC against a live session. An opt-in `TTD_TEST_TRACE`
-  case exercises replay session snapshots, breakpoint continue in both
-  directions, and read-only memory behavior through the production dispatcher.
+  the bounded line-step RPC against a live session. Opt-in `TTD_TEST_TRACE`
+  cases exercise replay sessions and function snapshots through the production
+  dispatcher, including unknown-type object fields proven by the p-code ABI
+  boundary. These cases skip when no recording is configured; they do not drive
+  the VS Code UI or extension host.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes
   and removes one per-instance discovery record. The listener binds to

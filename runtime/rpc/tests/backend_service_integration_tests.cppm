@@ -17,9 +17,12 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
 import recode.core.debugger;
 import recode.core.condition_expression;
 import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -643,7 +646,7 @@ public:
     }
 
 private:
-    /// HTTP test server that dispatches this client’s JSON-RPC requests.
+    /// HTTP test server that dispatches this clientвЂ™s JSON-RPC requests.
     Server& server_;
     /// Gives concurrent test requests unique JSON-RPC IDs without coupling their dispatch order.
     std::atomic_uint64_t request_id_{};
@@ -694,8 +697,10 @@ private:
     return false;
 }
 
+} // namespace
+
 /// Provides one real PE-backed BackendService to every RPC integration test.
-class BackendServiceIntegrationTest : public ::testing::Test {
+export class BackendServiceIntegrationTest : public ::testing::Test {
 protected:
     /// Creates the native service and loads the real executable once per suite.
     static void SetUpTestSuite() {
@@ -835,6 +840,68 @@ protected:
             if (function.at("entry").string() == entry)
                 return function.at("id").string();
         throw std::runtime_error("real PE is missing function entry: " + std::string(entry));
+    }
+
+    /// Resolves a fixture export to its RVA so tests remain stable when adding fixture functions changes code layout.
+    /// @param name Exact case-sensitive function or data export name from the fixture PE.
+    /// @return Image-relative address of the export.
+    /// @throws std::runtime_error When the export cannot be mapped or is not a valid PE address.
+    [[nodiscard]] static std::uint64_t export_relative_address(std::string_view name) {
+#if defined(_WIN32)
+        // Map the PE without running its entry point; the analyzer fixture is a standalone executable, not a test DLL.
+        const auto module = LoadLibraryExW(fixture_path_.wstring().c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        if (module == nullptr)
+            throw std::runtime_error("Unable to map analyzer fixture exports; Win32 error " +
+                                     std::to_string(GetLastError()));
+        const auto symbol = reinterpret_cast<std::uintptr_t>(GetProcAddress(module, std::string{name}.c_str()));
+        const auto image_base = reinterpret_cast<std::uintptr_t>(module);
+        const auto export_rva = symbol == 0U || symbol < image_base ? 0U : symbol - image_base;
+        FreeLibrary(module);
+        if (export_rva == 0U)
+            throw std::runtime_error("Analyzer fixture export is missing: " + std::string{name});
+
+        return static_cast<std::uint64_t>(export_rva);
+#else
+        static_cast<void>(name);
+        throw std::runtime_error("Export-based fixture lookup requires Windows PE support");
+#endif
+    }
+
+    /// Converts an exported function's RVA to the stable function ID used by the loaded project.
+    /// @param name Exact case-sensitive function name from the fixture PE export table.
+    /// @return Stable analyzed function identity at the preferred image base plus the export RVA.
+    /// @throws std::runtime_error When the export does not correspond to an analyzed function.
+    [[nodiscard]] static std::string function_id_for_export(std::string_view name) {
+        const auto image = service().handle("workspace/load", object({})).at("image");
+        const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+        const auto relative_address = export_relative_address(name);
+        if (relative_address > (std::numeric_limits<std::uint64_t>::max)() - preferred_base)
+            throw std::runtime_error("Analyzer fixture export address overflows the preferred image base");
+        const auto exported_entry = std::format("0x{:X}", preferred_base + relative_address);
+        const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+        const auto named_export = std::ranges::find_if(
+            functions, [name](const auto& function) { return function.at("name").string() == name; });
+        if (named_export != functions.end())
+            return named_export->at("id").string();
+        try {
+            return function_id_at_entry(exported_entry);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Analyzer fixture export '" + std::string{name} + "' at " + exported_entry +
+                                     " is not represented by a named or address-resolved function");
+        }
+    }
+
+    /// Builds the project symbol identity for one exported global without hard-coding compiler-dependent RVAs.
+    /// @param name Exact case-sensitive data name from the fixture PE export table.
+    /// @return Module-qualified RAM symbol ID at the export's preferred image address.
+    /// @throws std::runtime_error When the export address overflows the preferred image base.
+    [[nodiscard]] static std::string global_id_for_export(std::string_view name) {
+        const auto image = service().handle("workspace/load", object({})).at("image");
+        const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+        const auto relative_address = export_relative_address(name);
+        if (relative_address > (std::numeric_limits<std::uint64_t>::max)() - preferred_base)
+            throw std::runtime_error("Analyzer fixture export address overflows the preferred image base");
+        return std::format("global.ram.0x{:X}", preferred_base + relative_address);
     }
 
     /// Returns a valid instruction listing entry for marker and navigation tests.
@@ -1597,6 +1664,8 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
 }
 
 /// Verifies the pre-project readiness snapshot and lifecycle errors without loading a second fixture.
+namespace {
+
 TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
     BackendService empty_service;
     const auto ready = empty_service.handle("workspace/load", object({}));
@@ -2956,58 +3025,62 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error([&] { return service().handle("instruction/delete", object({})); }, -32001, "not yet supported");
 }
 
+/// Verifies runtime RPC preserves the unknown eight-byte first argument even though its recovered prototype has no
 /// Verifies a conditional branch produces distinct CFG blocks, edges, and instruction ownership over RPC.
 TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwnedInstructions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x1400013A0");
+    const auto function_id = function_id_for_export("abort_path_one");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto entry = function.at("entry").string();
+    const auto end = function.at("end").string();
     const auto cfg = service().handle("cfg/get", object({{"functionId", function_id}}));
     const auto& blocks = cfg.at("blocks").array();
     ASSERT_EQ(blocks.size(), 3U);
 
-    // Locate the three expected leaders from the fixture's JZ target and fallthrough.
-    const auto find_block = [&](std::string_view start) -> const JsonValue* {
+    // Resolve server-owned block ids so the test stays independent of linker-chosen addresses.
+    const auto find_block = [&](std::string_view id) -> const JsonValue* {
         for (const auto& block : blocks)
-            if (block.at("start").string() == start)
+            if (block.at("id").string() == id)
                 return &block;
         return nullptr;
     };
-    const auto* condition = find_block("0x1400013A0");
-    const auto* fallthrough = find_block("0x1400013AF");
-    const auto* taken = find_block("0x1400013C3");
-    ASSERT_NE(condition, nullptr);
+    const auto condition =
+        std::ranges::find_if(blocks, [&](const JsonValue& block) { return block.at("start").string() == entry; });
+    ASSERT_NE(condition, blocks.end()) << cfg.stringify();
+    const auto condition_id = condition->at("id").string();
+    std::string fallthrough_id;
+    std::string taken_id;
+    // Keep the two conditional outcomes distinct because the viewer relies on taken/fallthrough semantics.
+    for (const auto& edge : cfg.at("edges").array()) {
+        if (edge.at("from").string() != condition_id)
+            continue;
+        if (edge.at("kind").string() == "conditional-false")
+            fallthrough_id = edge.at("to").string();
+        else if (edge.at("kind").string() == "conditional-true")
+            taken_id = edge.at("to").string();
+    }
+    ASSERT_FALSE(fallthrough_id.empty()) << cfg.stringify();
+    ASSERT_FALSE(taken_id.empty()) << cfg.stringify();
+    const auto* fallthrough = find_block(fallthrough_id);
+    const auto* taken = find_block(taken_id);
     ASSERT_NE(fallthrough, nullptr);
     ASSERT_NE(taken, nullptr);
 
     // Branch-taken and fallthrough edges must remain distinguishable for highlighting and analysis.
-    const auto has_edge = [&](std::string_view from, std::string_view to, std::string_view kind) {
-        for (const auto& edge : cfg.at("edges").array())
-            if (edge.at("from").string() == from && edge.at("to").string() == to && edge.at("kind").string() == kind)
-                return true;
-        return false;
-    };
-    const auto condition_id = condition->at("id").string();
-    const auto fallthrough_id = fallthrough->at("id").string();
-    const auto taken_id = taken->at("id").string();
-    EXPECT_TRUE(has_edge(condition_id, fallthrough_id, "conditional-false"));
-    EXPECT_TRUE(has_edge(condition_id, taken_id, "conditional-true"));
-
     const auto instructions = service().handle(
-        "instructions/get",
-        object({{"imageId", image_id()}, {"startAddress", "0x1400013A0"}, {"endAddress", "0x1400013C7"}}));
+        "instructions/get", object({{"imageId", image_id()}, {"startAddress", entry}, {"endAddress", end}}));
     const auto& rows = instructions.at("instructions").array();
+    // Resolve each leader address through the listing RPC so its reported block ownership can be asserted.
     const auto find_instruction = [&](std::string_view address) -> const JsonValue* {
         for (const auto& instruction : rows)
             if (instruction.at("address").string() == address)
                 return &instruction;
         return nullptr;
     };
-    const auto* branch = find_instruction("0x1400013AD");
-    const auto* fallthrough_instruction = find_instruction("0x1400013AF");
-    const auto* target_instruction = find_instruction("0x1400013C3");
-    ASSERT_NE(branch, nullptr);
+    const auto* fallthrough_instruction = find_instruction(fallthrough->at("start").string());
+    const auto* target_instruction = find_instruction(taken->at("start").string());
     ASSERT_NE(fallthrough_instruction, nullptr);
     ASSERT_NE(target_instruction, nullptr);
-    EXPECT_EQ(branch->at("blockId").string(), condition_id);
     EXPECT_EQ(fallthrough_instruction->at("blockId").string(), fallthrough_id);
     EXPECT_EQ(target_instruction->at("blockId").string(), taken_id);
     EXPECT_TRUE(fallthrough_instruction->at("isBlockEntry").boolean());
@@ -3174,7 +3247,7 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
         if (operation.at("category").string() == "merge")
             EXPECT_TRUE(simplified_operation_ids.contains(operation.at("id").string()));
 
-    const auto edge_label_function_id = function_id_at_entry("0x140001A80");
+    const auto edge_label_function_id = function_id_for_export("update_entity_pointer");
     const auto edge_label_graph =
         service().handle("highPcode/get", object({{"functionId", edge_label_function_id}, {"mode", "simplified"}}));
     ASSERT_NE(edge_label_graph.find("edgeOnlyValueIds"), nullptr);
@@ -3206,16 +3279,17 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
 /// Verifies that decompiler symbols retain their storage address and current source name for debugger evaluation.
 TEST_F(BackendServiceIntegrationTest, HighPcodeValuesExposeDebuggerSymbolStorage) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x140001000");
+    const auto function_id = function_id_for_export("filler_engine_a");
     const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
     const auto& values = response.at("values").array();
-    const auto global = std::ranges::find_if(values, [](const auto& value) {
+    const auto engine_state_symbol_id = global_id_for_export("engine_state");
+    const auto global = std::ranges::find_if(values, [&engine_state_symbol_id](const auto& value) {
         return value.find("symbolId") != nullptr && value.at("space").string() == "ram" &&
-               value.at("offset").string() == "0x14000302C";
+               value.at("symbolId").string() == engine_state_symbol_id;
     });
 
     ASSERT_NE(global, values.end()) << "the decompiler did not retain the referenced global's RAM storage";
-    EXPECT_EQ(global->at("symbolId").string(), "global.ram.0x14000302C");
+    EXPECT_EQ(global->at("symbolId").string(), engine_state_symbol_id);
     EXPECT_EQ(global->at("size").integer(), 4);
     EXPECT_FALSE(global->at("symbolName").string().empty());
     EXPECT_FALSE(global->at("displayType").string().empty());
@@ -3479,7 +3553,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     }
     EXPECT_TRUE(resolved_type_symbol);
 
-    const auto function_id = function_id_at_entry("0x140001A80");
+    const auto function_id = function_id_for_export("update_entity_pointer");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
@@ -3584,11 +3658,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
 TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStableSourceMapIdentity) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
-    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A80";
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
     });
     ASSERT_NE(function, snapshot.at("functions").array().end());
-    const auto function_id = function->at("id").string();
     const auto original = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_NE(original.find("prototype"), nullptr);
     const auto original_prototype = original.at("prototype");
@@ -3654,16 +3728,16 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
 }
 
 /// Verifies `param_1` can be renamed to `lol` and then `obj` through RPC using the same stable parameter ID.
-/// The test uses the analyzed `FUN_140001A80` fixture, checks decompiler text, metadata, source maps, and the narrow
+/// The test uses the analyzed exported entity-pointer fixture, checks text, metadata, source maps, and the narrow
 /// changed-file set after each mutation, then restores the original prototype to isolate the shared RPC fixture.
 TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCanonicalName) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
-    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A80";
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
     });
     ASSERT_NE(function, snapshot.at("functions").array().end());
-    const auto function_id = function->at("id").string();
     const auto first_parameter_id = function_id + ".parameter.0";
     const auto original = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_NE(original.find("prototype"), nullptr);
@@ -3804,10 +3878,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     EXPECT_EQ(mapped_source.find("#include"), std::string::npos) << mapped_source;
 }
 
-/// Verifies the real 1B00 integration function and its generated header omit the unknown ABI marker.
+/// Verifies the generated eight-argument fixture function and header omit the unknown ABI marker.
 TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultConventionToken) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x140001B00");
+    const auto function_id = function_id_for_export("snapshot_eight_argument_caller");
     const auto source_tree = service().handle("source/tree", object({}));
     const auto& files = source_tree.at("files").array();
     const auto source_file = std::ranges::find_if(files, [&](const auto& file) {
@@ -3847,7 +3921,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
 
     EXPECT_EQ(source_signature.find("default"), std::string::npos) << source_signature;
     EXPECT_EQ(header_signature.find("default"), std::string::npos) << header_signature;
-    EXPECT_NE(source.find("FUN_140001AF0("), std::string::npos) << source;
+    EXPECT_NE(source.find("snapshot_eight_argument_callee("), std::string::npos) << source;
 }
 
 /// Verifies the real 0x140001B00 entry-pointer load is discoverable through its function-scoped hypothesis list.
@@ -4044,21 +4118,24 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto source_tree = service().handle("source/tree", object({}));
     const auto& files = source_tree.at("files").array();
-    const auto function_id = function_id_at_entry("0x140001000");
+    const auto function_id = function_id_for_export("filler_engine_a");
+    const auto engine_state_symbol_id = global_id_for_export("engine_state");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
     ASSERT_NE(function_file, files.end());
     const auto source_map =
         service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
-    const auto global_symbol = std::ranges::find_if(source_map.at("entries").array(), [](const auto& entry) {
-        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == "global.ram.0x14000302C";
-    });
+    const auto global_symbol =
+        std::ranges::find_if(source_map.at("entries").array(), [&engine_state_symbol_id](const auto& entry) {
+            return entry.at("entityType").string() == "global" &&
+                   entry.at("entityId").string() == engine_state_symbol_id;
+        });
     ASSERT_NE(global_symbol, source_map.at("entries").array().end());
     const auto global_id = global_symbol->at("entityId").string();
     const auto original_name = global_symbol->at("name").string();
     EXPECT_FALSE(original_name.empty());
-    EXPECT_EQ(global_id, "global.ram.0x14000302C");
+    EXPECT_EQ(global_id, engine_state_symbol_id);
     const auto symbol_references = service().handle("symbol/references", object({{"symbolId", global_id}}));
     bool has_global_declaration = false;
     bool has_function_use = false;
@@ -4142,14 +4219,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
     renamed_global_header.close();
 
-    for (const auto entry : {"0x140001000", "0x140001040", "0x140001060"}) {
-        const auto referenced_function = function_id_at_entry(entry);
+    for (const auto* function_name : {"filler_engine_a", "filler_engine_c", "filler_engine_d"}) {
+        const auto referenced_function = function_id_for_export(function_name);
         const auto referenced_file = std::ranges::find_if(files, [&](const auto& file) {
             return file.at("kind").string() == "function-source" && file.at("entityId").string() == referenced_function;
         });
-        ASSERT_NE(referenced_file, files.end()) << entry;
+        ASSERT_NE(referenced_file, files.end()) << function_name;
         std::ifstream generated_source(referenced_file->at("absolutePath").string(), std::ios::binary);
-        ASSERT_TRUE(generated_source) << "Unable to read generated source for " << entry;
+        ASSERT_TRUE(generated_source) << "Unable to read generated source for " << function_name;
         const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
         EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos) << source;
         EXPECT_NE(source.find("lol"), std::string::npos) << source;
@@ -4161,6 +4238,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
                    entry.at("name").string() == "lol";
         }));
     }
+
+    // This suite shares one analyzed project, so restore the deliberately edited symbol before later source tests run.
+    const auto restored_name =
+        service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", original_name}}));
+    EXPECT_EQ(restored_name.at("entityId").string(), global_id);
+    const auto restored_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
+    EXPECT_EQ(restored_type.at("entityId").string(), global_id);
 }
 
 /// Verifies generated type and bit-field width tokens resolve to exact editable identities.
@@ -5078,14 +5163,176 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
     EXPECT_EQ(header.find(" default "), std::string::npos) << header;
 }
 
+/// Verifies Edit Function and Create Tests are backend-owned, use this checkout's SDK, and preserve callback/global
+/// behavior.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x1400012B0");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(function.at("name").string(), "FUN_1400012B0") << function.stringify();
+
+    const auto function_directory = project_root_ / "recode" / "functions" / "FUN_1400012B0";
+    const auto build_directory = function_directory / "build";
+
+    const auto selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
+    const auto selection_status = selection.at("status").string();
+    ASSERT_TRUE(selection_status == "implementation-required" || selection_status == "existing")
+        << selection.stringify();
+    EXPECT_FALSE(selection.at("createdSource").boolean());
+
+    const auto edit = service().handle("runtimePatch/editFunction",
+                                       object({{"functionId", function_id}, {"implementation", "replacement"}}));
+    const auto edit_status = edit.at("status").string();
+    ASSERT_TRUE(edit_status == "created" || edit_status == "existing") << edit.stringify();
+    EXPECT_EQ(edit.at("createdSource").boolean(), edit_status == "created");
+    const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
+    EXPECT_EQ(editable_path, build_directory / "FUN_1400012B0.cpp");
+    std::ifstream editable_file{editable_path, std::ios::binary};
+    ASSERT_TRUE(editable_file) << editable_path.string();
+    const std::string editable_source{std::istreambuf_iterator<char>{editable_file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_source.find("uVar1 = (**(code **)*param_1)();"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("pcVar2 = (char *)(**(code **)(*param_1 + 8))(param_1);"), std::string::npos)
+        << editable_source;
+    EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("data_reference<decltype(DAT_14000302c)>"), std::string::npos)
+        << "The module-global write must use a stable backend-generated data reference.\n"
+        << editable_source;
+
+    const auto user_marker = std::string{"// preserved user edit"};
+    {
+        std::ofstream user_edit{editable_path, std::ios::binary | std::ios::app};
+        ASSERT_TRUE(user_edit);
+        user_edit << "\n" << user_marker << "\n";
+    }
+    const auto reused = service().handle("runtimePatch/editFunction",
+                                         object({{"functionId", function_id}, {"implementation", "hook-only"}}));
+    EXPECT_EQ(reused.at("status").string(), "existing") << reused.stringify();
+    EXPECT_FALSE(reused.at("createdSource").boolean());
+    {
+        std::ifstream preserved_file{editable_path, std::ios::binary};
+        ASSERT_TRUE(preserved_file);
+        const std::string preserved{std::istreambuf_iterator<char>{preserved_file}, std::istreambuf_iterator<char>{}};
+        EXPECT_NE(preserved.find(user_marker), std::string::npos);
+    }
+
+    const auto tests = service().handle("runtimePatch/createTests", object({{"functionId", function_id}}));
+    ASSERT_TRUE(tests.at("adapterPath").is_string()) << tests.stringify();
+    EXPECT_FALSE(tests.at("createdSource").boolean());
+    EXPECT_TRUE(tests.at("createdAdapter").boolean() ||
+                std::filesystem::is_regular_file(tests.at("adapterPath").string()))
+        << tests.stringify();
+    const auto adapter_path = std::filesystem::path{tests.at("adapterPath").string()};
+    EXPECT_EQ(adapter_path, build_directory / "tests" / "FUN_1400012B0_snapshot_tests.cppm");
+    EXPECT_TRUE(std::filesystem::is_directory(build_directory / "tests" / "snapshots"));
+    std::ifstream adapter_file{adapter_path, std::ios::binary};
+    ASSERT_TRUE(adapter_file) << adapter_path.string();
+    const std::string adapter{std::istreambuf_iterator<char>{adapter_file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(adapter.find("import recode.patch.snapshot_test_runtime;"), std::string::npos);
+    EXPECT_NE(adapter.find("run_all_snapshots<&FUN_1400012B0>"), std::string::npos);
+
+    // Rebuilding generated siblings must leave nested developer-owned sources and test adapters intact.
+    static_cast<void>(service().handle("source/tree", object({})));
+    EXPECT_TRUE(std::filesystem::is_regular_file(editable_path))
+        << "Publishing generated siblings must preserve the editable function implementation.";
+    EXPECT_TRUE(std::filesystem::is_regular_file(adapter_path))
+        << "Publishing generated siblings must preserve the snapshot test adapter.";
+
+    const auto expected_sdk = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch" / "VERSION";
+    const auto copied_sdk = project_root_ / "recode" / "sdk" / "patch" / "VERSION";
+    std::ifstream expected_version_file{expected_sdk, std::ios::binary};
+    std::ifstream copied_version_file{copied_sdk, std::ios::binary};
+    ASSERT_TRUE(expected_version_file) << expected_sdk.string();
+    ASSERT_TRUE(copied_version_file) << copied_sdk.string();
+    const std::string expected_version{std::istreambuf_iterator<char>{expected_version_file},
+                                       std::istreambuf_iterator<char>{}};
+    const std::string copied_version{std::istreambuf_iterator<char>{copied_version_file},
+                                     std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(copied_version, expected_version);
+}
+
+/// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactFailureReportsSdkValidationStage) {
+    const auto isolated_project = project_root_ / "runtime-patch-stage-diagnostic";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(isolated_project, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    const RuntimePatchFunctionSource function{
+        .function_name = "stage_diagnostic_target",
+        .function_stem = "FUN_FFEE0100",
+        .canonical_header_relative_path = "functions/FUN_FFEE0100/FUN_FFEE0100.h",
+        .canonical_source = "void stage_diagnostic_target() {}\n",
+        .entry_address = 0x140001000ULL,
+        .preferred_image_base = 0x140000000ULL,
+        .module_name = "test.exe",
+        .relative_entry = "4096",
+        .prototype_fingerprint = "fnv1a64:stage-test",
+        .return_type = "void",
+    };
+    std::string_view failure_stage{"not_started"};
+    const auto missing_sdk = isolated_project / "sdk-source-does-not-exist";
+
+    try {
+        static_cast<void>(RuntimePatchArtifactService::edit_function(
+            function, isolated_project, missing_sdk, RuntimePatchImplementation::replacement, &failure_stage));
+        FAIL() << "Expected runtime-patch creation to reject a missing SDK source root";
+    } catch (const RpcError& error) {
+        EXPECT_EQ(error.code(), -32001);
+        EXPECT_NE(std::string_view{error.what()}.find("Patch SDK"), std::string_view::npos) << error.what();
+    }
+
+    EXPECT_EQ(failure_stage, "validate_sdk_source");
+}
+
+/// Verifies Windows drive-letter casing does not make an in-project editable-source path appear to escape its root.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactAcceptsWindowsDriveLetterCaseDifference) {
+#ifdef _WIN32
+    auto project_root_text = project_root_.string();
+    ASSERT_GT(project_root_text.size(), 2U);
+    ASSERT_EQ(project_root_text[1], ':');
+    // Force the alternate drive spelling so this case remains meaningful whichever form the fixture starts with.
+    const auto drive_letter = project_root_text[0];
+    project_root_text[0] = drive_letter >= 'a' && drive_letter <= 'z' ? static_cast<char>(drive_letter - ('a' - 'A'))
+                                                                      : static_cast<char>(drive_letter + ('a' - 'A'));
+    const auto case_variant_root = std::filesystem::path{project_root_text} / "runtime-patch-drive-case";
+    const auto recode_root = case_variant_root / "recode";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(recode_root, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    const RuntimePatchFunctionSource function{
+        .function_name = "drive_case_target",
+        .function_stem = "FUN_FFEE0101",
+        .canonical_header_relative_path = "functions/FUN_FFEE0101/FUN_FFEE0101.h",
+        .entry_address = 0x140001001ULL,
+        .preferred_image_base = 0x140000000ULL,
+        .module_name = "test.exe",
+        .relative_entry = "4097",
+        .prototype_fingerprint = "fnv1a64:drive-case-test",
+        .return_type = "void",
+    };
+    std::string_view stage{"not_started"};
+
+    const auto result =
+        RuntimePatchArtifactService::edit_function(function, case_variant_root, {}, std::nullopt, &stage);
+
+    EXPECT_EQ(result.at("status").string(), "implementation-required");
+    EXPECT_EQ(stage, "complete");
+#else
+    GTEST_SKIP() << "Drive-letter path comparison is Windows-specific.";
+#endif
+}
+
 /// Verifies generated type and function headers share the recode-root include namespace.
 TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePaths) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
-    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A80";
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
     });
-    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A80 is not projected";
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
 
     const auto structure = object({
         {"id", "type.rpc.rooted"},
@@ -5138,11 +5385,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
 TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiveAliases) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
-    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A80";
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
     });
-    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A80 is not projected";
-    const auto function_id = function->at("id").string();
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
     static_cast<void>(service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
                                                                        {"targetKind", "parameter"},
                                                                        {"ownerTypeId", function_id},
@@ -5227,15 +5474,31 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
                                        object({{"symbolId", function_id + ".parameter.0"}, {"newName", "param_1"}})));
 }
 
+/// Verifies the generated primitive header declares the variadic function type used by preserved indirect calls.
+TEST_F(BackendServiceIntegrationTest, GeneratedPrimitiveHeaderDefinesDecompilerCodeFunctionType) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto primitive_header = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/primitives.h";
+    });
+    ASSERT_NE(primitive_header, source_tree.at("files").array().end()) << "Generated primitive header is missing";
+
+    std::ifstream file{primitive_header->at("absolutePath").string(), std::ios::binary};
+    ASSERT_TRUE(file) << "Unable to read generated primitive header";
+    const std::string source{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(source.find("using code = uint8(...);"), std::string::npos) << source;
+    EXPECT_NE(source.find("using uint8 = std::uint64_t;"), std::string::npos) << source;
+}
+
 /// Verifies a complete edited prototype regenerates the function header and restores shared fixture state.
 TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndRestored) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
-    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A80";
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
     });
     ASSERT_NE(function, snapshot.at("functions").array().end());
-    const auto function_id = function->at("id").string();
     const auto original = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_NE(original.find("prototype"), nullptr);
 
@@ -5457,11 +5720,12 @@ TEST_F(BackendServiceIntegrationTest, FunctionGetRecoversUndefinedDecompilerPara
 TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
-    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A80";
+    const auto function_id = function_id_for_export("snapshot_damage");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
     });
-    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A80 is not projected";
-    const auto function_id = function->at("id").string();
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
+    const auto function_name = function->at("name").string();
     const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
@@ -5472,7 +5736,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     const auto read_source = [&source_path]() {
         std::ifstream file(source_path, std::ios::binary);
         if (!file)
-            throw std::runtime_error("Unable to read generated damage source: " + source_path.string());
+            throw std::runtime_error("Unable to read generated entity source: " + source_path.string());
         std::ostringstream content;
         content << file.rdbuf();
         return content.str();
@@ -5480,15 +5744,15 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
 
     /// Extracts a parameter declaration from the generated prototype, throwing when its source mapping is
     /// malformed.
-    const auto parameter_declaration = [](const std::string& source, std::string_view parameter_name) {
-        const auto signature_start = source.find("FUN_140001A80(");
+    const auto parameter_declaration = [&function_name](const std::string& source, std::string_view parameter_name) {
+        const auto signature_start = source.find(function_name + "(");
         if (signature_start == std::string::npos)
-            throw std::runtime_error("Generated damage source has no function signature");
+            throw std::runtime_error("Generated entity source has no function signature");
         const auto open = source.find('(', signature_start);
         const auto close = source.find(')', open);
         const auto name = source.find(parameter_name, open + 1U);
         if (close == std::string::npos || name == std::string::npos || name >= close)
-            throw std::runtime_error("Generated damage signature is missing parameter: " + std::string(parameter_name));
+            throw std::runtime_error("Generated entity signature is missing parameter: " + std::string(parameter_name));
         const auto comma = source.rfind(',', name);
         auto begin = comma != std::string::npos && comma > open ? comma + 1U : open + 1U;
         while (begin < name && (source[begin] == ' ' || source[begin] == '\t'))
@@ -5561,8 +5825,10 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     const std::string primitives_include = "#include \"types/primitives.h\"";
     EXPECT_EQ(typed_source.find(type_include), std::string::npos) << typed_source;
     EXPECT_EQ(typed_source.find(primitives_include), std::string::npos) << typed_source;
-    EXPECT_NE(typed_source.find("#include \"functions/FUN_140001A80/FUN_140001A80.h\""), std::string::npos)
-        << typed_source;
+    auto function_header_path = std::filesystem::path{source_file->at("relativePath").string()};
+    function_header_path.replace_extension(".h");
+    const auto function_header_include = std::format("#include \"{}\"", function_header_path.generic_string());
+    EXPECT_NE(typed_source.find(function_header_include), std::string::npos) << typed_source;
 
     auto header_path = source_path;
     header_path.replace_extension(".h");
@@ -5630,13 +5896,14 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                                                        {"newTypeId", "type.uint32"}}));
     EXPECT_EQ(return_type_assigned.at("entityId").string(), function_id);
     // The imported executable may expose either a named or unknown calling convention for this function.
-    EXPECT_NE(read_source().find("uint32_t FUN_140001A80("), std::string::npos) << read_source();
+    const auto expected_typed_signature = std::format("uint32_t {}(", function_name);
+    EXPECT_NE(read_source().find(expected_typed_signature), std::string::npos) << read_source();
     std::ifstream changed_header_file(header_path, std::ios::binary);
     ASSERT_TRUE(changed_header_file) << "Unable to read generated damage header: " << header_path;
     const std::string changed_header((std::istreambuf_iterator<char>(changed_header_file)),
                                      std::istreambuf_iterator<char>());
     changed_header_file.close();
-    EXPECT_NE(changed_header.find("uint32_t FUN_140001A80("), std::string::npos) << changed_header;
+    EXPECT_NE(changed_header.find(expected_typed_signature), std::string::npos) << changed_header;
 
     const auto updated_function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto field_entry = std::ranges::find_if(updated_function_map.at("entries").array(), [](const auto& entry) {
@@ -7092,7 +7359,7 @@ TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcSupportsReplayInspectionAn
 #endif
 }
 
-/// Verifies RPC Step Over and Step Out stop at a real recorded caller return address around compute_value calls.
+/// Verifies RPC Step Over and Step Out stay at the selected caller boundaries in the dedicated debugger trace.
 TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcStepOverAndOutStayAtCallerBoundaries) {
 #ifndef _WIN32
     GTEST_SKIP() << "Windows TTD replay integration requires the Microsoft Replay API";

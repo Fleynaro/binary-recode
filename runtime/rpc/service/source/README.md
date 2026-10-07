@@ -92,6 +92,11 @@ the backend briefly reacquires that lock to publish each completed artifact.
 `SourceResolutionService` resolves source cursors and instruction addresses from
 those generated views without owning project state.
 
+The primitive header also carries a generated `code` function-type alias for the
+decompiler's unprototyped indirect-call spelling. This keeps recovered expressions
+such as `(**(code **)slot)()` valid C++ and preserves the full 64-bit Windows x64
+return register for either integer or pointer results.
+
 ## Build and tests
 
 The source modules are registered in the RPC CMake module file set. Run

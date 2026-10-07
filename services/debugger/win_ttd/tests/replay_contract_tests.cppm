@@ -170,11 +170,13 @@ protected:
         metadata_ = *metadata;
     }
 
-    /// Positions the selected recorded thread at the first exported compute_value function entry.
-    void seek_to_first_compute_value_entry() {
+    /// Positions the selected recorded thread at the first entry for a function called by the fixture entry point.
+    /// @param function_name Exported function whose first recorded activation is needed by the current test.
+    /// @post Leaves the selected thread at that entry, or fails the owning test if the fixture did not record it.
+    void seek_to_first_function_entry(std::string_view function_name) {
         const auto caller = session_->resolve_symbol("debugger_test_entry");
         ASSERT_TRUE(caller) << caller.error().message;
-        const auto callee = session_->resolve_symbol("compute_value");
+        const auto callee = session_->resolve_symbol(function_name);
         ASSERT_TRUE(callee) << callee.error().message;
         const std::array caller_breakpoint{*caller};
         const auto caller_hit = session_->continue_to_breakpoint(caller_breakpoint, true);
@@ -197,12 +199,15 @@ protected:
             if (moved->reason == recode::core::replay::StopReason::boundary)
                 break;
         }
-        ASSERT_TRUE(reached_callee) << "The recorded caller did not reach compute_value within 4,096 replay steps";
+        ASSERT_TRUE(reached_callee) << "The recorded caller did not reach " << function_name
+                                    << " within 4,096 replay steps";
     }
 
     /// Rewinds the selected thread from compute_value entry to its caller's CALL instruction.
+    /// @post Leaves the selected thread at the recorded callsite or fails the owning test if the caller boundary is
+    /// missing.
     void rewind_to_compute_value_call() {
-        seek_to_first_compute_value_entry();
+        seek_to_first_function_entry("compute_value");
         const auto thread = session_->current_thread();
         ASSERT_TRUE(thread) << thread.error().message;
         const auto callee = session_->resolve_symbol("compute_value");
@@ -394,9 +399,69 @@ TEST_F(ReplayTraceFixture, StepOverRunsThroughCallOnTheSelectedThread) {
     EXPECT_EQ(*instruction, expected_return_address);
 }
 
-/// Verifies TTD Step Out returns to the address stored on the selected thread's entry stack.
+/// Verifies Step Over ignores an inner recursive return that reuses the selected call's fall-through address.
+TEST_F(ReplayTraceFixture, StepOverWaitsForTheOriginalFrameAcrossMutualRecursion) {
+    seek_to_first_function_entry("ttd_mutual_alpha");
+    const auto beta = session_->resolve_symbol("ttd_mutual_beta");
+    ASSERT_TRUE(beta) << beta.error().message;
+    const std::array beta_breakpoint{*beta};
+    const auto beta_entry = session_->continue_to_breakpoint(beta_breakpoint, true);
+    ASSERT_TRUE(beta_entry) << beta_entry.error().message;
+    ASSERT_EQ(beta_entry->reason, recode::core::replay::StopReason::watchpoint);
+
+    const auto thread = session_->current_thread();
+    ASSERT_TRUE(thread) << thread.error().message;
+    ASSERT_TRUE(session_->select_thread(*thread));
+    bool rewound_to_alpha_call = false;
+    for (std::size_t attempt = 0U; attempt < 1'024U; ++attempt) {
+        const auto moved = session_->step_backward();
+        ASSERT_TRUE(moved) << moved.error().message;
+        const auto instruction = session_->instruction_pointer(*thread);
+        ASSERT_TRUE(instruction) << instruction.error().message;
+        if (*instruction != *beta) {
+            rewound_to_alpha_call = true;
+            break;
+        }
+        if (moved->reason == recode::core::replay::StopReason::boundary)
+            break;
+    }
+    ASSERT_TRUE(rewound_to_alpha_call) << "Reverse replay did not reach alpha's call to beta";
+    const auto call_instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(call_instruction) << call_instruction.error().message;
+    const auto bytes = session_->read_memory(*call_instruction, 5U);
+    ASSERT_TRUE(bytes) << bytes.error().message;
+    ASSERT_TRUE(bytes->complete());
+    ASSERT_EQ(bytes->bytes.values().front(), 0xE8U);
+    // Decode the rel32 target so the regression cannot start at an unrelated callsite.
+    std::uint32_t encoded_displacement{};
+    for (std::size_t byte = 0U; byte < sizeof(encoded_displacement); ++byte)
+        encoded_displacement |= static_cast<std::uint32_t>(bytes->bytes.values()[byte + 1U]) << (byte * 8U);
+    const auto displacement = std::bit_cast<std::int32_t>(encoded_displacement);
+    const auto decoded_target = static_cast<std::uint64_t>(static_cast<std::int64_t>(call_instruction->offset + 5U) +
+                                                           static_cast<std::int64_t>(displacement));
+    ASSERT_EQ(decoded_target, beta->offset) << "Reverse replay stopped at a CALL other than alpha's call to beta";
+    const recode::core::Address expected_return_address{recode::core::AddressSpaceId{"ram"},
+                                                        call_instruction->offset + 5U};
+    const auto starting_stack_pointer = session_->read_register("rsp", *thread);
+    ASSERT_TRUE(starting_stack_pointer) << starting_stack_pointer.error().message;
+    const auto starting_stack_value = starting_stack_pointer->unsigned_value();
+    ASSERT_TRUE(starting_stack_value.has_value());
+
+    const auto stepped = session_->step_over();
+    ASSERT_TRUE(stepped) << stepped.error().message;
+    EXPECT_EQ(stepped->reason, recode::core::replay::StopReason::completed);
+    const auto instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(instruction) << instruction.error().message;
+    EXPECT_EQ(*instruction, expected_return_address);
+    const auto ending_stack_pointer = session_->read_register("rsp", *thread);
+    ASSERT_TRUE(ending_stack_pointer) << ending_stack_pointer.error().message;
+    EXPECT_EQ(ending_stack_pointer->unsigned_value(), starting_stack_value);
+}
+
+/// Verifies TTD Step Out returns to the address stored on the selected thread's entry stack after positioning at the
+/// first recorded compute_value activation.
 TEST_F(ReplayTraceFixture, StepOutReturnsToTheSelectedThreadCaller) {
-    seek_to_first_compute_value_entry();
+    seek_to_first_function_entry("compute_value");
     const auto thread = session_->current_thread();
     ASSERT_TRUE(thread) << thread.error().message;
     const auto stack_pointer = session_->read_register("rsp", *thread);
@@ -447,7 +512,7 @@ TEST_F(ReplayTraceFixture, RejectsInvalidPositionAndReportsStackFrames) {
 
 /// Verifies a recorded call from debugger_test_entry into compute_value retains its nested caller frames.
 TEST_F(ReplayTraceFixture, ReportsNestedCallStackFramesAtFunctionEntry) {
-    seek_to_first_compute_value_entry();
+    seek_to_first_function_entry("compute_value");
 
     const auto selected_thread = session_->current_thread();
     ASSERT_TRUE(selected_thread) << selected_thread.error().message;

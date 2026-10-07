@@ -290,13 +290,13 @@ public:
     /// @param extensions File extensions eligible for cleanup, such as `.h`, `.cpp`, or both.
     /// @param active_paths Project-relative files retained by the current generated snapshot.
     /// @param recursive Whether nested directories are eligible for stale-file removal.
+    /// @param excluded_directories Directory names whose contents belong to user-owned build output and must survive.
     /// @return Removed file paths in filesystem traversal order.
     /// @throws RpcError when directory traversal, permission restoration, or removal fails.
-    [[nodiscard]] static std::vector<std::string> remove_stale_files(const std::filesystem::path& generated_root,
-                                                                     const std::filesystem::path& scan_root,
-                                                                     std::span<const std::string_view> extensions,
-                                                                     const std::set<std::string>& active_paths,
-                                                                     bool recursive) {
+    [[nodiscard]] static std::vector<std::string>
+    remove_stale_files(const std::filesystem::path& generated_root, const std::filesystem::path& scan_root,
+                       std::span<const std::string_view> extensions, const std::set<std::string>& active_paths,
+                       bool recursive, std::span<const std::string_view> excluded_directories = {}) {
         std::error_code error;
         if (!std::filesystem::exists(scan_root, error)) {
             if (error)
@@ -310,11 +310,17 @@ public:
         std::vector<std::string> removed_paths;
         while (iterator != end) {
             const auto path = iterator->path();
+            const auto is_directory = iterator->is_directory(error);
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+            if (is_directory &&
+                std::ranges::find(excluded_directories, path.filename().string()) != excluded_directories.end()) {
+                // Editable function sources and test projects live below `build`; reconciliation owns only the
+                // generated siblings at the function root and must not delete or traverse developer work.
+                iterator.disable_recursion_pending();
+            }
             if (!recursive) {
                 // Match directory_iterator semantics for global headers without walking unrelated child directories.
-                const auto is_directory = iterator->is_directory(error);
-                if (error)
-                    throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
                 if (is_directory)
                     iterator.disable_recursion_pending();
             }

@@ -55,45 +55,62 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
     const auto initially_loaded_functions = facade->query()->functions();
-    const auto initial_conditional_function = std::ranges::find_if(
-        initially_loaded_functions, [](const auto& function) { return function.key.entry.offset == 0x1400013A0; });
+    const auto initially_loaded_symbols = facade->query()->symbols();
+    /// Finds an exported function by its PE symbol address, independent of generated labels and linker layout.
+    /// @param available_functions Projected functions to search for the symbol's entry address.
+    /// @param available_symbols PE and analysis symbols used to resolve the exported name.
+    /// @param export_name Exact exported function name to locate.
+    /// @return The matching function iterator, or `end()` if the export is absent or has no address.
+    const auto find_function_for_export = [](const auto& available_functions, const auto& available_symbols,
+                                             std::string_view export_name) {
+        for (const auto& symbol : available_symbols) {
+            // Only an address-bearing symbol that resolves to a projected function can identify this fixture target.
+            if (symbol.name != export_name || !symbol.address)
+                continue;
+            const auto entry = symbol.address->offset;
+            const auto function = std::ranges::find_if(
+                available_functions, [entry](const auto& candidate) { return candidate.key.entry.offset == entry; });
+            if (function != available_functions.end())
+                return function;
+        }
+        return available_functions.end();
+    };
+    const auto initial_conditional_function =
+        find_function_for_export(initially_loaded_functions, initially_loaded_symbols, "abort_path_one");
     ASSERT_NE(initial_conditional_function, initially_loaded_functions.end());
     // The PE seed must expose its branch graph before the optional legacy analysis pass runs.
     ASSERT_EQ(initial_conditional_function->blocks.size(), 3U);
-    EXPECT_EQ(initial_conditional_function->blocks[0].instruction_starts.front(), 0x1400013A0U);
-    EXPECT_EQ(initial_conditional_function->blocks[1].instruction_starts.front(), 0x1400013AFU);
-    EXPECT_EQ(initial_conditional_function->blocks[2].instruction_starts.front(), 0x1400013C3U);
+    const auto entry = initial_conditional_function->key.entry.offset;
+    EXPECT_EQ(initial_conditional_function->blocks[0].instruction_starts.front(), entry);
+    EXPECT_GT(initial_conditional_function->blocks[1].instruction_starts.front(), entry);
+    EXPECT_GT(initial_conditional_function->blocks[2].instruction_starts.front(), entry);
     ASSERT_EQ(initial_conditional_function->blocks[0].successors.size(), 2U);
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
     const auto functions = facade->query()->functions();
-    const auto engine_abort = std::ranges::find_if(
-        functions, [](const auto& candidate) { return candidate.key.entry.offset == 0x140001320; });
+    const auto symbols = facade->query()->symbols();
+    const auto engine_abort = find_function_for_export(functions, symbols, "engine_abort");
     ASSERT_NE(engine_abort, functions.end());
     ASSERT_TRUE(engine_abort->no_return) << "The promoted engine_abort prototype must suppress return flow";
 
-    const std::array<std::pair<std::string_view, std::uint64_t>, 3> fixture_functions = {
-        {{"abort_path_three", 0x1400013A0},
-         {"engine_tick", 0x1400014B0},
-         {"update_packet_control_flags", 0x140001740}}};
-    for (const auto& [function_name, entry] : fixture_functions) {
-        const auto function = std::ranges::find_if(
-            functions, [entry](const auto& candidate) { return candidate.key.entry.offset == entry; });
+    const std::array<std::string_view, 3> fixture_functions = {"abort_path_three", "engine_tick",
+                                                               "update_packet_control_flags"};
+    for (const auto function_name : fixture_functions) {
+        const auto function = find_function_for_export(functions, symbols, function_name);
         if (function == functions.end()) {
-            ADD_FAILURE() << "The real PE projection is missing function " << function_name << " at 0x" << std::hex
-                          << entry;
+            ADD_FAILURE() << "The real PE projection is missing exported function " << function_name;
             continue;
         }
 
-        if (entry == 0x1400013A0) {
-            // This conditional-branch fixture must survive function-event serialization and projection replay as three
-            // blocks.
+        if (function_name == "abort_path_three") {
+            // This conditional-branch fixture must survive function-event serialization and projection replay.
             ASSERT_EQ(function->blocks.size(), 3U);
+            const auto entry = function->key.entry.offset;
             const auto block_start = [](const auto& block) { return block.ranges.ranges().front().start.offset; };
-            EXPECT_EQ(block_start(function->blocks[0]), 0x1400013A0U);
-            EXPECT_EQ(block_start(function->blocks[1]), 0x1400013AFU);
-            EXPECT_EQ(block_start(function->blocks[2]), 0x1400013C3U);
+            EXPECT_EQ(block_start(function->blocks[0]), entry);
+            EXPECT_GT(block_start(function->blocks[1]), entry);
+            EXPECT_GT(block_start(function->blocks[2]), entry);
             ASSERT_EQ(function->blocks[0].successors.size(), 2U);
             EXPECT_NE(std::ranges::find(function->blocks[0].successors, function->blocks[1].id),
                       function->blocks[0].successors.end());

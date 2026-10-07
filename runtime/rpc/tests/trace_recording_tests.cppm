@@ -124,9 +124,13 @@ public:
             std::unique_lock lock(mutex_);
             if (completed_)
                 return {};
-            if (!promise_)
+            if (!promise_) {
+                // Signal the rejected pre-start stop before the test releases record(), removing scheduler timing.
+                stop_rejected_before_start_ = true;
+                stop_changed_.notify_all();
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                          "The controlled recorder has not accepted a recording yet."));
+            }
             ++stop_calls_;
             stop_entered_ = true;
             stop_changed_.notify_all();
@@ -177,6 +181,14 @@ public:
         return stop_changed_.wait_for(lock, timeout, [this] { return stop_entered_; });
     }
 
+    /// Waits until a stop has definitely observed provider startup still pending.
+    /// @param timeout Maximum duration to await the explicit pre-start rejection signal.
+    /// @return True only after stop() rejected because record() had not installed its task.
+    [[nodiscard]] bool wait_for_stop_rejection(std::chrono::milliseconds timeout) const {
+        std::unique_lock lock(mutex_);
+        return stop_changed_.wait_for(lock, timeout, [this] { return stop_rejected_before_start_; });
+    }
+
     /// Keeps a pending stop open long enough for the coordinator's duration timer to contend with it.
     void wait_for_duration_window(std::chrono::milliseconds timeout) const {
         std::unique_lock lock(mutex_);
@@ -223,6 +235,8 @@ private:
     bool recording_started_{};
     bool record_entered_{};
     bool release_record_start_{};
+    /// Records that shutdown's first stop ran before record() installed its asynchronous result.
+    bool stop_rejected_before_start_{};
     bool stop_entered_{};
     bool release_stop_{};
     bool completed_{};
@@ -383,12 +397,14 @@ TEST(TraceRecordingCoordinator, StopsAndJoinsWhenShutdownRacesProviderStartup) {
     std::jthread shutdown([&] { coordinator.shutdown(); });
     // A visible attempt counter increments before the provider inspects its pending task; wait for the returned
     // diagnostic so releasing startup cannot race the first stop's rejection and accidentally skip the retry.
+    const bool provider_rejected_before_start = recorder->wait_for_stop_rejection(std::chrono::seconds(1));
     const bool first_stop_rejected = wait_for_diagnostic(
         coordinator, "The controlled recorder has not accepted a recording yet.", std::chrono::seconds(1));
     recorder->release_record_start();
     shutdown.join();
 
     ASSERT_TRUE(entered_record);
+    ASSERT_TRUE(provider_rejected_before_start);
     ASSERT_TRUE(first_stop_rejected);
     EXPECT_GE(recorder->stop_attempts(), 2U);
     EXPECT_EQ(recorder->stop_calls(), 1U);

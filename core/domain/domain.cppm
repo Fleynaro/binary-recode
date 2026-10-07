@@ -54,3 +54,4 @@ export import recode.core.runtime_library;
 export import recode.core.replay;
 export import recode.core.trace_recording;
 export import recode.core.trace_analysis;
+export import recode.core.function_test_snapshot;

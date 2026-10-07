@@ -11,6 +11,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/listing_row.cppm
     service/listing.cppm
     service/project.cppm
+    service/runtime_patch.cppm
     service/search.cppm
     service/types.cppm
     service/source/artifact_change_set.cppm
@@ -40,6 +41,7 @@ set(RECODE_RUNTIME_RPC_MODULES
 # Captures the UTC configure time so every production executable identifies the
 # backend binary that the frontend is currently connected to.
 string(TIMESTAMP RECODE_BACKEND_BUILD_TIMESTAMP "%Y-%m-%dT%H:%M:%SZ" UTC)
+file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" RECODE_RUNTIME_RPC_SOURCE_ROOT_PATH)
 
 add_library(recode_runtime_rpc STATIC)
 target_sources(recode_runtime_rpc PUBLIC
@@ -52,6 +54,7 @@ target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::RuntimeProject
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
+    ReCode::WinTtdAnalysis
     ReCode::TtdRecorder
 )
 target_link_libraries(recode_runtime_rpc PRIVATE nlohmann_json::nlohmann_json)
@@ -59,6 +62,9 @@ if(WIN32)
     target_link_libraries(recode_runtime_rpc PUBLIC ws2_32)
 endif()
 target_compile_features(recode_runtime_rpc PUBLIC cxx_std_23)
+target_compile_definitions(recode_runtime_rpc PRIVATE
+    RECODE_RUNTIME_RPC_SOURCE_ROOT="${RECODE_RUNTIME_RPC_SOURCE_ROOT_PATH}"
+)
 target_compile_definitions(recode_runtime_rpc PUBLIC
     RECODE_BACKEND_BUILD_TIMESTAMP="${RECODE_BACKEND_BUILD_TIMESTAMP}"
 )

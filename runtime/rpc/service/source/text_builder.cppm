@@ -258,6 +258,16 @@ public:
             }
             result += "// </recode-type>\n\n";
         }
+        // The decompiler emits `code **` for indirect calls with no recovered prototype. A plain function type keeps
+        // its existing `(**(code **)slot)()` expressions valid C++ while preserving the x64 RAX result width.
+        // Emit this compatibility declaration only in the primitive header and only when no canonical `code` type
+        // already owns the spelling, so a user-provided declaration is never duplicated.
+        const bool has_uint8_primitive = std::ranges::any_of(
+            types, [](const auto& type) { return type.id == "type.uint8" && type.name == "uint8"; });
+        const bool already_declares_code =
+            std::ranges::any_of(types, [](const auto& type) { return type.name == "code"; });
+        if (relative_path == "types/primitives.h" && has_uint8_primitive && !already_declares_code)
+            result += "// Unprototyped decompiler function type used by indirect calls.\nusing code = uint8(...);\n";
         return result;
     }
 

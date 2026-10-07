@@ -5,6 +5,7 @@
 export module recode.patch.runtime;
 
 import recode.patch.hook_registry;
+import recode.patch.snapshot_test_context;
 import recode.patch.target_address;
 import std;
 
@@ -15,6 +16,8 @@ export namespace recode::patch {
 /// @return The mapped address corresponding to target.
 /// @throws std::runtime_error When the target's executable or named module is unavailable.
 [[nodiscard]] void* require_target_address(TargetAddress target) {
+    // Test mode must fail closed before a generated reference can enter the original target process.
+    reject_original_target_access("direct target-address resolution");
     // Returning null would let callers mistake an unresolved image RVA for a valid typed pointer.
     if (auto* address = resolve_target_address(target); address != nullptr)
         return address;
@@ -74,13 +77,24 @@ template <class DataType> class DataReference {
 public:
     /// Creates a lazy reference to an object in the current main executable.
     /// @param main_executable_rva RVA from the mapped main-image base.
-    explicit constexpr DataReference(std::uint64_t main_executable_rva) noexcept : rva_(main_executable_rva) {}
+    explicit constexpr DataReference(std::uint64_t main_executable_rva) noexcept
+        : target_(TargetAddress::main_executable(main_executable_rva)) {}
+
+    /// Creates a lazy reference to data in an executable or named module.
+    /// @param target Stable executable or named-module RVA of the target object.
+    explicit constexpr DataReference(TargetAddress target) noexcept : target_(target) {}
 
     /// Resolves the referenced storage for operations that require its lvalue.
     /// @return Mutable or const storage according to DataType.
     /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
     [[nodiscard]] DataType& get() const {
-        return data<DataType>(rva_);
+        if (!snapshot_test_execution_active())
+            return data<DataType>(target_);
+        auto* storage = require_current_snapshot_test_context().resolve_data(target_, typeid(DataType),
+                                                                             sizeof(DataType), alignof(DataType));
+        if (storage == nullptr)
+            throw std::runtime_error{"Snapshot test data reference has no compatible arena-backed global."};
+        return *static_cast<DataType*>(storage);
     }
 
     /// Converts the proxy to the original object lvalue for reads, indexing, and built-in operators.
@@ -300,8 +314,8 @@ public:
     }
 
 private:
-    /// Stores the target RVA until a read or write resolves it against the live image base.
-    std::uint64_t rva_;
+    /// Stores the stable RVA descriptor until runtime or test mode resolves its backing storage.
+    TargetAddress target_;
 };
 
 /// Creates a lazy typed proxy for a main-executable global without resolving it during DLL load.
@@ -312,6 +326,15 @@ template <class DataType>
 [[nodiscard]] constexpr DataReference<DataType> data_reference(std::uint64_t main_executable_rva) {
     static_assert(!std::is_function_v<DataType>, "data_reference requires an object type");
     return DataReference<DataType>{main_executable_rva};
+}
+
+/// Creates a lazy typed proxy for a named-module global without resolving it during DLL load.
+/// @tparam DataType Object type declared for the generated global.
+/// @param target Stable executable or named-module RVA of the global.
+/// @return A DataReference routed to live process memory or the active test arena.
+template <class DataType> [[nodiscard]] constexpr DataReference<DataType> data_reference(TargetAddress target) {
+    static_assert(!std::is_function_v<DataType>, "data_reference requires an object type");
+    return DataReference<DataType>{target};
 }
 
 /// Stores a main-image function RVA and adapts each call to the argument list present in edited code.
@@ -331,13 +354,19 @@ public:
 
     /// Creates a lazy callable for a function in the current main executable.
     /// @param main_executable_rva RVA from the mapped main-image base.
-    explicit constexpr FunctionReference(std::uint64_t main_executable_rva) noexcept : rva_(main_executable_rva) {}
+    explicit constexpr FunctionReference(std::uint64_t main_executable_rva) noexcept
+        : target_(TargetAddress::main_executable(main_executable_rva)) {}
+
+    /// Creates a lazy callable for a function in an executable or named module.
+    /// @param target Stable executable or named-module RVA of the target function.
+    explicit constexpr FunctionReference(TargetAddress target) noexcept : target_(target) {}
 
     /// Converts to the canonical pointer type for address-taking and explicit callback casts.
     /// @return A typed pointer to the target function.
-    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    /// @throws std::runtime_error When the target cannot be resolved or test mode blocks pointer escape.
     operator FunctionPointerType() const {
-        return reinterpret_cast<FunctionPointerType>(require_target_address(TargetAddress::main_executable(rva_)));
+        reject_original_target_access("function-reference conversion to a native function pointer");
+        return reinterpret_cast<FunctionPointerType>(require_target_address(target_));
     }
 
     /// Invokes the target using the arguments actually present in the edited source expression.
@@ -346,8 +375,11 @@ public:
     /// @return The canonical function return value, or no value for void-returning targets.
     /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
     template <class... Arguments> ReturnType operator()(Arguments&&... arguments) const {
+        // An active test must dispatch by stable identity and may never call the trace-producing executable.
+        if (snapshot_test_execution_active())
+            return invoke_snapshot_test_function<ReturnType>(target_, std::forward<Arguments>(arguments)...);
         using CallPointer = ReturnType (*)(std::decay_t<Arguments>...);
-        auto target = reinterpret_cast<CallPointer>(require_target_address(TargetAddress::main_executable(rva_)));
+        auto target = reinterpret_cast<CallPointer>(require_target_address(target_));
         // Preserve void calls without forming an invalid return expression.
         if constexpr (std::is_void_v<ReturnType>) {
             target(std::forward<Arguments>(arguments)...);
@@ -357,8 +389,8 @@ public:
     }
 
 private:
-    /// Stores the target RVA until a call resolves it against the live image base.
-    std::uint64_t rva_;
+    /// Stores the stable RVA descriptor until runtime or test mode resolves it.
+    TargetAddress target_;
 };
 
 /// Creates a lazy callable reference that accepts the argument list used by each generated call site.
@@ -370,6 +402,17 @@ template <class FunctionPointer>
     static_assert(std::is_pointer_v<FunctionPointer> && std::is_function_v<std::remove_pointer_t<FunctionPointer>>,
                   "function_reference requires a pointer-to-function type");
     return FunctionReference<FunctionPointer>{main_executable_rva};
+}
+
+/// Creates a lazy callable reference to an executable or named-module function.
+/// @tparam FunctionPointer Canonical generated pointer type whose return type is preserved.
+/// @param target Stable executable or named-module RVA of the referenced function.
+/// @return A FunctionReference that dispatches through the active test context or live process.
+template <class FunctionPointer>
+[[nodiscard]] constexpr FunctionReference<FunctionPointer> function_reference(TargetAddress target) {
+    static_assert(std::is_pointer_v<FunctionPointer> && std::is_function_v<std::remove_pointer_t<FunctionPointer>>,
+                  "function_reference requires a pointer-to-function type");
+    return FunctionReference<FunctionPointer>{target};
 }
 
 /// Stores a hook RVA and calls its MinHook trampoline only after initialization has installed it.
@@ -394,6 +437,8 @@ public:
     /// @return The original function's recovered return value, or no value for void functions.
     /// @throws std::runtime_error When the hook has not installed an original trampoline.
     template <class... Arguments> ReturnType operator()(Arguments&&... arguments) const {
+        // Calling an original trampoline would execute code outside the isolated mock boundary.
+        reject_original_target_access("original-reference trampoline call");
         const auto target_address = TargetAddress::main_executable(rva_);
         auto* trampoline = original_trampoline(target_address);
         // A missing trampoline means initialization has not completed; never fall back to the hooked entry.
@@ -434,6 +479,7 @@ original_reference(std::uint64_t main_executable_rva) {
 template <class FunctionPointer> [[nodiscard]] FunctionPointer original(TargetAddress target) {
     static_assert(std::is_pointer_v<FunctionPointer> && std::is_function_v<std::remove_pointer_t<FunctionPointer>>,
                   "original requires a pointer-to-function type");
+    reject_original_target_access("original trampoline access");
     auto* trampoline = original_trampoline(target);
     // A missing trampoline means the hook has not been installed, so exposing the target as original is unsafe.
     if (trampoline == nullptr)

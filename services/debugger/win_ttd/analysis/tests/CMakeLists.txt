@@ -1,7 +1,11 @@
 find_package(GTest CONFIG REQUIRED)
 
 add_executable(win_ttd_analysis_tests)
-target_sources(win_ttd_analysis_tests PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES function_call_analysis_tests.cppm)
+target_sources(win_ttd_analysis_tests PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES
+    function_call_analysis_tests.cppm
+    trace_test_snapshot_json_tests.cppm
+    trace_test_snapshot_extraction_tests.cppm
+)
 target_link_libraries(win_ttd_analysis_tests PRIVATE ReCode::WinTtdAnalysis ReCode::Core ReCode::Std GTest::gtest_main)
 target_compile_features(win_ttd_analysis_tests PRIVATE cxx_std_23)
 if(RECODE_HAS_TTD_REPLAY)
