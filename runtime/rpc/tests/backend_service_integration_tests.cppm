@@ -1808,10 +1808,23 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                                  {"requestId", "pdb-global-name-address"}}));
     // Require the exact source name so a generated DAT_ label cannot satisfy this address lookup.
     const auto global = std::ranges::find_if(global_results.at("results").array(), [](const auto& result) {
-        return result.at("name").string() == "engine_state";
+        return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
     });
     ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
+    EXPECT_EQ(global->at("entityKind").string(), "globals") << global->stringify();
     EXPECT_EQ(global->at("navigation").at("address").string(), "0x14000302C") << global->stringify();
+
+    const auto filtered_global_results = pdb_service.handle(
+        "search/global", object({{"query", "engine_state"},
+                                 {"filter", "globals"},
+                                 {"requestId", "pdb-global-filter"}}));
+    const auto filtered_global =
+        std::ranges::find_if(filtered_global_results.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+        });
+    ASSERT_NE(filtered_global, filtered_global_results.at("results").array().end())
+        << filtered_global_results.stringify();
+    EXPECT_EQ(filtered_global->at("navigation").at("address").string(), "0x14000302C");
 
     const auto pdb_only_function_results = pdb_service.handle(
         "search/global", object({{"query", "engine::Entity::update"},

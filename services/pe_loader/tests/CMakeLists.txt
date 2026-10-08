@@ -17,5 +17,6 @@ target_link_libraries(pe_loader_service_tests PRIVATE ReCode::PeLoaderService GT
 target_compile_features(pe_loader_service_tests PRIVATE cxx_std_23)
 target_compile_definitions(pe_loader_service_tests PRIVATE
     PE_LOADER_TEST_FIXTURE="${CMAKE_CURRENT_LIST_DIR}/data/test.exe"
+    PE_LOADER_ANALYZER_FIXTURE="${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration.exe"
 )
 add_test(NAME pe_loader_service_tests COMMAND pe_loader_service_tests)

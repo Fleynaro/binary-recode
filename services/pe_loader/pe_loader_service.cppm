@@ -179,13 +179,18 @@ private:
         for (const auto& symbol : image.exported_symbols()) {
             if (symbol.name) {
                 result.details.exports.push_back(*symbol.name);
+                // PE export tables also contain data objects; the executable mapping identifies code while a
+                // forwarder remains a function even though its target RVA points into a string in the export table.
+                const auto symbol_kind = symbol.forwarded || image.is_executable(symbol.address_va)
+                                             ? core::SymbolKind::function
+                                             : core::SymbolKind::data;
                 result.exported_symbols.push_back(
                     core::Symbol{core::EntityId{core::make_identifier("export", symbol.ordinal)},
                                  core::Address{core::AddressSpaceId{"ram"}, symbol.address_va},
                                  {},
                                  *symbol.name,
                                  {},
-                                 core::SymbolKind::function,
+                                 symbol_kind,
                                  true,
                                  core::SymbolSource::default_name,
                                  0,

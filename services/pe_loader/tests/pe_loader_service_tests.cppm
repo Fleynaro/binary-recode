@@ -32,3 +32,27 @@ TEST(PeLoaderServiceArchitecture, UsesCoffMachineForCanonicalX64Language) {
     EXPECT_EQ(result->architecture.pointer_size, 8U);
     EXPECT_FALSE(result->architecture.big_endian);
 }
+
+/// Confirms section permissions distinguish exported data from executable exports at the canonical-symbol boundary.
+TEST(PeLoaderServiceSymbols, MapsSectionPermissionsToFunctionAndDataSymbolKinds) {
+    // The analyzer fixture exports both code and module data, allowing the loader contract to verify their kind
+    // without relying on name prefixes or the consumer's later analysis heuristics.
+    recode::core::BinaryArtifact artifact;
+    artifact.id = recode::core::ArtifactId{"pe-loader-symbol-fixture"};
+    artifact.display_name = "PE loader symbol fixture";
+    artifact.format = "pe";
+    artifact.locator = PE_LOADER_ANALYZER_FIXTURE;
+    artifact.primary = true;
+
+    recode::services::pe_loader::PeLoaderService service;
+    const auto result = service.load(artifact, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    const auto& symbols = result->exported_symbols;
+    const auto data_symbol = std::ranges::find(symbols, "engine_state", &recode::core::Symbol::name);
+    ASSERT_NE(data_symbol, symbols.end());
+    EXPECT_EQ(data_symbol->kind, recode::core::SymbolKind::data);
+    const auto function_symbol = std::ranges::find(symbols, "overloaded_sum", &recode::core::Symbol::name);
+    ASSERT_NE(function_symbol, symbols.end());
+    EXPECT_EQ(function_symbol->kind, recode::core::SymbolKind::function);
+}
