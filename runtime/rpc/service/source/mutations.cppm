@@ -152,7 +152,10 @@ public:
                         throw RpcError{-32602, committed.error().message};
                     if (committed->status != core::contracts::CommandStatus::completed)
                         throw RpcError{-32001, "Function return type assignment did not complete"};
-                    context.refresh_model(false);
+                    // Return-type edits change one function's declaration, so keep unrelated native decompilations
+                    // and generated artifacts reusable while the affected function is rebuilt below.
+                    context.refresh_model(true);
+                    context.invalidate_function_source_artifacts(owner_type_id);
                     ++context.source_revision;
                     const auto revision =
                         committed->committed_revision.value_or(core::Revision{context.source_version()});
@@ -202,7 +205,10 @@ public:
                         throw RpcError{-32602, committed.error().message};
                     if (committed->status != core::contracts::CommandStatus::completed)
                         throw RpcError{-32001, "Function parameter type assignment did not complete"};
-                    context.refresh_model(false);
+                    // The committed signature belongs to this function alone; invalidating its artifacts avoids
+                    // making the next source-tree request decompile every unchanged function again.
+                    context.refresh_model(true);
+                    context.invalidate_function_source_artifacts(function_id);
                     ++context.source_revision;
                     const auto revision =
                         committed->committed_revision.value_or(core::Revision{context.source_version()});
@@ -410,7 +416,9 @@ public:
                     throw RpcError{-32602, committed.error().message};
                 if (committed->status != core::contracts::CommandStatus::completed)
                     throw RpcError{-32001, "Function comment assignment did not complete"};
-                context.refresh_model(false);
+                // Function and parameter comments change one prototype, so preserve other functions' source artifacts.
+                context.refresh_model(true);
+                context.invalidate_function_source_artifacts(function_id);
                 ++context.source_revision;
                 const auto revision = committed->committed_revision.value_or(core::Revision{context.source_version()});
                 return type_mutation_result(context, id, revision.value, function_id);

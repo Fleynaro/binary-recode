@@ -861,6 +861,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerSupportE
 
     const auto function_id = function_id_for_export("snapshot_eight_argument_caller");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    // The standalone generated-project fixture follows the active analyzer's function-folder naming policy.
+    const auto function_name = function.at("name").string();
     const auto callee_id = function_id_for_export("snapshot_eight_argument_callee");
     const auto callee = service().handle("function/get", object({{"functionId", callee_id}}));
     const auto original_function_prototype = function.at("prototype");
@@ -1765,14 +1767,14 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
         if (snapshot.at("arguments").array().empty() && snapshot.at("expectedReturn").is_null() &&
             snapshot.at("mockCalls").array().empty() &&
             snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_path_.filename().string(),
-                                       static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector")),
+                                       static_cast<std::int64_t>(fixture_symbols().global_rva("engine_selector")),
                                        0, {3, 0, 0, 0}) &&
             snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_path_.filename().string(),
-                                       static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state")),
+                                       static_cast<std::int64_t>(fixture_symbols().global_rva("engine_state")),
                                        0, {54, 0, 0, 0}) &&
             snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0,
                                        fixture_path_.filename().string(),
-                                       static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state")), 0,
+                                       static_cast<std::int64_t>(fixture_symbols().global_rva("engine_state")), 0,
                                        {56, 0, 0, 0})) {
             matched_global_only_snapshot = true;
             break;

@@ -313,8 +313,10 @@ struct FunctionRpcContext final {
     /// Callback that recovers a function signature for generated source.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         recover_signature;
-    /// Callback that refreshes the project software model after a mutation.
-    std::function<void()> refresh_model;
+    /// Callback that refreshes the project model and optionally retains unaffected generated function artifacts.
+    std::function<void(bool)> refresh_model;
+    /// Callback that removes cached generated source for one changed function identity.
+    std::function<void(std::string_view)> invalidate_function_source_artifacts;
     /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> type_mutation_result;
     /// Shared process-local query-epoch leases used across per-request function service instances.
@@ -2374,7 +2376,9 @@ public:
         // Inline execution is required because this write reports the committed compatibility projection revision.
         if (result->status != core::contracts::CommandStatus::completed)
             throw RpcError{-32001, "Function candidate selection did not complete"};
-        context_.refresh_model();
+        // Candidate selection changes one function body; unrelated generated functions remain valid and reusable.
+        context_.refresh_model(true);
+        context_.invalidate_function_source_artifacts(function.key.entity.value());
         const auto selected_view = context_.facade->function_body_candidates_at(function.key.entry);
         // The persistent preference and compatibility adapter must be published in the same canonical commit.
         if (selected_view.selection.selected_candidate != core::HypothesisId{candidate_id})
@@ -2715,7 +2719,9 @@ public:
                       [&](const auto& rename) { return rename.first.starts_with(parameter_prefix); });
         std::erase_if(context_.parameter_symbol_names,
                       [&](const auto& parameter) { return parameter.first.starts_with(parameter_prefix); });
-        context_.refresh_model();
+        // A full prototype edit affects only this function's declaration and source artifact.
+        context_.refresh_model(true);
+        context_.invalidate_function_source_artifacts(function_id);
         ++context_.source_revision;
         const auto revision = committed->committed_revision.value_or(core::Revision{context_.source_version()});
         return context_.type_mutation_result(function_id, revision.value, {});
