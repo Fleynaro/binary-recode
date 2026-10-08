@@ -14,7 +14,7 @@ deterministically. The real PE query tests also verify that `abort_path_three`
 splits its conditional `JZ` into target and fallthrough blocks, reports both
 edges, and maps each returned instruction to its owning block.
 
-Recorded-trace integration coverage is enabled by `TTD_TEST_TRACE`; it exercises the trace JSON-RPC path against the same real `.run` used by the native TTD contract suite. TTD-specific Step Over/Step Out behavior is validated directly in [`../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm`](../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm).
+Recorded-trace RPC session coverage uses the checked-in `debugger_debuggee.run` under [`../../../services/debugger/win_ttd/tests/data`](../../../services/debugger/win_ttd/tests/data). Function-snapshot RPC coverage uses `test_analyzers_integration.run` beside its analyzed PE under [`../../../services/analyzers/tests/data`](../../../services/analyzers/tests/data). Each trace matches its recorded executable, and both are reused without an environment switch or per-run recording. TTD-specific Step Over/Step Out behavior is validated directly in [`../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm`](../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm).
 
 [`trace_recording_tests.cppm`](trace_recording_tests.cppm) uses a controlled asynchronous recorder to verify coordinator-owned duration stops, user stops, idempotent stop races, provider startup failures, and shutdown while provider startup is blocked. The shutdown case waits for the coordinator to publish a rejected pre-start stop before releasing the provider, keeping its retry assertion deterministic under concurrent test load.
 

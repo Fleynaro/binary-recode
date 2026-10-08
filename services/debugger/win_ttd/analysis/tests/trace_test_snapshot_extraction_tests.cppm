@@ -2852,12 +2852,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    const char* trace_name = std::getenv("TTD_TEST_TRACE");
-    const char* program_name = std::getenv("TTD_ANALYSIS_PROGRAM");
-    if (trace_name == nullptr || program_name == nullptr || *trace_name == '\0' || *program_name == '\0')
-        GTEST_SKIP() << "Run build.bat ttd_analysis --test or set TTD_TEST_TRACE and TTD_ANALYSIS_PROGRAM";
-    const std::filesystem::path trace{trace_name};
-    const std::filesystem::path executable{program_name};
+    const std::filesystem::path trace{"services/debugger/win_ttd/tests/data/debugger_debuggee.run"};
+    const std::filesystem::path executable{"services/debugger/win_ttd/tests/data/debugger_debuggee.exe"};
     ASSERT_TRUE(std::filesystem::is_regular_file(trace));
     ASSERT_TRUE(std::filesystem::is_regular_file(executable));
     const auto scalar_rva = snapshot_fixture_rva(executable, "snapshot_add");

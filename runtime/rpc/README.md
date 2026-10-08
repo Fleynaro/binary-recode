@@ -140,10 +140,10 @@ reconstruction remains part of event/history storage.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   covers source-address mapping and concurrent live launch/attach/breakpoint
   behavior using the checked-in debugger fixture and an attach target, including
-  the bounded line-step RPC against a live session. Opt-in `TTD_TEST_TRACE`
-  cases exercise replay sessions and function snapshots through the production
+  the bounded line-step RPC against a live session. Replay-session and function
+  snapshot cases use checked-in per-executable TTD fixtures through the production
   dispatcher, including unknown-type object fields proven by the p-code ABI
-  boundary. These cases skip when no recording is configured; they do not drive
+  boundary. They require the Microsoft Replay API on Windows; they do not drive
   the VS Code UI or extension host.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes

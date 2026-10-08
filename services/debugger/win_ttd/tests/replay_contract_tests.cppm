@@ -1,3 +1,5 @@
+// Module purpose: Checks the Windows TTD replay service contracts and replays its checked-in multi-thread trace
+// fixture. The fixture keeps native replay coverage deterministic without invoking the recorder during test runs.
 module;
 
 #include <gtest/gtest.h>
@@ -11,6 +13,12 @@ import std;
 namespace {
 namespace api = recode::core::contracts;
 namespace model = recode::core::debugger;
+
+/// Resolves the repository-owned trace shared by the native replay contract cases.
+/// @return The checked-in multi-thread `.run` fixture, relative to the CTest source-root working directory.
+[[nodiscard]] std::filesystem::path replay_fixture_trace_path() {
+    return std::filesystem::path{"services/debugger/win_ttd/tests/data/debugger_debuggee.run"};
+}
 
 /// Verifies that the replay service exposes the specialized contract rather than the live contract.
 TEST(WinTtdReplayContractTest, FactoryCreatesReplaySession) {
@@ -55,28 +63,18 @@ TEST(WinTtdReplayContractTest, ClosedSessionReportsLifecycleConflict) {
 #endif
 }
 
-/// Replays a caller-supplied real trace through contracts and checks the shared state queries.
+/// Replays the checked-in real trace through contracts and checks the shared state queries.
 TEST(WinTtdReplayIntegrationTest, OpensAndNavigatesProvidedTrace) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API package is not available";
 #else
-    const char* trace_name = std::getenv("TTD_TEST_TRACE");
-    const bool required = std::getenv("TTD_TEST_REQUIRED") != nullptr;
-    if (trace_name == nullptr || *trace_name == '\0') {
-        if (required)
-            FAIL() << "TTD_TEST_REQUIRED is set, but TTD_TEST_TRACE is missing. Record a real .run first.";
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a finalized .run file for native integration coverage";
-    }
-    if (!std::filesystem::is_regular_file(std::filesystem::path{trace_name})) {
-        if (required)
-            FAIL() << "TTD_TEST_REQUIRED is set, but TTD_TEST_TRACE is not a file: " << trace_name;
-        GTEST_SKIP() << "TTD_TEST_TRACE does not name an existing finalized .run file: " << trace_name;
-    }
+    const auto trace_path = replay_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace_path)) << trace_path.string();
     const auto service = recode::services::debugger::win_ttd::create_win_ttd();
     ASSERT_TRUE(service) << service.error().message;
     const auto session = (*service)->create_session();
     ASSERT_TRUE(session) << session.error().message;
-    ASSERT_TRUE((*session)->open_trace(std::filesystem::path{trace_name}));
+    ASSERT_TRUE((*session)->open_trace(trace_path));
     const auto info = (*session)->trace_info();
     ASSERT_TRUE(info) << info.error().message;
     EXPECT_LE(info->lifetime.first, info->lifetime.last);
@@ -141,30 +139,20 @@ TEST(WinTtdReplayIntegrationTest, OpensAndNavigatesProvidedTrace) {
 
 #if defined(RECODE_HAS_TTD_REPLAY)
 
-/// Opens the one caller-provided trace once per focused test and closes its cursor deterministically.
+/// Opens the checked-in trace once per focused test and closes its cursor deterministically.
 class ReplayTraceFixture : public ::testing::Test {
 protected:
-    /// Loads the real trace selected by TTD_TEST_TRACE before each focused contract assertion.
+    /// Loads the repository fixture before each focused contract assertion.
+    /// @post Leaves `session_` open on the fixture trace and populates `metadata_`; failures mark the owning test.
     void SetUp() override {
-        const char* trace_name = std::getenv("TTD_TEST_TRACE");
-        const bool required = std::getenv("TTD_TEST_REQUIRED") != nullptr;
-        if (trace_name == nullptr || *trace_name == '\0') {
-            if (required)
-                GTEST_FAIL() << "TTD_TEST_REQUIRED is set, but TTD_TEST_TRACE is missing. Record a real .run first.";
-            GTEST_SKIP() << "Set TTD_TEST_TRACE to a finalized .run file for native integration coverage";
-        }
-        if (!std::filesystem::is_regular_file(std::filesystem::path{trace_name})) {
-            if (required)
-                GTEST_FAIL() << "TTD_TEST_REQUIRED is set, but TTD_TEST_TRACE is not a file: " << trace_name;
-            GTEST_SKIP() << "TTD_TEST_TRACE does not name an existing finalized .run file: " << trace_name;
-        }
-        trace_path_ = trace_name;
+        trace_path_ = replay_fixture_trace_path();
+        ASSERT_TRUE(std::filesystem::is_regular_file(trace_path_)) << trace_path_.string();
         const auto service = recode::services::debugger::win_ttd::create_win_ttd();
         ASSERT_TRUE(service) << service.error().message;
         const auto created = (*service)->create_session();
         ASSERT_TRUE(created) << created.error().message;
         session_ = *created;
-        ASSERT_TRUE(session_->open_trace(std::filesystem::path{trace_name}));
+        ASSERT_TRUE(session_->open_trace(trace_path_));
         const auto metadata = session_->trace_info();
         ASSERT_TRUE(metadata) << metadata.error().message;
         metadata_ = *metadata;

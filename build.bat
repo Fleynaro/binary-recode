@@ -29,9 +29,6 @@ set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
 set "FULL_BUILD=0"
-set "TTD_CMAKE_OPTION="
-set "TTD_TEST_ENV="
-set "AUTO_TTD_TRACE=0"
 set "PROFILE_TESTS=0"
 set "PROFILE_HAS_TESTS=1"
 set "CLEAN_BUILD=0"
@@ -147,26 +144,17 @@ if /I "%MODE%"=="trace_recorder" (
 if /I "%MODE%"=="ttd_replay" (
     set "BUILD_TARGET=win_ttd_tests"
     set "TEST_FILTER=^win_ttd_tests$"
-    set "TTD_CMAKE_OPTION=-DRECODE_REQUIRE_TTD_REPLAY=ON"
-    set "TTD_TEST_ENV=TTD_TEST_REQUIRED=1"
     goto mode_selected
 )
 if /I "%MODE%"=="ttd_analysis" (
-    set "RUN_TESTS=1"
     set "BUILD_TARGET=win_ttd_analysis_tests"
     set "TEST_FILTER=^win_ttd_analysis_tests$"
-    set "TTD_CMAKE_OPTION=-DRECODE_REQUIRE_TTD_REPLAY=ON"
-    set "TTD_TEST_ENV=TTD_TEST_REQUIRED=1"
-    set "AUTO_TTD_TRACE=1"
     goto mode_selected
 )
 if /I "%MODE%"=="ttd_all" (
     set "FULL_BUILD=1"
     set "BUILD_TARGET="
     set "TEST_FILTER="
-    set "TTD_CMAKE_OPTION=-DRECODE_REQUIRE_TTD_REPLAY=ON"
-    set "TTD_TEST_ENV=TTD_TEST_REQUIRED=1"
-    set "AUTO_TTD_TRACE=1"
     goto mode_selected
 )
 if /I "%MODE%"=="ttd_setup" (
@@ -403,6 +391,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="decompiler" set "BUILD_TARGET=recode_decompiler_frontend decompiler_cli"
     if /I "%MODE%"=="debugger" set "BUILD_TARGET=recode_win_dbg_eng"
     if /I "%MODE%"=="ttd_replay" set "BUILD_TARGET=recode_win_ttd_replay"
+    if /I "%MODE%"=="ttd_analysis" set "BUILD_TARGET=recode_win_ttd_analysis"
     if /I "%MODE%"=="trace_recorder" set "BUILD_TARGET=recode_ttd_recorder"
     if /I "%MODE%"=="analyzer" set "BUILD_TARGET=analyzer"
     if /I "%MODE%"=="constant_propagation" set "BUILD_TARGET=analyzer_constant_propagation"
@@ -466,19 +455,15 @@ if not exist "%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" (
 set "CMAKE_EXE=%VCPKG_ROOT%\downloads\tools\cmake-4.4.2-windows\cmake-4.4.2-windows-x86_64\bin\cmake.exe"
 if not exist "%CMAKE_EXE%" set "CMAKE_EXE=cmake"
 
-if "%AUTO_TTD_TRACE%"=="1" call :ensure_ttd_dependencies
-if errorlevel 1 exit /b 1
-
 "%CMAKE_EXE%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G "Ninja" ^
     -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
     -DVCPKG_TARGET_TRIPLET=x64-windows ^
     -DCMAKE_BUILD_TYPE=Debug ^
-    -DBUILD_TESTING=%RUN_TESTS% %TTD_CMAKE_OPTION% ^
+    -DBUILD_TESTING=%RUN_TESTS% ^
     -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
     "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
     "-DRECODE_VTUNE_TEST_FILTER=%TEST_FILTER%" ^
-    "-DRECODE_VTUNE_GTEST_FILTER=%GTEST_FILTER%" ^
-    "-DRECODE_VTUNE_TEST_ENV=%TTD_TEST_ENV%"
+    "-DRECODE_VTUNE_GTEST_FILTER=%GTEST_FILTER%"
 if errorlevel 1 exit /b 1
 
 if "%FULL_BUILD%"=="1" (
@@ -494,23 +479,18 @@ if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
     if errorlevel 1 exit /b 1
 )
 
-if "%RUN_TESTS%"=="1" if "%AUTO_TTD_TRACE%"=="1" call :prepare_ttd_trace
-if errorlevel 1 exit /b 1
-
 if "%RUN_TESTS%"=="1" (
     if "%PROFILE_TESTS%"=="1" (
         "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
     ) else (
         if "%FULL_BUILD%"=="1" (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" --parallel
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" --parallel
         ) else (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" --parallel
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" --parallel
         )
     )
     if errorlevel 1 exit /b 1
 )
-
-if "%RUN_TESTS%"=="1" if "%AUTO_TTD_TRACE%"=="1" call :cleanup_ttd_trace
 
 if /I "%MODE%"=="rpc" call :publish_backend
 if /I "%MODE%"=="all" call :publish_backend
@@ -594,49 +574,6 @@ set "BUILD_EXIT_CODE=%errorlevel%"
 subst %SHORT_BUILD_DRIVE%: /D
 set "RECODE_BUILD_DELEGATED=1"
 exit /b %BUILD_EXIT_CODE%
-
-:ensure_ttd_dependencies
-set "TTD_DEPENDENCY_ROOT=%SCRIPT_DIR%services\debugger\win_ttd\dependencies"
-if exist "%TTD_DEPENDENCY_ROOT%\Microsoft.TimeTravelDebugging.Apis.0.9.5\CMake\Microsoft.TimeTravelDebugging.ApisConfig.cmake" if exist "%TTD_DEPENDENCY_ROOT%\runtime\x64\TTDReplay.dll" if exist "%TTD_DEPENDENCY_ROOT%\runtime\x64\TTDReplayCPU.dll" exit /b 0
-echo TTD dependencies are missing; running the local dependency setup target...
-call "%SCRIPT_DIR%services\debugger\win_ttd\setup_dependencies.bat"
-exit /b %errorlevel%
-
-:cleanup_ttd_trace
-if exist "%TTD_AUTO_TRACE_PATH%" del /q /f "%TTD_AUTO_TRACE_PATH%"
-if exist "%TTD_AUTO_TRACE_PATH:.run=.idx%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.idx%"
-if exist "%TTD_AUTO_TRACE_PATH%.idx" del /q /f "%TTD_AUTO_TRACE_PATH%.idx"
-if exist "%TTD_AUTO_TRACE_PATH:.run=.idxt%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.idxt%"
-if exist "%TTD_AUTO_TRACE_PATH:.run=.out%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.out%"
-exit /b 0
-
-:prepare_ttd_trace
-set "TTD_AUTO_TRACE_PATH=%TEMP%\recode-ttd-recorder-test.run"
-if exist "%TTD_AUTO_TRACE_PATH%" del /q /f "%TTD_AUTO_TRACE_PATH%"
-if exist "%TTD_AUTO_TRACE_PATH:.run=.idx%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.idx%"
-if exist "%TTD_AUTO_TRACE_PATH%.idx" del /q /f "%TTD_AUTO_TRACE_PATH%.idx"
-if exist "%TTD_AUTO_TRACE_PATH%.idxt" del /q /f "%TTD_AUTO_TRACE_PATH%.idxt"
-if exist "%TTD_AUTO_TRACE_PATH:.run=.out%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.out%"
-set "TTD_DEBUGGEE=%SCRIPT_DIR%services\debugger\win_ttd\tests\data\debugger_debuggee.exe"
-if not exist "%TTD_DEBUGGEE%" (
-    echo ERROR: The prebuilt multi-thread TTD debuggee is missing:
-    echo        "%TTD_DEBUGGEE%"
-    echo Build it explicitly with the fixture's tests\data\build.bat before running ttd_all.
-    exit /b 1
-)
-"%CMAKE_EXE%" --build "%BUILD_DIR%" --target ttd_recorder_tests --parallel
-if errorlevel 1 exit /b 1
-echo Recording the automatic multi-thread TTD fixture...
-rem A focused analysis filter must not prevent the recorder test from generating its shared trace fixture.
-"%CMAKE_EXE%" -E env --unset=GTEST_FILTER "TTD_TEST_PROGRAM=%TTD_DEBUGGEE%" TTD_TEST_AUTO_EXIT=1 TTD_KEEP_TRACE=1 ctest --test-dir "%BUILD_DIR%" --output-on-failure -R "^ttd_recorder_tests$"
-if errorlevel 1 exit /b 1
-if not exist "%TTD_AUTO_TRACE_PATH%" (
-    echo ERROR: The recorder did not produce the automatic TTD trace.
-    exit /b 1
-)
-set "TTD_TEST_TRACE=%TTD_AUTO_TRACE_PATH%"
-set "TTD_ANALYSIS_PROGRAM=%TTD_DEBUGGEE%"
-exit /b 0
 
 :parse_gtest_filter_option
 rem Parse an inline filter token or its following value. cmd.exe can split an unquoted NAME=VALUE option at the equals sign in batch positional parameters.
