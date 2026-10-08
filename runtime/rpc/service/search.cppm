@@ -87,18 +87,26 @@ public:
         span.attribute("rpc.method", "search/global");
         span.attribute("recode.search.filter", filter);
         try {
-            auto response = search_global_impl(params);
+            bool missing_source{};
+            auto response = search_global_impl(params, span, missing_source);
+            const auto returned_count = static_cast<std::int64_t>(response.at("results").array().size());
+            const auto matched_count = response.at("totalCount").integer();
             span.attribute("recode.search.result_count",
-                           static_cast<std::int64_t>(response.at("results").array().size()));
-            span.attribute("recode.search.total_count", response.at("totalCount").integer());
-            span.result("completed");
+                           returned_count);
+            span.attribute("recode.search.matched_count_before_paging", matched_count);
+            span.attribute("recode.search.page_limited_count",
+                           std::max<std::int64_t>(0, matched_count - returned_count));
+            span.attribute("recode.search.scan_complete", !missing_source);
+            const auto outcome = missing_source ? "completed_with_missing_sources" : "completed";
+            span.result(outcome);
             telemetry::log(telemetry::Severity::info, "search", "Global search completed",
                            std::array{telemetry::Field{"rpc.method", std::string{"search/global"}},
                                       telemetry::Field{"recode.search.filter", std::string{filter}},
-                                      telemetry::Field{"recode.search.result_count",
-                                                       static_cast<std::int64_t>(response.at("results").array().size())},
-                                      telemetry::Field{"recode.search.total_count",
-                                                       response.at("totalCount").integer()}});
+                                      telemetry::Field{"recode.search.result_count", returned_count},
+                                      telemetry::Field{"recode.search.matched_count_before_paging", matched_count},
+                                      telemetry::Field{"recode.search.page_limited_count",
+                                                       std::max<std::int64_t>(0, matched_count - returned_count)},
+                                      telemetry::Field{"recode.search.scan_complete", !missing_source}});
             return response;
         } catch (const RpcError& error) {
             span.attribute("rpc.error.code", error.code());
@@ -122,9 +130,11 @@ public:
 
     /// Applies the request filter and pages matching entities without logging query contents.
     /// @param params JSON-RPC parameter object validated by the public telemetry boundary.
+    /// @param span Parent request span receiving bounded source and page completeness fields.
+    /// @param missing_source Set when an optional live result source could not be inspected.
     /// @return A bounded, deterministically ordered page and counts for each matching result group.
     /// @throws RpcError when request fields, categories, or cursors violate the search contract.
-    [[nodiscard]] JsonValue search_global_impl(const JsonValue& params) {
+    [[nodiscard]] JsonValue search_global_impl(const JsonValue& params, telemetry::Span& span, bool& missing_source) {
         const auto* query_value = params.find("query");
         if (query_value == nullptr || !query_value->is_string())
             throw RpcError{-32602, "Missing or invalid parameter: query"};
@@ -200,6 +210,10 @@ public:
             cursor_timestamp = timestamp->integer();
             cursor_id = id->string();
         }
+        span.attribute("recode.search.page_size", page_size);
+        span.attribute("recode.search.cursor_present", cursor_timestamp.has_value());
+        span.attribute("recode.search.page_category", page_category.empty() ? "all" : page_category);
+        span.attribute("recode.search.category_filter", category_filter);
 
         /// Keeps only one bounded, ordered page candidate instead of retaining every matching entity.
         struct SearchCandidate {
@@ -377,7 +391,7 @@ public:
                                                               {"address", bookmark.at("address")}})}}));
                 }
             }
-            if (filter == "all" || filter == "breakpoints") {
+        if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : context_.breakpoints) {
                     if (!lowered_query.empty() &&
                         !query_matches(breakpoint.at("name").string() + " " + breakpoint.at("id").string() + " " +
@@ -424,9 +438,12 @@ public:
                         }
                     }
                 } catch (const std::exception& error) {
+                    missing_source = true;
                     telemetry::log(telemetry::Severity::warning, "search",
                                    "Live watchpoints could not be included in global search",
-                                   std::array{telemetry::Field{"recode.error.type", std::string{error.what()}}});
+                                   std::array{telemetry::Field{"recode.error.category", std::string{"watchpoint_source"}},
+                                              telemetry::Field{"recode.error.message",
+                                                               std::string{error.what()}.substr(0U, 256U)}});
                 }
             }
         }
@@ -531,6 +548,12 @@ public:
             if (const auto count = category_counts.find(category_filter); count != category_counts.end())
                 total_count = count->second;
         }
+        for (const auto& [category, count] : category_counts)
+            span.attribute("recode.search.category." + category + ".matched_count", count);
+        span.attribute("recode.search.watchpoint_source_available", !missing_source);
+        span.attribute("recode.search.scan_complete", !missing_source);
+        if (missing_source)
+            span.result("missing_source");
         return object({{"requestId", request_id},
                        {"results", std::move(results)},
                        {"isComplete", true},

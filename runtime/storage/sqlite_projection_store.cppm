@@ -8,10 +8,12 @@ import recode.core.contracts.projection;
 import recode.core.events.event;
 import recode.core.events.hypothesis;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.telemetry;
 
 export namespace recode::runtime::storage {
 
 namespace core = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 
 /// Persists a replaceable projection checkpoint and applied-event identity in SQLite.
 class SqliteProjectionStore final : public core::contracts::IProjectionStore {
@@ -23,9 +25,15 @@ public:
     /// Opens the database and initializes the durable projection schema.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<void> open(const core::ProjectId& project) override {
+        telemetry::Span span{"storage.sqlite_projection.open", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project.value());
         auto connection = SqliteConnection::open(path_);
-        if (!connection)
+        if (!connection) {
+            span.attribute("recode.storage.sqlite.failure_stage", "open_connection");
+            span.fail(connection.error(), "open_connection");
             return std::unexpected(connection.error());
+        }
         connection_ = std::move(*connection);
         project_ = project;
         const auto schema = connection_->execute(
@@ -76,33 +84,55 @@ public:
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);");
-        if (!schema)
+        if (!schema) {
+            span.attribute("recode.storage.sqlite.failure_stage", "create_schema");
+            span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
+        }
         // The prior unicode-word index cannot match substrings inside identifiers such as GetTickCount. Rebuild the
         // replacement trigram index atomically from the persisted search projection before retiring that old table.
         const auto indexed_rows = connection_->query_text_rows("SELECT 1 FROM event_history_fts_v2 LIMIT 1;", {});
-        if (!indexed_rows)
+        if (!indexed_rows) {
+            span.attribute("recode.storage.sqlite.failure_stage", "inspect_search_index");
+            span.fail(indexed_rows.error(), "inspect_search_index");
             return std::unexpected(indexed_rows.error());
+        }
+        bool search_index_rebuilt{};
         if (indexed_rows->empty()) {
             const auto history_rows = connection_->query_text_rows("SELECT 1 FROM event_history LIMIT 1;", {});
-            if (!history_rows)
+            if (!history_rows) {
+                span.attribute("recode.storage.sqlite.failure_stage", "inspect_search_source");
+                span.fail(history_rows.error(), "inspect_search_source");
                 return std::unexpected(history_rows.error());
+            }
             if (!history_rows->empty()) {
                 const auto rebuilt = connection_->execute(
                     "INSERT INTO event_history_fts_v2(project_id,event_id,search_text) "
                     "SELECT project_id,event_id,search_text FROM event_history;");
-                if (!rebuilt)
+                if (!rebuilt) {
+                    span.attribute("recode.storage.sqlite.failure_stage", "rebuild_search_index");
+                    span.fail(rebuilt.error(), "rebuild_search_index");
                     return std::unexpected(rebuilt.error());
+                }
+                search_index_rebuilt = true;
             }
         }
         const auto retired_index = connection_->execute("DROP TABLE IF EXISTS event_history_fts;");
-        if (!retired_index)
+        if (!retired_index) {
+            span.attribute("recode.storage.sqlite.failure_stage", "retire_legacy_search_index");
+            span.fail(retired_index.error(), "retire_legacy_search_index");
             return std::unexpected(retired_index.error());
+        }
         const std::vector<std::string> project_value{project.value()};
         const auto metadata = connection_->execute(
             "INSERT OR IGNORE INTO project_metadata(project_id,state) VALUES(?, 'ready');", project_value);
-        if (!metadata)
+        if (!metadata) {
+            span.attribute("recode.storage.sqlite.failure_stage", "ensure_project_metadata");
+            span.fail(metadata.error(), "ensure_project_metadata");
             return std::unexpected(metadata.error());
+        }
+        span.attribute("recode.storage.sqlite.search_index_rebuilt", search_index_rebuilt);
+        span.result("opened_and_migrated");
         return {};
     }
 
@@ -115,9 +145,17 @@ public:
         if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun)
             return std::unexpected(begun.error());
 
-        const auto rollback = [&]() { static_cast<void>(connection_->execute("ROLLBACK;")); };
         const auto fail = [&](const core::Error& error) -> core::Result<void> {
-            rollback();
+            if (const auto rollback = connection_->execute("ROLLBACK;"); !rollback) {
+                auto combined = error;
+                combined.message.append("; SQLite rollback also failed (");
+                combined.message.append(core::diagnostic_code_name(rollback.error().code));
+                combined.message.append("): ");
+                combined.message.append(rollback.error().message);
+                combined.remediation =
+                    "Close the project and rebuild its projection from the authoritative event history before retrying.";
+                return std::unexpected(std::move(combined));
+            }
             return std::unexpected(error);
         };
         const std::vector<std::string> event_values{event.event_id.value(), std::to_string(event.global_sequence),
@@ -312,8 +350,7 @@ public:
             !checkpoint)
             return fail(checkpoint.error());
         if (const auto committed = connection_->execute("COMMIT;"); !committed) {
-            rollback();
-            return std::unexpected(committed.error());
+            return fail(committed.error());
         }
         return {};
     }
@@ -561,9 +598,55 @@ public:
 
     /// Flushes the SQLite connection using an explicit checkpoint command.
     [[nodiscard]] core::Result<void> flush() override {
+        telemetry::Span span{"storage.sqlite_projection.flush", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.storage.sqlite.checkpoint.mode", "PASSIVE");
         if (!connection_)
             return {};
-        return connection_->execute("PRAGMA wal_checkpoint(PASSIVE);");
+        const auto checkpoint = connection_->query_text_rows("PRAGMA wal_checkpoint(PASSIVE);");
+        if (!checkpoint) {
+            span.attribute("recode.storage.sqlite.failure_stage", "passive_checkpoint");
+            span.fail(checkpoint.error(), "passive_checkpoint");
+            return std::unexpected(checkpoint.error());
+        }
+        if (checkpoint->size() != 1U || checkpoint->front().size() != 3U) {
+            auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                           "SQLite passive checkpoint returned an unexpected result shape");
+            span.attribute("recode.storage.sqlite.failure_stage", "decode_checkpoint_result");
+            span.fail(error, "decode_checkpoint_result");
+            return std::unexpected(std::move(error));
+        }
+        std::array<std::int64_t, 3> checkpoint_values{};
+        for (std::size_t index = 0; index < checkpoint_values.size(); ++index) {
+            const auto& value = checkpoint->front()[index];
+            const auto [end, parse_error] =
+                std::from_chars(value.data(), value.data() + value.size(), checkpoint_values[index]);
+            if (parse_error != std::errc{} || end != value.data() + value.size()) {
+                auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                               "SQLite passive checkpoint returned non-integer progress");
+                span.attribute("recode.storage.sqlite.failure_stage", "decode_checkpoint_progress");
+                span.fail(error, "decode_checkpoint_progress");
+                return std::unexpected(std::move(error));
+            }
+        }
+        const auto busy = checkpoint_values[0];
+        const auto log_pages = checkpoint_values[1];
+        const auto checkpointed_pages = checkpoint_values[2];
+        const bool checkpoint_complete = busy == 0 && log_pages == checkpointed_pages;
+        span.attribute("recode.storage.sqlite.checkpoint.busy", busy);
+        span.attribute("recode.storage.sqlite.checkpoint.log_pages", log_pages);
+        span.attribute("recode.storage.sqlite.checkpoint.checkpointed_pages", checkpointed_pages);
+        span.attribute("recode.storage.sqlite.checkpoint.complete", checkpoint_complete);
+        span.result(checkpoint_complete ? "checkpoint_complete" : "partial_checkpoint");
+        telemetry::log(telemetry::Severity::debug, "storage", "SQLite passive checkpoint completed",
+                       std::array{telemetry::Field{"recode.storage.sqlite.checkpoint.mode", std::string{"PASSIVE"}},
+                                  telemetry::Field{"recode.storage.sqlite.checkpoint.busy", busy},
+                                  telemetry::Field{"recode.storage.sqlite.checkpoint.log_pages", log_pages},
+                                  telemetry::Field{"recode.storage.sqlite.checkpoint.checkpointed_pages",
+                                                   checkpointed_pages},
+                                  telemetry::Field{"recode.storage.sqlite.checkpoint.complete",
+                                                   checkpoint_complete}});
+        return {};
     }
 
 private:

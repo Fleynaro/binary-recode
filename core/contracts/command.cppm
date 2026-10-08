@@ -157,6 +157,66 @@ struct CommandRequest {
 /// Classifies the transient outcome of a command.
 enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected, failed };
 
+/// Returns the stable source-level command kind without inspecting or serializing its payload.
+/// @param payload Typed command variant whose active alternative identifies the requested operation.
+/// @return A bounded snake-case name suitable for span attributes and structured logs.
+[[nodiscard]] inline std::string_view command_kind_name(const CommandPayload& payload) noexcept {
+    return std::visit(
+        [](const auto& command) -> std::string_view {
+            using Command = std::remove_cvref_t<decltype(command)>;
+            if constexpr (std::is_same_v<Command, CreateProject>)
+                return "create_project";
+            else if constexpr (std::is_same_v<Command, LoadPrimaryBinary>)
+                return "load_primary_binary";
+            else if constexpr (std::is_same_v<Command, DecodeInstruction>)
+                return "decode_instruction";
+            else if constexpr (std::is_same_v<Command, DecodeInstructionBatch>)
+                return "decode_instruction_batch";
+            else if constexpr (std::is_same_v<Command, DecompileFunction>)
+                return "decompile_function";
+            else if constexpr (std::is_same_v<Command, IdentifyFunction>)
+                return "identify_function";
+            else if constexpr (std::is_same_v<Command, StartAnalysis>)
+                return "start_analysis";
+            else if constexpr (std::is_same_v<Command, RenameFunction>)
+                return "rename_function";
+            else if constexpr (std::is_same_v<Command, SelectFunctionCandidate>)
+                return "select_function_candidate";
+            else if constexpr (std::is_same_v<Command, AssignFunctionSignature>)
+                return "assign_function_signature";
+            else if constexpr (std::is_same_v<Command, DefineData>)
+                return "define_data";
+            else if constexpr (std::is_same_v<Command, CreateFunction>)
+                return "create_function";
+            else if constexpr (std::is_same_v<Command, AddReference>)
+                return "add_reference";
+            else if constexpr (std::is_same_v<Command, SetFlowOverride>)
+                return "set_flow_override";
+            else
+                return "close_project";
+        },
+        payload);
+}
+
+/// Returns the stable diagnostic spelling for one typed command response state.
+/// @param status Domain-level completion state returned by the command handler.
+/// @return A bounded category suitable for span attributes and structured logs.
+[[nodiscard]] inline std::string_view command_status_name(CommandStatus status) noexcept {
+    switch (status) {
+        case CommandStatus::completed:
+            return "completed";
+        case CommandStatus::queued:
+            return "queued";
+        case CommandStatus::cancelled:
+            return "cancelled";
+        case CommandStatus::rejected:
+            return "rejected";
+        case CommandStatus::failed:
+            return "failed";
+    }
+    return "failed";
+}
+
 /// Carries the non-event result of a command.
 using CommandResult = std::variant<std::monostate, Revision, Instruction, DecodeBatchResult, PeLoadResult,
                                    FunctionSnapshot, Decompilation, FunctionIdResult, std::string>;

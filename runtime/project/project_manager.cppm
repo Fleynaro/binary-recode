@@ -8,6 +8,7 @@ import recode.runtime.event_bus;
 import recode.runtime.project.config;
 import recode.runtime.project.session;
 import recode.runtime.workers.pool;
+import recode.runtime.telemetry;
 
 export namespace recode::runtime::project {
 
@@ -23,13 +24,28 @@ public:
     /// Opens or returns the existing project identified by `config.id`.
     /// @param config Durable project configuration used to open the session.
     [[nodiscard]] core::Result<std::shared_ptr<ProjectSession>> open(ProjectConfig config) {
+        telemetry::Span span{"project.manager.open", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", config.id.value());
         std::scoped_lock lock(mutex_);
-        if (const auto existing = projects_.find(config.id); existing != projects_.end())
+        if (const auto existing = projects_.find(config.id); existing != projects_.end()) {
+            span.attribute("recode.project.open.reused", true);
+            span.result("reused");
+            telemetry::log(telemetry::Severity::debug, "project", "Reused the open project session",
+                           std::array{telemetry::Field{"recode.project.id", config.id.value()},
+                                      telemetry::Field{"recode.project.open.reused", true}});
             return existing->second;
+        }
+        span.attribute("recode.project.open.reused", false);
         auto session = ProjectSession::open(std::move(config), workers_, bus_);
-        if (!session)
+        if (!session) {
+            span.attribute("recode.error.code", core::diagnostic_code_name(session.error().code));
+            span.fail("Project session initialization failed");
             return std::unexpected(session.error());
+        }
         projects_.emplace((*session)->id(), *session);
+        span.attribute("recode.project.id", (*session)->id().value());
+        span.result("opened");
         return *session;
     }
 
@@ -44,20 +60,28 @@ public:
     /// Closes and removes one project session.
     /// @param id Project identity to look up or update.
     void close(const core::ProjectId& id) noexcept {
+        telemetry::Span span{"project.manager.close", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", id.value());
         std::shared_ptr<ProjectSession> session;
         {
             std::scoped_lock lock(mutex_);
             const auto iterator = projects_.find(id);
-            if (iterator == projects_.end())
+            if (iterator == projects_.end()) {
+                span.result("not_found");
                 return;
+            }
             session = std::move(iterator->second);
             projects_.erase(iterator);
         }
         session->close();
+        span.result("closed");
     }
 
     /// Closes all sessions before runtime worker shutdown.
     void close_all() noexcept {
+        telemetry::Span span{"project.manager.close_all", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
         std::vector<std::shared_ptr<ProjectSession>> sessions;
         {
             std::scoped_lock lock(mutex_);
@@ -67,6 +91,11 @@ public:
         }
         for (auto& session : sessions)
             session->close();
+        span.attribute("recode.project.close.count", static_cast<std::int64_t>(sessions.size()));
+        span.result(sessions.empty() ? "empty" : "closed");
+        telemetry::log(telemetry::Severity::info, "project", "Project sessions closed",
+                       std::array{telemetry::Field{"recode.project.close.count",
+                                                   static_cast<std::int64_t>(sessions.size())}});
     }
 
 private:

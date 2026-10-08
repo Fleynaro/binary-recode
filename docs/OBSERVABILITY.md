@@ -93,7 +93,7 @@ Standalone C++ calls and tests without incoming metadata start a local root span
 
 ### Resource attributes
 
-Both SDKs set `service.name`, `service.version`, `deployment.environment` and `telemetry.sdk.language`. Service names are stable (`recode-vscode`, `recode-backend`); the environment defaults to `development`. The Collector retains resource identity when exporting.
+Both SDKs set `service.name`, `service.version`, `deployment.environment` and `telemetry.sdk.language`. Backend `service.version` is the product release, while `recode.build.version`, `recode.build.revision` and `recode.build.configuration` separately identify the compiled source build. The C++ instrumentation scope leaves its version unset because the telemetry facade has no independent package version. Service names are stable (`recode-vscode`, `recode-backend`); the environment defaults to `development`. Provider construction is not evidence that the Collector accepted data, so exporter/flush status is reported separately. The Collector retains resource identity when exporting.
 
 ### ReCode attributes
 
@@ -101,15 +101,30 @@ Both SDKs set `service.name`, `service.version`, `deployment.environment` and `t
 |---|---|---|
 | `recode.operation_id` | Opaque logical user-operation identifier | Every operation/RPC/service/worker span and related log; UI error/status state |
 | `recode.operation.type` | Bounded action name such as `analysis.start` or `decompiler.get` | Operation root, relevant logs |
-| `recode.component` | Stable component (`rpc`, `project`, `pe_loader`, `sleigh`, `analyzer`, `function_id`, `decompiler`, `bsim`, `worker_pool`, `event_bus`, `debugger`) | Spans and logs |
-| `recode.program.id` | Stable project/image identity when available | Relevant spans and logs, never a Loki label |
+| `recode.component` | Stable component (`rpc`, `rpc.http`, `project`, `pe_loader`, `sleigh`, `analyzer`, `function_id`, `decompiler`, `bsim`, `worker_pool`, `event_bus`, `event_store`, `storage`, `debugger`, `hypothesis`) | Spans and logs |
+| `recode.project.id` | Project lifecycle and durable-storage owner identity | Relevant spans and logs, never a Loki label |
+| `recode.program.id` | Current compatibility alias for the analyzed project identity | Relevant spans and logs, never a Loki label; the telemetry facade mirrors it to `recode.project.id` while project and program IDs remain one-to-one |
 | `recode.function.id` | Stable function entity ID | Function-specific spans/logs, never a Loki label |
-| `recode.function.address` | Numeric function entry offset | Function-specific spans/logs, never a Loki label |
+| `recode.function.address` | Space-aware readable address such as `ram:0x401000` | Function-specific spans/logs, never a Loki label |
+| `recode.function.address_space`, `recode.function.address_offset_hex` | Separate address-space name and exact hexadecimal offset for reliable filtering | Function-specific spans/logs, never a Loki label |
 | `recode.analysis.analyzer_id` | Stable analyzer identifier | Per-analyzer span and aggregate logs |
+| `recode.analysis.analyzer_set_version_digest` | Digest of the ordered analyzer ID, namespace, and producer-version set | Analysis scheduler summary |
+| `recode.analysis.option_set_digest` | Digest of effective legacy analyzer settings after defaults and sidecar selection | Legacy analysis child span |
+| `recode.pe.input.artifact_id`, `recode.pe.input.artifact_digest` | Exact primary binary identity without recording its bytes or path | PE load span |
+| `recode.analysis.primary_artifact.*`, `recode.analysis.processor.*`, `recode.analysis.decoder.sla_filename` | Binary, architecture, and decoder identities needed to compare analysis runs | Analysis span; SLA uses a filename, never an absolute path |
 | `recode.worker.name` | Bounded worker identity/index | Worker spans/logs |
 | `recode.result` | Bounded outcome (`ok`, `error`, `cancelled`, `rejected`, `partial`, `skipped`) | Span and completion log |
+| `recode.project.model_partition.kind_name` | Readable partition kind paired with its numeric compatibility code | Analysis currentness spans |
+| `recode.rpc.socket.error_name` | Stable socket failure category paired with the platform error code | HTTP listener diagnostics |
+| `recode.debugger.event_kind_name`, `recode.debugger.stop_reason` | Readable bounded debugger event and stop-reason values | Debugger event spans |
+| `recode.debugger.session_event_rate_per_second`, `recode.debugger.telemetry_suppressed_count` | Cumulative event rate and sampled repetitive-span total | Debugger event spans and periodic DEBUG summaries |
+| `rpc.ingress.*`, `rpc.http.diagnostic.*` | Bounded malformed-request category totals and suppressed-log counts | Every rejected ingress span; warning summaries are sampled |
 
 W3C `trace_id`, `span_id` and trace flags retain their standard OTel representation. Durations use span timestamps and standard `server.address`/`rpc.method`/`rpc.system` attributes when applicable. Counts are aggregate numeric span attributes (for example decoded instructions, blocks, p-code operations, analyzer count and output bytes).
+
+The backend telemetry facade enforces a 4 KiB default for string attributes, a 64 KiB cap for attributes whose name marks an explicit snapshot, a 64 KiB log-body cap and a 2 KiB span failure message cap. It preserves valid UTF-8 at truncation boundaries and records original byte counts when text is clipped. Oversized identifier/digest/fingerprint fields are omitted whole and report redaction plus the omitted byte count so truncation cannot create a false identity. A span event accepts at most 32 caller fields and a structured log at most 128 caller fields; both surface omission/truncation metadata. Project and program identity aliases are generated by the facade for string span/log fields; current IDs are equal, and future separate IDs can be emitted without changing existing project queries.
+
+Backend OTel status remains unset for normal and expected domain outcomes such as `stale`, `rejected`, `cancelled`, or `partial`; those exact outcomes live in `recode.result` and expected decisions carry `recode.telemetry.status_class=expected_domain_outcome`. A typed failure sets sticky OTel ERROR status, and a later result annotation cannot clear it. The `exception` event is reserved for a caught thrown exception. The backend exports `recode.runtime.operations.completed` (count, unit `{operation}`) and `recode.runtime.operation.duration` (histogram, unit `ms`) with only normalized `recode.component` and `recode.result` dimensions. Operation, project, function, event, and address identities never become metric labels.
 
 ### Spans, events, logs, baggage and RPC metadata
 
@@ -121,7 +136,7 @@ W3C `trace_id`, `span_id` and trace flags retain their standard OTel representat
 
 ### Logging policy and cardinality
 
-`TRACE` is opt-in algorithm diagnostics; `DEBUG` is bounded internal decisions; `INFO` is meaningful lifecycle and aggregate success; `WARN` is recoverable anomaly/fallback; `ERROR` is failed operation or unexpected exception. The default is `INFO`. A global environment level and per-component overrides permit temporary focused verbosity. The default path emits no hot-loop logs; opted-in decompiler TRACE records successful rule rewrites only, never rule attempts or p-code traversal. Rewrite details are retained in ordered JSONL bundles capped at 48 KiB per ActionPool record, with bundle index and partial-pass marker, instead of one log record per rewrite. Loki indexes only low-cardinality service/environment/severity/component dimensions; trace, operation, project, function and address values remain structured metadata for exact filtering and correlation.
+`TRACE` is opt-in algorithm diagnostics; `DEBUG` is bounded internal decisions; `INFO` is meaningful lifecycle and aggregate success; `WARN` is recoverable anomaly/fallback; `ERROR` is failed operation or unexpected exception. The default is `INFO`. A global environment level and per-component overrides permit temporary focused verbosity, including `event_store` and `storage`. Invalid settings report the fallback and ignored/unknown component counts while preserving extension component names. The default path emits no hot-loop logs; opted-in decompiler TRACE records successful rule rewrites only, never rule attempts or p-code traversal. Rewrite details are retained in ordered JSONL bundles capped at 48 KiB per ActionPool record, with bundle index and partial-pass marker, instead of one log record per rewrite. Decode decision samples are capped at 12; hypothesis eligibility samples are capped at 16 per category; projection replay samples at 64; event append sequence samples at 16; resolver candidate partitions/attempts at 128/256; and repetitive debugger event spans at 128 per session while stop, breakpoint, watchpoint, exit, and exception events remain fully represented. Debugger event rate and cumulative telemetry suppression are reported without changing notification delivery. Invalid JSON-RPC envelopes, transport framing, HTTP authentication/route/parse failures, and HTTP size limits retain one span per request but emit a warning summary on the first occurrence and each 256th repeat per bounded category; the span and summary expose the occurrence and suppressed-log counts. Each sampled path exposes its limit and suppressed count. Loki indexes only low-cardinality service/environment/severity/component dimensions; trace, operation, project, function and address values remain structured metadata for exact filtering and correlation.
 
 Generated source retrieval adds a decompiler.artifact.get child span from function-ID validation and lookup through source retrieval, with function identity, source revision, and an explicit cache hit or generation outcome. A matching bounded DEBUG record makes cache-only reads searchable in a focused decompiler log query; neither signal duplicates the source response.
 
@@ -178,7 +193,7 @@ The implementation uses these environment variables (and will keep the repositor
 | `OTEL_SERVICE_NAME` | SDK service identity; backend/frontend defaults are `recode-backend` and `recode-vscode` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Standard resource attributes, including `deployment.environment=development` |
 | `RECODE_LOG_LEVEL` | Global minimum structured log level; default `INFO`; backend process environment takes precedence over the executable-adjacent `.env` setting |
-| `RECODE_LOG_LEVELS` | Comma-separated component overrides such as `decompiler=TRACE,hypothesis=TRACE,analysis=DEBUG`; the backend reads it from the executable-adjacent `.env` (then the current working directory) when the process environment does not define it |
+| `RECODE_LOG_LEVELS` | Comma-separated component overrides such as `decompiler=TRACE,hypothesis=TRACE,event_store=TRACE,analysis=DEBUG`; the backend reads it from the executable-adjacent `.env` (then the current working directory) when the process environment does not define it |
 | `GRAFANA_ADMIN_PASSWORD` | Generated local Grafana admin password stored only in the ignored repository-root `.env` |
 | `GRAFANA_URL` | Optional Grafana MCP endpoint override; local default is derived from `GRAFANA_PORT` |
 | `GRAFANA_PORT` | Grafana loopback host port; local default `3001` |

@@ -14,6 +14,29 @@ import recode.runtime.projections.software_model.model_fingerprint;
 import recode.runtime.hypotheses.store;
 import recode.runtime.telemetry;
 
+namespace project_model_telemetry_detail {
+
+/// Returns the stable readable category for a project-model partition kind.
+/// @param kind Row or query family used by the analyzer's currentness check.
+/// @return Bounded name paired with the numeric compatibility value.
+[[nodiscard]] static std::string_view
+partition_kind_name(recode::core::contracts::ProjectModelPartitionKind kind) noexcept {
+    using Kind = recode::core::contracts::ProjectModelPartitionKind;
+    switch (kind) {
+        case Kind::function_entry:
+            return "function_entry";
+        case Kind::instruction_address:
+            return "instruction_address";
+        case Kind::instruction_range:
+            return "instruction_range";
+        case Kind::references_from:
+            return "references_from";
+    }
+    return "unknown";
+}
+
+} // namespace project_model_telemetry_detail
+
 export namespace recode::runtime::projections {
 
 namespace core = recode::core;
@@ -137,6 +160,10 @@ public:
     /// Applies a batch atomically, restoring the prior copy on a validation failure.
     /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] core::Result<void> apply_batch(std::span<const core::events::EventEnvelope> events) override {
+        telemetry::Span span{"projection.apply_batch", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "analysis"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.input_event_count", static_cast<std::int64_t>(events.size()));
         std::scoped_lock lock(mutex_);
         const auto instructions = instructions_;
         const auto functions = functions_;
@@ -163,17 +190,28 @@ public:
         auto staged_hypotheses = hypotheses_->clone();
         auto staged_revision = revision_.value;
         auto staged_event_ids = applied_events_;
-        for (const auto* event : ordered_events) {
+        std::array<std::size_t, 5> hypothesis_event_counts{};
+        std::size_t trace_event_samples{};
+        std::size_t suppressed_trace_events{};
+        for (std::size_t event_index = 0; event_index < ordered_events.size(); ++event_index) {
+            const auto* event = ordered_events[event_index];
             if (event->project == project_ && !staged_event_ids.contains(event->event_id) &&
                 event->global_sequence > staged_revision) {
-                if (const auto applied_hypothesis = apply_hypothesis_event(*staged_hypotheses, *event);
-                    !applied_hypothesis)
+                count_hypothesis_event(*event, hypothesis_event_counts);
+                if (const auto applied_hypothesis = apply_hypothesis_event(
+                        *staged_hypotheses, *event, span, event_index, trace_event_samples, suppressed_trace_events);
+                    !applied_hypothesis) {
+                    set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
+                                                 suppressed_trace_events);
+                    span.fail(applied_hypothesis.error(), "hypothesis_event_apply");
                     return std::unexpected(applied_hypothesis.error());
+                }
                 staged_event_ids.insert(event->event_id);
                 staged_revision = event->global_sequence;
             }
         }
-        for (const auto* event : ordered_events) {
+        for (std::size_t event_index = 0; event_index < ordered_events.size(); ++event_index) {
+            const auto* event = ordered_events[event_index];
             if (const auto result = apply_locked(*event); !result) {
                 instructions_ = instructions;
                 functions_ = functions;
@@ -189,10 +227,19 @@ public:
                 semantic_authorities_ = semantic_authorities;
                 applied_events_ = applied;
                 revision_ = revision;
+                set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
+                                             suppressed_trace_events);
+                span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+                span.attribute("recode.event.id", event->event_id.value());
+                span.attribute("recode.event.type", event->event_type);
+                span.fail(result.error(), "event_projection_apply");
                 return std::unexpected(result.error());
             }
         }
         hypotheses_ = std::move(staged_hypotheses);
+        set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples, suppressed_trace_events);
+        span.attribute("recode.projection.final_revision", static_cast<std::int64_t>(revision_.value));
+        span.result("applied");
         return {};
     }
 
@@ -204,6 +251,10 @@ public:
     /// Clears all current rows and applies history in sequence order.
     /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] core::Result<void> rebuild(std::span<const core::events::EventEnvelope> events) override {
+        telemetry::Span span{"projection.rebuild", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "analysis"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.input_event_count", static_cast<std::int64_t>(events.size()));
         std::scoped_lock lock(mutex_);
         instructions_.clear();
         functions_.clear();
@@ -221,13 +272,34 @@ public:
         revision_ = core::Revision{0};
         hypotheses_ = std::make_shared<hypotheses::HypothesisStore>();
         auto staged_hypotheses = hypotheses_->clone();
-        for (const auto& event : events) {
-            if (const auto applied_hypothesis = apply_hypothesis_event(*staged_hypotheses, event); !applied_hypothesis)
+        std::array<std::size_t, 5> hypothesis_event_counts{};
+        std::size_t trace_event_samples{};
+        std::size_t suppressed_trace_events{};
+        for (std::size_t event_index = 0; event_index < events.size(); ++event_index) {
+            const auto& event = events[event_index];
+            count_hypothesis_event(event, hypothesis_event_counts);
+            if (const auto applied_hypothesis = apply_hypothesis_event(
+                    *staged_hypotheses, event, span, event_index, trace_event_samples, suppressed_trace_events);
+                !applied_hypothesis) {
+                set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
+                                             suppressed_trace_events);
+                span.fail(applied_hypothesis.error(), "hypothesis_event_rebuild");
                 return std::unexpected(applied_hypothesis.error());
-            if (const auto result = apply_locked(event); !result)
+            }
+            if (const auto result = apply_locked(event); !result) {
+                set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
+                                             suppressed_trace_events);
+                span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+                span.attribute("recode.event.id", event.event_id.value());
+                span.attribute("recode.event.type", event.event_type);
+                span.fail(result.error(), "event_rebuild_apply");
                 return std::unexpected(result.error());
+            }
         }
         hypotheses_ = std::move(staged_hypotheses);
+        set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples, suppressed_trace_events);
+        span.attribute("recode.projection.final_revision", static_cast<std::int64_t>(revision_.value));
+        span.result("rebuilt");
         return {};
     }
 
@@ -278,6 +350,12 @@ public:
         telemetry::Span span{"projection.model_partition_fingerprint", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
         span.attribute("recode.project.model_partition.kind", static_cast<std::int64_t>(partition.kind));
+        span.attribute("recode.project.model_partition.kind_name",
+                       project_model_telemetry_detail::partition_kind_name(partition.kind));
+        span.attribute("recode.project.model_partition.address", core::format_address(partition.address));
+        span.attribute("recode.project.model_partition.address_space", partition.address.space.name());
+        span.attribute("recode.project.model_partition.address_offset_hex",
+                       std::format("0x{:x}", partition.address.offset));
         const auto result = model_fingerprint::project_model_partition_fingerprint(partition, *this);
         if (!result) {
             span.attribute("recode.project.model_partition.status",
@@ -1196,39 +1274,67 @@ private:
         return resolved;
     }
 
+    /// Counts the five supported hypothesis event families without retaining event-level identifiers.
+    /// @param event Committed envelope whose family is added to the bounded aggregate.
+    /// @param counts Fixed-order counters for hypothesis, derivation, activation, withdrawal, and publication-set events.
+    static void count_hypothesis_event(const core::events::EventEnvelope& event, std::array<std::size_t, 5>& counts) {
+        using namespace core::events;
+        if (event.event_type == hypothesis_recorded_event_type)
+            ++counts[0];
+        else if (event.event_type == derivation_recorded_event_type)
+            ++counts[1];
+        else if (event.event_type == support_activated_event_type)
+            ++counts[2];
+        else if (event.event_type == support_withdrawn_event_type)
+            ++counts[3];
+        else if (event.event_type == producer_publication_set_recorded_event_type)
+            ++counts[4];
+    }
+
+    /// Attaches bounded family totals and TRACE suppression counts to the owning projection operation.
+    /// @param span Aggregate apply or rebuild span that owns the hypothesis replay.
+    /// @param counts Fixed-order event-family counts collected during the operation.
+    /// @param sampled Number of successful event details recorded at TRACE.
+    /// @param suppressed Number of successful event details skipped after the sample cap.
+    static void set_hypothesis_event_summary(telemetry::Span& span, const std::array<std::size_t, 5>& counts,
+                                             std::size_t sampled, std::size_t suppressed) {
+        span.attribute("recode.hypothesis.event.hypothesis_recorded_count", static_cast<std::int64_t>(counts[0]));
+        span.attribute("recode.hypothesis.event.derivation_recorded_count", static_cast<std::int64_t>(counts[1]));
+        span.attribute("recode.hypothesis.event.support_activated_count", static_cast<std::int64_t>(counts[2]));
+        span.attribute("recode.hypothesis.event.support_withdrawn_count", static_cast<std::int64_t>(counts[3]));
+        span.attribute("recode.hypothesis.event.publication_set_count", static_cast<std::int64_t>(counts[4]));
+        span.attribute("recode.hypothesis.event.trace_sample_count", static_cast<std::int64_t>(sampled));
+        span.attribute("recode.hypothesis.event.trace_suppressed_count", static_cast<std::int64_t>(suppressed));
+    }
+
     /// Applies one typed hypothesis event to a privately staged registry before its project revision is published.
     /// @param store Candidate registry that becomes visible only after the enclosing event batch succeeds.
     /// @param event Committed envelope whose body belongs to the hypothesis event schema.
+    /// @param batch_span Parent span retaining operation-level summary and decisive failure identity.
+    /// @param event_index Zero-based position in the ordered apply or rebuild input.
+    /// @param trace_samples Number of successful event details already emitted by this operation.
+    /// @param trace_suppressed Number of successful event details suppressed after the operation-level cap.
     /// @return Success for non-hypothesis events or a verified registry mutation; otherwise a replay diagnostic.
     [[nodiscard]] static core::Result<void> apply_hypothesis_event(hypotheses::HypothesisStore& store,
-                                                                   const core::events::EventEnvelope& event) {
+                                                                   const core::events::EventEnvelope& event,
+                                                                   telemetry::Span& batch_span, std::size_t event_index,
+                                                                   std::size_t& trace_samples,
+                                                                   std::size_t& trace_suppressed) {
         using namespace core::events;
         if (event.event_type != hypothesis_recorded_event_type && event.event_type != derivation_recorded_event_type &&
             event.event_type != support_activated_event_type && event.event_type != support_withdrawn_event_type &&
             event.event_type != producer_publication_set_recorded_event_type)
             return {};
 
-        telemetry::Span span{"projection.hypothesis_event.apply", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "hypothesis"};
-        span.attribute("recode.project.id", event.project.value());
-        span.attribute("recode.project.revision", static_cast<std::int64_t>(event.global_sequence));
-        span.attribute("recode.event.id", event.event_id.value());
-        span.attribute("recode.event.type", event.event_type);
-        span.attribute("recode.event.schema_version", static_cast<std::int64_t>(event.schema_version));
-        span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size()));
-        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-            telemetry::log(
-                telemetry::Severity::trace, "hypothesis", "Applying a durable hypothesis event",
-                std::array{
-                    telemetry::Field{"recode.project.id", event.project.value()},
-                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(event.global_sequence)},
-                    telemetry::Field{"recode.event.id", event.event_id.value()},
-                    telemetry::Field{"recode.event.type", event.event_type},
-                    telemetry::Field{"recode.event.schema_version", static_cast<std::int64_t>(event.schema_version)},
-                    telemetry::Field{"recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size())}});
         auto decoded = decode_hypothesis_event_payload(event.event_type, event.schema_version, event.payload);
         if (!decoded) {
-            span.fail("Durable hypothesis event payload could not be decoded");
+            batch_span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+            batch_span.attribute("recode.project.id", event.project.value());
+            batch_span.attribute("recode.project.revision", static_cast<std::int64_t>(event.global_sequence));
+            batch_span.attribute("recode.event.id", event.event_id.value());
+            batch_span.attribute("recode.event.type", event.event_type);
+            batch_span.attribute("recode.event.schema_version", static_cast<std::int64_t>(event.schema_version));
+            batch_span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size()));
             telemetry::log(
                 telemetry::Severity::error, "hypothesis", "Durable hypothesis event payload failed schema decoding",
                 std::array{
@@ -1271,7 +1377,12 @@ private:
             },
             *decoded);
         if (!applied) {
-            span.fail("Durable hypothesis event failed registry validation");
+            batch_span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+            batch_span.attribute("recode.project.id", event.project.value());
+            batch_span.attribute("recode.project.revision", static_cast<std::int64_t>(event.global_sequence));
+            batch_span.attribute("recode.event.id", event.event_id.value());
+            batch_span.attribute("recode.event.type", event.event_type);
+            batch_span.attribute("recode.event.schema_version", static_cast<std::int64_t>(event.schema_version));
             telemetry::log(
                 telemetry::Severity::error, "hypothesis", "Durable hypothesis event failed registry validation",
                 std::array{
@@ -1284,14 +1395,20 @@ private:
                     telemetry::Field{"recode.error.remediation", applied.error().remediation.substr(0U, 512U)}});
             return std::unexpected(applied.error());
         }
-        span.result("applied");
-        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+        constexpr std::size_t maximum_success_samples = 64U;
+        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") && trace_samples < maximum_success_samples) {
+            ++trace_samples;
             telemetry::log(telemetry::Severity::trace, "hypothesis", "Durable hypothesis event was applied",
                            std::array{telemetry::Field{"recode.project.id", event.project.value()},
                                       telemetry::Field{"recode.project.revision",
                                                        static_cast<std::int64_t>(event.global_sequence)},
                                       telemetry::Field{"recode.event.id", event.event_id.value()},
-                                      telemetry::Field{"recode.event.type", event.event_type}});
+                                      telemetry::Field{"recode.event.type", event.event_type},
+                                      telemetry::Field{"recode.projection.event_index",
+                                                       static_cast<std::int64_t>(event_index)}});
+        } else if (telemetry::enabled(telemetry::Severity::trace, "hypothesis")) {
+            ++trace_suppressed;
+        }
         return {};
     }
 

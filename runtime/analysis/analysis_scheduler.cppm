@@ -74,6 +74,18 @@ public:
             return std::unexpected(ordered.error());
         }
         span.attribute("recode.analysis.registered_analyzer_count", static_cast<std::int64_t>(ordered->size()));
+        std::string analyzer_set_material{"native-analyzer-set.v1\n"};
+        /// Length-frames ordered analyzer identities and declared versions so names cannot collide by concatenation.
+        const auto append_identity = [&analyzer_set_material](std::string_view value) {
+            analyzer_set_material += std::to_string(value.size()) + ":" + std::string{value} + "\n";
+        };
+        for (const auto& registration : *ordered) {
+            append_identity(registration.descriptor.stable_id);
+            append_identity(registration.descriptor.producer_namespace);
+            append_identity(registration.descriptor.producer_version);
+        }
+        span.attribute("recode.analysis.analyzer_set_version_digest",
+                       "native-analyzer-set-sha256-v1:" + core::hypothesis_digest_hex(analyzer_set_material));
         telemetry::log(
             telemetry::Severity::info, "analysis", "Dependency-aware analysis started",
             std::array{
@@ -92,6 +104,12 @@ public:
                                                      "Analysis was cancelled before scheduler execution"));
         }
         SchedulerReport report{snapshot.revision};
+        std::size_t triggered_analyzer_count{};
+        std::size_t skipped_analyzer_count{};
+        std::size_t complete_analyzer_count{};
+        std::size_t partial_analyzer_count{};
+        std::size_t budget_incomplete_analyzer_count{};
+        std::size_t discarded_output_count{};
         for (const auto& registration : *ordered) {
             // A cancelled parent run must stop before starting later analyzers, since their output could otherwise
             // appear complete even though the owning operation has already been abandoned.
@@ -103,6 +121,7 @@ public:
             const auto& analyzer = registration.implementation;
             const auto& descriptor = registration.descriptor;
             if (!triggered(descriptor, events)) {
+                ++skipped_analyzer_count;
                 if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
                     telemetry::log(telemetry::Severity::trace, "hypothesis", "Analyzer skipped by event triggers",
                                    std::array{telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
@@ -114,6 +133,7 @@ public:
                                                                std::string{"no_matching_trigger"}}});
                 continue;
             }
+            ++triggered_analyzer_count;
             telemetry::Span analyzer_span{"analysis.analyzer", context.operation_id, telemetry::SpanKind::internal,
                                           "analyzer"};
             analyzer_span.attribute("recode.analysis.analyzer_id", descriptor.stable_id);
@@ -244,6 +264,11 @@ public:
                 const auto completion = result->completion_status == core::contracts::AnalyzerCompletionStatus::partial
                                             ? "partial"
                                             : "budget_incomplete";
+                if (result->completion_status == core::contracts::AnalyzerCompletionStatus::partial)
+                    ++partial_analyzer_count;
+                else
+                    ++budget_incomplete_analyzer_count;
+                ++discarded_output_count;
                 analyzer_span.attribute("recode.analysis.completion_status", completion);
                 analyzer_span.attribute("recode.analysis.output_discarded", true);
                 report.executed_analyzers.push_back(descriptor.stable_id);
@@ -296,6 +321,7 @@ public:
                                     static_cast<std::int64_t>(result->input_read_set.partitions.size() +
                                                               result->input_read_set.hypotheses.size()));
             analyzer_span.result("ok");
+            ++complete_analyzer_count;
             telemetry::log(
                 telemetry::Severity::debug, "hypothesis", "Analyzer produced a complete result",
                 std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
@@ -324,6 +350,18 @@ public:
                     AnalyzerReadSetDeclaration{descriptor.stable_id, result->input_read_set});
         }
         span.attribute("recode.analysis.analyzer_count", static_cast<std::int64_t>(report.executed_analyzers.size()));
+        span.attribute("recode.analysis.registered_analyzer_count", static_cast<std::int64_t>(ordered->size()));
+        span.attribute("recode.analysis.triggered_analyzer_count",
+                       static_cast<std::int64_t>(triggered_analyzer_count));
+        span.attribute("recode.analysis.skipped_analyzer_count", static_cast<std::int64_t>(skipped_analyzer_count));
+        span.attribute("recode.analysis.complete_analyzer_count",
+                       static_cast<std::int64_t>(complete_analyzer_count));
+        span.attribute("recode.analysis.partial_analyzer_count", static_cast<std::int64_t>(partial_analyzer_count));
+        span.attribute("recode.analysis.budget_incomplete_analyzer_count",
+                       static_cast<std::int64_t>(budget_incomplete_analyzer_count));
+        span.attribute("recode.analysis.discarded_output_count", static_cast<std::int64_t>(discarded_output_count));
+        const bool has_incomplete_output = discarded_output_count != 0U;
+        span.attribute("recode.analysis.quality", has_incomplete_output ? "incomplete_output_discarded" : "complete");
         span.attribute("recode.analysis.command_count", static_cast<std::int64_t>(report.commands.size()));
         span.attribute("recode.analysis.diagnostic_count", static_cast<std::int64_t>(report.diagnostics.size()));
         span.attribute("recode.analysis.hypothesis_event_count",
@@ -336,6 +374,21 @@ public:
                 telemetry::Field{"recode.analysis.read_revision", static_cast<std::int64_t>(snapshot.revision.value)},
                 telemetry::Field{"recode.analysis.executed_analyzer_count",
                                  static_cast<std::int64_t>(report.executed_analyzers.size())},
+                telemetry::Field{"recode.analysis.registered_analyzer_count", static_cast<std::int64_t>(ordered->size())},
+                telemetry::Field{"recode.analysis.triggered_analyzer_count",
+                                 static_cast<std::int64_t>(triggered_analyzer_count)},
+                telemetry::Field{"recode.analysis.skipped_analyzer_count",
+                                 static_cast<std::int64_t>(skipped_analyzer_count)},
+                telemetry::Field{"recode.analysis.complete_analyzer_count",
+                                 static_cast<std::int64_t>(complete_analyzer_count)},
+                telemetry::Field{"recode.analysis.partial_analyzer_count",
+                                 static_cast<std::int64_t>(partial_analyzer_count)},
+                telemetry::Field{"recode.analysis.budget_incomplete_analyzer_count",
+                                 static_cast<std::int64_t>(budget_incomplete_analyzer_count)},
+                telemetry::Field{"recode.analysis.discarded_output_count",
+                                 static_cast<std::int64_t>(discarded_output_count)},
+                telemetry::Field{"recode.analysis.quality",
+                                 std::string{has_incomplete_output ? "incomplete_output_discarded" : "complete"}},
                 telemetry::Field{"recode.analysis.command_count", static_cast<std::int64_t>(report.commands.size())},
                 telemetry::Field{"recode.analysis.hypothesis_event_count",
                                  static_cast<std::int64_t>(report.hypothesis_events.size())},

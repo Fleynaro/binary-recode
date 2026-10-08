@@ -19,6 +19,72 @@ struct RequestHead final {
     std::size_t content_length{};
 };
 
+/// Classifies a rejected request head without requiring callers to inspect human-readable error text.
+enum class RequestParseFailure : std::uint8_t {
+    /// The encoded header block exceeded its configured byte limit.
+    header_too_large,
+    /// The request line did not match the supported HTTP/1.x shape.
+    invalid_request_line,
+    /// A header line omitted its name/value separator.
+    malformed_header,
+    /// The request repeated a header whose value must be unique.
+    duplicate_header,
+    /// The request used transfer framing that this server does not support.
+    unsupported_transfer_encoding,
+    /// The Content-Length field was absent, malformed, or not numeric.
+    invalid_content_length,
+    /// The declared JSON-RPC body exceeded its configured byte limit.
+    body_too_large,
+};
+
+/// Carries a stable framing category and known body size alongside a client-safe parser message.
+class RequestParseError final : public std::runtime_error {
+public:
+    /// Creates a typed parse failure for one rejected HTTP request head.
+    /// @param failure Bounded reason code describing the framing or limit rejection.
+    /// @param message Human-readable parse detail returned to the caller.
+    /// @param known_body_bytes Declared Content-Length when parsing reached that field, otherwise zero.
+    RequestParseError(RequestParseFailure failure, std::string message, std::size_t known_body_bytes = 0U)
+        : std::runtime_error(std::move(message)), failure_(failure), known_body_bytes_(known_body_bytes) {}
+
+    /// Returns the stable failure category used in telemetry.
+    [[nodiscard]] RequestParseFailure failure() const noexcept {
+        return failure_;
+    }
+
+    /// Returns the declared body size when it was available before rejection.
+    [[nodiscard]] std::size_t known_body_bytes() const noexcept {
+        return known_body_bytes_;
+    }
+
+    /// Returns a bounded readable category without parsing the exception message.
+    [[nodiscard]] std::string_view category_name() const noexcept {
+        switch (failure_) {
+            case RequestParseFailure::header_too_large:
+                return "headers_too_large";
+            case RequestParseFailure::invalid_request_line:
+                return "invalid_request_line";
+            case RequestParseFailure::malformed_header:
+                return "malformed_header";
+            case RequestParseFailure::duplicate_header:
+                return "duplicate_header";
+            case RequestParseFailure::unsupported_transfer_encoding:
+                return "unsupported_transfer_encoding";
+            case RequestParseFailure::invalid_content_length:
+                return "invalid_content_length";
+            case RequestParseFailure::body_too_large:
+                return "body_too_large";
+        }
+        return "unknown";
+    }
+
+private:
+    /// Typed reason retained after the parser's user-facing message is translated or sanitized.
+    RequestParseFailure failure_;
+    /// Declared body length available before the request was rejected.
+    std::size_t known_body_bytes_{};
+};
+
 /// Parses one bounded HTTP/1.x header block without depending on sockets or mutable server state.
 class RequestParser final {
 public:
@@ -38,7 +104,8 @@ public:
     /// @throws std::runtime_error when the request line, headers, or content length are invalid or oversized.
     [[nodiscard]] static RequestHead parse_head(std::string_view header_block) {
         if (header_block.size() > maximum_header_bytes() - 4U)
-            throw std::runtime_error("HTTP request headers exceed 8192 bytes");
+            throw RequestParseError{RequestParseFailure::header_too_large,
+                                    "HTTP request headers exceed 8192 bytes"};
 
         std::istringstream lines{std::string{header_block}};
         RequestHead request;
@@ -53,24 +120,26 @@ public:
         request_line >> request.method >> request.target >> http_version;
         if (request.method.empty() || request.target.empty() ||
             (http_version != "HTTP/1.0" && http_version != "HTTP/1.1") || (request_line >> trailing))
-            throw std::runtime_error("HTTP request line is invalid");
+            throw RequestParseError{RequestParseFailure::invalid_request_line, "HTTP request line is invalid"};
 
         std::string content_length_text;
         while (std::getline(lines, line)) {
             remove_carriage_return(line);
             const auto separator = line.find(':');
             if (separator == std::string::npos || separator == 0U)
-                throw std::runtime_error("HTTP header is malformed");
+                throw RequestParseError{RequestParseFailure::malformed_header, "HTTP header is malformed"};
 
             auto name = lowercase_ascii(std::string_view{line}.substr(0U, separator));
             const auto value = trim_optional_whitespace(std::string_view{line}.substr(separator + 1U));
             const auto [iterator, inserted] = request.headers.emplace(std::move(name), std::string{value});
             if (!inserted)
-                throw std::runtime_error("duplicate HTTP headers are not accepted");
+                throw RequestParseError{RequestParseFailure::duplicate_header,
+                                        "duplicate HTTP headers are not accepted"};
             if (iterator->first == "content-length")
                 content_length_text = value;
             if (iterator->first == "transfer-encoding")
-                throw std::runtime_error("chunked HTTP requests are not supported; send Content-Length");
+                throw RequestParseError{RequestParseFailure::unsupported_transfer_encoding,
+                                        "chunked HTTP requests are not supported; send Content-Length"};
         }
 
         if (!content_length_text.empty()) {
@@ -78,13 +147,16 @@ public:
                 std::from_chars(content_length_text.data(), content_length_text.data() + content_length_text.size(),
                                 request.content_length);
             if (error != std::errc{} || end != content_length_text.data() + content_length_text.size())
-                throw std::runtime_error("HTTP Content-Length is invalid");
+                throw RequestParseError{RequestParseFailure::invalid_content_length,
+                                        "HTTP Content-Length is invalid"};
         } else if (request.headers.contains("content-length")) {
-            throw std::runtime_error("HTTP Content-Length is invalid");
+            throw RequestParseError{RequestParseFailure::invalid_content_length,
+                                    "HTTP Content-Length is invalid"};
         }
 
         if (request.content_length > maximum_body_bytes())
-            throw std::runtime_error("HTTP JSON-RPC body exceeds 64 MiB");
+            throw RequestParseError{RequestParseFailure::body_too_large,
+                                    "HTTP JSON-RPC body exceeds 64 MiB", request.content_length};
         return request;
     }
 

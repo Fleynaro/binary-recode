@@ -8,12 +8,14 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.artifact_change_set;
 import recode.runtime.rpc.service.source.type_rendering;
+import recode.runtime.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
 
 namespace core = recode::core;
 namespace api = recode::runtime::api;
+namespace telemetry = recode::runtime::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
@@ -582,9 +584,15 @@ public:
     /// @param type_ids Data-type identities whose generated-file ownership may change.
     [[nodiscard]] std::uint64_t rebind_type_file_members(std::string_view file_id,
                                                          const std::vector<std::string>& type_ids) {
+        telemetry::Span span{"rpc.types.file_rebind", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "rpc"};
+        span.attribute("recode.types.rebind.requested_member_count", static_cast<std::int64_t>(type_ids.size()));
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
         auto latest_revision = context_.facade->query()->current_revision().value;
+        std::size_t bindings_changed{};
+        std::size_t bindings_removed{};
+        std::size_t types_reassigned{};
         for (auto binding : context_.facade->query()->data_type_files()) {
             if (binding.id == file_id)
                 continue;
@@ -598,12 +606,14 @@ public:
                 if (!removed)
                     throw RpcError{-32001, removed.error().message};
                 latest_revision = removed->value;
+                ++bindings_removed;
             } else {
                 const auto updated = context_.facade->upsert_data_type_file(std::move(binding));
                 if (!updated)
                     throw RpcError{-32001, updated.error().message};
                 latest_revision = updated->value;
             }
+            ++bindings_changed;
         }
         for (const auto& type_id : type_ids) {
             const auto type = context_.facade->query()->data_type(type_id);
@@ -615,7 +625,13 @@ public:
             if (!updated)
                 throw RpcError{-32001, updated.error().message};
             latest_revision = updated->value;
+            ++types_reassigned;
         }
+        span.attribute("recode.types.rebind.changed_binding_count", static_cast<std::int64_t>(bindings_changed));
+        span.attribute("recode.types.rebind.removed_binding_count", static_cast<std::int64_t>(bindings_removed));
+        span.attribute("recode.types.rebind.reassigned_type_count", static_cast<std::int64_t>(types_reassigned));
+        span.attribute("recode.types.rebind.final_revision", static_cast<std::int64_t>(latest_revision));
+        span.result("rebound");
         return latest_revision;
     }
 
@@ -654,6 +670,8 @@ public:
     /// Updates a type and target binding, then removes its emptied previous header.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_update(const JsonValue& params) {
+        telemetry::Span span{"rpc.types.update", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "rpc"};
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
@@ -720,6 +738,10 @@ public:
                                                      : context_.facade->upsert_data_type(type);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
+        span.attribute("recode.types.file_binding_changed", target_binding_changed);
+        span.attribute("recode.types.previous_file_changed", previous_file_id != new_file_id);
+        span.attribute("recode.types.field_count", static_cast<std::int64_t>(type.fields.size()));
+        span.attribute("recode.types.enum_value_count", static_cast<std::int64_t>(type.enum_values.size()));
         auto latest_revision = revision->value;
         if (previous_file_id != new_file_id) {
             auto bindings = context_.facade->query()->data_type_files();
@@ -748,6 +770,8 @@ public:
                 latest_revision = file_revision->value;
             }
         }
+        span.attribute("recode.types.committed_revision", static_cast<std::int64_t>(latest_revision));
+        span.result(previous_file_id != new_file_id ? "updated_and_rebound" : "updated");
         return type_mutation_result(id, latest_revision);
     }
 
@@ -927,6 +951,8 @@ public:
     /// Computes projected type/function/file impact before an edit is committed.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_impact(const JsonValue& params) const {
+        telemetry::Span span{"rpc.types.impact", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "rpc"};
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
@@ -937,7 +963,11 @@ public:
         JsonValue::Array files;
         JsonValue::Array affected_paths;
         JsonValue::Array references;
-        for (const auto& type : context_.facade->query()->data_types()) {
+        const auto query = context_.facade->query();
+        const auto all_types = query->data_types();
+        const auto all_files = query->data_type_files();
+        const auto all_functions = query->functions();
+        for (const auto& type : all_types) {
             if (type.id == id || type.element_type == id ||
                 std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
                 (type.function_signature &&
@@ -946,7 +976,7 @@ public:
                                       [&](const auto& parameter) { return parameter.type_id == id; }))))
                 types.emplace_back(type.id);
         }
-        for (const auto& binding : context_.facade->query()->data_type_files()) {
+        for (const auto& binding : all_files) {
             if (std::ranges::find(binding.type_ids, id) != binding.type_ids.end() ||
                 std::ranges::any_of(types, [&](const auto& affected) {
                     return std::ranges::find(binding.type_ids, affected.string()) != binding.type_ids.end();
@@ -955,13 +985,21 @@ public:
                 affected_paths.emplace_back(binding.relative_path);
             }
         }
-        for (const auto& function : context_.facade->query()->functions()) {
+        for (const auto& function : all_functions) {
             if (function.signature && (function.signature->return_type.value() == id ||
                                        std::ranges::any_of(function.signature->parameters, [&](const auto& parameter) {
                                            return parameter.type.value() == id;
                                        })))
                 functions.emplace_back(function.key.entity.value());
         }
+        span.attribute("recode.types.impact.read_revision", static_cast<std::int64_t>(query->current_revision().value));
+        span.attribute("recode.types.impact.scanned_type_count", static_cast<std::int64_t>(all_types.size()));
+        span.attribute("recode.types.impact.scanned_file_count", static_cast<std::int64_t>(all_files.size()));
+        span.attribute("recode.types.impact.scanned_function_count", static_cast<std::int64_t>(all_functions.size()));
+        span.attribute("recode.types.impact.affected_type_count", static_cast<std::int64_t>(types.size()));
+        span.attribute("recode.types.impact.affected_function_count", static_cast<std::int64_t>(functions.size()));
+        span.attribute("recode.types.impact.affected_file_count", static_cast<std::int64_t>(files.size()));
+        span.result("impact_computed");
         return object({{"typeId", id},
                        {"affectedTypeIds", std::move(types)},
                        {"affectedFunctionIds", std::move(functions)},

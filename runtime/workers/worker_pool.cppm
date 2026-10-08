@@ -69,17 +69,21 @@ public:
         auto control = std::make_shared<contracts::OperationControl>();
         auto promise = std::make_shared<std::promise<ResultType>>();
         auto future = promise->get_future().share();
-        const auto enqueued_at = std::chrono::steady_clock::now();
+        const auto enqueued_at = std::make_shared<std::chrono::steady_clock::time_point>();
+        const auto queue_sequence = std::make_shared<std::atomic_uint64_t>();
         auto work = [control, promise, callable = std::forward<Callable>(callable), context, enqueued_at,
-                     priority](std::size_t worker_index) mutable {
+                     queue_sequence, project, priority](std::size_t worker_index) mutable {
             telemetry::ContextScope active_context{context};
             telemetry::Span span{"worker.execute", context.operation_id(), telemetry::SpanKind::internal,
                                  "worker_pool"};
             const auto queue_wait =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued_at);
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - *enqueued_at);
+            span.attribute("recode.project.id", project.value());
             span.attribute("recode.worker.priority", static_cast<std::int64_t>(priority));
             span.attribute("recode.worker.index", static_cast<std::int64_t>(worker_index));
             span.attribute("recode.worker.queue_wait_ms", static_cast<std::int64_t>(queue_wait.count()));
+            span.attribute("recode.worker.task_sequence", static_cast<std::int64_t>(queue_sequence->load()));
+            span.attribute("recode.worker.task_category", "callable");
             if (control->cancellation().stop_requested()) {
                 control->set_status(contracts::OperationStatus::cancelled);
                 span.result("cancelled");
@@ -113,24 +117,54 @@ public:
                     control->set_status(control->cancellation().stop_requested()
                                             ? contracts::OperationStatus::cancelled
                                             : contracts::OperationStatus::completed);
-                    span.result(control->cancellation().stop_requested() ? "cancelled" : "ok");
+                    // A future can resolve normally while its domain Result contains an error; keep callable
+                    // completion separate from the algorithm's returned success/failure contract.
+                    if constexpr (requires {
+                                      typename std::remove_cvref_t<ResultType>::error_type;
+                                      value.has_value();
+                                      value.error();
+                                  }) {
+                        if (!value.has_value()) {
+                            span.attribute("recode.worker.callable_result", "domain_error");
+                            span.result("domain_error");
+                            telemetry::log(
+                                telemetry::Severity::warning, "worker_pool",
+                                "Queued callable returned a domain error",
+                                std::array{telemetry::Field{"recode.project.id", project.value()},
+                                           telemetry::Field{"recode.worker.task_sequence",
+                                                            static_cast<std::int64_t>(queue_sequence->load())}});
+                        } else {
+                            span.attribute("recode.worker.callable_result", "success");
+                            span.result(control->cancellation().stop_requested() ? "cancelled" : "ok");
+                        }
+                    } else {
+                        span.attribute("recode.worker.callable_result", "success");
+                        span.result(control->cancellation().stop_requested() ? "cancelled" : "ok");
+                    }
                     promise->set_value(std::move(value));
                     return;
                 }
             } catch (const std::exception& error) {
                 control->set_status(contracts::OperationStatus::failed);
-                span.fail(error.what());
+                span.exception("std.exception", error.what());
                 telemetry::log(telemetry::Severity::error, "worker_pool", "Queued operation failed",
-                               std::array{telemetry::Field{"recode.error.type", std::string{"exception"}}});
+                               std::array{telemetry::Field{"recode.error.type", std::string{"std.exception"}},
+                                          telemetry::Field{"recode.project.id", project.value()},
+                                          telemetry::Field{"recode.worker.task_sequence",
+                                                           static_cast<std::int64_t>(queue_sequence->load())}});
                 promise->set_exception(std::current_exception());
             } catch (...) {
                 control->set_status(contracts::OperationStatus::failed);
-                span.fail("Queued operation failed with a non-standard exception");
+                span.exception("unknown", "Queued operation failed with a non-standard exception");
                 telemetry::log(telemetry::Severity::error, "worker_pool",
-                               "Queued operation failed with a non-standard exception");
+                               "Queued operation failed with a non-standard exception",
+                               std::array{telemetry::Field{"recode.project.id", project.value()},
+                                          telemetry::Field{"recode.worker.task_sequence",
+                                                           static_cast<std::int64_t>(queue_sequence->load())}});
                 promise->set_exception(std::current_exception());
             }
         };
+        const auto capacity_wait_started_at = std::chrono::steady_clock::now();
         {
             std::unique_lock lock(mutex_);
             if (wait_for_capacity && queue_.size() >= capacity_) {
@@ -141,6 +175,11 @@ public:
             if (stopping_) {
                 telemetry::Span span{"worker.submit", context.operation_id(), telemetry::SpanKind::internal,
                                      "worker_pool"};
+                const auto capacity_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - capacity_wait_started_at);
+                span.attribute("recode.worker.capacity_wait_ms", static_cast<std::int64_t>(capacity_wait.count()));
+                span.attribute("recode.worker.capacity_waited", wait_for_capacity);
+                span.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
                 span.result("rejected");
                 span.attribute("recode.result.reason", "pool_stopping");
                 return std::unexpected(
@@ -149,22 +188,39 @@ public:
             if (queue_.size() >= capacity_) {
                 telemetry::Span span{"worker.submit", context.operation_id(), telemetry::SpanKind::internal,
                                      "worker_pool"};
+                const auto capacity_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - capacity_wait_started_at);
+                span.attribute("recode.worker.capacity_wait_ms", static_cast<std::int64_t>(capacity_wait.count()));
                 span.result("rejected");
                 span.attribute("recode.worker.queue_depth", static_cast<std::int64_t>(queue_.size()));
+                span.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
+                span.attribute("recode.worker.capacity_waited", wait_for_capacity);
                 span.attribute("recode.result.reason", "queue_full");
                 telemetry::log(telemetry::Severity::warning, "worker_pool", "Worker queue rejected work",
                                std::array{telemetry::Field{"recode.worker.queue_depth",
-                                                           static_cast<std::int64_t>(queue_.size())}});
+                                                           static_cast<std::int64_t>(queue_.size())},
+                                          telemetry::Field{"recode.worker.queue_capacity",
+                                                           static_cast<std::int64_t>(capacity_)},
+                                          telemetry::Field{"recode.worker.capacity_wait_ms",
+                                                           static_cast<std::int64_t>(capacity_wait.count())}});
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::queue_full, "Worker pool queue is full",
                                       "Wait for an active task or increase the runtime queue capacity."));
             }
             telemetry::Span span{"worker.submit", context.operation_id(), telemetry::SpanKind::internal, "worker_pool"};
+            const auto capacity_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - capacity_wait_started_at);
+            *enqueued_at = std::chrono::steady_clock::now();
+            queue_sequence->store(sequence_, std::memory_order_relaxed);
+            span.attribute("recode.project.id", project.value());
+            span.attribute("recode.worker.capacity_wait_ms", static_cast<std::int64_t>(capacity_wait.count()));
+            span.attribute("recode.worker.capacity_waited", wait_for_capacity);
+            span.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
             span.attribute("recode.worker.queue_depth", static_cast<std::int64_t>(queue_.size()));
             span.attribute("recode.worker.priority", static_cast<std::int64_t>(priority));
             span.result("queued");
             queue_.push_back(
-                WorkItem{project, priority, sequence_++, std::move(work), control, std::move(context), enqueued_at});
+                WorkItem{project, priority, sequence_++, std::move(work), control, std::move(context), *enqueued_at});
         }
         condition_.notify_one();
         return contracts::Task<ResultType>{std::move(future), std::move(control)};
@@ -198,18 +254,38 @@ public:
 
     /// Stops accepting work and joins workers exactly once.
     void shutdown() noexcept {
+        std::size_t queued_at_shutdown{};
+        std::size_t waiting_at_shutdown{};
         {
             std::scoped_lock lock(mutex_);
             if (stopping_)
                 return;
             stopping_ = true;
+            queued_at_shutdown = queue_.size();
+            waiting_at_shutdown = capacity_waiters_;
         }
+        telemetry::Span span{"worker_pool.shutdown", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "worker_pool"};
+        span.attribute("recode.worker.worker_count", static_cast<std::int64_t>(worker_count_));
+        span.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
+        span.attribute("recode.worker.queue_depth_at_shutdown", static_cast<std::int64_t>(queued_at_shutdown));
+        span.attribute("recode.worker.capacity_waiters_at_shutdown", static_cast<std::int64_t>(waiting_at_shutdown));
+        telemetry::log(telemetry::Severity::info, "worker_pool", "Worker pool is draining accepted work",
+                       std::array{telemetry::Field{"recode.worker.worker_count",
+                                                   static_cast<std::int64_t>(worker_count_)},
+                                  telemetry::Field{"recode.worker.queue_capacity",
+                                                   static_cast<std::int64_t>(capacity_)},
+                                  telemetry::Field{"recode.worker.queue_depth_at_shutdown",
+                                                   static_cast<std::int64_t>(queued_at_shutdown)},
+                                  telemetry::Field{"recode.worker.capacity_waiters_at_shutdown",
+                                                   static_cast<std::int64_t>(waiting_at_shutdown)}});
         condition_.notify_all();
         capacity_condition_.notify_all();
         for (auto& worker : workers_)
             if (worker.joinable())
                 worker.join();
         workers_.clear();
+        span.result("drained");
     }
 
 private:
@@ -234,14 +310,20 @@ private:
     /// Selects work by priority/sequence and executes it until shutdown and queue drain complete.
     /// @param worker_index Zero-based index of the worker executing this loop.
     void worker_loop(std::size_t worker_index) {
+        telemetry::Span lifecycle{"worker.lifecycle", {}, telemetry::SpanKind::internal, "worker_pool"};
+        lifecycle.attribute("recode.worker.index", static_cast<std::int64_t>(worker_index));
+        lifecycle.attribute("recode.worker.worker_count", static_cast<std::int64_t>(worker_count_));
+        lifecycle.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
         for (;;) {
             WorkItem item;
             {
                 std::unique_lock lock(mutex_);
                 condition_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
                 if (queue_.empty()) {
-                    if (stopping_)
+                    if (stopping_) {
+                        lifecycle.result("stopped");
                         return;
+                    }
                     continue;
                 }
                 auto iterator = queue_.begin();

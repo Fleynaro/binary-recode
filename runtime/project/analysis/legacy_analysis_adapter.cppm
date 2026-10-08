@@ -81,6 +81,17 @@ struct LegacyFunctionImport final {
 /// Adapts the legacy analyzer manager and its facts into the native project analysis result boundary.
 /// It owns each temporary legacy context only for one call and leaves durable event commits to ProjectSession.
 class LegacyAnalysisAdapter final {
+private:
+    /// Contains the reproducible effective-option identity and its configuration summary.
+    struct EffectiveOptionIdentity {
+        /// Versioned digest of the canonical ordered option serialization.
+        std::string digest;
+        /// Number of enabled boolean option fields.
+        std::size_t enabled_boolean_count{};
+        /// Number of disabled boolean option fields.
+        std::size_t disabled_boolean_count{};
+    };
+
 public:
     /// Runs the requested legacy profile, verifies the default profile, and optionally converts facts to events.
     /// @param config Project artifact, language specification, identity, and legacy-promotion policy.
@@ -103,6 +114,7 @@ public:
         }
         legacy::AnalysisContext legacy_context(std::move(*legacy_image), config.sleigh_specification.string());
         const bool complete_profile = !selected_options.has_value();
+        std::string pdb_configuration_source = complete_profile ? "automatic_sibling_sidecar" : "explicit_profile";
         if (selected_options)
             legacy_context.options() = std::move(*selected_options);
         else {
@@ -115,6 +127,7 @@ public:
             const bool sibling_pdb_exists = std::filesystem::is_regular_file(sibling_pdb, pdb_status_error);
             if (pdb_status_error) {
                 // A sidecar lookup failure must not turn an otherwise valid PE-only profile into an analysis failure.
+                pdb_configuration_source = "automatic_sidecar_check_failed";
                 span.attribute("recode.analysis.pdb_universal_status", "sidecar_check_failed");
                 telemetry::log(telemetry::Severity::warning, "analysis",
                                "Could not inspect the adjacent PDB; continuing without PDB names",
@@ -129,9 +142,25 @@ public:
                                std::array{telemetry::Field{"recode.program.id", config.id.value()},
                                           telemetry::Field{"recode.analysis.pdb_universal_enabled", true}});
             } else {
+                pdb_configuration_source = "automatic_sidecar_missing";
                 span.attribute("recode.analysis.pdb_universal_status", "sibling_not_found");
             }
         }
+        // The exact sidecar path is intentionally omitted; source, enabled state, and the analyzer's own outcome
+        // are enough to distinguish automatic defaulting from an explicitly selected profile.
+        span.attribute("recode.analysis.profile_type", complete_profile ? "complete_default" : "explicit_selected");
+        span.attribute("recode.analysis.pdb_universal.configuration_source", pdb_configuration_source);
+        span.attribute("recode.analysis.pdb_universal.enabled", legacy_context.options().pdb_universal);
+        span.attribute("recode.analysis.pdb_universal.path_configured", !legacy_context.options().pdb_path.empty());
+        const auto option_identity = effective_option_identity(legacy_context.options());
+        span.attribute("recode.analysis.option_set_digest", option_identity.digest);
+        span.attribute("recode.analysis.option_boolean_enabled_count",
+                       static_cast<std::int64_t>(option_identity.enabled_boolean_count));
+        span.attribute("recode.analysis.option_boolean_disabled_count",
+                       static_cast<std::int64_t>(option_identity.disabled_boolean_count));
+        span.attribute("recode.analysis.primary_artifact_sha256",
+                       config.primary_artifact.sha256.empty() ? "unavailable" : config.primary_artifact.sha256);
+        span.attribute("recode.analysis.decoder_identity", legacy_context.decoder_identity());
         legacy::AutoAnalysisManager legacy_manager(legacy_context);
         legacy_manager.register_builtin_analyzers();
         const auto legacy_result = legacy_manager.analyze();
@@ -152,6 +181,11 @@ public:
         }
         std::set<std::string> unique_legacy_analyzers(legacy_result.executed_analyzers.begin(),
                                                       legacy_result.executed_analyzers.end());
+        std::string analyzer_set_material{"legacy-analyzer-set.v1\n"};
+        for (const auto& analyzer_name : unique_legacy_analyzers)
+            analyzer_set_material += std::to_string(analyzer_name.size()) + ":" + analyzer_name + "\n";
+        span.attribute("recode.analysis.legacy_analyzer_set_digest",
+                       "legacy-analyzer-set-sha256-v1:" + core::hypothesis_digest_hex(analyzer_set_material));
         // The registry schedules all 34 built-ins for memory events; optional analyzers still count when disabled
         // because their analyze methods run as no-ops. Enabling PDB Universal therefore does not change this count.
         constexpr std::size_t expected_complete_profile_analyzers = 34U;
@@ -1019,6 +1053,119 @@ private:
             }
         }
         return drafts;
+    }
+
+    /// Returns a stable versioned digest and enabled/disabled counts for every effective legacy option field.
+    /// @param options Fully configured options after profile defaults and sidecar discovery have been applied.
+    /// @return A path-safe digest plus counts of enabled and disabled boolean option fields.
+    [[nodiscard]] static EffectiveOptionIdentity effective_option_identity(const legacy::AnalysisOptions& options) {
+        EffectiveOptionIdentity result;
+        std::string canonical{"legacy-analysis-options.v1\n"};
+        const auto append = [&canonical](std::string_view name, std::string_view value) {
+            // Length-prefixing prevents textual paths and future string settings from becoming ambiguous.
+            canonical.append(name).push_back('=');
+            canonical += std::to_string(value.size());
+            canonical.push_back(':');
+            canonical.append(value);
+            canonical.push_back('\n');
+        };
+        const std::array<std::pair<std::string_view, bool>, 58> boolean_options{{
+            {"respect_execute_flag", options.respect_execute_flag},
+            {"disassemble_entry_points", options.disassemble_entry_points},
+            {"function_start_search", options.function_start_search},
+            {"function_start_after_code", options.function_start_after_code},
+            {"function_start_after_data", options.function_start_after_data},
+            {"subroutine_references", options.subroutine_references},
+            {"reference", options.reference},
+            {"data_reference", options.data_reference},
+            {"scalar_operand_references", options.scalar_operand_references},
+            {"stack", options.stack},
+            {"constant_propagation", options.constant_propagation},
+            {"non_returning_functions", options.non_returning_functions},
+            {"known_non_returning_functions", options.known_non_returning_functions},
+            {"discovered_non_returning_functions", options.discovered_non_returning_functions},
+            {"create_analysis_bookmarks", options.create_analysis_bookmarks},
+            {"seed_provider_functions", options.seed_provider_functions},
+            {"allow_shared_function_body", options.allow_shared_function_body},
+            {"create_only_thunks", options.create_only_thunks},
+            {"create_stack_parameters", options.create_stack_parameters},
+            {"aggressive_instruction_finder", options.aggressive_instruction_finder},
+            {"apply_data_archives", options.apply_data_archives},
+            {"ascii_strings", options.ascii_strings},
+            {"call_convention_id", options.call_convention_id},
+            {"call_fixup_installer", options.call_fixup_installer},
+            {"condense_filler_bytes", options.condense_filler_bytes},
+            {"create_address_tables", options.create_address_tables},
+            {"decompiler_parameter_id", options.decompiler_parameter_id},
+            {"decompiler_switch_analysis", options.decompiler_switch_analysis},
+            {"demangler_microsoft", options.demangler_microsoft},
+            {"embedded_media", options.embedded_media},
+            {"external_entry_references", options.external_entry_references},
+            {"function_id", options.function_id},
+            {"pdb_msdia", options.pdb_msdia},
+            {"pdb_universal", options.pdb_universal},
+            {"shared_return_calls", options.shared_return_calls},
+            {"shared_return_assume_contiguous_functions_only", options.shared_return_assume_contiguous_functions_only},
+            {"shared_return_allow_conditional_jumps", options.shared_return_allow_conditional_jumps},
+            {"variadic_function_signature_override", options.variadic_function_signature_override},
+            {"windows_pe_x86_propagate_external_parameters", options.windows_pe_x86_propagate_external_parameters},
+            {"windows_resource_reference", options.windows_resource_reference},
+            {"x86_constant_reference", options.x86_constant_reference},
+            {"ascii_require_null_termination", options.ascii_require_null_termination},
+            {"ascii_allow_middle_references", options.ascii_allow_middle_references},
+            {"ascii_allow_existing_substrings", options.ascii_allow_existing_substrings},
+            {"ascii_search_accessible_memory", options.ascii_search_accessible_memory},
+            {"ascii_force_model_reload", options.ascii_force_model_reload},
+            {"ascii_create_one_time", options.ascii_create_one_time},
+            {"filler_auto_detect", options.filler_auto_detect},
+            {"address_table_create_bookmarks", options.address_table_create_bookmarks},
+            {"address_table_auto_label", options.address_table_auto_label},
+            {"address_table_relocation_guide", options.address_table_relocation_guide},
+            {"address_table_allow_offcuts", options.address_table_allow_offcuts},
+            {"apply_source_language_archives", options.apply_source_language_archives},
+            {"demangler_apply_function_signatures", options.demangler_apply_function_signatures},
+            {"demangler_apply_namespaces", options.demangler_apply_namespaces},
+            {"demangler_error_on_remaining_chars", options.demangler_error_on_remaining_chars},
+            {"demangler_use_encoded_anonymous_namespace", options.demangler_use_encoded_anonymous_namespace},
+            {"demangler_apply_udt_argument_type_tag", options.demangler_apply_udt_argument_type_tag}}};
+        result.enabled_boolean_count = static_cast<std::size_t>(
+            std::ranges::count_if(boolean_options, [](const auto& option) { return option.second; }));
+        result.disabled_boolean_count = boolean_options.size() - result.enabled_boolean_count;
+        for (const auto& [name, enabled] : boolean_options)
+            append(name, enabled ? "true" : "false");
+
+        const auto append_number = [&append](std::string_view name, auto value) {
+            append(name, std::to_string(value));
+        };
+        append_number("non_return_threshold", options.non_return_threshold);
+        append_number("maximum_disassembly_instructions", options.maximum_disassembly_instructions);
+        append_number("maximum_events", options.maximum_events);
+        append_number("aggressive_minimum_functions", options.aggressive_minimum_functions);
+        append_number("ascii_minimum_length", options.ascii_minimum_length);
+        append_number("ascii_alignment", options.ascii_alignment);
+        append_number("ascii_end_alignment", options.ascii_end_alignment);
+        append_number("filler_minimum_length", options.filler_minimum_length);
+        append_number("filler_byte", options.filler_byte);
+        append_number("address_table_minimum_entries", options.address_table_minimum_entries);
+        append_number("address_table_alignment", options.address_table_alignment);
+        append_number("address_table_pointer_alignment", options.address_table_pointer_alignment);
+        append_number("address_table_pointer_shift", options.address_table_pointer_shift);
+        append_number("address_table_minimum_pointer_address", options.address_table_minimum_pointer_address);
+        append_number("address_table_maximum_distance", options.address_table_maximum_distance);
+        append_number("function_id_minimum_instructions", options.function_id_minimum_instructions);
+        append_number("function_id_maximum_matches", options.function_id_maximum_matches);
+        append_number("decompiler_timeout_ms", options.decompiler_timeout.count());
+        append("pattern_root", options.pattern_root.generic_string());
+        append("no_return_names_file", options.no_return_names_file.generic_string());
+        append("ascii_model_file", options.ascii_model_file.generic_string());
+        append("pdb_path", options.pdb_path.generic_string());
+        append("source_language", options.source_language);
+        for (std::size_t index = 0; index < options.data_archive_paths.size(); ++index)
+            append("data_archive_path." + std::to_string(index), options.data_archive_paths[index].generic_string());
+        for (std::size_t index = 0; index < options.fid_database_paths.size(); ++index)
+            append("fid_database_path." + std::to_string(index), options.fid_database_paths[index].generic_string());
+        result.digest = "legacy-analysis-options-sha256-v1:" + core::hypothesis_digest_hex(canonical);
+        return result;
     }
 
     /// Enables the established analyzer profile while leaving optional PDB discovery to the caller.

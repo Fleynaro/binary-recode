@@ -5,11 +5,13 @@ export module recode.runtime.rpc.service.analysis;
 import analyzer;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
+import recode.runtime.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
 
 namespace legacy = recode::analyzer;
+namespace telemetry = recode::runtime::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
@@ -32,23 +34,49 @@ public:
     template <typename RunAnalysis>
     [[nodiscard]] static JsonValue start(const JsonValue& params, bool project_open, std::uint64_t listing_version,
                                          RunAnalysis&& run_analysis) {
-        if (!project_open)
-            throw RpcError{-32001, "No project is open"};
-        const auto* ids = params.find("analyzerIds");
-        auto options = selected_analysis_options(params);
-        std::invoke(std::forward<RunAnalysis>(run_analysis), std::move(options));
-        JsonValue::Array events;
-        for (const auto& id : ids->array()) {
-            events.push_back(
-                object({{"analyzerId", id.string()}, {"phase", "started"}, {"message", "Started analyzer"}}));
-            events.push_back(object(
-                {{"analyzerId", id.string()}, {"phase", "progress"}, {"message", "Committed analyzer results"}}));
-            events.push_back(
-                object({{"analyzerId", id.string()}, {"phase", "completed"}, {"message", "Analyzer completed"}}));
+        telemetry::Span span{"rpc.analysis.start", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "analysis"};
+        span.attribute("recode.project.open", project_open);
+        span.attribute("recode.analysis.listing_version", static_cast<std::int64_t>(listing_version));
+        std::string stage{"project_validation"};
+        try {
+            if (!project_open)
+                throw RpcError{-32001, "No project is open"};
+            const auto* ids = params.find("analyzerIds");
+            stage = "option_validation";
+            auto options = selected_analysis_options(params);
+            span.attribute("recode.analysis.requested_analyzer_count", static_cast<std::int64_t>(ids->array().size()));
+            stage = "analysis_execution";
+            std::invoke(std::forward<RunAnalysis>(run_analysis), std::move(options));
+            stage = "response_mapping";
+            JsonValue::Array events;
+            for (const auto& id : ids->array()) {
+                events.push_back(
+                    object({{"analyzerId", id.string()}, {"phase", "started"}, {"message", "Started analyzer"}}));
+                events.push_back(object(
+                    {{"analyzerId", id.string()}, {"phase", "progress"}, {"message", "Committed analyzer results"}}));
+                events.push_back(
+                    object({{"analyzerId", id.string()}, {"phase", "completed"}, {"message", "Analyzer completed"}}));
+            }
+            span.attribute("recode.analysis.response_event_count", static_cast<std::int64_t>(events.size()));
+            span.result("completed");
+            return object({{"analysisId", "analysis." + std::to_string(listing_version)},
+                           {"status", "completed"},
+                           {"events", std::move(events)}});
+        } catch (const RpcError& error) {
+            span.attribute("recode.analysis.failure_stage", stage);
+            span.attribute("rpc.error.code", error.code());
+            span.fail(error.what());
+            throw;
+        } catch (const std::exception& error) {
+            span.attribute("recode.analysis.failure_stage", stage);
+            span.exception("std.exception", error.what());
+            throw;
+        } catch (...) {
+            span.attribute("recode.analysis.failure_stage", stage);
+            span.exception("unknown", "Analysis RPC failed with a non-standard exception");
+            throw;
         }
-        return object({{"analysisId", "analysis." + std::to_string(listing_version)},
-                       {"status", "completed"},
-                       {"events", std::move(events)}});
     }
 
 private:

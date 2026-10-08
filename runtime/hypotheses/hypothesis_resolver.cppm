@@ -219,6 +219,9 @@ public:
         bool recipe_search_exhausted{};
         constexpr std::size_t maximum_candidate_attempt_trace_count = 256U;
         std::size_t traced_candidate_attempt_count{};
+        std::size_t candidate_attempt_count{};
+        std::size_t rejected_candidate_count{};
+        SelectionRejectionCounts rejection_counts;
         for (const auto& subject : request.subjects) {
             const auto pin = request.hard_pins.find(subject);
             if (const auto already = selected.by_subject.find(subject); already != selected.by_subject.end()) {
@@ -245,8 +248,10 @@ public:
                     continue;
                 }
                 const auto attempts_before = recipe_attempts_remaining;
+                const auto rejection_counts_before = rejection_counts;
+                ++candidate_attempt_count;
                 if (try_select(pin->second, request, view, eligible, recipes_by_conclusion, recipe_attempts_remaining,
-                               recipe_search_exhausted, selected)) {
+                               recipe_search_exhausted, rejection_counts, selected)) {
                     if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
                         traced_candidate_attempt_count < maximum_candidate_attempt_trace_count) {
                         telemetry::log(
@@ -262,6 +267,7 @@ public:
                     }
                     continue;
                 }
+                ++rejected_candidate_count;
                 if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
                     traced_candidate_attempt_count < maximum_candidate_attempt_trace_count) {
                     telemetry::log(
@@ -271,7 +277,10 @@ public:
                             telemetry::Field{"recode.hypothesis.candidate_id", pin->second.value()},
                             telemetry::Field{"recode.hypothesis.recipe_attempt_count",
                                              static_cast<std::int64_t>(attempts_before - recipe_attempts_remaining)},
-                            telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted}});
+                            telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted},
+                            telemetry::Field{"recode.hypothesis.candidate_rejection_reason",
+                                             std::string{rejection_counts.primary_reason_since(
+                                                 rejection_counts_before, recipe_search_exhausted)}}});
                     ++traced_candidate_attempt_count;
                 }
                 holes.push_back(make_issue(
@@ -288,8 +297,10 @@ public:
             for (const auto& candidate : candidates) {
                 SelectionState attempt = selected;
                 const auto attempts_before = recipe_attempts_remaining;
+                const auto rejection_counts_before = rejection_counts;
+                ++candidate_attempt_count;
                 if (try_select(candidate, request, view, eligible, recipes_by_conclusion, recipe_attempts_remaining,
-                               recipe_search_exhausted, attempt)) {
+                               recipe_search_exhausted, rejection_counts, attempt)) {
                     selected = std::move(attempt);
                     chosen = true;
                     if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
@@ -315,6 +326,7 @@ public:
                     }
                     break;
                 }
+                ++rejected_candidate_count;
                 if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
                     traced_candidate_attempt_count < maximum_candidate_attempt_trace_count) {
                     const auto candidate_record = view.get(candidate);
@@ -332,7 +344,10 @@ public:
                                                                            : 0)},
                             telemetry::Field{"recode.hypothesis.recipe_attempt_count",
                                              static_cast<std::int64_t>(attempts_before - recipe_attempts_remaining)},
-                            telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted}});
+                            telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted},
+                            telemetry::Field{"recode.hypothesis.candidate_rejection_reason",
+                                             std::string{rejection_counts.primary_reason_since(
+                                                 rejection_counts_before, recipe_search_exhausted)}}});
                     ++traced_candidate_attempt_count;
                 }
                 if (recipe_search_exhausted)
@@ -360,9 +375,35 @@ public:
             static_cast<std::int64_t>(request.maximum_recipe_attempts - recipe_attempts_remaining);
         span.attribute("recode.hypothesis.recipe_attempts_used", recipe_attempts_used);
         span.attribute("recode.hypothesis.search_budget_exhausted", recipe_search_exhausted);
+        span.attribute("recode.hypothesis.candidate_attempt_count",
+                       static_cast<std::int64_t>(candidate_attempt_count));
+        span.attribute("recode.hypothesis.rejected_candidate_count",
+                       static_cast<std::int64_t>(rejected_candidate_count));
+        span.attribute("recode.hypothesis.rejection.proof_cycle_count",
+                       static_cast<std::int64_t>(rejection_counts.proof_cycle_count));
+        span.attribute("recode.hypothesis.rejection.unsupported_count",
+                       static_cast<std::int64_t>(rejection_counts.unsupported_count));
+        span.attribute("recode.hypothesis.rejection.selected_limit_count",
+                       static_cast<std::int64_t>(rejection_counts.selected_limit_count));
+        span.attribute("recode.hypothesis.rejection.scope_mismatch_count",
+                       static_cast<std::int64_t>(rejection_counts.scope_mismatch_count));
+        span.attribute("recode.hypothesis.rejection.hard_pin_conflict_count",
+                       static_cast<std::int64_t>(rejection_counts.hard_pin_conflict_count));
+        span.attribute("recode.hypothesis.rejection.subject_conflict_count",
+                       static_cast<std::int64_t>(rejection_counts.subject_conflict_count));
+        span.attribute("recode.hypothesis.rejection.no_recipe_count",
+                       static_cast<std::int64_t>(rejection_counts.no_recipe_count));
+        span.attribute("recode.hypothesis.rejection.out_of_scope_recipe_count",
+                       static_cast<std::int64_t>(rejection_counts.out_of_scope_recipe_count));
+        span.attribute("recode.hypothesis.rejection.failed_dependency_branch_count",
+                       static_cast<std::int64_t>(rejection_counts.failed_dependency_branch_count));
         span.attribute("recode.hypothesis.candidate_attempt_trace_budget_reached",
                        telemetry::enabled(telemetry::Severity::trace, "hypothesis") &&
                            traced_candidate_attempt_count >= maximum_candidate_attempt_trace_count);
+        span.attribute("recode.hypothesis.candidate_attempt_trace_suppressed_count",
+                       static_cast<std::int64_t>(telemetry::enabled(telemetry::Severity::trace, "hypothesis")
+                                                     ? candidate_attempt_count - traced_candidate_attempt_count
+                                                     : 0U));
         span.result(result.holes.empty() ? "complete" : "partial");
         if (telemetry::enabled(telemetry::Severity::trace, "hypothesis")) {
             constexpr std::size_t maximum_hole_trace_count = 64U;
@@ -396,6 +437,12 @@ public:
                     telemetry::Field{"recode.hypothesis.recipe_attempts_used", recipe_attempts_used},
                     telemetry::Field{"recode.hypothesis.maximum_recipe_attempts",
                                      static_cast<std::int64_t>(request.maximum_recipe_attempts)},
+                    telemetry::Field{"recode.hypothesis.candidate_attempt_count",
+                                     static_cast<std::int64_t>(candidate_attempt_count)},
+                    telemetry::Field{"recode.hypothesis.rejected_candidate_count",
+                                     static_cast<std::int64_t>(rejected_candidate_count)},
+                    telemetry::Field{"recode.hypothesis.proof_cycle_rejection_count",
+                                     static_cast<std::int64_t>(rejection_counts.proof_cycle_count)},
                     telemetry::Field{"recode.hypothesis.search_budget_exhausted", recipe_search_exhausted}});
         telemetry::log(
             telemetry::Severity::info, "hypothesis",
@@ -414,6 +461,58 @@ public:
     }
 
 private:
+    /// Aggregates deterministic proof-closure rejection categories without emitting one event per recursive edge.
+    struct SelectionRejectionCounts final {
+        /// Recursive proof cycles that could not add a currently resolving hypothesis.
+        std::size_t proof_cycle_count{};
+        /// Candidates or dependencies lacking current grounded support.
+        std::size_t unsupported_count{};
+        /// Closures rejected after reaching the configured selected-hypothesis cap.
+        std::size_t selected_limit_count{};
+        /// Candidates or recipes that did not apply to the requested scope.
+        std::size_t scope_mismatch_count{};
+        /// Dependencies rejected because a conflicting hard pin was active.
+        std::size_t hard_pin_conflict_count{};
+        /// Candidates rejected because another interpretation for the subject was selected.
+        std::size_t subject_conflict_count{};
+        /// Eligible propositions without a registered supporting recipe.
+        std::size_t no_recipe_count{};
+        /// Supporting recipes skipped because their declared scope was incompatible.
+        std::size_t out_of_scope_recipe_count{};
+        /// Recipe alternatives whose premise closure did not satisfy all required dependencies.
+        std::size_t failed_dependency_branch_count{};
+        /// Recipe alternatives not examined because the shared search budget was exhausted.
+        std::size_t recipe_budget_exhaustion_count{};
+
+        /// Selects one stable reason category that changed during a rejected candidate attempt.
+        /// @param previous Counts captured immediately before that candidate's tentative proof closure.
+        /// @param budget_exhausted Whether any branch reached the global recipe-attempt limit.
+        /// @return A bounded rejection category that does not depend on candidate text.
+        [[nodiscard]] std::string_view primary_reason_since(const SelectionRejectionCounts& previous,
+                                                            bool budget_exhausted) const noexcept {
+            if (budget_exhausted || recipe_budget_exhaustion_count > previous.recipe_budget_exhaustion_count)
+                return "recipe_budget_exhausted";
+            if (proof_cycle_count > previous.proof_cycle_count)
+                return "proof_cycle";
+            if (hard_pin_conflict_count > previous.hard_pin_conflict_count)
+                return "hard_pin_conflict";
+            if (subject_conflict_count > previous.subject_conflict_count)
+                return "subject_conflict";
+            if (scope_mismatch_count > previous.scope_mismatch_count ||
+                out_of_scope_recipe_count > previous.out_of_scope_recipe_count)
+                return "scope_mismatch";
+            if (selected_limit_count > previous.selected_limit_count)
+                return "selected_closure_limit";
+            if (unsupported_count > previous.unsupported_count)
+                return "unsupported_dependency";
+            if (no_recipe_count > previous.no_recipe_count)
+                return "no_supporting_recipe";
+            if (failed_dependency_branch_count > previous.failed_dependency_branch_count)
+                return "recipe_dependency_conflict";
+            return "no_coherent_proof_closure";
+        }
+    };
+
     /// Stores one candidate set while a recursive recipe branch is being checked.
     struct SelectionState {
         /// Candidate selected for each subject in this tentative proof closure.
@@ -452,15 +551,17 @@ private:
     /// @param recipes_by_conclusion Active grounded recipes grouped by their immutable output.
     /// @param recipe_attempts_remaining Global search budget shared across candidate and recipe alternatives.
     /// @param recipe_search_exhausted Set when another in-scope recipe needs examination after the budget reaches zero.
+    /// @param rejection_counts Aggregated bounded failure reasons recorded across attempted proof branches.
     /// @param state Tentative selected set updated only when one full recipe branch succeeds.
     [[nodiscard]] bool
     try_select(const core::HypothesisId& id, const ResolutionRequest& request, const HypothesisReadView& view,
                const std::set<core::HypothesisId>& eligible,
                const std::map<core::HypothesisId, std::vector<core::DerivationRecord>>& recipes_by_conclusion,
-               std::size_t& recipe_attempts_remaining, bool& recipe_search_exhausted, SelectionState& state) const {
+               std::size_t& recipe_attempts_remaining, bool& recipe_search_exhausted,
+               SelectionRejectionCounts& rejection_counts, SelectionState& state) const {
         auto attempt = state;
         if (!select_recursive(id, request, view, eligible, recipes_by_conclusion, recipe_attempts_remaining,
-                              recipe_search_exhausted, attempt))
+                              recipe_search_exhausted, rejection_counts, attempt))
             return false;
         state = std::move(attempt);
         return true;
@@ -474,40 +575,67 @@ private:
     /// @param recipes_by_conclusion Active grounded recipes indexed by the proposition they support.
     /// @param recipe_attempts_remaining Global search budget shared across candidate and recipe alternatives.
     /// @param recipe_search_exhausted Set when another in-scope recipe needs examination after the budget reaches zero.
+    /// @param rejection_counts Aggregated bounded failure reasons recorded across attempted proof branches.
     /// @param state Tentative closure to update when one complete recipe succeeds.
     [[nodiscard]] bool
     select_recursive(const core::HypothesisId& id, const ResolutionRequest& request, const HypothesisReadView& view,
                      const std::set<core::HypothesisId>& eligible,
                      const std::map<core::HypothesisId, std::vector<core::DerivationRecord>>& recipes_by_conclusion,
                      std::size_t& recipe_attempts_remaining, bool& recipe_search_exhausted,
+                     SelectionRejectionCounts& rejection_counts,
                      SelectionState& state) const {
-        if (state.resolving.contains(id))
+        if (state.resolving.contains(id)) {
+            ++rejection_counts.proof_cycle_count;
             return false;
+        }
         if (state.selected.contains(id))
             return true;
-        if (!eligible.contains(id) || state.selected.size() >= request.maximum_selected_hypotheses)
+        if (!eligible.contains(id)) {
+            ++rejection_counts.unsupported_count;
             return false;
+        }
+        if (state.selected.size() >= request.maximum_selected_hypotheses) {
+            ++rejection_counts.selected_limit_count;
+            return false;
+        }
         const auto record = view.get(id);
-        if (!record || !scope_matches(record->identity.scope, request.scope))
+        if (!record) {
+            ++rejection_counts.unsupported_count;
             return false;
+        }
+        if (!scope_matches(record->identity.scope, request.scope)) {
+            ++rejection_counts.scope_mismatch_count;
+            return false;
+        }
         if (const auto pin = request.hard_pins.find(record->identity.subject);
-            pin != request.hard_pins.end() && pin->second != id)
+            pin != request.hard_pins.end() && pin->second != id) {
+            ++rejection_counts.hard_pin_conflict_count;
             return false;
+        }
         if (const auto selected = state.by_subject.find(record->identity.subject);
-            selected != state.by_subject.end() && selected->second != id)
+            selected != state.by_subject.end() && selected->second != id) {
+            ++rejection_counts.subject_conflict_count;
             return false;
+        }
         const auto candidate_recipes = recipes_by_conclusion.find(id);
-        if (candidate_recipes == recipes_by_conclusion.end())
+        if (candidate_recipes == recipes_by_conclusion.end()) {
+            ++rejection_counts.no_recipe_count;
             return false;
+        }
 
         state.selected.insert(id);
         state.by_subject[record->identity.subject] = id;
         state.resolving.insert(id);
+        bool recipe_in_scope{};
         for (const auto& recipe : candidate_recipes->second) {
-            if (!scope_matches(recipe.scope, request.scope))
+            if (!scope_matches(recipe.scope, request.scope)) {
+                ++rejection_counts.out_of_scope_recipe_count;
                 continue;
+            }
+            recipe_in_scope = true;
             if (recipe_attempts_remaining == 0) {
                 recipe_search_exhausted = true;
+                ++rejection_counts.recipe_budget_exhaustion_count;
                 return false;
             }
             --recipe_attempts_remaining;
@@ -520,7 +648,7 @@ private:
             bool coherent = true;
             for (const auto& dependency : dependencies) {
                 if (!select_recursive(dependency, request, view, eligible, recipes_by_conclusion,
-                                      recipe_attempts_remaining, recipe_search_exhausted, branch)) {
+                                      recipe_attempts_remaining, recipe_search_exhausted, rejection_counts, branch)) {
                     coherent = false;
                     break;
                 }
@@ -531,7 +659,10 @@ private:
                 state = std::move(branch);
                 return true;
             }
+            ++rejection_counts.failed_dependency_branch_count;
         }
+        if (!recipe_in_scope && !candidate_recipes->second.empty())
+            ++rejection_counts.scope_mismatch_count;
         return false;
     }
 

@@ -9,6 +9,7 @@ import recode.runtime.project.runtime_core;
 import recode.runtime.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.protocol.methods;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.functions;
@@ -139,6 +140,40 @@ public:
                 static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()));
             lock_wait_span.result("acquired");
         }
+        telemetry::Span handler_span{"rpc.backend.handler", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "rpc"};
+        const auto* method_metadata = recode::runtime::rpc::protocol::find_method(method);
+        const bool debugger_prefix = method.starts_with("debug/");
+        handler_span.attribute("recode.rpc.handler.method_class",
+                               method_metadata != nullptr ? "catalogued" : debugger_prefix ? "debugger_prefix"
+                                                                                           : "unknown");
+        if (method_metadata != nullptr) {
+            handler_span.attribute("rpc.method", method_metadata->name);
+            const auto separator = method_metadata->name.find('/');
+            handler_span.attribute("recode.rpc.handler.family",
+                                   separator == std::string_view::npos ? method_metadata->name
+                                                                       : method_metadata->name.substr(0U, separator));
+        } else {
+            handler_span.attribute("recode.rpc.handler.family", debugger_prefix ? "debug" : "unknown");
+            handler_span.attribute("recode.rpc.handler.method_length", static_cast<std::int64_t>(method.size()));
+            handler_span.attribute("recode.rpc.handler.method_truncated", method.size() > 128U);
+        }
+        // This guard completes the method-family span across the many direct-return routes without copying their
+        // payloads. Exceptions are reported as handler failures while the outer RPC layer retains protocol details.
+        struct HandlerCompletionGuard final {
+            /// Span owning the duration and coarse outcome of the unlocked RPC handler body.
+            telemetry::Span& span;
+            /// Exception nesting depth captured immediately before method routing starts.
+            int initial_exception_depth{std::uncaught_exceptions()};
+
+            /// Records normal return or an escaping handler failure before the span is ended.
+            ~HandlerCompletionGuard() {
+                if (std::uncaught_exceptions() > initial_exception_depth)
+                    span.fail("RPC method handler threw before returning");
+                else
+                    span.result("returned");
+            }
+        } handler_completion{handler_span};
         if (method.starts_with("traceRecorder/"))
             return trace_recording_rpc(method, params);
         if (method.starts_with("traceTestSnapshot/"))
@@ -2880,14 +2915,19 @@ private:
 
         std::vector<core::FunctionSnapshot> pending_functions;
         std::vector<core::FunctionKey> pending_keys;
+        std::size_t cached_function_artifact_count{};
+        std::size_t materialized_function_file_count{};
         pending_functions.reserve(query_state_.functions.size());
         pending_keys.reserve(query_state_.functions.size());
         for (const auto& function : query_state_.functions) {
-            if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)) ||
-                source_state_.materialized_function_ids.contains(function.key.entity.value()))
+            if (manifest_current || source_state_.materialized_function_ids.contains(function.key.entity.value())) {
+                ++materialized_function_file_count;
                 continue;
-            if (manifest_current)
+            }
+            if (source_state_.repository.contains_artifact(source_artifact_cache_key(function))) {
+                ++cached_function_artifact_count;
                 continue;
+            }
             pending_functions.push_back(function);
             pending_keys.push_back(function.key);
         }
@@ -2953,6 +2993,9 @@ private:
             .functions = std::span<const core::FunctionSnapshot>{query_state_.functions},
             .function_materialization_pending = defer_function_materialization,
             .function_files_are_current = manifest_current,
+            .cached_function_artifact_count = cached_function_artifact_count,
+            .materialized_function_file_count = materialized_function_file_count,
+            .generation_candidate_count = pending_keys.size(),
             .allow_single_missing_artifact_repair =
                 background_generation && source_state_.generation_complete && source_state_.generation_errors.empty(),
             .function_generation = generation,

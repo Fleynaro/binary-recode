@@ -56,6 +56,47 @@ enum class DiagnosticCode : std::uint16_t {
     committed_notification_pending,
 };
 
+/// Returns the stable readable spelling for a diagnostic code without changing its wire value.
+/// @param code Machine-readable error category used by a Result or RPC response.
+/// @return The append-only snake-case category associated with the existing numeric code.
+[[nodiscard]] constexpr std::string_view diagnostic_code_name(DiagnosticCode code) noexcept {
+    switch (code) {
+        case DiagnosticCode::unknown:
+            return "unknown";
+        case DiagnosticCode::invalid_argument:
+            return "invalid_argument";
+        case DiagnosticCode::io_failure:
+            return "io_failure";
+        case DiagnosticCode::parse_failure:
+            return "parse_failure";
+        case DiagnosticCode::resource_unavailable:
+            return "resource_unavailable";
+        case DiagnosticCode::resource_mismatch:
+            return "resource_mismatch";
+        case DiagnosticCode::conflict:
+            return "conflict";
+        case DiagnosticCode::cancelled:
+            return "cancelled";
+        case DiagnosticCode::timeout:
+            return "timeout";
+        case DiagnosticCode::project_closed:
+            return "project_closed";
+        case DiagnosticCode::queue_full:
+            return "queue_full";
+        case DiagnosticCode::event_corrupt:
+            return "event_corrupt";
+        case DiagnosticCode::projection_failure:
+            return "projection_failure";
+        case DiagnosticCode::unsupported:
+            return "unsupported";
+        case DiagnosticCode::committed_projection_pending:
+            return "committed_projection_pending";
+        case DiagnosticCode::committed_notification_pending:
+            return "committed_notification_pending";
+    }
+    return "unknown";
+}
+
 // RPC error responses serialize these categories as their underlying integer, so additions stay append-only.
 static_assert(static_cast<std::uint16_t>(DiagnosticCode::unsupported) == 13U);
 static_assert(static_cast<std::uint16_t>(DiagnosticCode::committed_projection_pending) == 14U);

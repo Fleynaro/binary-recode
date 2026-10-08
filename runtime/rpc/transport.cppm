@@ -16,6 +16,65 @@ import std;
 
 export namespace recode::runtime::rpc {
 
+/// Classifies a failure that prevents the transport from yielding one complete JSON-RPC body.
+enum class TransportReadFailure : std::uint8_t {
+    /// The Content-Length header block exceeded the transport limit.
+    headers_too_large,
+    /// No Content-Length header was available to frame the body.
+    missing_content_length,
+    /// Content-Length was present but was empty or malformed.
+    invalid_content_length,
+    /// The declared JSON-RPC body exceeded the transport limit.
+    body_too_large,
+    /// The input ended before the declared body length arrived.
+    truncated_body,
+};
+
+/// Carries a stable transport framing category and any declared body size known at failure time.
+class TransportReadError final : public std::runtime_error {
+public:
+    /// Creates a typed framing failure with optional declared body length.
+    /// @param failure Bounded transport failure category.
+    /// @param message Human-readable transport detail.
+    /// @param known_body_bytes Declared body length when parsing reached a valid Content-Length value.
+    TransportReadError(TransportReadFailure failure, std::string message,
+                       std::optional<std::size_t> known_body_bytes = std::nullopt)
+        : std::runtime_error(std::move(message)), failure_(failure), known_body_bytes_(known_body_bytes) {}
+
+    /// Returns the typed framing failure category.
+    [[nodiscard]] TransportReadFailure failure() const noexcept {
+        return failure_;
+    }
+
+    /// Returns a stable readable category for logs and span attributes.
+    [[nodiscard]] std::string_view category_name() const noexcept {
+        switch (failure_) {
+            case TransportReadFailure::headers_too_large:
+                return "headers_too_large";
+            case TransportReadFailure::missing_content_length:
+                return "missing_content_length";
+            case TransportReadFailure::invalid_content_length:
+                return "invalid_content_length";
+            case TransportReadFailure::body_too_large:
+                return "body_too_large";
+            case TransportReadFailure::truncated_body:
+                return "truncated_body";
+        }
+        return "unknown";
+    }
+
+    /// Returns the declared body length when it was available before the framing failure.
+    [[nodiscard]] std::optional<std::size_t> known_body_bytes() const noexcept {
+        return known_body_bytes_;
+    }
+
+private:
+    /// Typed failure value retained independently of the human-readable message.
+    TransportReadFailure failure_;
+    /// Declared body length available at the failure boundary.
+    std::optional<std::size_t> known_body_bytes_;
+};
+
 /// Owns the byte-level JSON-RPC stream contract used by the backend process.
 /// Input framing is single-reader, while output framing is mutex-protected so
 /// concurrent search workers cannot interleave headers or bodies.
@@ -47,17 +106,18 @@ public:
             if (headers.size() >= 2U && headers.ends_with("\n\n"))
                 break;
             if (headers.size() > 8192U)
-                throw std::runtime_error("JSON-RPC headers are too large");
+                throw TransportReadError{TransportReadFailure::headers_too_large,
+                                         "JSON-RPC headers are too large"};
         }
         if (headers.empty() && input_.eof())
             return std::nullopt;
         const auto length = content_length(headers);
         if (*length > 64U * 1024U * 1024U)
-            throw std::runtime_error("JSON-RPC body is too large");
+            throw TransportReadError{TransportReadFailure::body_too_large, "JSON-RPC body is too large", *length};
         std::string body(*length, '\0');
         input_.read(body.data(), static_cast<std::streamsize>(*length));
         if (input_.gcount() != static_cast<std::streamsize>(*length))
-            throw std::runtime_error("truncated JSON-RPC body");
+            throw TransportReadError{TransportReadFailure::truncated_body, "truncated JSON-RPC body", *length};
         return body;
     }
 
@@ -73,8 +133,20 @@ public:
     /// @param message Message text to include in the diagnostic or log record.
     void log(std::string_view message) {
         const std::scoped_lock lock(diagnostic_mutex_);
-        telemetry::log(telemetry::Severity::warning, "rpc.transport", "JSON-RPC transport diagnostic");
-        diagnostics_ << "[backend] " << message << '\n' << std::flush;
+        const auto occurrence = ++diagnostic_count_;
+        constexpr std::uint64_t log_interval = 256U;
+        const auto emit_diagnostic = occurrence == 1U || occurrence % log_interval == 0U;
+        if (emit_diagnostic) {
+            const auto logged_count = 1U + (occurrence - 1U) / log_interval;
+            telemetry::log(telemetry::Severity::warning, "rpc.transport", "JSON-RPC transport diagnostic",
+                           std::array{telemetry::Field{"rpc.transport.diagnostic_occurrence_count",
+                                                       static_cast<std::int64_t>(occurrence)},
+                                      telemetry::Field{"rpc.transport.diagnostic_log_suppressed_count",
+                                                       static_cast<std::int64_t>(occurrence - logged_count)}});
+            diagnostics_ << "[backend] " << message << " (occurrence " << occurrence << ", suppressed logs "
+                        << occurrence - logged_count << ")\n"
+                        << std::flush;
+        }
     }
 
 private:
@@ -93,11 +165,13 @@ private:
                 while (index < number.size() && std::isspace(static_cast<unsigned char>(number[index])))
                     ++index;
                 if (index == number.size())
-                    throw std::runtime_error("Content-Length is empty");
+                    throw TransportReadError{TransportReadFailure::invalid_content_length,
+                                             "Content-Length is empty"};
                 std::size_t result{};
                 const auto [end, error] = std::from_chars(number.data() + index, number.data() + number.size(), result);
                 if (error != std::errc{} || end != number.data() + number.size())
-                    throw std::runtime_error("Content-Length is invalid");
+                    throw TransportReadError{TransportReadFailure::invalid_content_length,
+                                             "Content-Length is invalid"};
                 return result;
             }
             if (line_end == std::string_view::npos)
@@ -106,7 +180,8 @@ private:
             if (line_start < headers.size() && headers[line_start] == '\n' && headers[line_end] == '\r')
                 ++line_start;
         }
-        throw std::runtime_error("missing Content-Length header");
+        throw TransportReadError{TransportReadFailure::missing_content_length,
+                                 "missing Content-Length header"};
     }
 
     /// Input stream from which framed JSON-RPC requests are read.
@@ -119,6 +194,8 @@ private:
     std::mutex output_mutex_;
     /// Serializes diagnostic writes from concurrent transport operations.
     std::mutex diagnostic_mutex_;
+    /// Counts all transport diagnostics while bounding structured warning output.
+    std::uint64_t diagnostic_count_{};
 };
 
 } // namespace recode::runtime::rpc

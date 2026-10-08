@@ -22,12 +22,14 @@ namespace {
                                                         bool append_committed, recode::runtime::telemetry::Span& span) {
     using recode::runtime::telemetry::Field;
     const auto outcome = append_committed ? "committed_projection_pending" : "rejected";
-    span.fail(append_committed ? "Committed event batch is awaiting projection publication"
-                               : "Projection commit failed before event history committed");
-    span.result(outcome);
+    span.fail(cause, stage);
+    span.attribute("recode.projection.commit.outcome", outcome);
     const std::array fields{Field{"recode.projection.commit.stage", std::string{stage}},
                             Field{"recode.projection.commit.append_committed", append_committed},
-                            Field{"recode.projection.commit.outcome", std::string{outcome}}};
+                            Field{"recode.projection.commit.outcome", std::string{outcome}},
+                            Field{"recode.error.code", std::string{recode::core::diagnostic_code_name(cause.code)}},
+                            Field{"recode.error.message", cause.message},
+                            Field{"recode.error.remediation", cause.remediation}};
     const auto severity = cause.code == recode::core::DiagnosticCode::conflict
                               ? recode::runtime::telemetry::Severity::warning
                               : recode::runtime::telemetry::Severity::error;
@@ -78,11 +80,23 @@ public:
            std::optional<core::Revision> expected = std::nullopt) {
         telemetry::Span span{"projection.commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "projections"};
+        const auto lock_wait_started = std::chrono::steady_clock::now();
+        span.attribute("recode.project.id", project.value());
         span.attribute("recode.projection.commit.event_count", static_cast<std::int64_t>(drafts.size()));
         std::scoped_lock lock(mutex_);
+        const auto lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - lock_wait_started);
+        span.attribute("recode.projection.commit.writer_lock_wait_ms", static_cast<std::int64_t>(lock_wait.count()));
+        telemetry::Span head_span{"projection.commit.read_head", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "projections"};
         auto current = store_->last_revision(project);
-        if (!current)
+        if (!current) {
+            head_span.fail(current.error().message);
             return std::unexpected(record_commit_failure(current.error(), "read_head", false, span));
+        }
+        head_span.attribute("recode.project.revision", static_cast<std::int64_t>(current->value));
+        head_span.result("loaded");
+        span.attribute("recode.project.revision.before", static_cast<std::int64_t>(current->value));
         if (expected && expected->value != current->value)
             return std::unexpected(
                 record_commit_failure(core::Error::make(core::DiagnosticCode::conflict,
@@ -91,25 +105,76 @@ public:
                                                             std::to_string(current->value) + ")",
                                                         "Recapture a current immutable project snapshot."),
                                       "revision_check", false, span));
+        if (expected)
+            span.attribute("recode.project.revision.expected", static_cast<std::int64_t>(expected->value));
+        telemetry::Span append_span{"projection.commit.append", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "projections"};
         auto append = store_->append(project, drafts);
-        if (!append)
+        if (!append) {
+            append_span.fail(append.error().message);
             return std::unexpected(record_commit_failure(append.error(), "append", false, span));
+        }
+        append_span.attribute("recode.projection.commit.returned_event_count",
+                              static_cast<std::int64_t>(append->batch.events.size()));
+        append_span.attribute("recode.project.revision.previous", static_cast<std::int64_t>(append->previous_revision.value));
+        append_span.attribute("recode.project.revision.committed",
+                              static_cast<std::int64_t>(append->committed_revision.value));
+        const bool history_advanced = append->committed_revision.value > append->previous_revision.value;
+        append_span.attribute("recode.projection.commit.history_advanced", history_advanced);
+        append_span.attribute("recode.projection.commit.idempotent_replay",
+                              !drafts.empty() && !history_advanced);
+        append_span.result(history_advanced ? "appended" : "idempotent_replay_or_empty");
+        span.attribute("recode.projection.commit.returned_event_count",
+                       static_cast<std::int64_t>(append->batch.events.size()));
+        span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(append->committed_revision.value));
+        span.attribute("recode.projection.commit.history_advanced", history_advanced);
+        span.attribute("recode.projection.commit.idempotent_replay", !drafts.empty() && !history_advanced);
 
         // Persist and flush the authoritative batch before advancing the visible query projection. A later failure
         // therefore leaves readers on the previous complete revision until the same batch is retried or replayed.
+        telemetry::Span persist_span{"projection.commit.sqlite_persist", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "storage"};
+        persist_span.attribute("recode.projection.commit.event_count",
+                               static_cast<std::int64_t>(append->batch.events.size()));
         for (const auto& event : append->batch.events) {
-            if (const auto persisted = projection_store_->persist(event); !persisted)
+            if (const auto persisted = projection_store_->persist(event); !persisted) {
+                persist_span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
+                persist_span.attribute("recode.event.type", event.event_type);
+                persist_span.fail(persisted.error().message);
                 return std::unexpected(record_commit_failure(persisted.error(), "projection_persist", true, span));
+            }
         }
-        if (const auto flushed = projection_store_->flush(); !flushed)
+        persist_span.result("persisted");
+        telemetry::Span flush_span{"projection.commit.sqlite_flush", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "storage"};
+        if (const auto flushed = projection_store_->flush(); !flushed) {
+            flush_span.fail(flushed.error().message);
             return std::unexpected(record_commit_failure(flushed.error(), "projection_flush", true, span));
-        if (const auto applied = projection_->apply_batch(append->batch.events); !applied)
+        }
+        flush_span.result("passive_checkpoint_requested");
+        telemetry::Span apply_span{"projection.commit.apply", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "projections"};
+        apply_span.attribute("recode.projection.commit.event_count",
+                             static_cast<std::int64_t>(append->batch.events.size()));
+        if (const auto applied = projection_->apply_batch(append->batch.events); !applied) {
+            apply_span.fail(applied.error().message);
             return std::unexpected(record_commit_failure(applied.error(), "projection_apply", true, span));
+        }
+        apply_span.result("applied");
+        // The event bus owns callback details; this phase reports only whether the commit reached notification.
+        telemetry::Span notify_span{"projection.commit.notify", telemetry::current_operation_id(),
+                                    telemetry::SpanKind::internal, "event_bus"};
         if (const auto published = bus_->publish(append->batch.events); !published) {
+            notify_span.attribute("recode.error.code", core::diagnostic_code_name(published.error().code));
+            notify_span.fail("Committed projection subscriber delivery failed");
+            span.attribute("recode.projection.commit.publication_boundary", "projection_visible");
             span.fail("The query projection is published, but event subscriber delivery is incomplete");
-            span.result("committed_notification_pending");
+            span.attribute("recode.projection.commit.outcome", "committed_notification_pending");
             return std::unexpected(published.error());
         }
+        notify_span.result("delivered");
+        span.attribute("recode.projection.commit.publication_boundary", "subscribers_delivered");
+        span.attribute("recode.projection.commit.outcome", "published");
         span.result("published");
         telemetry::log(telemetry::Severity::info, "projections", "Project event batch published to the live read head",
                        std::array{telemetry::Field{"recode.projection.commit.event_count",
@@ -121,16 +186,71 @@ public:
     /// Rebuilds the in-memory and durable projection from event history.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<void> rebuild(const core::ProjectId& project) {
+        telemetry::Span span{"projection.rebuild", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "projections"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.projection.rebuild.strategy", "full_history_rebuild");
+        span.attribute("recode.project.revision.checkpoint_before",
+                       static_cast<std::int64_t>(projection_->checkpoint().value));
         std::scoped_lock lock(mutex_);
+        telemetry::Span read_span{"projection.rebuild.read_history", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "event_store"};
         auto stream = store_->read(project, core::Revision{1});
-        if (!stream)
+        if (!stream) {
+            read_span.fail(stream.error().message);
+            span.attribute("recode.projection.rebuild.failure_stage", "read_history");
+            span.fail("Projection rebuild could not read event history");
             return std::unexpected(stream.error());
-        if (const auto result = projection_->rebuild(stream->events); !result)
+        }
+        read_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(stream->events.size()));
+        read_span.result("loaded");
+        telemetry::Span apply_span{"projection.rebuild.apply_history", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "projections"};
+        if (const auto result = projection_->rebuild(stream->events); !result) {
+            apply_span.fail(result.error().message);
+            span.attribute("recode.projection.rebuild.failure_stage", "apply_history");
+            span.fail("Projection rebuild could not apply event history");
             return std::unexpected(result.error());
-        for (const auto& event : stream->events)
-            if (const auto persisted = projection_store_->persist(event); !persisted)
+        }
+        apply_span.result("rebuilt");
+        telemetry::Span persist_span{"projection.rebuild.persist_history", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "storage"};
+        persist_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(stream->events.size()));
+        for (std::size_t index = 0; index < stream->events.size(); ++index) {
+            const auto& event = stream->events[index];
+            if (const auto persisted = projection_store_->persist(event); !persisted) {
+                persist_span.attribute("recode.projection.rebuild.failure_event_index", static_cast<std::int64_t>(index));
+                persist_span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
+                persist_span.attribute("recode.event.type", event.event_type);
+                persist_span.fail(persisted.error().message);
+                span.attribute("recode.projection.rebuild.failure_stage", "persist_history");
+                span.fail("Projection rebuild could not persist a replayed event");
                 return std::unexpected(persisted.error());
-        return projection_store_->flush();
+            }
+        }
+        persist_span.result("persisted");
+        telemetry::Span flush_span{"projection.rebuild.flush", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "storage"};
+        if (const auto flushed = projection_store_->flush(); !flushed) {
+            flush_span.fail(flushed.error().message);
+            span.attribute("recode.projection.rebuild.failure_stage", "flush");
+            span.fail("Projection rebuild checkpoint flush failed");
+            return flushed;
+        }
+        flush_span.result("passive_checkpoint_requested");
+        span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(stream->events.size()));
+        span.attribute("recode.project.revision.checkpoint_after",
+                       static_cast<std::int64_t>(projection_->checkpoint().value));
+        span.result("full_history_rebuilt");
+        telemetry::log(telemetry::Severity::info, "projections", "Project projection rebuilt from full history",
+                       std::array{telemetry::Field{"recode.project.id", project.value()},
+                                  telemetry::Field{"recode.projection.rebuild.strategy",
+                                                   std::string{"full_history_rebuild"}},
+                                  telemetry::Field{"recode.projection.rebuild.event_count",
+                                                   static_cast<std::int64_t>(stream->events.size())},
+                                  telemetry::Field{"recode.project.revision.checkpoint_after",
+                                                   static_cast<std::int64_t>(projection_->checkpoint().value)}});
+        return {};
     }
 
 private:

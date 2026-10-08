@@ -7,11 +7,13 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 
 /// Supplies one data-type-file binding and the canonical type records that should appear in that file.
 struct SourceTreeTypeFile final {
@@ -56,6 +58,12 @@ struct SourceTreeContext final {
     bool function_materialization_pending{};
     /// True when a persisted manifest proves these source files match this revision.
     bool function_files_are_current{};
+    /// Number of valid process-local function artifacts present before this publication can materialize missing ones.
+    std::size_t cached_function_artifact_count{};
+    /// Number of function source/header pairs already known to be materialized before publication.
+    std::size_t materialized_function_file_count{};
+    /// Number of functions missing both a cached artifact and a materialized file at request entry.
+    std::size_t generation_candidate_count{};
     /// Allows one final per-function cache repair after a successful background pass, never a bulk fallback.
     bool allow_single_missing_artifact_repair{};
     /// Progress snapshot returned with the generated file inventory.
@@ -84,6 +92,38 @@ public:
     /// @return The generated root, source version, removed relative paths, and active files.
     /// @throws RpcError when a required callback or filesystem operation fails.
     [[nodiscard]] static JsonValue publish(const SourceTreeContext& context) {
+        telemetry::Span span{"source.tree.publish", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "rpc"};
+        const auto started_at = std::chrono::steady_clock::now();
+        span.attribute("recode.source_tree.source_version", static_cast<std::int64_t>(context.source_version));
+        span.attribute("recode.source_tree.type_file_count", static_cast<std::int64_t>(context.type_files.size()));
+        span.attribute("recode.source_tree.function_count", static_cast<std::int64_t>(context.functions.size()));
+        span.attribute("recode.source_tree.generation_state", context.function_generation.state);
+        span.attribute("recode.source_tree.generation_pending", context.function_materialization_pending);
+        span.attribute("recode.source_tree.manifest_current", context.function_files_are_current);
+        span.attribute("recode.source_tree.cached_artifact_count_before_generation",
+                       static_cast<std::int64_t>(context.cached_function_artifact_count));
+        span.attribute("recode.source_tree.materialized_function_file_count_before_generation",
+                       static_cast<std::int64_t>(context.materialized_function_file_count));
+        span.attribute("recode.source_tree.generation_candidate_count",
+                       static_cast<std::int64_t>(context.generation_candidate_count));
+        std::string failure_stage{"callback_validation"};
+        struct PublishOutcomeGuard final {
+            /// Span collecting source-tree publication stages and aggregate outcomes.
+            telemetry::Span& span;
+            /// Stage active when an exception escapes publication.
+            std::string& failure_stage;
+            /// Exception nesting depth at publication entry.
+            int initial_exception_depth{std::uncaught_exceptions()};
+
+            /// Marks failures that leave the publisher before it can emit its normal summary.
+            ~PublishOutcomeGuard() {
+                if (std::uncaught_exceptions() > initial_exception_depth) {
+                    span.attribute("recode.source_tree.failure_stage", failure_stage);
+                    span.fail("Generated source-tree publication threw before completion");
+                }
+            }
+        } outcome_guard{span, failure_stage};
         if (!context.render_type_file || !context.prepare_function_artifacts || !context.function_artifact ||
             !context.function_artifact_available || !context.function_files_materialized ||
             !context.render_function_header || !context.prepare_global_source)
@@ -101,8 +141,12 @@ public:
         JsonValue::Array files;
         JsonValue::Array removed_files;
         std::set<std::string> active_type_paths;
+        std::size_t type_count{};
+        const auto type_stage_started_at = std::chrono::steady_clock::now();
+        failure_stage = "type_files";
         for (const auto& file : context.type_files) {
             const auto& binding = file.binding;
+            type_count += file.types.size();
             if (file.types.empty()) {
                 if (GeneratedSourceRepository::remove_generated_file(root / binding.relative_path))
                     removed_files.emplace_back(binding.relative_path);
@@ -129,8 +173,15 @@ public:
         constexpr std::array<std::string_view, 1> type_extensions{".h"};
         append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
                                           root, root / "types", type_extensions, active_type_paths, true));
+        span.attribute("recode.source_tree.type_count", static_cast<std::int64_t>(type_count));
+        span.attribute("recode.source_tree.type_stage_duration_ms",
+                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - type_stage_started_at)
+                                               .count()));
 
         const auto globals_root = root / "globals";
+        const auto global_stage_started_at = std::chrono::steady_clock::now();
+        failure_stage = "global_header";
         std::filesystem::create_directories(globals_root, error);
         if (error)
             throw RpcError{-32001, "Unable to create generated global source directory: " + error.message()};
@@ -147,6 +198,7 @@ public:
         const auto global_source_path = root / global_relative_path;
         const bool current_global_file =
             context.function_files_are_current && std::filesystem::is_regular_file(global_source_path);
+        span.attribute("recode.source_tree.global_header_reused", current_global_file);
         if (!current_global_file)
             GeneratedSourceRepository::write_generated(global_source_path, context.prepare_global_source(), error);
         files.push_back(object({{"relativePath", global_relative_path.generic_string()},
@@ -158,6 +210,9 @@ public:
                                 {"language", "cpp"}}));
 
         std::set<std::string> active_function_paths;
+        std::size_t function_files_reused{};
+        std::size_t function_artifacts_materialized{};
+        std::size_t function_artifacts_pending{};
         std::size_t repaired_artifact_count{};
         for (const auto& function : context.functions) {
             active_function_paths.insert(
@@ -167,6 +222,8 @@ public:
         }
         constexpr std::array<std::string_view, 2> function_extensions{".cpp", ".h"};
         constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
+        const auto function_stage_started_at = std::chrono::steady_clock::now();
+        failure_stage = "function_files";
         if (!context.function_materialization_pending && context.function_generation.errors.empty())
             append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
                                               root, root / "functions", function_extensions, active_function_paths,
@@ -179,7 +236,9 @@ public:
             const auto header_path = root / relative_header;
             const bool files_materialized =
                 context.function_files_are_current || context.function_files_materialized(function);
-            bool artifact_available = files_materialized || context.function_artifact_available(function);
+            const bool artifact_cached = context.function_artifact_available(function);
+            bool artifact_available = files_materialized || artifact_cached;
+            function_files_reused += files_materialized;
             bool repaired_current_artifact{};
             if (!artifact_available && context.allow_single_missing_artifact_repair && repaired_artifact_count == 0U) {
                 // Recover one cache entry lost to a concurrent model refresh without converting a tree read into a
@@ -191,8 +250,10 @@ public:
                 artifact_available = true;
                 repaired_current_artifact = true;
                 ++repaired_artifact_count;
+                ++function_artifacts_materialized;
             }
             if (artifact_available && !files_materialized && !repaired_current_artifact) {
+                ++function_artifacts_materialized;
                 const auto& artifact = context.function_artifact(function);
                 GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
                 GeneratedSourceRepository::write_generated(header_path,
@@ -203,6 +264,8 @@ public:
                                            function.key.entity.value() + " (cached=" +
                                            (context.function_artifact_available(function) ? "true" : "false") +
                                            ", materialized=" + (files_materialized ? "true" : "false") + ")"};
+            } else if (!artifact_available) {
+                ++function_artifacts_pending;
             }
             files.push_back(object({{"relativePath", relative_source.generic_string()},
                                     {"absolutePath", source_path.generic_string()},
@@ -220,8 +283,19 @@ public:
                                     {"language", "cpp"}}));
         }
 
-        if (!context.function_materialization_pending && context.function_generation.errors.empty())
+        span.attribute("recode.source_tree.global_stage_duration_ms",
+                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - global_stage_started_at)
+                                               .count()));
+        span.attribute("recode.source_tree.function_stage_duration_ms",
+                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - function_stage_started_at)
+                                               .count()));
+
+        if (!context.function_materialization_pending && context.function_generation.errors.empty()) {
+            failure_stage = "manifest";
             GeneratedSourceRepository::write_function_manifest(root, context.source_version, context.functions);
+        }
 
         JsonValue::Array generation_errors;
         for (const auto& generation_error : context.function_generation.errors)
@@ -232,6 +306,25 @@ public:
             {"completedFunctions", static_cast<std::int64_t>(context.function_generation.completed_functions)},
             {"totalFunctions", static_cast<std::int64_t>(context.function_generation.total_functions)},
             {"errors", std::move(generation_errors)}};
+        span.attribute("recode.source_tree.function_files_reused_count",
+                       static_cast<std::int64_t>(function_files_reused));
+        span.attribute("recode.source_tree.function_artifacts_materialized_count",
+                       static_cast<std::int64_t>(function_artifacts_materialized));
+        span.attribute("recode.source_tree.function_artifacts_pending_count",
+                       static_cast<std::int64_t>(function_artifacts_pending));
+        span.attribute("recode.source_tree.function_artifacts_repaired_count",
+                       static_cast<std::int64_t>(repaired_artifact_count));
+        span.attribute("recode.source_tree.removed_file_count", static_cast<std::int64_t>(removed_files.size()));
+        span.attribute("recode.source_tree.file_count", static_cast<std::int64_t>(files.size()));
+        span.attribute("recode.source_tree.function_generation_error_count",
+                       static_cast<std::int64_t>(context.function_generation.errors.size()));
+        span.attribute("recode.source_tree.total_duration_ms",
+                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - started_at)
+                                               .count()));
+        span.result(!context.function_generation.errors.empty() ? "partial"
+                      : context.function_materialization_pending      ? "pending"
+                                                                      : "complete");
         return object({{"rootRelativePath", "recode"},
                        {"rootPath", root.generic_string()},
                        {"sourceVersion", static_cast<std::int64_t>(context.source_version)},

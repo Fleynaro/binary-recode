@@ -58,6 +58,33 @@ constexpr std::size_t maximum_partition_fingerprint_bytes{4U * 1024U * 1024U};
 /// Limits each stable field before adding it to the canonical currentness input.
 constexpr std::size_t maximum_partition_component_bytes{256U * 1024U};
 
+/// Maps typed read-set partitions to a stable human-readable diagnostic category.
+/// @param kind Partition kind whose currentness contract is being checked.
+/// @return A fixed category name that is independent of enum numeric values.
+[[nodiscard]] std::string_view partition_kind_name(core::contracts::AnalyzerPartitionKind kind) noexcept {
+    switch (kind) {
+        case core::contracts::AnalyzerPartitionKind::project_model:
+            return "project_model";
+        case core::contracts::AnalyzerPartitionKind::hypothesis_subject:
+            return "hypothesis_subject";
+        case core::contracts::AnalyzerPartitionKind::function_candidate_set:
+            return "function_candidate_set";
+        case core::contracts::AnalyzerPartitionKind::struct_field_enumeration:
+            return "struct_field_enumeration";
+        case core::contracts::AnalyzerPartitionKind::struct_field_query:
+            return "struct_field_query";
+        case core::contracts::AnalyzerPartitionKind::same_type_component:
+            return "same_type_component";
+        case core::contracts::AnalyzerPartitionKind::call_target_set:
+            return "call_target_set";
+        case core::contracts::AnalyzerPartitionKind::artifact_content:
+            return "artifact_content";
+        case core::contracts::AnalyzerPartitionKind::decoder_configuration:
+            return "decoder_configuration";
+    }
+    return "unknown";
+}
+
 /// Appends one length-framed value without allowing arithmetic overflow or unbounded allocation.
 /// @param destination Canonical byte string being constructed.
 /// @param value Component whose exact bytes participate in the partition token.
@@ -442,14 +469,21 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
     telemetry::Span span{"analysis.read_set_currentness", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "analysis"};
     if (const auto canonical = core::contracts::analyzer_read_set_fingerprint(read_set); !canonical) {
-        span.fail("Analyzer read set failed canonical validation");
+        span.fail(canonical.error(), "read_set_shape_validation");
         return std::unexpected(canonical.error());
     }
+    span.attribute("recode.analysis.read_revision", static_cast<std::int64_t>(query.revision().value));
+    span.attribute("recode.analysis.read_hypothesis_count", static_cast<std::int64_t>(read_set.hypotheses.size()));
+    span.attribute("recode.analysis.read_partition_count", static_cast<std::int64_t>(read_set.partitions.size()));
     span.attribute("recode.analysis.read_item_count",
                    static_cast<std::int64_t>(read_set.hypotheses.size() + read_set.partitions.size()));
-    for (const auto& hypothesis_id : read_set.hypotheses) {
+    for (std::size_t index = 0; index < read_set.hypotheses.size(); ++index) {
+        const auto& hypothesis_id = read_set.hypotheses[index];
         if (!query.hypothesis(hypothesis_id)) {
             span.attribute("recode.analysis.read_set_status", "stale_hypothesis");
+            span.attribute("recode.analysis.read_set_failure_index", static_cast<std::int64_t>(index));
+            span.attribute("recode.analysis.read_set_failure_kind", "hypothesis");
+            span.attribute("recode.analysis.read_set.hypothesis_id", hypothesis_id.value());
             span.result("stale");
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict,
@@ -457,17 +491,28 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
                 "Rerun the analyzer against the current pinned hypothesis view before publishing its output."));
         }
     }
-    for (const auto& partition : read_set.partitions) {
+    for (std::size_t index = 0; index < read_set.partitions.size(); ++index) {
+        const auto& partition = read_set.partitions[index];
         const auto current = current_analyzer_partition_fingerprint(partition, query);
         if (!current) {
             span.attribute("recode.analysis.read_set_status", current.error().code == core::DiagnosticCode::unsupported
                                                                   ? "unsupported_partition"
                                                                   : "partition_error");
-            span.fail("Analyzer partition currentness could not be established");
+            span.attribute("recode.analysis.read_set_failure_index",
+                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
+            span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
+            span.attribute("recode.analysis.read_set.observed_revision", static_cast<std::int64_t>(query.revision().value));
+            span.fail(current.error(), "partition_currentness");
             return std::unexpected(current.error());
         }
         if (*current != partition.content_fingerprint) {
             span.attribute("recode.analysis.read_set_status", "stale_partition");
+            span.attribute("recode.analysis.read_set_failure_index",
+                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
+            span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
+            span.attribute("recode.analysis.read_set.observed_revision", static_cast<std::int64_t>(query.revision().value));
+            span.attribute("recode.analysis.read_set.expected_fingerprint", partition.content_fingerprint);
+            span.attribute("recode.analysis.read_set.current_fingerprint", *current);
             span.result("stale");
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "Analyzer input partition changed before its output could be published",
@@ -490,7 +535,7 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
     telemetry::Span span{"analysis.read_set_currentness", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "analysis"};
     if (const auto canonical = core::contracts::analyzer_read_set_fingerprint(read_set); !canonical) {
-        span.fail("Analyzer read set failed canonical validation");
+        span.fail(canonical.error(), "read_set_shape_validation");
         return std::unexpected(canonical.error());
     }
     const auto hypothesis_query = query.hypothesis_query();
@@ -502,11 +547,18 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
             "Project query provider returned model and hypothesis state from different revisions",
             "Capture a project query whose model and hypothesis views are pinned to the same revision."));
     }
+    span.attribute("recode.analysis.read_revision", static_cast<std::int64_t>(query.current_revision().value));
+    span.attribute("recode.analysis.read_hypothesis_count", static_cast<std::int64_t>(read_set.hypotheses.size()));
+    span.attribute("recode.analysis.read_partition_count", static_cast<std::int64_t>(read_set.partitions.size()));
     span.attribute("recode.analysis.read_item_count",
                    static_cast<std::int64_t>(read_set.hypotheses.size() + read_set.partitions.size()));
-    for (const auto& hypothesis_id : read_set.hypotheses) {
+    for (std::size_t index = 0; index < read_set.hypotheses.size(); ++index) {
+        const auto& hypothesis_id = read_set.hypotheses[index];
         if (!hypothesis_query->hypothesis(hypothesis_id)) {
             span.attribute("recode.analysis.read_set_status", "stale_hypothesis");
+            span.attribute("recode.analysis.read_set_failure_index", static_cast<std::int64_t>(index));
+            span.attribute("recode.analysis.read_set_failure_kind", "hypothesis");
+            span.attribute("recode.analysis.read_set.hypothesis_id", hypothesis_id.value());
             span.result("stale");
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict,
@@ -514,7 +566,8 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
                 "Rerun the analyzer against the current pinned hypothesis view before publishing its output."));
         }
     }
-    for (const auto& partition : read_set.partitions) {
+    for (std::size_t index = 0; index < read_set.partitions.size(); ++index) {
+        const auto& partition = read_set.partitions[index];
         // Reuse one pinned hypothesis view for every registry partition; project-model tokens use the same outer
         // project snapshot and are resolved by their typed provider contract.
         const auto current = partition.kind == core::contracts::AnalyzerPartitionKind::project_model
@@ -524,11 +577,23 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
             span.attribute("recode.analysis.read_set_status", current.error().code == core::DiagnosticCode::unsupported
                                                                   ? "unsupported_partition"
                                                                   : "partition_error");
-            span.fail("Analyzer partition currentness could not be established");
+            span.attribute("recode.analysis.read_set_failure_index",
+                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
+            span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
+            span.attribute("recode.analysis.read_set.observed_revision",
+                           static_cast<std::int64_t>(query.current_revision().value));
+            span.fail(current.error(), "partition_currentness");
             return std::unexpected(current.error());
         }
         if (*current != partition.content_fingerprint) {
             span.attribute("recode.analysis.read_set_status", "stale_partition");
+            span.attribute("recode.analysis.read_set_failure_index",
+                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
+            span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
+            span.attribute("recode.analysis.read_set.observed_revision",
+                           static_cast<std::int64_t>(query.current_revision().value));
+            span.attribute("recode.analysis.read_set.expected_fingerprint", partition.content_fingerprint);
+            span.attribute("recode.analysis.read_set.current_fingerprint", *current);
             span.result("stale");
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "Analyzer input partition changed before its output could be published",

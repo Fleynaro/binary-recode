@@ -66,6 +66,40 @@ void close_socket(NativeSocket socket) noexcept {
 #endif
 }
 
+/// Maps platform socket failures to stable categories while retaining the exact numeric code separately.
+/// @param error Native Winsock or POSIX socket error returned by the failed operation.
+/// @return Bounded cross-platform category suitable for structured telemetry.
+[[nodiscard]] std::string_view socket_error_name(int error) noexcept {
+#if defined(_WIN32)
+    if (error == WSAEINTR)
+        return "interrupted";
+    if (error == WSAEWOULDBLOCK)
+        return "would_block";
+    if (error == WSAEACCES)
+        return "access_denied";
+    if (error == WSAEADDRINUSE)
+        return "address_in_use";
+    if (error == WSAECONNABORTED)
+        return "connection_aborted";
+    if (error == WSAECONNRESET)
+        return "connection_reset";
+#else
+    if (error == EINTR)
+        return "interrupted";
+    if (error == EAGAIN || error == EWOULDBLOCK)
+        return "would_block";
+    if (error == EACCES)
+        return "access_denied";
+    if (error == EADDRINUSE)
+        return "address_in_use";
+    if (error == ECONNABORTED)
+        return "connection_aborted";
+    if (error == ECONNRESET)
+        return "connection_reset";
+#endif
+    return "other";
+}
+
 /// Returns a borrowed environment value or an empty string when it is unset.
 /// @param name Name to resolve, look up, or assign.
 [[nodiscard]] std::string environment_value(const char* name) {
@@ -122,6 +156,34 @@ struct HttpRequest {
     std::string body;
 };
 
+/// Preserves request-framing failure categories while the socket layer translates parser errors.
+class HttpRequestReadError final : public std::runtime_error {
+public:
+    /// Creates a categorized failure for one incomplete or invalid HTTP request.
+    /// @param category Stable bounded framing or size-limit category.
+    /// @param message Human-readable explanation retained for the HTTP error response.
+    /// @param known_body_bytes Declared body length when parsing reached Content-Length.
+    HttpRequestReadError(std::string_view category, std::string message,
+                         std::optional<std::size_t> known_body_bytes = std::nullopt)
+        : std::runtime_error(std::move(message)), category_(category), known_body_bytes_(known_body_bytes) {}
+
+    /// Returns the bounded category selected at the framing boundary.
+    [[nodiscard]] std::string_view category() const noexcept {
+        return category_;
+    }
+
+    /// Returns the declared body length when it was known before the failure.
+    [[nodiscard]] std::optional<std::size_t> known_body_bytes() const noexcept {
+        return known_body_bytes_;
+    }
+
+private:
+    /// Stable request failure name that does not depend on parsing message text.
+    std::string category_;
+    /// Declared body size available before the request was rejected.
+    std::optional<std::size_t> known_body_bytes_;
+};
+
 /// Reads one HTTP request and enforces bounded headers and JSON body framing.
 /// @param client RPC client connection that receives the response or notification.
 [[nodiscard]] HttpRequest read_request(NativeSocket client) {
@@ -131,15 +193,23 @@ struct HttpRequest {
     auto boundary = std::string::npos;
     while ((boundary = wire.find("\r\n\r\n")) == std::string::npos) {
         if (wire.size() >= 8192U)
-            throw std::runtime_error("HTTP request headers exceed 8192 bytes");
+            throw HttpRequestReadError{"headers_too_large", "HTTP request headers exceed 8192 bytes"};
         const auto received = ::recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
         if (received <= 0)
-            throw std::runtime_error("HTTP request ended before its headers were complete");
+            throw HttpRequestReadError{"incomplete_headers", "HTTP request ended before its headers were complete"};
         wire.append(buffer.data(), static_cast<std::size_t>(received));
     }
 
     const auto header_end = boundary + 4U;
-    const auto parsed_head = http::RequestParser::parse_head(std::string_view{wire}.substr(0U, boundary));
+    http::RequestHead parsed_head;
+    try {
+        parsed_head = http::RequestParser::parse_head(std::string_view{wire}.substr(0U, boundary));
+    } catch (const http::RequestParseError& error) {
+        const auto known_body_bytes = error.failure() == http::RequestParseFailure::body_too_large
+                                          ? std::optional<std::size_t>{error.known_body_bytes()}
+                                          : std::nullopt;
+        throw HttpRequestReadError{error.category_name(), error.what(), known_body_bytes};
+    }
     HttpRequest request;
     request.method = parsed_head.method;
     request.target = parsed_head.target;
@@ -148,7 +218,8 @@ struct HttpRequest {
     while (wire.size() - body_offset < parsed_head.content_length) {
         const auto received = ::recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
         if (received <= 0)
-            throw std::runtime_error("HTTP request body is truncated");
+            throw HttpRequestReadError{"body_truncated", "HTTP request body is truncated",
+                                       parsed_head.content_length};
         wire.append(buffer.data(), static_cast<std::size_t>(received));
     }
     request.body = wire.substr(body_offset, parsed_head.content_length);
@@ -233,7 +304,7 @@ public:
                            std::array{telemetry::Field{"rpc.http.host", host_},
                                       telemetry::Field{"rpc.http.port", static_cast<std::int64_t>(port_)},
                                       telemetry::Field{"recode.instance_id", instance_id_},
-                                      telemetry::Field{"recode.worktree", worktree_}});
+                                      telemetry::Field{"recode.worktree.configured", !worktree_.empty()}});
         } catch (const std::exception& error) {
             span.fail("HTTP JSON-RPC listener startup failed");
             close_socket(listener_);
@@ -264,6 +335,75 @@ public:
     }
 
 private:
+    /// Carries bounded rejection counts for one HTTP diagnostic category.
+    struct HttpDiagnosticSnapshot final {
+        /// Number of times this category has occurred in this listener instance.
+        std::uint64_t occurrence_count{};
+        /// Number of warning logs suppressed by the periodic sample interval.
+        std::uint64_t suppressed_log_count{};
+        /// Whether this occurrence should emit its warning summary.
+        bool emit_log{};
+    };
+
+    /// Counts one finite HTTP diagnostic category and samples repeated warning logs.
+    /// @param span Request span receiving the cumulative diagnostic counters.
+    /// @param category Stable code-owned category from the HTTP ingress vocabulary.
+    /// @return Current occurrence count, prior suppressed-log count, and log sampling decision.
+    [[nodiscard]] HttpDiagnosticSnapshot record_http_diagnostic(telemetry::Span& span,
+                                                                 std::string_view category) noexcept {
+        const auto bucket = http_diagnostic_bucket(category);
+        const auto occurrence = http_diagnostic_counts_[bucket].fetch_add(1U, std::memory_order_relaxed) + 1U;
+        constexpr std::uint64_t log_interval = 256U;
+        const auto emit_log = occurrence == 1U || occurrence % log_interval == 0U;
+        const auto sampled_logs = 1U + (occurrence - 1U) / log_interval;
+        const auto suppressed = occurrence - sampled_logs;
+        span.attribute("rpc.http.diagnostic.category", category);
+        span.attribute("rpc.http.diagnostic.category_occurrence_count", static_cast<std::int64_t>(occurrence));
+        span.attribute("rpc.http.diagnostic.log_suppressed_count", static_cast<std::int64_t>(suppressed));
+        span.attribute("rpc.http.diagnostic.log_sampled", emit_log);
+        return HttpDiagnosticSnapshot{occurrence, suppressed, emit_log};
+    }
+
+    /// Emits a sampled HTTP warning with category counts and only the byte metadata known at ingress.
+    /// @param message Fixed diagnostic text that contains no request payload or credential.
+    /// @param category Stable code-owned category associated with the rejected request.
+    /// @param snapshot Cumulative category count and sampling decision from the request span.
+    /// @param status HTTP status code that will be returned when known.
+    /// @param body_bytes Actual body bytes read or declared length when the typed parser exposes it.
+    void log_http_diagnostic(std::string_view message, std::string_view category,
+                             const HttpDiagnosticSnapshot& snapshot, int status,
+                             std::optional<std::size_t> body_bytes = std::nullopt) const {
+        if (!snapshot.emit_log)
+            return;
+        std::vector<telemetry::Field> fields{
+            telemetry::Field{"rpc.http.diagnostic.category", std::string{category}},
+            telemetry::Field{"rpc.http.diagnostic.category_occurrence_count",
+                             static_cast<std::int64_t>(snapshot.occurrence_count)},
+            telemetry::Field{"rpc.http.diagnostic.log_suppressed_count",
+                             static_cast<std::int64_t>(snapshot.suppressed_log_count)},
+            telemetry::Field{"http.response.status_code", static_cast<std::int64_t>(status)}};
+        if (body_bytes)
+            fields.emplace_back("http.request.body_bytes_known", static_cast<std::int64_t>(*body_bytes));
+        telemetry::log(telemetry::Severity::warning, "rpc.http", message, fields);
+    }
+
+    /// Maps diagnostic spellings to fixed counters so untrusted input cannot grow metric or memory cardinality.
+    /// @param category Stable code-owned category from the HTTP ingress vocabulary.
+    /// @return Index into the listener's fixed diagnostic counter array.
+    [[nodiscard]] static std::size_t http_diagnostic_bucket(std::string_view category) noexcept {
+        constexpr std::array categories{"route_not_found",          "authentication_failed", "invalid_json",
+                                        "headers_too_large",         "invalid_request_line",  "malformed_header",
+                                        "duplicate_header",          "unsupported_transfer_encoding",
+                                        "invalid_content_length",    "body_too_large",        "incomplete_headers",
+                                        "body_truncated",            "invalid_http_request",  "rpc_dispatch_failure",
+                                        "response_write",            "unknown"};
+        for (std::size_t index = 0U; index < categories.size(); ++index) {
+            if (category == categories[index])
+                return index;
+        }
+        return categories.size() - 1U;
+    }
+
     /// Loads bounded listener settings and captures the owning worktree identity.
     void configure() {
         host_ = environment_value("RECODE_RPC_HTTP_HOST");
@@ -447,7 +587,9 @@ private:
                     continue;
                 if (!stopping_.load(std::memory_order_acquire))
                     telemetry::log(telemetry::Severity::warning, "rpc.http", "HTTP listener accept polling failed",
-                                   std::array{telemetry::Field{"rpc.socket.error", static_cast<std::int64_t>(error)}});
+                                   std::array{telemetry::Field{"rpc.socket.error", static_cast<std::int64_t>(error)},
+                                              telemetry::Field{"recode.rpc.socket.error_name",
+                                                               std::string{socket_error_name(error)}}});
                 break;
             }
             const auto client = ::accept(listener_, nullptr, nullptr);
@@ -456,7 +598,9 @@ private:
                     break;
                 telemetry::log(
                     telemetry::Severity::warning, "rpc.http", "HTTP client could not be accepted",
-                    std::array{telemetry::Field{"rpc.socket.error", static_cast<std::int64_t>(socket_error())}});
+                    std::array{telemetry::Field{"rpc.socket.error", static_cast<std::int64_t>(socket_error())},
+                               telemetry::Field{"recode.rpc.socket.error_name",
+                                                std::string{socket_error_name(socket_error())}}});
                 continue;
             }
             serve_client(client);
@@ -467,52 +611,154 @@ private:
     /// Validates one HTTP client, authenticates RPC access, and dispatches the JSON-RPC body.
     /// @param client RPC client connection that receives the response or notification.
     void serve_client(NativeSocket client) noexcept {
+        const auto operation_id = telemetry::make_operation_id();
+        telemetry::Span span{"rpc.http.request", operation_id, telemetry::SpanKind::server, "rpc.http"};
+        std::string_view stage{"request_read"};
+        std::size_t request_body_bytes{};
+        int response_status{};
+        const auto send_response = [&](int status, std::string_view reason, std::string_view body,
+                                       std::string_view content_type, std::string_view outcome) {
+            // Response writes are a separate boundary because a valid handler result can still fail at the socket.
+            stage = "response_write";
+            response_status = status;
+            span.attribute("http.response.status_code", static_cast<std::int64_t>(status));
+            span.attribute("http.response.body_bytes", static_cast<std::int64_t>(body.size()));
+            try {
+                write_response(client, status, reason, body, content_type);
+            } catch (const std::exception& error) {
+                span.attribute("rpc.http.failure_stage", "response_write");
+                span.exception("std.exception", error.what());
+                telemetry::log(telemetry::Severity::error, "rpc.http", "HTTP response could not be delivered",
+                               std::array{telemetry::Field{"rpc.http.failure_stage", std::string{"response_write"}},
+                                          telemetry::Field{"http.response.status_code",
+                                                           static_cast<std::int64_t>(status)}});
+                throw;
+            } catch (...) {
+                span.attribute("rpc.http.failure_stage", "response_write");
+                span.exception("unknown", "HTTP response write threw a non-standard exception");
+                telemetry::log(telemetry::Severity::error, "rpc.http", "HTTP response could not be delivered",
+                               std::array{telemetry::Field{"rpc.http.failure_stage", std::string{"response_write"}},
+                                          telemetry::Field{"http.response.status_code",
+                                                           static_cast<std::int64_t>(status)}});
+                throw;
+            }
+            span.result(outcome);
+        };
         try {
             const auto request = read_request(client);
+            request_body_bytes = request.body.size();
+            const auto method_category = request.method == "GET" || request.method == "POST" ? request.method : "other";
+            const auto route_category = request.method == "GET" && request.target == "/health" ? "health"
+                                      : request.method == "POST" && request.target == "/rpc" ? "rpc"
+                                                                                             : "other";
+            span.attribute("http.request.method", method_category);
+            span.attribute("http.route", route_category);
+            span.attribute("http.request.body_bytes", static_cast<std::int64_t>(request_body_bytes));
             if (request.method == "GET" && request.target == "/health") {
-                write_response(
-                    client, 200, "OK",
-                    object({{"status", "ready"}, {"instanceId", instance_id_}, {"worktree", worktree_}}).stringify());
+                stage = "health_response";
+                send_response(200, "OK",
+                              object({{"status", "ready"}, {"instanceId", instance_id_}, {"worktree", worktree_}})
+                                  .stringify(),
+                              "application/json; charset=utf-8", "health_response");
                 return;
             }
             if (request.method != "POST" || request.target != "/rpc") {
-                write_response(client, 404, "Not Found", R"({"error":"Use POST /rpc or GET /health"})");
+                span.attribute("rpc.http.rejection_category", "route_not_found");
+                const auto diagnostic = record_http_diagnostic(span, "route_not_found");
+                log_http_diagnostic("HTTP route was rejected", "route_not_found", diagnostic, 404);
+                send_response(404, "Not Found", R"({"error":"Use POST /rpc or GET /health"})",
+                              "application/json; charset=utf-8", "route_not_found");
                 return;
             }
+            stage = "authentication";
             const auto authorization = request.headers.find("authorization");
             const auto supplied =
                 authorization == request.headers.end() ? std::string_view{} : std::string_view{authorization->second};
             const auto expected = "Bearer " + auth_token_;
             if (!http::Authentication::token_matches(supplied, expected)) {
-                write_response(client, 401, "Unauthorized", R"({"error":"Valid bearer authorization is required"})");
+                span.attribute("rpc.http.rejection_category", "authentication_failed");
+                const auto diagnostic = record_http_diagnostic(span, "authentication_failed");
+                log_http_diagnostic("HTTP RPC authentication was rejected", "authentication_failed", diagnostic,
+                                    401);
+                send_response(401, "Unauthorized", R"({"error":"Valid bearer authorization is required"})",
+                              "application/json; charset=utf-8", "authentication_failed");
                 return;
             }
 
             JsonValue response;
+            std::string_view outcome{"rpc_dispatched"};
             try {
+                stage = "json_parse";
                 const auto rpc_request = JsonValue::parse(request.body);
+                stage = "rpc_dispatch";
                 const auto rpc_response = server_.process(rpc_request, "http");
                 if (!rpc_response) {
-                    write_response(client, 204, "No Content", {}, "application/json; charset=utf-8");
+                    send_response(204, "No Content", {}, "application/json; charset=utf-8", "notification_dispatched");
                     return;
                 }
                 response = *rpc_response;
             } catch (const std::exception& error) {
+                if (stage != "json_parse")
+                    throw;
+                span.attribute("rpc.http.failure_stage", "json_parse");
+                span.attribute("rpc.http.rejection_category", "invalid_json");
+                span.attribute("http.request.body_bytes", static_cast<std::int64_t>(request_body_bytes));
+                const auto diagnostic = record_http_diagnostic(span, "invalid_json");
+                log_http_diagnostic("HTTP RPC body contained invalid JSON", "invalid_json", diagnostic, 400,
+                                    request_body_bytes);
+                outcome = "invalid_json";
                 response = object({{"jsonrpc", "2.0"},
                                    {"id", nullptr},
                                    {"error", object({{"code", std::int64_t{-32700}}, {"message", error.what()}})}});
             }
-            write_response(client, 200, "OK", response.stringify());
-        } catch (const std::exception& error) {
-            telemetry::log(telemetry::Severity::warning, "rpc.http", "HTTP request was rejected",
-                           std::array{telemetry::Field{"rpc.error.type", std::string{"invalid_http_request"}}});
+            stage = "response_write";
+            send_response(200, "OK", response.stringify(), "application/json; charset=utf-8", outcome);
+        } catch (const HttpRequestReadError& error) {
+            constexpr int bad_request_status = 400;
+            span.attribute("rpc.http.failure_stage", "http_framing");
+            span.attribute("rpc.http.failure_category", error.category());
+            if (const auto known_body_bytes = error.known_body_bytes())
+                span.attribute("http.request.body_bytes_known", static_cast<std::int64_t>(*known_body_bytes));
+            const auto diagnostic = record_http_diagnostic(span, error.category());
+            log_http_diagnostic("HTTP request framing or size limit was rejected", error.category(), diagnostic,
+                                bad_request_status, error.known_body_bytes());
+            span.fail("HTTP request framing or size limit was rejected");
+            const auto failure_response =
+                object({{"error", "Invalid HTTP request"}, {"detail", error.what()}}).stringify();
             try {
-                write_response(client, 400, "Bad Request",
-                               object({{"error", "Invalid HTTP request"}, {"detail", error.what()}}).stringify());
+                send_response(bad_request_status, "Bad Request", failure_response,
+                              "application/json; charset=utf-8", error.category());
             } catch (...) {
+                // The typed framing failure is already recorded; contain a second failure while writing its response.
+            }
+        } catch (const std::exception& error) {
+            span.attribute("rpc.http.failure_stage", stage);
+            const auto error_category = stage == "response_write" ? std::string_view{"response_write"}
+                                         : stage == "rpc_dispatch" ? std::string_view{"rpc_dispatch_failure"}
+                                                                   : std::string_view{"invalid_http_request"};
+            span.attribute("rpc.http.error_category", error_category);
+            span.attribute("http.request.body_bytes", static_cast<std::int64_t>(request_body_bytes));
+            if (stage == "response_write") {
+                span.fail("HTTP response could not be delivered");
+                return;
+            }
+            const auto diagnostic = record_http_diagnostic(span, error_category);
+            log_http_diagnostic("HTTP request processing failed", error_category, diagnostic,
+                                response_status == 0 ? 400 : response_status, request_body_bytes);
+            span.fail("HTTP request could not be parsed or dispatched");
+            const auto failure_response =
+                object({{"error", "Invalid HTTP request"}, {"detail", error.what()}}).stringify();
+            try {
+                send_response(400, "Bad Request", failure_response, "application/json; charset=utf-8",
+                              "invalid_http_request");
+            } catch (...) {
+                // The original request failure is already recorded; a second write failure stays contained here.
             }
         } catch (...) {
-            telemetry::log(telemetry::Severity::warning, "rpc.http", "HTTP request failed unexpectedly");
+            span.attribute("rpc.http.failure_stage", stage);
+            span.exception("unknown", "HTTP request processing threw a non-standard exception");
+            telemetry::log(telemetry::Severity::error, "rpc.http", "HTTP request processing failed unexpectedly",
+                           std::array{telemetry::Field{"rpc.http.failure_stage", std::string{stage}}});
         }
     }
 
@@ -542,6 +788,8 @@ private:
     bool started_{};
     /// Whether discovery files receive restricted filesystem permissions.
     bool restrict_discovery_permissions_{};
+    /// Fixed per-category occurrence totals used to rate-limit repeated HTTP rejection logs.
+    std::array<std::atomic_uint64_t, 16> http_diagnostic_counts_{};
 #if defined(_WIN32)
     /// Indicates that Winsock startup succeeded and socket cleanup is required.
     bool sockets_initialized_{};

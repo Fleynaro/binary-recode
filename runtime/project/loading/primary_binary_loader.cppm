@@ -56,6 +56,13 @@ public:
          std::shared_ptr<const core::ArchitectureDescription>& architecture,
          const std::shared_ptr<project_projections::SoftwareModelProjection>& projection, telemetry::Span& span,
          Commit&& commit, DecodeEntry&& decode_entry) {
+        span.attribute("recode.pe.input.artifact_id", config.primary_artifact.id.value());
+        span.attribute("recode.pe.input.artifact_digest",
+                       config.primary_artifact.sha256.empty() ? "unavailable" : config.primary_artifact.sha256);
+        span.attribute("recode.pe.input.format",
+                       config.primary_artifact.format.empty() ? "unknown" : config.primary_artifact.format);
+        span.attribute("recode.pe.input.byte_size_bytes",
+                       static_cast<std::int64_t>(config.primary_artifact.byte_size));
         if (state.status == ProjectStatus::closed) {
             span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
@@ -65,17 +72,22 @@ public:
         auto loaded = loader.load(config.primary_artifact, config.load_options);
         if (!loaded) {
             state.status = ProjectStatus::failed;
-            span.fail("PE load failed");
+            span.fail(loaded.error(), "pe_parse_load");
             return std::unexpected(loaded.error());
         }
         auto image = loader.open(config.primary_artifact.locator, config.load_options);
         if (!image) {
             state.status = ProjectStatus::failed;
-            span.fail("PE image open failed");
+            span.fail(image.error(), "pe_image_open");
             return std::unexpected(image.error());
         }
         image_output = std::move(*image);
         architecture = std::make_shared<core::ArchitectureDescription>(loaded->architecture);
+        span.attribute("recode.pe.processor.language_id", architecture->language_id);
+        span.attribute("recode.pe.processor.compiler_spec_id", architecture->compiler_spec_id);
+        span.attribute("recode.pe.processor.architecture_id", architecture->architecture_id);
+        span.attribute("recode.pe.processor.pointer_size_bytes", static_cast<std::int64_t>(architecture->pointer_size));
+        span.attribute("recode.pe.processor.big_endian", architecture->big_endian);
         std::vector<core::events::EventDraft> drafts;
         drafts.push_back(core::events::project_inputs_changed(config.id, config.primary_artifact, correlation));
         for (const auto& region : image_output->regions())
@@ -84,24 +96,43 @@ public:
             drafts.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
         for (const auto& symbol : loaded->imported_symbols)
             drafts.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
+        telemetry::Span initial_commit_span{"project.load.initial_commit", telemetry::current_operation_id(),
+                                            telemetry::SpanKind::internal, "project"};
+        initial_commit_span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
         if (const auto committed = commit(drafts, std::nullopt); !committed) {
             state.status = ProjectStatus::failed;
-            span.fail("Initial project facts could not be committed");
+            initial_commit_span.fail(committed.error(), "initial_fact_commit");
+            span.fail(committed.error(), "initial_fact_commit");
             return std::unexpected(committed.error());
         }
+        initial_commit_span.result("committed");
         if (config.sleigh_specification.empty())
             config.sleigh_specification = std::filesystem::path(SLEIGH_RUNTIME_SPECIFICATION_DIR) / "x86-64.sla";
+        telemetry::Span decoder_open_span{"project.load.decoder_open", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "sleigh"};
+        // Keep the decoder identity useful for reproduction without exposing the machine-local SLA directory.
+        const auto sla_filename = config.sleigh_specification.filename().string();
+        decoder_open_span.attribute("recode.sleigh.sla_filename", sla_filename.empty() ? "unavailable" : sla_filename);
+        decoder_open_span.attribute("recode.sleigh.language_id", architecture->language_id);
+        decoder_open_span.attribute("recode.sleigh.compiler_spec_id", architecture->compiler_spec_id);
         auto decoder = sleigh_service::SleighService::open(config.sleigh_specification, worker_pool);
         if (!decoder) {
-            span.fail("Sleigh specification could not be loaded");
+            decoder_open_span.fail(decoder.error(), "decoder_acquisition");
+            span.fail(decoder.error(), "decoder_acquisition");
             return std::unexpected(decoder.error());
         }
         decoder_output = std::move(*decoder);
+        decoder_open_span.result("opened");
+        telemetry::Span entry_resolve_span{"project.load.entry_resolve", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "pe_loader"};
         auto entry = image_output->entry_point();
         if (!entry) {
-            span.fail("PE entry point could not be resolved");
+            entry_resolve_span.fail(entry.error(), "entry_point_resolution");
+            span.fail(entry.error(), "entry_point_resolution");
             return std::unexpected(entry.error());
         }
+        entry_resolve_span.attribute("recode.decode.entry", core::format_address(*entry));
+        entry_resolve_span.result("resolved");
 
         /// Couples one PE export-derived function snapshot with its bounded decode batch.
         struct FunctionSeed {
@@ -116,20 +147,67 @@ public:
             if (symbol.address && image_output->is_executable(*symbol.address))
                 function_boundaries.insert(*symbol.address);
         std::set<core::Address> seed_addresses;
+        std::size_t entry_seed_attempted{};
+        std::size_t export_seed_attempted{};
+        std::size_t entry_seed_accepted{};
+        std::size_t export_seed_accepted{};
+        std::size_t skipped_non_executable{};
+        std::size_t skipped_duplicate{};
+        std::size_t skipped_empty_decode{};
+        std::size_t skipped_empty_body{};
+        std::size_t skipped_invalid_instruction{};
+        std::string skipped_seed_samples;
+        std::size_t skipped_seed_sample_count{};
+        std::size_t skipped_seed_samples_suppressed{};
+        constexpr std::size_t maximum_skipped_seed_samples = 12U;
+        const auto record_seed_skip = [&](std::string_view source, std::string_view reason,
+                                          const core::Address& address) {
+            if (!telemetry::enabled(telemetry::Severity::trace, "project"))
+                return;
+            if (skipped_seed_sample_count >= maximum_skipped_seed_samples) {
+                ++skipped_seed_samples_suppressed;
+                return;
+            }
+            if (!skipped_seed_samples.empty())
+                skipped_seed_samples.push_back(';');
+            skipped_seed_samples.append(source);
+            skipped_seed_samples.push_back(':');
+            skipped_seed_samples.append(reason);
+            skipped_seed_samples.push_back(':');
+            skipped_seed_samples.append(core::format_address(address));
+            ++skipped_seed_sample_count;
+        };
         // Each executable PE export is a deterministic seed; duplicate RVAs are
         // intentionally coalesced before event creation.
-        const auto add_seed = [&](core::Address address, std::string name) -> core::Result<void> {
-            if (!image_output->is_executable(address) || !seed_addresses.insert(address).second)
+        const auto add_seed = [&](core::Address address, std::string name, std::string_view source) -> core::Result<void> {
+            if (source == "entry")
+                ++entry_seed_attempted;
+            else
+                ++export_seed_attempted;
+            if (!image_output->is_executable(address)) {
+                ++skipped_non_executable;
+                record_seed_skip(source, "non_executable", address);
                 return {};
+            }
+            if (!seed_addresses.insert(address).second) {
+                ++skipped_duplicate;
+                record_seed_skip(source, "duplicate_address", address);
+                return {};
+            }
             const auto next_boundary = function_boundaries.upper_bound(address);
             auto body =
                 decode_entry(address, correlation,
                              next_boundary == function_boundaries.end() ? std::nullopt
                                                                         : std::optional<core::Address>{*next_boundary});
-            if (!body)
+            if (!body) {
+                span.fail(body.error(), "seed_decode");
                 return std::unexpected(body.error());
-            if (body->instructions.empty())
+            }
+            if (body->instructions.empty()) {
+                ++skipped_empty_decode;
+                record_seed_skip(source, "no_decoded_instructions", address);
                 return {};
+            }
             core::FunctionSnapshot function;
             function.key =
                 core::FunctionKey{core::EntityId{core::make_identifier("function", address.offset)}, address};
@@ -142,19 +220,28 @@ public:
                 const auto instruction = core::materialize_decoded_instruction(
                     decoded_instruction, core::Address{address.space, decoded_instruction.address});
                 if (instruction.length == 0 ||
-                    instruction.length > std::numeric_limits<std::uint64_t>::max() - instruction.key.address.offset)
+                    instruction.length > std::numeric_limits<std::uint64_t>::max() - instruction.key.address.offset) {
+                    ++skipped_invalid_instruction;
                     continue;
+                }
                 function.instruction_starts.push_back(instruction.key.address.offset);
                 const auto end = instruction.key.address.offset + instruction.length - 1;
                 function.body.add(
                     core::AddressRange{instruction.key.address, core::Address{instruction.key.address.space, end}});
                 decoded_instructions.push_back(instruction);
             }
-            if (function.body.empty())
+            if (function.body.empty()) {
+                ++skipped_empty_body;
+                record_seed_skip(source, "no_valid_body_ranges", address);
                 return {};
+            }
             // Entry/export decoding already knows branch targets, so persist its CFG before optional analyzers run.
             function.blocks = core::build_basic_blocks(function, decoded_instructions);
             seeds.push_back(FunctionSeed{std::move(function), std::move(*body)});
+            if (source == "entry")
+                ++entry_seed_accepted;
+            else
+                ++export_seed_accepted;
             return {};
         };
 
@@ -162,18 +249,68 @@ public:
         for (const auto& symbol : loaded->exported_symbols)
             if (symbol.address && symbol.address->offset == entry->offset && !symbol.name.empty())
                 entry_name = symbol.name;
-        if (const auto seeded = add_seed(*entry, std::move(entry_name)); !seeded) {
+        telemetry::Span seed_span{"project.load.seed_decode", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "project"};
+        if (const auto seeded = add_seed(*entry, std::move(entry_name), "entry"); !seeded) {
             state.status = ProjectStatus::failed;
-            span.fail("PE entry-point decode failed");
+            seed_span.fail(seeded.error(), "entry_seed_decode");
+            span.fail(seeded.error(), "entry_seed_decode");
             return std::unexpected(seeded.error());
         }
         for (const auto& symbol : loaded->exported_symbols)
             if (symbol.address && !symbol.name.empty())
-                if (const auto seeded = add_seed(*symbol.address, symbol.name); !seeded) {
+                if (const auto seeded = add_seed(*symbol.address, symbol.name, "export"); !seeded) {
                     state.status = ProjectStatus::failed;
-                    span.fail("Exported-function decode failed");
+                    seed_span.fail(seeded.error(), "export_seed_decode");
+                    span.fail(seeded.error(), "export_seed_decode");
                     return std::unexpected(seeded.error());
                 }
+        seed_span.attribute("recode.function.seed.attempted_entry_count",
+                            static_cast<std::int64_t>(entry_seed_attempted));
+        seed_span.attribute("recode.function.seed.accepted_entry_count",
+                            static_cast<std::int64_t>(entry_seed_accepted));
+        seed_span.attribute("recode.function.seed.attempted_export_count",
+                            static_cast<std::int64_t>(export_seed_attempted));
+        seed_span.attribute("recode.function.seed.accepted_export_count",
+                            static_cast<std::int64_t>(export_seed_accepted));
+        seed_span.attribute("recode.function.seed.skipped_non_executable_count",
+                            static_cast<std::int64_t>(skipped_non_executable));
+        seed_span.attribute("recode.function.seed.skipped_duplicate_count",
+                            static_cast<std::int64_t>(skipped_duplicate));
+        seed_span.attribute("recode.function.seed.skipped_empty_decode_count",
+                            static_cast<std::int64_t>(skipped_empty_decode));
+        seed_span.attribute("recode.function.seed.skipped_empty_body_count",
+                            static_cast<std::int64_t>(skipped_empty_body));
+        seed_span.attribute("recode.function.seed.skipped_invalid_instruction_count",
+                            static_cast<std::int64_t>(skipped_invalid_instruction));
+        seed_span.result(seeds.empty() ? "no_accepted_seeds" : "seeds_ready");
+        telemetry::log(telemetry::Severity::debug, "project", "Primary binary function seed summary",
+                       std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                                  telemetry::Field{"recode.function.seed.attempted_entry_count",
+                                                   static_cast<std::int64_t>(entry_seed_attempted)},
+                                  telemetry::Field{"recode.function.seed.accepted_entry_count",
+                                                   static_cast<std::int64_t>(entry_seed_accepted)},
+                                  telemetry::Field{"recode.function.seed.attempted_export_count",
+                                                   static_cast<std::int64_t>(export_seed_attempted)},
+                                  telemetry::Field{"recode.function.seed.accepted_export_count",
+                                                   static_cast<std::int64_t>(export_seed_accepted)},
+                                  telemetry::Field{"recode.function.seed.skipped_non_executable_count",
+                                                   static_cast<std::int64_t>(skipped_non_executable)},
+                                  telemetry::Field{"recode.function.seed.skipped_duplicate_count",
+                                                   static_cast<std::int64_t>(skipped_duplicate)},
+                                  telemetry::Field{"recode.function.seed.skipped_empty_decode_count",
+                                                   static_cast<std::int64_t>(skipped_empty_decode)},
+                                  telemetry::Field{"recode.function.seed.skipped_empty_body_count",
+                                                   static_cast<std::int64_t>(skipped_empty_body)},
+                                  telemetry::Field{"recode.function.seed.skipped_invalid_instruction_count",
+                                                   static_cast<std::int64_t>(skipped_invalid_instruction)}});
+        telemetry::log(telemetry::Severity::trace, "project", "Skipped binary function seed samples",
+                       std::array{telemetry::Field{"recode.function.seed.skip_samples",
+                                                   std::move(skipped_seed_samples)},
+                                  telemetry::Field{"recode.function.seed.skip_sample_limit",
+                                                   static_cast<std::int64_t>(maximum_skipped_seed_samples)},
+                                  telemetry::Field{"recode.function.seed.skip_samples_suppressed",
+                                                   static_cast<std::int64_t>(skipped_seed_samples_suppressed)}});
 
         if (!seeds.empty()) {
             std::vector<core::events::EventDraft> listing;
@@ -228,10 +365,15 @@ public:
                 }
                 listing.insert(listing.end(), candidate_events->begin(), candidate_events->end());
             }
+            telemetry::Span listing_commit_span{"project.load.listing_commit", telemetry::current_operation_id(),
+                                                 telemetry::SpanKind::internal, "project"};
+            listing_commit_span.attribute("recode.event.count", static_cast<std::int64_t>(listing.size()));
             if (const auto committed = commit(listing, std::nullopt); !committed) {
-                span.fail("Decoded project facts could not be committed");
+                listing_commit_span.fail(committed.error(), "listing_publication");
+                span.fail(committed.error(), "listing_publication");
                 return std::unexpected(committed.error());
             }
+            listing_commit_span.result("committed");
             decompiler = std::make_shared<decompiler_service::DecompilerService>(config.sleigh_specification,
                                                                                  projection, image_output, worker_pool);
             state.status = ProjectStatus::ready;

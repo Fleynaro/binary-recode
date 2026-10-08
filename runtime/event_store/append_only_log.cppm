@@ -9,11 +9,13 @@ import recode.core.events.event;
 import recode.core.diagnostics;
 import recode.runtime.event_store.codec;
 import recode.runtime.storage.retained_blob_store;
+import recode.runtime.telemetry;
 
 export namespace recode::runtime::event_store {
 
 namespace core = recode::core;
 namespace storage = recode::runtime::storage;
+namespace telemetry = recode::runtime::telemetry;
 
 /// Names deterministic write boundaries used to exercise event-log rollback and retry behavior.
 enum class EventLogAppendFaultPoint : std::uint8_t {
@@ -67,18 +69,38 @@ public:
     /// @return Recovered append-only log or a storage diagnostic.
     [[nodiscard]] static core::Result<std::shared_ptr<AppendOnlyLog>> open(std::filesystem::path path,
                                                                            AppendOnlyLogOptions options) {
-        if (options.inline_payload_limit_bytes > storage::maximum_retained_payload_bytes)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "The event payload inline limit exceeds the retained size limit"));
+        telemetry::Span span{"event_store.open", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "event_store"};
+        span.attribute("recode.event_store.file_name", "events.log");
+        span.attribute("recode.event_store.inline_payload_limit_bytes",
+                       static_cast<std::int64_t>(options.inline_payload_limit_bytes));
+        if (options.inline_payload_limit_bytes > storage::maximum_retained_payload_bytes) {
+            auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                           "The event payload inline limit exceeds the retained size limit");
+            span.attribute("recode.event_store.open.failure_stage", "validate_inline_limit");
+            span.fail(error.message);
+            return std::unexpected(std::move(error));
+        }
         const auto retained_root = path.parent_path() / "event-blobs";
+        telemetry::Span blob_span{"event_store.open.retained_blobs", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "storage"};
         auto blobs = storage::RetainedBlobStore::open(retained_root, std::move(options.retained_blob_fault_injector));
-        if (!blobs)
+        if (!blobs) {
+            blob_span.fail(blobs.error().message);
+            span.attribute("recode.event_store.open.failure_stage", "retained_blob_store");
+            span.fail("Event log could not open retained-payload storage");
             return std::unexpected(blobs.error());
+        }
+        blob_span.result("opened");
         auto result =
             std::shared_ptr<AppendOnlyLog>(new AppendOnlyLog(std::move(path), std::move(options.append_fault_injector),
                                                              std::move(*blobs), options.inline_payload_limit_bytes));
-        if (const auto recovered = result->recover(); !recovered)
+        if (const auto recovered = result->recover(); !recovered) {
+            span.attribute("recode.event_store.open.failure_stage", "recovery");
+            span.fail("Event log recovery did not complete");
             return std::unexpected(recovered.error());
+        }
+        span.result("opened_and_recovered");
         return result;
     }
 
@@ -87,28 +109,104 @@ public:
     /// @param drafts Event drafts to append and apply in one commit.
     [[nodiscard]] core::Result<core::contracts::AppendResult>
     append(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts) override {
-        std::scoped_lock lock(mutex_);
+        telemetry::Span span{"event_store.append", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "event_store"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.event_store.append.input_draft_count", static_cast<std::int64_t>(drafts.size()));
+        const auto append_started = std::chrono::steady_clock::now();
+        const auto lock_wait_started = std::chrono::steady_clock::now();
+        std::unique_lock lock(mutex_);
+        const auto writer_lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - lock_wait_started);
+        span.attribute("recode.event_store.append.writer_lock_wait_ms",
+                       static_cast<std::int64_t>(writer_lock_wait.count()));
+        std::size_t existing_duplicate_count{};
+        std::size_t in_batch_duplicate_count{};
+        std::size_t retained_payload_count{};
+        std::uint64_t retained_payload_bytes{};
+        std::map<std::string, std::size_t> event_type_counts;
+        /// Serializes the capped event-family histogram without introducing one attribute per arbitrary type.
+        const auto event_type_summary = [&event_type_counts] {
+            std::string summary;
+            for (const auto& [event_type, count] : event_type_counts) {
+                if (!summary.empty())
+                    summary.push_back(',');
+                summary.append(event_type);
+                summary.push_back('=');
+                summary.append(std::to_string(count));
+            }
+            return summary;
+        };
+        std::size_t sequence_samples_suppressed{};
+        std::string sequence_samples;
+        /// Releases the writer lock before exporting a structured diagnostic and preserves the reached commit state.
+        const auto fail_append = [&](std::string_view stage, const core::Error& diagnostic,
+                                     bool history_committed = false,
+                                     std::string_view commit_state = "not_committed")
+            -> core::Result<core::contracts::AppendResult> {
+            span.attribute("recode.event_store.append.failure_stage", stage);
+            span.attribute("recode.error.code", core::diagnostic_code_name(diagnostic.code));
+            span.attribute("recode.event_store.append.history_committed", history_committed);
+            span.attribute("recode.event_store.append.commit_state", commit_state);
+            span.attribute("recode.event_store.append.existing_idempotent_duplicate_count",
+                           static_cast<std::int64_t>(existing_duplicate_count));
+            span.attribute("recode.event_store.append.in_batch_duplicate_count",
+                           static_cast<std::int64_t>(in_batch_duplicate_count));
+            span.attribute("recode.event_store.append.event_type_counts", event_type_summary());
+            if (!sequence_samples.empty())
+                span.attribute("recode.event_store.append.sequence_samples", sequence_samples);
+            span.attribute("recode.event_store.append.sequence_samples_suppressed_count",
+                           static_cast<std::int64_t>(sequence_samples_suppressed));
+            span.fail("Event-log append failed during " + std::string{stage});
+            // Structured export may enqueue or allocate; never make an append error hold the single-writer lock for it.
+            if (lock.owns_lock())
+                lock.unlock();
+            telemetry::log(history_committed ? telemetry::Severity::warning : telemetry::Severity::error,
+                           "event_store", "Event-log append did not return a complete result",
+                           std::array{telemetry::Field{"recode.project.id", project.value()},
+                                      telemetry::Field{"recode.event_store.append.failure_stage", std::string{stage}},
+                                      telemetry::Field{"recode.event_store.append.history_committed", history_committed},
+                                      telemetry::Field{"recode.error.code",
+                                                       std::string{core::diagnostic_code_name(diagnostic.code)}},
+                                      telemetry::Field{"recode.error.message", diagnostic.message},
+                                      telemetry::Field{"recode.error.remediation", diagnostic.remediation},
+                                      telemetry::Field{"recode.event_store.append.event_type_counts",
+                                                       event_type_summary()}});
+            return std::unexpected(diagnostic);
+        };
         if (closed_)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Event store is closed"));
+            return fail_append("validate_open", core::Error::make(core::DiagnosticCode::project_closed,
+                                                                   "Event store is closed"));
         const auto previous = records_.empty() ? 0 : records_.back().global_sequence;
+        span.attribute("recode.project.revision.before", static_cast<std::int64_t>(previous));
         core::contracts::AppendResult result{core::Revision{previous}, core::Revision{previous}, {}};
         std::vector<core::events::EventEnvelope> staged_events;
         auto staged_next_sequence = next_sequence_;
         auto committed_sequence = previous;
+        const auto draft_classification_started = std::chrono::steady_clock::now();
         for (const auto& draft : drafts) {
+            if (event_type_counts.contains(draft.event_type))
+                ++event_type_counts[draft.event_type];
+            else if (event_type_counts.size() < 15U)
+                event_type_counts.emplace(draft.event_type, 1U);
+            else
+                ++event_type_counts["other"];
             if (draft.project != project)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Event draft belongs to a different project"));
+                return fail_append("validate_project",
+                                   core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Event draft belongs to a different project"));
             const auto duplicate = std::ranges::find_if(records_, [&](const auto& record) {
                 return !draft.idempotency_key.empty() && record.project == project &&
                        record.idempotency_key == draft.idempotency_key;
             });
             if (duplicate != records_.end()) {
                 if (!draft_matches_event(draft, *duplicate))
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::conflict,
-                                          "An event idempotency key was reused for different event content",
-                                          "Use a new command or producer-run identity for the distinct event."));
+                    return fail_append("idempotency_content_check",
+                                       core::Error::make(
+                                           core::DiagnosticCode::conflict,
+                                           "An event idempotency key was reused for different event content",
+                                           "Use a new command or producer-run identity for the distinct event."));
+                ++existing_duplicate_count;
                 result.batch.events.push_back(*duplicate);
                 committed_sequence = std::max(committed_sequence, duplicate->global_sequence);
                 continue;
@@ -118,10 +216,12 @@ public:
             });
             if (staged_duplicate != staged_events.end()) {
                 if (!draft_matches_event(draft, *staged_duplicate))
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::conflict,
-                                          "An event batch reused one idempotency key for different event content",
-                                          "Give each distinct event in the batch its own stable idempotency key."));
+                    return fail_append("batch_idempotency_content_check",
+                                       core::Error::make(
+                                           core::DiagnosticCode::conflict,
+                                           "An event batch reused one idempotency key for different event content",
+                                           "Give each distinct event in the batch its own stable idempotency key."));
+                ++in_batch_duplicate_count;
                 result.batch.events.push_back(*staged_duplicate);
                 committed_sequence = std::max(committed_sequence, staged_duplicate->global_sequence);
                 continue;
@@ -147,15 +247,46 @@ public:
             committed_sequence = std::max(committed_sequence, event.global_sequence);
             staged_events.push_back(std::move(event));
         }
+        span.attribute("recode.event_store.append.draft_classification_ms",
+                       static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::steady_clock::now() - draft_classification_started)
+                                                     .count()));
+        if (telemetry::enabled(telemetry::Severity::trace, "event_store")) {
+            constexpr std::size_t maximum_sequence_samples = 16U;
+            const auto sample_count = std::min(staged_events.size(), maximum_sequence_samples);
+            for (std::size_t index = 0; index < sample_count; ++index) {
+                if (!sequence_samples.empty())
+                    sequence_samples.push_back(',');
+                sequence_samples.append(staged_events[index].event_type);
+                sequence_samples.push_back('@');
+                sequence_samples.append(std::to_string(staged_events[index].global_sequence));
+            }
+            sequence_samples_suppressed = staged_events.size() - sample_count;
+            span.attribute("recode.event_store.append.sequence_samples", sequence_samples);
+            span.attribute("recode.event_store.append.sequence_sample_limit",
+                           static_cast<std::int64_t>(maximum_sequence_samples));
+            span.attribute("recode.event_store.append.sequence_samples_suppressed_count",
+                           static_cast<std::int64_t>(sequence_samples_suppressed));
+        }
+        const auto duplicate_event_count = existing_duplicate_count + in_batch_duplicate_count;
 
         if (!staged_events.empty()) {
             // Validate the whole command first; otherwise a later conflict could leave a needless retained blob.
+            const auto retained_payload_started = std::chrono::steady_clock::now();
             for (auto& event : staged_events) {
                 if (event.payload.size() > inline_payload_limit_bytes_) {
                     auto retained = blob_store_->put(event.payload);
-                    if (!retained)
-                        return std::unexpected(retained.error());
+                    if (!retained) {
+                        span.attribute("recode.event_store.append.retained_payload_prepare_ms",
+                                       static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                     std::chrono::steady_clock::now() -
+                                                                     retained_payload_started)
+                                                                     .count()));
+                        return fail_append("retained_payload_put", retained.error());
+                    }
                     event.payload_reference = std::move(*retained);
+                    ++retained_payload_count;
+                    retained_payload_bytes += event.payload_length;
                 }
                 event.checksum = core::events::checksum(EventCodec::encode(event));
                 // The caller sees the same hydrated payload and reference as projection/replay readers.
@@ -163,27 +294,57 @@ public:
                     if (returned.event_id == event.event_id)
                         returned = event;
             }
+            span.attribute("recode.event_store.append.retained_payload_prepare_ms",
+                           static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                         std::chrono::steady_clock::now() - retained_payload_started)
+                                                         .count()));
             std::error_code size_error;
             const auto original_size = std::filesystem::file_size(path_, size_error);
             if (size_error)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to determine the event-log append position"));
+                return fail_append("measure_log_size",
+                                   core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to determine the event-log append position"));
+            const auto batch_encoding_started = std::chrono::steady_clock::now();
             const auto batch_payload = encode_batch(staged_events);
+            span.attribute("recode.event_store.append.batch_encoding_ms",
+                           static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                         std::chrono::steady_clock::now() - batch_encoding_started)
+                                                         .count()));
             if (!batch_payload)
-                return std::unexpected(batch_payload.error());
+                return fail_append("encode_batch", batch_payload.error());
+            span.attribute("recode.event_store.append.encoded_payload_bytes",
+                           static_cast<std::int64_t>(batch_payload->size()));
+            span.attribute("recode.event_store.append.frame_bytes",
+                           static_cast<std::int64_t>(magic_.size() + sizeof(std::uint32_t) + sizeof(std::uint64_t) +
+                                                     sizeof(std::uint32_t) + batch_payload->size()));
 
+            const auto frame_write_started = std::chrono::steady_clock::now();
             std::ofstream output(path_, std::ios::binary | std::ios::app);
-            if (!output)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to open events.log for append",
-                                                         "Check the project directory permissions."));
+            if (!output) {
+                span.attribute("recode.event_store.append.frame_write_flush_ms",
+                               static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                             std::chrono::steady_clock::now() - frame_write_started)
+                                                             .count()));
+                return fail_append("open_for_append",
+                                   core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to open events.log for append",
+                                                     "Check the project directory permissions."));
+            }
             const auto frame_checksum = core::events::checksum(*batch_payload);
             if (!write_frame(output, *batch_payload, frame_checksum, format_version_, fault_injector_)) {
+                span.attribute("recode.event_store.append.frame_write_flush_ms",
+                               static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                             std::chrono::steady_clock::now() - frame_write_started)
+                                                             .count()));
                 output.close();
-                if (const auto rollback = rollback_incomplete_append(original_size); !rollback)
-                    return std::unexpected(rollback.error());
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::io_failure, "Unable to append a complete event batch"));
+                if (const auto rollback = rollback_incomplete_append(original_size); !rollback) {
+                    span.attribute("recode.event_store.append.rollback_confirmed", false);
+                    return fail_append("rollback_after_frame_write", rollback.error(), false, "unknown");
+                }
+                span.attribute("recode.event_store.append.rollback_confirmed", true);
+                return fail_append("write_frame", core::Error::make(
+                                                        core::DiagnosticCode::io_failure,
+                                                        "Unable to append a complete event batch"));
             }
             // The test seam fails before the durability boundary so this path exercises the same rollback as a real
             // stream failure, without sleeping or depending on a read-only filesystem race.
@@ -191,12 +352,24 @@ public:
                 output.setstate(std::ios::badbit);
             output.flush();
             if (!output) {
+                span.attribute("recode.event_store.append.frame_write_flush_ms",
+                               static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                             std::chrono::steady_clock::now() - frame_write_started)
+                                                             .count()));
                 output.close();
-                if (const auto rollback = rollback_incomplete_append(original_size); !rollback)
-                    return std::unexpected(rollback.error());
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush the committed event batch"));
+                if (const auto rollback = rollback_incomplete_append(original_size); !rollback) {
+                    span.attribute("recode.event_store.append.rollback_confirmed", false);
+                    return fail_append("rollback_after_stream_flush_failure", rollback.error(), false, "unknown");
+                }
+                span.attribute("recode.event_store.append.rollback_confirmed", true);
+                return fail_append("stream_flush",
+                                   core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to flush the committed event batch"));
             }
+            span.attribute("recode.event_store.append.frame_write_flush_ms",
+                           static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                         std::chrono::steady_clock::now() - frame_write_started)
+                                                         .count()));
             // A post-flush callback models an acknowledgement lost after the complete frame crossed the stream
             // boundary. Preserve its committed identities and report pending publication; rolling it back could
             // destroy history that a retry or recovery reader is already entitled to observe.
@@ -204,13 +377,73 @@ public:
                 should_inject_fault(fault_injector_, EventLogAppendFaultPoint::after_commit_flush);
             records_.insert(records_.end(), staged_events.begin(), staged_events.end());
             next_sequence_ = staged_next_sequence;
+            span.attribute("recode.event_store.append.commit_state", "stream_flushed_and_indexed");
+            span.attribute("recode.event_store.append.durability", "stream_flush_only");
+            span.attribute("recode.event_store.append.new_event_count", static_cast<std::int64_t>(staged_events.size()));
+            span.attribute("recode.event_store.append.idempotent_duplicate_count",
+                           static_cast<std::int64_t>(duplicate_event_count));
+            span.attribute("recode.event_store.append.existing_idempotent_duplicate_count",
+                           static_cast<std::int64_t>(existing_duplicate_count));
+            span.attribute("recode.event_store.append.in_batch_duplicate_count",
+                           static_cast<std::int64_t>(in_batch_duplicate_count));
+            span.attribute("recode.event_store.append.event_type_counts", event_type_summary());
+            span.attribute("recode.event_store.append.retained_payload_count",
+                           static_cast<std::int64_t>(retained_payload_count));
+            span.attribute("recode.event_store.append.retained_payload_bytes",
+                           static_cast<std::int64_t>(retained_payload_bytes));
+            span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(committed_sequence));
             if (append_acknowledgement_lost)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::committed_projection_pending,
-                    "The event batch is committed to history, but the append acknowledgement was lost",
-                    "Retry the same command with identical idempotency keys or recover the project event history."));
+                return fail_append("post_flush_acknowledgement", core::Error::make(
+                                                                    core::DiagnosticCode::committed_projection_pending,
+                                                                    "The event batch is committed to history, but the append acknowledgement was lost",
+                                                                    "Retry the same command with identical idempotency keys or recover the project event history."),
+                                   true, "committed");
         }
         result.committed_revision = core::Revision{committed_sequence};
+        const bool history_advanced = result.committed_revision.value > result.previous_revision.value;
+        span.attribute("recode.event_store.append.new_event_count", static_cast<std::int64_t>(staged_events.size()));
+        span.attribute("recode.event_store.append.idempotent_duplicate_count",
+                       static_cast<std::int64_t>(duplicate_event_count));
+        span.attribute("recode.event_store.append.existing_idempotent_duplicate_count",
+                       static_cast<std::int64_t>(existing_duplicate_count));
+        span.attribute("recode.event_store.append.in_batch_duplicate_count",
+                       static_cast<std::int64_t>(in_batch_duplicate_count));
+        span.attribute("recode.event_store.append.event_type_counts", event_type_summary());
+        span.attribute("recode.event_store.append.retained_payload_count",
+                       static_cast<std::int64_t>(retained_payload_count));
+        span.attribute("recode.event_store.append.retained_payload_bytes",
+                       static_cast<std::int64_t>(retained_payload_bytes));
+        span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(result.committed_revision.value));
+        span.attribute("recode.event_store.append.durability", staged_events.empty() ? "no_new_frame" : "stream_flush_only");
+        span.result(history_advanced ? (duplicate_event_count == 0U ? "appended" : "appended_with_duplicates")
+                                     : (duplicate_event_count == 0U ? "empty" : "idempotent_replay"));
+        // Release the serialized append lane before the structured record touches the SDK logger.
+        lock.unlock();
+        telemetry::log(telemetry::Severity::debug, "event_store", "Event-log append completed",
+                       std::array{telemetry::Field{"recode.project.id", project.value()},
+                                  telemetry::Field{"recode.event_store.append.input_draft_count",
+                                                   static_cast<std::int64_t>(drafts.size())},
+                                  telemetry::Field{"recode.event_store.append.new_event_count",
+                                                   static_cast<std::int64_t>(staged_events.size())},
+                                  telemetry::Field{"recode.event_store.append.idempotent_duplicate_count",
+                                                   static_cast<std::int64_t>(duplicate_event_count)},
+                                  telemetry::Field{"recode.event_store.append.existing_idempotent_duplicate_count",
+                                                   static_cast<std::int64_t>(existing_duplicate_count)},
+                                  telemetry::Field{"recode.event_store.append.in_batch_duplicate_count",
+                                                   static_cast<std::int64_t>(in_batch_duplicate_count)},
+                                  telemetry::Field{"recode.event_store.append.event_type_counts",
+                                                   event_type_summary()},
+                                  telemetry::Field{"recode.event_store.append.retained_payload_count",
+                                                   static_cast<std::int64_t>(retained_payload_count)},
+                                  telemetry::Field{"recode.event_store.append.retained_payload_bytes",
+                                                   static_cast<std::int64_t>(retained_payload_bytes)},
+                                  telemetry::Field{"recode.project.revision.previous",
+                                                   static_cast<std::int64_t>(result.previous_revision.value)},
+                                  telemetry::Field{"recode.project.revision.committed",
+                                                   static_cast<std::int64_t>(result.committed_revision.value)},
+                                  telemetry::Field{"recode.event_store.append.durability",
+                                                   std::string{staged_events.empty() ? "no_new_frame"
+                                                                                     : "stream_flush_only"}}});
         return result;
     }
 
@@ -219,11 +452,30 @@ public:
     /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] core::Result<core::contracts::EventStream> read(const core::ProjectId& project,
                                                                   core::Revision from) const override {
+        telemetry::Span span{"event_store.read", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "event_store"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.event_store.read.from_sequence", static_cast<std::int64_t>(from.value));
         std::scoped_lock lock(mutex_);
         core::contracts::EventStream stream;
-        for (const auto& event : records_)
-            if (event.project == project && event.global_sequence >= from.value)
+        std::size_t inspected_count{};
+        std::uint64_t copied_payload_bytes{};
+        for (const auto& event : records_) {
+            ++inspected_count;
+            if (event.project == project && event.global_sequence >= from.value) {
                 stream.events.push_back(event);
+                copied_payload_bytes += event.payload.size();
+            }
+        }
+        span.attribute("recode.event_store.read.records_inspected", static_cast<std::int64_t>(inspected_count));
+        span.attribute("recode.event_store.read.event_count", static_cast<std::int64_t>(stream.events.size()));
+        span.attribute("recode.event_store.read.payload_bytes_copied",
+                       static_cast<std::int64_t>(copied_payload_bytes));
+        span.attribute("recode.event_store.read.first_sequence",
+                       stream.events.empty() ? 0 : static_cast<std::int64_t>(stream.events.front().global_sequence));
+        span.attribute("recode.event_store.read.last_sequence",
+                       stream.events.empty() ? 0 : static_cast<std::int64_t>(stream.events.back().global_sequence));
+        span.result("loaded");
         return stream;
     }
 
@@ -239,19 +491,33 @@ public:
 
     /// Flushes the physical log after validating that it can be opened.
     [[nodiscard]] core::Result<void> flush() override {
+        telemetry::Span span{"event_store.flush", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "event_store"};
         std::scoped_lock lock(mutex_);
         std::ofstream output(path_, std::ios::binary | std::ios::app);
-        if (!output)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush events.log"));
+        if (!output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush events.log");
+            span.attribute("recode.event_store.flush.stage", "open");
+            span.fail(error.message);
+            return std::unexpected(error);
+        }
         output.flush();
-        return output ? core::Result<void>{}
-                      : core::Result<void>{std::unexpected(
-                            core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush events.log"))};
+        if (!output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush events.log");
+            span.attribute("recode.event_store.flush.stage", "stream_flush");
+            span.fail(error.message);
+            return std::unexpected(error);
+        }
+        span.attribute("recode.event_store.flush.durability", "stream_flush_only");
+        span.result("stream_flushed");
+        return {};
     }
 
     /// Marks the store closed; later appends fail through the normal error result.
     void close() noexcept override {
         std::scoped_lock lock(mutex_);
+        if (closed_)
+            return;
         closed_ = true;
     }
 
@@ -273,72 +539,177 @@ private:
 
     /// Reads complete frames and truncates only an incomplete final frame.
     [[nodiscard]] core::Result<void> recover() {
+        telemetry::Span span{"event_store.recover", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "event_store"};
+        span.attribute("recode.event_store.file_name", "events.log");
+        std::size_t frame_count{};
+        std::size_t legacy_frame_count{};
+        std::size_t batch_frame_count{};
+        std::size_t retained_payload_count{};
+        std::uint64_t retained_payload_bytes{};
+        const auto fail_recovery = [&](std::string_view stage, std::size_t offset,
+                                       const core::Error& diagnostic) -> core::Result<void> {
+            span.attribute("recode.event_store.recovery.failure_stage", stage);
+            span.attribute("recode.event_store.recovery.frame_offset", static_cast<std::int64_t>(offset));
+            span.attribute("recode.error.code", core::diagnostic_code_name(diagnostic.code));
+            span.fail("Event history recovery failed at " + std::string{stage});
+            telemetry::log(telemetry::Severity::error, "event_store", "Event history recovery failed",
+                           std::array{telemetry::Field{"recode.event_store.file_name", std::string{"events.log"}},
+                                      telemetry::Field{"recode.event_store.recovery.failure_stage", std::string{stage}},
+                                      telemetry::Field{"recode.event_store.recovery.frame_offset",
+                                                       static_cast<std::int64_t>(offset)},
+                                      telemetry::Field{"recode.error.code",
+                                                       std::string{core::diagnostic_code_name(diagnostic.code)}},
+                                      telemetry::Field{"recode.error.message", diagnostic.message}});
+            return std::unexpected(diagnostic);
+        };
         std::error_code error;
         std::filesystem::create_directories(path_.parent_path(), error);
         if (error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to create the project event-log directory"));
-        if (!std::filesystem::exists(path_)) {
+            return fail_recovery("create_directory",
+                                 0U, core::Error::make(core::DiagnosticCode::io_failure,
+                                                      "Unable to create the project event-log directory"));
+        const bool log_exists = std::filesystem::exists(path_, error);
+        if (error)
+            return fail_recovery("inspect_log", 0U,
+                                 core::Error::make(core::DiagnosticCode::io_failure,
+                                                   "Unable to inspect the project event log"));
+        if (!log_exists) {
             std::ofstream create(path_, std::ios::binary);
             if (!create)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::io_failure, "Unable to create events.log"));
+                return fail_recovery("create_log", 0U,
+                                     core::Error::make(core::DiagnosticCode::io_failure,
+                                                       "Unable to create events.log"));
+            span.attribute("recode.event_store.recovery.existing_log", false);
+            span.result("created_empty_log");
+            telemetry::log(telemetry::Severity::info, "event_store", "Created an empty project event history",
+                           std::array{telemetry::Field{"recode.event_store.file_name", std::string{"events.log"}},
+                                      telemetry::Field{"recode.event_store.recovery.event_count",
+                                                       static_cast<std::int64_t>(0)}});
             return {};
         }
         std::ifstream input(path_, std::ios::binary);
         if (!input)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure, "Unable to open events.log"));
+            return fail_recovery("open_log", 0U,
+                                 core::Error::make(core::DiagnosticCode::io_failure, "Unable to open events.log"));
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+        span.attribute("recode.event_store.recovery.existing_log", true);
+        span.attribute("recode.event_store.recovery.bytes_scanned", static_cast<std::int64_t>(bytes.size()));
+        const auto repair_incomplete_tail = [&](std::size_t frame_start) -> core::Result<void> {
+            const auto truncated_bytes = bytes.size() - frame_start;
+            const auto repaired = truncate_tail(frame_start);
+            if (!repaired)
+                return fail_recovery("truncate_incomplete_tail", frame_start, repaired.error());
+            span.attribute("recode.event_store.recovery.repaired_tail", true);
+            span.attribute("recode.event_store.recovery.truncation_offset", static_cast<std::int64_t>(frame_start));
+            span.attribute("recode.event_store.recovery.truncated_bytes",
+                           static_cast<std::int64_t>(truncated_bytes));
+            span.result("tail_repaired");
+            telemetry::log(telemetry::Severity::warning, "event_store", "Truncated an incomplete event-log tail",
+                           std::array{telemetry::Field{"recode.event_store.recovery.action",
+                                                       std::string{"truncate_incomplete_tail"}},
+                                      telemetry::Field{"recode.event_store.recovery.frame_offset",
+                                                       static_cast<std::int64_t>(frame_start)},
+                                      telemetry::Field{"recode.event_store.recovery.truncated_bytes",
+                                                       static_cast<std::int64_t>(truncated_bytes)},
+                                      telemetry::Field{"recode.event_store.recovery.valid_frame_count",
+                                                       static_cast<std::int64_t>(frame_count)},
+                                      telemetry::Field{"recode.event_store.recovery.event_count",
+                                                       static_cast<std::int64_t>(records_.size())}});
+            return {};
+        };
         std::size_t offset{};
         while (offset < bytes.size()) {
             const auto frame_start = offset;
             if (bytes.size() - offset <
                 magic_.size() + sizeof(std::uint32_t) + sizeof(std::uint64_t) + sizeof(std::uint32_t))
-                return truncate_tail(frame_start);
+                return repair_incomplete_tail(frame_start);
             if (!std::equal(magic_.begin(), magic_.end(), bytes.begin() + static_cast<std::ptrdiff_t>(offset)))
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt, "events.log has an invalid frame magic"));
+                return fail_recovery("frame_magic", frame_start,
+                                     core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                       "events.log has an invalid frame magic"));
             offset += magic_.size();
             const auto version = read_u32(bytes, offset);
             const auto size = read_u64(bytes, offset);
             const auto expected_checksum = read_u32(bytes, offset);
             if (!version || !size || !expected_checksum ||
                 (*version != legacy_event_format_version_ && *version != format_version_))
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "events.log has an unsupported or truncated frame header"));
+                return fail_recovery("frame_header", frame_start,
+                                     core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                       "events.log has an unsupported or truncated frame header"));
             if (*size > bytes.size() - offset)
-                return truncate_tail(frame_start);
+                return repair_incomplete_tail(frame_start);
             const std::string payload(reinterpret_cast<const char*>(bytes.data() + offset),
                                       static_cast<std::size_t>(*size));
             offset += static_cast<std::size_t>(*size);
             if (core::events::checksum(payload) != *expected_checksum)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt, "events.log contains a checksum failure"));
+                return fail_recovery("frame_checksum", frame_start,
+                                     core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                       "events.log contains a checksum failure"));
+            ++frame_count;
             if (*version == legacy_event_format_version_) {
+                ++legacy_frame_count;
                 auto decoded = EventCodec::decode(payload);
                 if (!decoded)
-                    return std::unexpected(decoded.error());
+                    return fail_recovery("legacy_event_decode", frame_start, decoded.error());
                 decoded->checksum = *expected_checksum;
+                if (decoded->payload_reference) {
+                    ++retained_payload_count;
+                    retained_payload_bytes += decoded->payload_reference->byte_length;
+                }
                 if (const auto hydrated = hydrate_retained_payload(*decoded); !hydrated)
-                    return std::unexpected(hydrated.error());
+                    return fail_recovery("retained_payload_verify", frame_start, hydrated.error());
                 if (const auto sequence = validate_next_event(*decoded); !sequence)
-                    return std::unexpected(sequence.error());
+                    return fail_recovery("event_sequence", frame_start, sequence.error());
                 records_.push_back(std::move(*decoded));
                 next_sequence_ = records_.back().global_sequence + 1U;
             } else {
+                ++batch_frame_count;
                 auto decoded_batch = decode_batch(payload);
                 if (!decoded_batch)
-                    return std::unexpected(decoded_batch.error());
+                    return fail_recovery("batch_decode", frame_start, decoded_batch.error());
                 for (auto& event : *decoded_batch) {
+                    if (event.payload_reference) {
+                        ++retained_payload_count;
+                        retained_payload_bytes += event.payload_reference->byte_length;
+                    }
                     if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
-                        return std::unexpected(hydrated.error());
+                        return fail_recovery("retained_payload_verify", frame_start, hydrated.error());
                     if (const auto sequence = validate_next_event(event); !sequence)
-                        return std::unexpected(sequence.error());
+                        return fail_recovery("event_sequence", frame_start, sequence.error());
                     records_.push_back(std::move(event));
                     next_sequence_ = records_.back().global_sequence + 1U;
                 }
             }
         }
+        const auto last_sequence = records_.empty() ? 0U : records_.back().global_sequence;
+        span.attribute("recode.event_store.recovery.frame_count", static_cast<std::int64_t>(frame_count));
+        span.attribute("recode.event_store.recovery.legacy_frame_count",
+                       static_cast<std::int64_t>(legacy_frame_count));
+        span.attribute("recode.event_store.recovery.batch_frame_count",
+                       static_cast<std::int64_t>(batch_frame_count));
+        span.attribute("recode.event_store.recovery.event_count", static_cast<std::int64_t>(records_.size()));
+        span.attribute("recode.event_store.recovery.retained_payload_count",
+                       static_cast<std::int64_t>(retained_payload_count));
+        span.attribute("recode.event_store.recovery.retained_payload_bytes",
+                       static_cast<std::int64_t>(retained_payload_bytes));
+        span.attribute("recode.event_store.recovery.last_sequence", static_cast<std::int64_t>(last_sequence));
+        span.result("recovered");
+        telemetry::log(telemetry::Severity::info, "event_store", "Project event history recovered",
+                       std::array{telemetry::Field{"recode.event_store.recovery.frame_count",
+                                                   static_cast<std::int64_t>(frame_count)},
+                                  telemetry::Field{"recode.event_store.recovery.legacy_frame_count",
+                                                   static_cast<std::int64_t>(legacy_frame_count)},
+                                  telemetry::Field{"recode.event_store.recovery.batch_frame_count",
+                                                   static_cast<std::int64_t>(batch_frame_count)},
+                                  telemetry::Field{"recode.event_store.recovery.event_count",
+                                                   static_cast<std::int64_t>(records_.size())},
+                                  telemetry::Field{"recode.event_store.recovery.retained_payload_count",
+                                                   static_cast<std::int64_t>(retained_payload_count)},
+                                  telemetry::Field{"recode.event_store.recovery.retained_payload_bytes",
+                                                   static_cast<std::int64_t>(retained_payload_bytes)},
+                                  telemetry::Field{"recode.event_store.recovery.last_sequence",
+                                                   static_cast<std::int64_t>(last_sequence)}});
         return {};
     }
 

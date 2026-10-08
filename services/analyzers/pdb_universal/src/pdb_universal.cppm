@@ -4,6 +4,7 @@
 export module analyzer_pdb_universal;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 // The checked raw-file boundary follows Ghidra's PdbParser, PdbNewDebugInfo, and SymbolRecords, while application
@@ -976,6 +977,30 @@ std::expected<PdbFile, PdbError> PdbReader::parse(const std::filesystem::path& p
 namespace recode::analyzer {
 namespace {
 
+namespace telemetry = recode::runtime::telemetry;
+
+/// Summarizes PDB records accepted by the names-only applicator without retaining per-symbol telemetry.
+struct PdbApplySummary {
+    /// Number of function records examined from the parsed symbol stream.
+    std::size_t function_candidates{};
+    /// Number of global data records examined from the parsed symbol stream.
+    std::size_t global_candidates{};
+    /// Number of supported function and data records without a mapped PE address.
+    std::size_t unmapped_symbols{};
+    /// Number of PDB-specific records newly accepted by the analysis context.
+    std::size_t pdb_records_added{};
+    /// Number of general imported-symbol records newly accepted by the analysis context.
+    std::size_t imported_symbols_added{};
+    /// Number of function objects created from PDB procedure records.
+    std::size_t functions_created{};
+    /// Number of function names promoted from PDB procedure records.
+    std::size_t function_names_promoted{};
+    /// Number of global data names promoted from PDB data records.
+    std::size_t global_names_promoted{};
+    /// True when cooperative cancellation stopped the symbol walk early.
+    bool cancelled{};
+};
+
 /// Converts a PDB section/offset pair into a preferred-image address.
 [[nodiscard]] std::optional<Address> pdb_address(const AnalysisContext& context, std::uint16_t section,
                                                  std::uint32_t offset) {
@@ -988,7 +1013,13 @@ namespace {
 }
 
 /// Applies supported PDB function and global names without importing type or signature metadata.
-void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& pdb, CancellationToken& cancellation) {
+/// @param context Mutable PE analysis state receiving supported imported names.
+/// @param pdb Fully parsed PDB identity and supported symbol records.
+/// @param cancellation Cooperative cancellation signal checked between records.
+/// @return Aggregate accepted, skipped, promoted, and cancellation counts for this apply pass.
+PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& pdb,
+                          CancellationToken& cancellation) {
+    PdbApplySummary summary;
     // This workflow imports names only. Parsing TPI still validates the input, but publishing those types, function
     // signatures, parameter names, or inferred global storage would exceed the current lifting contract.
     // Apply procedures first so an overlapping PDB data record cannot replace a function's symbol.
@@ -996,31 +1027,42 @@ void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& 
     std::stable_sort(symbols.begin(), symbols.end(),
                      [](const auto& left, const auto& right) { return left.function && !right.function; });
     for (const auto& symbol : symbols) {
-        if (cancellation.is_cancelled())
-            return;
+        if (cancellation.is_cancelled()) {
+            summary.cancelled = true;
+            break;
+        }
         if (!symbol.function && symbol.kind != "data")
             continue;
+        if (symbol.function)
+            ++summary.function_candidates;
+        else
+            ++summary.global_candidates;
         const auto address = pdb_address(context, symbol.section, symbol.offset);
-        if (!address)
+        if (!address) {
+            ++summary.unmapped_symbols;
             continue;
+        }
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
-        static_cast<void>(context.add_pdb_symbol(
-            PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false}));
-        static_cast<void>(
-            context.add_symbol(SymbolRecord{*address, {}, symbol.name, {}, type, false, true, SymbolSource::imported}));
+        summary.pdb_records_added += context.add_pdb_symbol(
+            PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false});
+        const bool imported_symbol_added = context.add_symbol(
+            SymbolRecord{*address, {}, symbol.name, {}, type, false, true, SymbolSource::imported});
+        summary.imported_symbols_added += imported_symbol_added;
         if (!symbol.function) {
+            summary.global_names_promoted += imported_symbol_added;
             continue;
         }
         if (!context.instructions().contains(*address))
             static_cast<void>(context.disassemble_flow(*address));
         if (!context.functions().contains(*address))
-            static_cast<void>(context.create_function(*address, symbol.name));
-        static_cast<void>(context.set_function_name(*address, symbol.name));
+            summary.functions_created += context.create_function(*address, symbol.name);
+        summary.function_names_promoted += context.set_function_name(*address, symbol.name);
     }
     if (context.options().create_analysis_bookmarks)
         static_cast<void>(context.add_bookmark(
             Bookmark{context.image().optional_header().image_base, "PDB Universal",
                      "PDB Loaded: " + pdb.identity.guid_string() + " age " + std::to_string(pdb.identity.age)}));
+    return summary;
 }
 
 } // namespace
@@ -1031,14 +1073,92 @@ AnalyzerDescriptor PdbUniversalAnalyzer::descriptor() const {
 }
 
 /// Parses the configured raw PDB once per event-driven pass and applies records.
+/// @param context Mutable PE analysis state with binary debug metadata and promotion options.
+/// @param events Memory events that triggered this analyzer; the PDB pass operates on the full current image.
+/// @param cancellation Cooperative signal used to avoid continuing after cancellation.
+/// @return None; successful names are applied to context and telemetry reports actual parse/apply outcomes.
 void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                    CancellationToken& cancellation) {
-    if (!context.options().pdb_universal || context.options().pdb_path.empty() || cancellation.is_cancelled())
+    telemetry::Span span{"analyzer.pdb_universal", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                         "analyzer"};
+    const auto& options = context.options();
+    span.attribute("recode.analysis.pdb_universal.enabled", options.pdb_universal);
+    span.attribute("recode.analysis.pdb_universal.path_configured", !options.pdb_path.empty());
+    // The analyzer intentionally records the current contract rather than implying that parse success proves identity.
+    span.attribute("recode.analysis.pdb_universal.identity_match", "not_checked");
+    const auto code_view = std::find_if(context.image().debug_entries().begin(), context.image().debug_entries().end(),
+                                        [](const auto& entry) { return entry.code_view && entry.code_view->valid; });
+    const auto code_view_status = code_view == context.image().debug_entries().end() ? "missing" : "present";
+    span.attribute("recode.analysis.pdb_universal.pe_codeview_reference", code_view_status);
+    if (code_view != context.image().debug_entries().end()) {
+        span.attribute("recode.analysis.pdb_universal.pe_codeview_format", code_view->code_view->signature);
+        span.attribute("recode.analysis.pdb_universal.pe_codeview_age",
+                       static_cast<std::int64_t>(code_view->code_view->age));
+    }
+    if (!options.pdb_universal) {
+        span.result("disabled");
         return;
-    const auto parsed = recode::pdb::universal::PdbReader::parse(context.options().pdb_path);
-    if (!parsed)
+    }
+    if (options.pdb_path.empty()) {
+        span.result("path_missing");
+        return;
+    }
+    if (cancellation.is_cancelled()) {
+        span.result("cancelled_before_parse");
+        return;
+    }
+
+    telemetry::Span parse_span{"analyzer.pdb.parse", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                               "analyzer"};
+    const auto parsed = recode::pdb::universal::PdbReader::parse(options.pdb_path);
+    if (!parsed) {
+        parse_span.fail(parsed.error().message);
+        span.fail("Configured PDB could not be parsed");
+        telemetry::log(telemetry::Severity::error, "analyzer", "Configured PDB could not be parsed",
+                       std::array{telemetry::Field{"recode.analysis.pdb_universal.identity_match", "not_checked"},
+                                  telemetry::Field{"recode.analysis.failure_stage", "parse"},
+                                  telemetry::Field{"recode.error.message", parsed.error().message}});
         throw std::runtime_error(parsed.error().message);
-    apply_pdb(context, *parsed, cancellation);
+    }
+    parse_span.attribute("recode.analysis.pdb.guid", parsed->identity.guid_string());
+    parse_span.attribute("recode.analysis.pdb.age", static_cast<std::int64_t>(parsed->identity.age));
+    parse_span.attribute("recode.analysis.pdb.symbol_count", static_cast<std::int64_t>(parsed->symbols.size()));
+    parse_span.attribute("recode.analysis.pdb.function_symbol_count",
+                         static_cast<std::int64_t>(std::count_if(parsed->symbols.begin(), parsed->symbols.end(),
+                                                                 [](const auto& symbol) { return symbol.function; })));
+    parse_span.attribute("recode.analysis.pdb.global_symbol_count",
+                         static_cast<std::int64_t>(std::count_if(parsed->symbols.begin(), parsed->symbols.end(),
+                                                                 [](const auto& symbol) {
+                                                                     return !symbol.function && symbol.kind == "data";
+                                                                 })));
+    parse_span.result("parsed_identity_unverified");
+
+    telemetry::Span apply_span{"analyzer.pdb.apply", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                               "analyzer"};
+    const auto summary = apply_pdb(context, *parsed, cancellation);
+    apply_span.attribute("recode.analysis.pdb.function_candidate_count",
+                         static_cast<std::int64_t>(summary.function_candidates));
+    apply_span.attribute("recode.analysis.pdb.global_candidate_count",
+                         static_cast<std::int64_t>(summary.global_candidates));
+    apply_span.attribute("recode.analysis.pdb.unmapped_symbol_count",
+                         static_cast<std::int64_t>(summary.unmapped_symbols));
+    apply_span.attribute("recode.analysis.pdb.record_added_count",
+                         static_cast<std::int64_t>(summary.pdb_records_added));
+    apply_span.attribute("recode.analysis.pdb.imported_symbol_added_count",
+                         static_cast<std::int64_t>(summary.imported_symbols_added));
+    apply_span.attribute("recode.analysis.pdb.function_created_count",
+                         static_cast<std::int64_t>(summary.functions_created));
+    apply_span.attribute("recode.analysis.pdb.function_name_promoted_count",
+                         static_cast<std::int64_t>(summary.function_names_promoted));
+    apply_span.attribute("recode.analysis.pdb.global_name_promoted_count",
+                         static_cast<std::int64_t>(summary.global_names_promoted));
+    apply_span.result(summary.cancelled ? "cancelled" : "applied");
+    span.attribute("recode.analysis.pdb.symbol_count", static_cast<std::int64_t>(parsed->symbols.size()));
+    span.attribute("recode.analysis.pdb.function_name_promoted_count",
+                   static_cast<std::int64_t>(summary.function_names_promoted));
+    span.attribute("recode.analysis.pdb.global_name_promoted_count",
+                   static_cast<std::int64_t>(summary.global_names_promoted));
+    span.result(summary.cancelled ? "cancelled_during_apply" : "applied_identity_unverified");
 }
 
 } // namespace recode::analyzer

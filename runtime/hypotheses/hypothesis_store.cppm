@@ -56,6 +56,34 @@ private:
         std::vector<core::events::HypothesisSupportActivation> activations;
     };
 
+    /// Counts proof-closure work already visited by one eligibility computation without repeating the query.
+    struct GroundedSupportSummary final {
+        /// Active recipes considered before scope filtering.
+        std::size_t active_recipe_count{};
+        /// Recipes without a live support activation.
+        std::size_t inactive_recipe_count{};
+        /// Active recipes excluded by the requested scope.
+        std::size_t scope_filtered_recipe_count{};
+        /// Whether the caller restricted support to one exact applicability scope.
+        bool scope_filter_applied{};
+        /// Active scoped recipes whose conclusion row was absent from the pinned registry epoch.
+        std::size_t missing_conclusion_count{};
+        /// In-scope active recipes that ground a conclusion without dependencies.
+        std::size_t root_recipe_count{};
+        /// Dependency edges visited while building the grounded closure.
+        std::size_t dependency_edge_count{};
+        /// Recipes left with at least one dependency outside the grounded closure.
+        std::size_t remaining_unsatisfied_recipe_count{};
+        /// Total mandatory dependencies remaining across ungrounded recipes.
+        std::size_t remaining_unsatisfied_dependency_count{};
+        /// Number of unique grounded conclusions after the queue reaches its fixed point.
+        std::size_t grounded_conclusion_count{};
+        /// Capped root conclusion identities included only when hypothesis TRACE is enabled.
+        std::vector<std::string> root_samples;
+        /// Capped ungrounded recipe identities included only when hypothesis TRACE is enabled.
+        std::vector<std::string> unsatisfied_recipe_samples;
+    };
+
 public:
     /// Acquires one stable registry view for multi-query operations such as local resolution.
     /// @return Move-only view that holds the registry's shared lock until it is destroyed.
@@ -1941,7 +1969,9 @@ public:
         telemetry::Span span{"hypothesis.registry.eligibility", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
         std::shared_lock lock(mutex_);
-        auto result = eligible_hypotheses_locked();
+        GroundedSupportSummary summary;
+        auto result = eligible_hypotheses_locked(nullptr, &summary);
+        annotate_grounded_support_summary(span, summary);
         span.attribute("recode.hypothesis.eligible_count", static_cast<std::int64_t>(result.size()));
         span.result("evaluated");
         return result;
@@ -1981,7 +2011,9 @@ public:
         telemetry::Span span{"hypothesis.registry.eligible_derivations", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
         std::shared_lock lock(mutex_);
-        auto result = eligible_derivations_locked();
+        GroundedSupportSummary summary;
+        auto result = eligible_derivations_locked(&summary);
+        annotate_grounded_support_summary(span, summary);
         span.attribute("recode.hypothesis.eligible_recipe_count", static_cast<std::int64_t>(result.size()));
         span.result("evaluated");
         return result;
@@ -2129,15 +2161,71 @@ private:
         return false;
     }
 
+    /// Copies bounded aggregate closure counts to the span that owns the eligibility query.
+    /// @param span Query span that already represents the caller's useful operation boundary.
+    /// @param summary Counts collected during the same closure traversal.
+    /// @sideeffects Adds bounded counters and, only when TRACE is enabled, capped identity samples.
+    void annotate_grounded_support_summary(telemetry::Span& span, const GroundedSupportSummary& summary) const {
+        span.attribute("recode.hypothesis.eligibility.active_recipe_count",
+                       static_cast<std::int64_t>(summary.active_recipe_count));
+        span.attribute("recode.hypothesis.eligibility.inactive_recipe_count",
+                       static_cast<std::int64_t>(summary.inactive_recipe_count));
+        span.attribute("recode.hypothesis.eligibility.scope_filtered_recipe_count",
+                       static_cast<std::int64_t>(summary.scope_filtered_recipe_count));
+        span.attribute("recode.hypothesis.eligibility.scope_filter_applied", summary.scope_filter_applied);
+        span.attribute("recode.hypothesis.eligibility.missing_conclusion_count",
+                       static_cast<std::int64_t>(summary.missing_conclusion_count));
+        span.attribute("recode.hypothesis.eligibility.root_recipe_count",
+                       static_cast<std::int64_t>(summary.root_recipe_count));
+        span.attribute("recode.hypothesis.eligibility.dependency_edge_count",
+                       static_cast<std::int64_t>(summary.dependency_edge_count));
+        span.attribute("recode.hypothesis.eligibility.grounded_conclusion_count",
+                       static_cast<std::int64_t>(summary.grounded_conclusion_count));
+        span.attribute("recode.hypothesis.eligibility.remaining_unsatisfied_recipe_count",
+                       static_cast<std::int64_t>(summary.remaining_unsatisfied_recipe_count));
+        span.attribute("recode.hypothesis.eligibility.remaining_unsatisfied_dependency_count",
+                       static_cast<std::int64_t>(summary.remaining_unsatisfied_dependency_count));
+        if (summary.remaining_unsatisfied_recipe_count > 0U)
+            span.attribute("recode.hypothesis.eligibility.unsatisfied_reason",
+                           "mandatory_dependencies_not_grounded");
+        if (!telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+            return;
+
+        /// Joins the already capped identity samples without turning individual IDs into metric dimensions.
+        const auto join_samples = [](const std::vector<std::string>& samples) {
+            std::string result;
+            for (const auto& sample : samples) {
+                if (!result.empty())
+                    result.push_back(',');
+                result.append(sample);
+            }
+            return result;
+        };
+        constexpr std::size_t maximum_samples = 16U;
+        const auto sampled_count = summary.root_samples.size() + summary.unsatisfied_recipe_samples.size();
+        const auto observed_count = summary.root_recipe_count + summary.remaining_unsatisfied_recipe_count;
+        span.attribute("recode.hypothesis.eligibility.root_samples", join_samples(summary.root_samples));
+        span.attribute("recode.hypothesis.eligibility.unsatisfied_recipe_samples",
+                       join_samples(summary.unsatisfied_recipe_samples));
+        span.attribute("recode.hypothesis.eligibility.trace_sample_suppressed_count",
+                       static_cast<std::int64_t>(observed_count > sampled_count ? observed_count - sampled_count : 0U));
+        span.attribute("recode.hypothesis.eligibility.trace_sample_limit", static_cast<std::int64_t>(maximum_samples));
+    }
+
     /// Computes grounded eligibility with a queue, respecting recipe scope, AND-premises, and OR alternatives.
     /// @param requested_scope Optional applicability context; null preserves the registry-wide compatibility view.
+    /// @param summary Optional output populated from this same traversal to avoid diagnostic-only recomputation.
     /// @return Sorted hypotheses whose active proof closure is valid in the requested scope.
     [[nodiscard]] std::vector<core::HypothesisId>
-    eligible_hypotheses_locked(const core::ScopeRef* requested_scope = nullptr) const {
+    eligible_hypotheses_locked(const core::ScopeRef* requested_scope = nullptr,
+                               GroundedSupportSummary* summary = nullptr) const {
         std::unordered_map<core::HypothesisId, std::vector<std::uint32_t>> recipes_by_dependency;
         std::unordered_map<std::uint32_t, std::size_t> remaining_dependencies;
         std::vector<core::HypothesisId> pending_hypotheses;
         std::set<core::HypothesisId> eligible;
+        GroundedSupportSummary collected_summary;
+        constexpr std::size_t maximum_trace_samples = 16U;
+        collected_summary.scope_filter_applied = requested_scope != nullptr;
 
         const auto make_eligible = [&](const core::HypothesisId& id, auto& queue, auto& values) {
             if (values.insert(id).second)
@@ -2148,24 +2236,35 @@ private:
         for (std::size_t slot = 0; slot < derivations_.size(); ++slot) {
             const auto& derivation = derivations_[slot];
             const auto active = active_activations_.find(derivation.id);
-            if (active == active_activations_.end() || active->second.empty())
+            if (active == active_activations_.end() || active->second.empty()) {
+                ++collected_summary.inactive_recipe_count;
                 continue;
+            }
+            ++collected_summary.active_recipe_count;
             if (requested_scope != nullptr) {
                 const auto conclusion_slot = slots_by_id_.find(derivation.conclusion);
-                if (conclusion_slot == slots_by_id_.end())
+                if (conclusion_slot == slots_by_id_.end()) {
+                    ++collected_summary.missing_conclusion_count;
                     continue;
+                }
                 const auto& conclusion = hypotheses_[conclusion_slot->second];
                 const auto proposition_out_of_scope =
                     !conclusion.identity.scope.empty() && conclusion.identity.scope != *requested_scope;
                 const auto recipe_out_of_scope = !derivation.scope.empty() && derivation.scope != *requested_scope;
-                if (proposition_out_of_scope || recipe_out_of_scope)
+                if (proposition_out_of_scope || recipe_out_of_scope) {
+                    ++collected_summary.scope_filtered_recipe_count;
                     continue;
+                }
             }
             const auto dependencies = dependencies_for_locked(derivation);
             if (dependencies.empty()) {
+                ++collected_summary.root_recipe_count;
+                if (collected_summary.root_samples.size() < maximum_trace_samples)
+                    collected_summary.root_samples.push_back(derivation.conclusion.value());
                 make_eligible(derivation.conclusion, pending_hypotheses, eligible);
                 continue;
             }
+            collected_summary.dependency_edge_count += dependencies.size();
             remaining_dependencies.emplace(static_cast<std::uint32_t>(slot), dependencies.size());
             for (const auto& dependency : dependencies)
                 recipes_by_dependency[dependency].push_back(static_cast<std::uint32_t>(slot));
@@ -2186,14 +2285,30 @@ private:
             }
         }
 
+        // Remaining counts are the exact unsatisfied edges left after the same queue reaches its fixed point.
+        for (std::size_t slot = 0; slot < derivations_.size(); ++slot) {
+            const auto remaining = remaining_dependencies.find(static_cast<std::uint32_t>(slot));
+            if (remaining == remaining_dependencies.end() || remaining->second == 0U)
+                continue;
+            ++collected_summary.remaining_unsatisfied_recipe_count;
+            collected_summary.remaining_unsatisfied_dependency_count += remaining->second;
+            if (collected_summary.unsatisfied_recipe_samples.size() < maximum_trace_samples)
+                collected_summary.unsatisfied_recipe_samples.push_back(derivations_[slot].id.value());
+        }
+
         std::vector<core::HypothesisId> result{eligible.begin(), eligible.end()};
         std::ranges::sort(result);
+        collected_summary.grounded_conclusion_count = result.size();
+        if (summary != nullptr)
+            *summary = std::move(collected_summary);
         return result;
     }
 
     /// Computes active recipes whose complete dependency set is grounded without acquiring another lock.
-    [[nodiscard]] std::vector<core::DerivationId> eligible_derivations_locked() const {
-        const auto eligible_values = eligible_hypotheses_locked();
+    /// @param summary Optional aggregate counts from the shared support-closure traversal.
+    [[nodiscard]] std::vector<core::DerivationId>
+    eligible_derivations_locked(GroundedSupportSummary* summary = nullptr) const {
+        const auto eligible_values = eligible_hypotheses_locked(nullptr, summary);
         const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
         std::vector<core::DerivationId> result;
         for (const auto& derivation : derivations_) {
@@ -2388,19 +2503,36 @@ public:
     [[nodiscard]] core::Result<core::HypothesisCandidatePage>
     hypothesis_candidates(const core::SubjectRef& subject, const std::optional<std::string>& kind,
                           const std::optional<core::ScopeRef>& scope, std::size_t offset, std::size_t limit) const {
+        telemetry::Span span{"hypothesis.read_view.candidates", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.hypothesis.subject", subject.value());
+        span.attribute("recode.hypothesis.candidate.kind_filter", kind ? *kind : "any");
+        span.attribute("recode.hypothesis.candidate.scope_filter", scope ? scope->value() : "any");
+        span.attribute("recode.hypothesis.candidate.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.hypothesis.candidate.limit", static_cast<std::int64_t>(limit));
+        /// Retains the typed error on this query span while preserving the existing result-based API contract.
+        const auto fail = [&span](core::Error error, std::string_view stage)
+            -> core::Result<core::HypothesisCandidatePage> {
+            span.fail(error, stage);
+            return std::unexpected(std::move(error));
+        };
         if (subject.value().empty() || (kind && kind->empty()) || (scope && scope->value().empty()))
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A hypothesis candidate subject or filter must not be empty"));
+            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "A hypothesis candidate subject or filter must not be empty"),
+                        "validate_filters");
         if (limit == 0U || limit > 64U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A hypothesis candidate page limit must be from 1 through 64"));
+            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "A hypothesis candidate page limit must be from 1 through 64"),
+                        "validate_limit");
 
         core::HypothesisCandidatePage page{subject, offset, 0U, {}};
         const auto found = store_->by_subject_.find(subject);
         if (found == store_->by_subject_.end()) {
             if (offset != 0U)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "A hypothesis candidate page offset is out of range"));
+                return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                              "A hypothesis candidate page offset is out of range"),
+                            "validate_offset");
+            span.result("no_candidates");
             return page;
         }
 
@@ -2419,33 +2551,41 @@ public:
         for (const auto& id : found->second) {
             const auto matches = matches_filter(id);
             if (!matches)
-                return std::unexpected(matches.error());
+                return fail(matches.error(), "validate_subject_index");
             page.total_items += static_cast<std::size_t>(*matches);
         }
         if (offset > page.total_items)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A hypothesis candidate page offset is out of range"));
+            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "A hypothesis candidate page offset is out of range"),
+                        "validate_offset");
 
         const auto count = std::min(limit, page.total_items - offset);
-        if (count == 0U)
+        if (count == 0U) {
+            span.attribute("recode.hypothesis.candidate.total_count", static_cast<std::int64_t>(page.total_items));
+            span.attribute("recode.hypothesis.candidate.returned_count", std::int64_t{0});
+            span.result("empty_page");
             return page;
+        }
 
         // Candidate support can depend on recipes and owners outside this subject, so compute the complete grounded
         // set once and project it onto this bounded subject page.
-        const auto eligible = store_->eligible_hypotheses_locked();
+        HypothesisStore::GroundedSupportSummary support_summary;
+        const auto eligible = store_->eligible_hypotheses_locked(nullptr, &support_summary);
+        store_->annotate_grounded_support_summary(span, support_summary);
         page.candidates.reserve(count);
         std::size_t matching_index = 0U;
         for (const auto& id : found->second) {
             const auto matches = matches_filter(id);
             if (!matches)
-                return std::unexpected(matches.error());
+                return fail(matches.error(), "validate_subject_index");
             if (!*matches)
                 continue;
             if (matching_index >= offset && page.candidates.size() < count) {
                 const auto slot = store_->slots_by_id_.find(id);
                 if (slot == store_->slots_by_id_.end())
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                             "The subject index refers to a missing hypothesis"));
+                    return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                  "The subject index refers to a missing hypothesis"),
+                                "resolve_page_identity");
                 const auto& record = store_->hypotheses_[slot->second];
                 page.candidates.push_back(core::HypothesisCandidateSummary{
                     record.id, record.identity.kind, record.identity.subject, record.identity.scope,
@@ -2456,6 +2596,10 @@ public:
             if (page.candidates.size() == count)
                 break;
         }
+        span.attribute("recode.hypothesis.candidate.total_count", static_cast<std::int64_t>(page.total_items));
+        span.attribute("recode.hypothesis.candidate.returned_count",
+                       static_cast<std::int64_t>(page.candidates.size()));
+        span.result("paged");
         return page;
     }
 
@@ -2478,7 +2622,9 @@ public:
             if (!endpoint_record || endpoint_record->identity.kind != core::abi_call_endpoint_hypothesis_kind)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "The requested field query identity is not an ABI endpoint"));
-            const auto eligible = store_->eligible_hypotheses_locked();
+            HypothesisStore::GroundedSupportSummary support_summary;
+            const auto eligible = store_->eligible_hypotheses_locked(nullptr, &support_summary);
+            store_->annotate_grounded_support_summary(span, support_summary);
             if (!std::ranges::binary_search(eligible, endpoint_id))
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::resource_mismatch,
@@ -2559,6 +2705,23 @@ public:
     struct_fields(core::StructFieldQueryTarget target, const core::StructFieldQueryOptions& options) const {
         telemetry::Span span{"hypothesis.registry.struct_fields", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.hypothesis.field.requested_offset", static_cast<std::int64_t>(options.offset));
+        span.attribute("recode.hypothesis.field.requested_limit", static_cast<std::int64_t>(options.limit));
+        span.attribute("recode.hypothesis.field.maximum_type_states",
+                       static_cast<std::int64_t>(options.maximum_type_states));
+        span.attribute("recode.hypothesis.field.maximum_routes_per_type",
+                       static_cast<std::int64_t>(options.maximum_routes_per_type));
+        span.attribute("recode.hypothesis.field.maximum_context_roots",
+                       static_cast<std::int64_t>(options.maximum_context_roots));
+        span.attribute("recode.hypothesis.field.condition_context_present", !options.condition_context.empty());
+        span.attribute("recode.hypothesis.field.scope_present", !options.scope.empty());
+        const auto target_kind = std::holds_alternative<core::TypeOccurrenceRef>(target) ? "type_occurrence"
+                                : std::holds_alternative<core::HypothesisId>(target)  ? "abi_endpoint"
+                                                                                      : "dfg_node";
+        span.attribute("recode.hypothesis.field.target_kind", target_kind);
+        bool root_contexts_truncated_summary{};
+        std::size_t root_count_summary{};
+        std::string effective_scope_summary;
         const auto query = [&]() -> core::Result<core::StructFieldQueryPage> {
             if (options.limit == 0U || options.limit > 256U || options.maximum_type_states == 0U ||
                 options.maximum_type_states > core::same_type_query_max_states ||
@@ -2581,10 +2744,13 @@ public:
             bool root_contexts_truncated{};
             auto effective_scope = options.scope;
             std::optional<std::set<core::HypothesisId>> eligible_cache;
+            HypothesisStore::GroundedSupportSummary eligibility_summary;
             const auto eligible_hypotheses = [&]() -> const std::set<core::HypothesisId>& {
                 if (!eligible_cache) {
-                    const auto eligible_values = store_->eligible_hypotheses_locked(&effective_scope);
+                    const auto eligible_values =
+                        store_->eligible_hypotheses_locked(&effective_scope, &eligibility_summary);
                     eligible_cache.emplace(eligible_values.begin(), eligible_values.end());
+                    store_->annotate_grounded_support_summary(span, eligibility_summary);
                 }
                 return *eligible_cache;
             };
@@ -2794,6 +2960,11 @@ public:
                     }
                 }
             }
+
+            // Keep the root fan-out and inferred scope visible when an endpoint or graph node supplies the context.
+            root_contexts_truncated_summary = root_contexts_truncated;
+            root_count_summary = roots.size();
+            effective_scope_summary = effective_scope.value();
 
             for (auto& [field_id, entry] : collected) {
                 const auto recipes = store_->derivations_by_conclusion_.find(field_id);
@@ -3164,9 +3335,15 @@ public:
             return page;
         }();
         if (!query) {
-            span.fail("The scoped field query was rejected");
+            span.attribute("recode.hypothesis.field.failure_code", core::diagnostic_code_name(query.error().code));
+            span.fail(query.error(), "field_query_validation_or_traversal");
             return std::unexpected(query.error());
         }
+        span.attribute("recode.hypothesis.field.effective_scope", effective_scope_summary);
+        span.attribute("recode.hypothesis.field.root_count", static_cast<std::int64_t>(root_count_summary));
+        span.attribute("recode.hypothesis.field.root_contexts_truncated", root_contexts_truncated_summary);
+        span.attribute("recode.hypothesis.field.page_offset", static_cast<std::int64_t>(query->offset));
+        span.attribute("recode.hypothesis.field.page_returned_count", static_cast<std::int64_t>(query->fields.size()));
         span.attribute("recode.hypothesis.field.candidate_count", static_cast<std::int64_t>(query->fields.size()));
         span.attribute("recode.hypothesis.field.total_items", static_cast<std::int64_t>(query->total_items));
         span.attribute("recode.hypothesis.field.complete", query->complete);
@@ -3175,6 +3352,8 @@ public:
                        query->read_set_fingerprint.has_value());
         span.attribute("recode.hypothesis.field.enumeration_fingerprint_available",
                        query->enumeration_fingerprint.has_value());
+        if (query->incomplete_reason)
+            span.attribute("recode.hypothesis.field.incomplete_reason", *query->incomplete_reason);
         span.attribute(
             "recode.hypothesis.field.read_set_fingerprint_bytes",
             static_cast<std::int64_t>(query->read_set_fingerprint ? query->read_set_fingerprint->size() : 0U));
@@ -3211,13 +3390,27 @@ public:
     /// Computes grounded hypotheses from the stable support activation state.
     /// @return Sorted hypotheses supported by at least one complete active proof.
     [[nodiscard]] std::vector<core::HypothesisId> eligible_hypotheses() const {
-        return store_->eligible_hypotheses_locked();
+        telemetry::Span span{"hypothesis.read_view.eligibility", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisStore::GroundedSupportSummary summary;
+        auto result = store_->eligible_hypotheses_locked(nullptr, &summary);
+        store_->annotate_grounded_support_summary(span, summary);
+        span.attribute("recode.hypothesis.eligible_count", static_cast<std::int64_t>(result.size()));
+        span.result("evaluated");
+        return result;
     }
 
     /// Computes active recipes whose entire AND-input set is grounded in this epoch.
     /// @return Sorted IDs for active and fully grounded sufficient recipes.
     [[nodiscard]] std::vector<core::DerivationId> eligible_derivations() const {
-        return store_->eligible_derivations_locked();
+        telemetry::Span span{"hypothesis.read_view.eligible_derivations", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisStore::GroundedSupportSummary summary;
+        auto result = store_->eligible_derivations_locked(&summary);
+        store_->annotate_grounded_support_summary(span, summary);
+        span.attribute("recode.hypothesis.eligible_recipe_count", static_cast<std::int64_t>(result.size()));
+        span.result("evaluated");
+        return result;
     }
 
     /// Returns active assertion tags for a recipe without releasing the shared epoch lock.
@@ -3332,7 +3525,9 @@ HypothesisReadView::related_types(const core::TypeOccurrenceRef& source,
     }
 
     // Recompute support under this requested scope so a scoped recipe cannot lend support elsewhere.
-    const auto eligible = store_->eligible_hypotheses_locked(&options.scope);
+    HypothesisStore::GroundedSupportSummary support_summary;
+    const auto eligible = store_->eligible_hypotheses_locked(&options.scope, &support_summary);
+    store_->annotate_grounded_support_summary(span, support_summary);
     std::map<core::HypothesisId, core::SupportedSameTypeRelation> component_relations;
     std::deque<core::TypeOccurrenceRef> pending{source};
     std::set<core::TypeOccurrenceRef> admitted_occurrences{source};

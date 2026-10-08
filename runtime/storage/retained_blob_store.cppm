@@ -60,128 +60,136 @@ public:
     [[nodiscard]] core::Result<core::events::RetainedPayloadRef> put(std::string_view bytes) {
         telemetry::Span span{"storage.retained_payload.put", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
-        span.attribute("recode.storage.retained_payload.bytes", static_cast<std::int64_t>(bytes.size()));
+        span.attribute("recode.storage.retained_payload.expected_bytes", static_cast<std::int64_t>(bytes.size()));
+        std::string_view phase{"validate_input"};
+        const auto set_phase = [&span, &phase](std::string_view value) {
+            phase = value;
+            span.attribute("recode.storage.retained_payload.phase", phase);
+        };
+        const auto fail_at_phase = [&span, &phase](core::Error error) {
+            return fail(span, "put", phase, std::move(error));
+        };
+        set_phase("validate_input");
         if (bytes.empty())
-            return std::unexpected(fail(span, "put",
-                                        core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                          "An empty event payload must remain inline")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "An empty event payload must remain inline")));
         if (bytes.size() > maximum_retained_payload_bytes)
-            return std::unexpected(fail(span, "put",
-                                        core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                          "A retained event payload exceeds the supported size limit",
-                                                          "Split the event or reduce its serialized payload size.")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "A retained event payload exceeds the supported size limit",
+                "Split the event or reduce its serialized payload size.")));
 
+        set_phase("compute_digest");
         const auto digest = payload_digest(bytes);
         if (!digest)
-            return std::unexpected(fail(span, "put", digest.error()));
+            return std::unexpected(fail_at_phase(digest.error()));
         const core::events::RetainedPayloadRef reference{*digest, static_cast<std::uint64_t>(bytes.size())};
         std::scoped_lock lock(mutex_);
         const auto destination = blob_path(reference);
+        set_phase("inspect_existing_address");
         std::error_code exists_error;
         const bool already_published = std::filesystem::exists(destination, exists_error);
         if (exists_error)
-            return std::unexpected(fail(
-                span, "put",
+            return std::unexpected(fail_at_phase(
                 core::Error::make(core::DiagnosticCode::io_failure, "Unable to inspect the retained-payload address")));
         if (already_published) {
+            set_phase("verify_existing_address");
             const auto existing = read_bytes(destination, reference.byte_length, core::DiagnosticCode::event_corrupt,
                                              "A retained payload already stored at this digest is unreadable",
                                              "Restore the retained payload from a verified project backup.");
             if (!existing)
-                return std::unexpected(fail(span, "put", existing.error()));
+                return std::unexpected(fail_at_phase(existing.error()));
             const auto existing_digest = payload_digest(*existing);
             if (!existing_digest || *existing_digest != reference.sha256 || *existing != bytes)
-                return std::unexpected(
-                    fail(span, "put",
-                         core::Error::make(core::DiagnosticCode::event_corrupt,
-                                           "A retained-payload digest is already bound to different bytes",
-                                           "Quarantine the payload directory and restore a verified copy.")));
+                return std::unexpected(fail_at_phase(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A retained-payload digest is already bound to different bytes",
+                    "Quarantine the payload directory and restore a verified copy.")));
             span.attribute("recode.storage.retained_payload.reused", true);
             span.result("reused");
             return reference;
         }
 
+        set_phase("create_shard_directory");
         std::error_code directory_error;
         std::filesystem::create_directories(destination.parent_path(), directory_error);
         if (directory_error)
-            return std::unexpected(
-                fail(span, "put",
-                     core::Error::make(core::DiagnosticCode::io_failure,
-                                       "Unable to prepare the retained-payload shard directory",
-                                       "Check project storage permissions and available disk space.")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to prepare the retained-payload shard directory",
+                "Check project storage permissions and available disk space.")));
         const auto temporary = make_temporary_path(destination);
+        set_phase("create_staging_file");
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output)
-            return std::unexpected(fail(
-                span, "put",
-                core::Error::make(core::DiagnosticCode::io_failure, "Unable to create a retained-payload staging file",
-                                  "Check project storage permissions and available disk space.")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to create a retained-payload staging file",
+                "Check project storage permissions and available disk space.")));
         if (should_inject(RetainedBlobFaultPoint::after_temp_created)) {
             output.close();
             remove_temporary(temporary);
-            return std::unexpected(fail(span, "put", injected_failure("temporary file creation")));
+            return std::unexpected(fail_at_phase(injected_failure("temporary file creation")));
         }
 
+        set_phase("write_staging_file");
         output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         if (!output) {
             output.close();
             remove_temporary(temporary);
-            return std::unexpected(fail(
-                span, "put",
-                core::Error::make(core::DiagnosticCode::io_failure, "Unable to write the retained-payload staging file",
-                                  "Check project storage permissions and available disk space.")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to write the retained-payload staging file",
+                "Check project storage permissions and available disk space.")));
         }
         if (should_inject(RetainedBlobFaultPoint::after_temp_written)) {
             output.close();
             remove_temporary(temporary);
-            return std::unexpected(fail(span, "put", injected_failure("temporary payload write")));
+            return std::unexpected(fail_at_phase(injected_failure("temporary payload write")));
         }
+        set_phase("flush_staging_file");
         output.flush();
         if (!output) {
             output.close();
             remove_temporary(temporary);
-            return std::unexpected(fail(
-                span, "put",
-                core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush the retained-payload staging file",
-                                  "Check project storage permissions and available disk space.")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to flush the retained-payload staging file",
+                "Check project storage permissions and available disk space.")));
         }
+        set_phase("close_staging_file");
         output.close();
         if (!output) {
             remove_temporary(temporary);
-            return std::unexpected(fail(span, "put",
-                                        core::Error::make(core::DiagnosticCode::io_failure,
-                                                          "Unable to close the retained-payload staging file")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to close the retained-payload staging file")));
         }
         if (should_inject(RetainedBlobFaultPoint::after_temp_flush)) {
             remove_temporary(temporary);
-            return std::unexpected(fail(span, "put", injected_failure("temporary payload flush")));
+            return std::unexpected(fail_at_phase(injected_failure("temporary payload flush")));
         }
 
+        set_phase("verify_staging_file");
         const auto staged_bytes = read_bytes(temporary, reference.byte_length, core::DiagnosticCode::io_failure,
                                              "The retained-payload staging file could not be verified",
                                              "Retry the write after checking project storage health.");
         if (!staged_bytes) {
             remove_temporary(temporary);
-            return std::unexpected(fail(span, "put", staged_bytes.error()));
+            return std::unexpected(fail_at_phase(staged_bytes.error()));
         }
         const auto staged_digest = payload_digest(*staged_bytes);
         if (!staged_digest || *staged_digest != reference.sha256) {
             remove_temporary(temporary);
-            return std::unexpected(
-                fail(span, "put",
-                     core::Error::make(core::DiagnosticCode::event_corrupt,
-                                       "The retained-payload staging digest does not match its content address")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The retained-payload staging digest does not match its content address")));
         }
         if (should_inject(RetainedBlobFaultPoint::after_digest_verified)) {
             remove_temporary(temporary);
-            return std::unexpected(fail(span, "put", injected_failure("payload digest verification")));
+            return std::unexpected(fail_at_phase(injected_failure("payload digest verification")));
         }
         if (should_inject(RetainedBlobFaultPoint::before_atomic_rename)) {
             remove_temporary(temporary);
-            return std::unexpected(fail(span, "put", injected_failure("atomic payload publication")));
+            return std::unexpected(fail_at_phase(injected_failure("atomic payload publication")));
         }
 
         // The digest path becomes visible only after a complete staged file has been flushed and verified.
+        set_phase("atomic_publish");
         std::error_code rename_error;
         std::filesystem::rename(temporary, destination, rename_error);
         if (rename_error) {
@@ -203,18 +211,17 @@ public:
                 }
             }
             remove_temporary(temporary);
-            return std::unexpected(
-                fail(span, "put",
-                     core::Error::make(
-                         core::DiagnosticCode::io_failure, "Unable to atomically publish the retained payload",
-                         "Check project storage permissions and whether another writer is repairing this project.")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to atomically publish the retained payload",
+                "Check project storage permissions and whether another writer is repairing this project.")));
         }
+        set_phase("post_rename_acknowledgement");
         if (should_inject(RetainedBlobFaultPoint::after_atomic_rename))
-            return std::unexpected(fail(span, "put", injected_failure("post-rename acknowledgement")));
+            return std::unexpected(fail_at_phase(injected_failure("post-rename acknowledgement")));
 
         span.result("published");
         telemetry::log(
-            telemetry::Severity::info, "storage", "Retained an immutable event payload",
+            telemetry::Severity::debug, "storage", "Retained an immutable event payload",
             std::array{
                 telemetry::Field{"recode.storage.retained_payload.bytes", static_cast<std::int64_t>(bytes.size())},
                 telemetry::Field{"recode.storage.retained_payload.outcome", std::string{"published"}}});
@@ -227,25 +234,40 @@ public:
     [[nodiscard]] core::Result<std::string> read(const core::events::RetainedPayloadRef& reference) const {
         telemetry::Span span{"storage.retained_payload.read", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
-        span.attribute("recode.storage.retained_payload.bytes", static_cast<std::int64_t>(reference.byte_length));
+        span.attribute("recode.storage.retained_payload.expected_bytes", static_cast<std::int64_t>(reference.byte_length));
+        std::string_view phase{"validate_reference"};
+        const auto set_phase = [&span, &phase](std::string_view value) {
+            phase = value;
+            span.attribute("recode.storage.retained_payload.phase", phase);
+        };
+        const auto fail_at_phase = [&span, &phase](core::Error error) {
+            return fail(span, "read", phase, std::move(error));
+        };
+        set_phase("validate_reference");
         if (!valid_reference(reference))
-            return std::unexpected(fail(span, "read",
-                                        core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                          "An event contains a malformed retained-payload reference")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "An event contains a malformed retained-payload reference")));
         std::scoped_lock lock(mutex_);
         const auto path = blob_path(reference);
+        std::error_code size_error;
+        const auto observed_bytes = std::filesystem::file_size(path, size_error);
+        if (!size_error)
+            span.attribute("recode.storage.retained_payload.observed_bytes",
+                           static_cast<std::int64_t>(observed_bytes));
+        set_phase("read_payload");
         const auto bytes = read_bytes(path, reference.byte_length, core::DiagnosticCode::event_corrupt,
                                       "A committed retained event payload is missing or unreadable",
                                       "Restore the referenced payload from a verified project backup.");
         if (!bytes)
-            return std::unexpected(fail(span, "read", bytes.error()));
+            return std::unexpected(fail_at_phase(bytes.error()));
+        span.attribute("recode.storage.retained_payload.observed_bytes", static_cast<std::int64_t>(bytes->size()));
+        set_phase("verify_digest");
         const auto digest = payload_digest(*bytes);
         if (!digest || *digest != reference.sha256)
-            return std::unexpected(
-                fail(span, "read",
-                     core::Error::make(core::DiagnosticCode::event_corrupt,
-                                       "A committed retained event payload failed its SHA-256 check",
-                                       "Restore the referenced payload from a verified project backup.")));
+            return std::unexpected(fail_at_phase(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "A committed retained event payload failed its SHA-256 check",
+                "Restore the referenced payload from a verified project backup.")));
         span.result("verified");
         return *bytes;
     }
@@ -350,13 +372,18 @@ private:
     /// @param operation Bounded operation kind, either put or read.
     /// @param error Sanitized storage diagnostic returned to the caller.
     /// @return The same diagnostic for propagation through the event-store boundary.
-    [[nodiscard]] static core::Error fail(telemetry::Span& span, std::string_view operation, core::Error error) {
-        span.fail(error.message);
-        span.result("failed");
+    [[nodiscard]] static core::Error fail(telemetry::Span& span, std::string_view operation, std::string_view stage,
+                                          core::Error error) {
+        span.attribute("recode.storage.retained_payload.operation", operation);
+        span.attribute("recode.storage.retained_payload.failure_stage", stage);
+        span.fail(error, stage);
         telemetry::log(telemetry::Severity::error, "storage", "Retained event payload storage failed",
                        std::array{telemetry::Field{"recode.storage.retained_payload.operation", std::string{operation}},
-                                  telemetry::Field{"recode.storage.retained_payload.error_code",
-                                                   static_cast<std::int64_t>(error.code)}});
+                                  telemetry::Field{"recode.storage.retained_payload.failure_stage", std::string{stage}},
+                                  telemetry::Field{"recode.error.code",
+                                                   std::string{core::diagnostic_code_name(error.code)}},
+                                  telemetry::Field{"recode.error.message", error.message},
+                                  telemetry::Field{"recode.error.remediation", error.remediation}});
         return error;
     }
 
@@ -367,8 +394,15 @@ private:
         std::filesystem::remove(path, error);
         if (error)
             telemetry::log(
-                telemetry::Severity::warning, "storage", "Unpublished retained-payload staging file remains",
-                std::array{telemetry::Field{"recode.storage.retained_payload.cleanup", std::string{"pending"}}});
+                telemetry::Severity::warning, "storage", "Unpublished retained-payload cleanup failed",
+                std::array{telemetry::Field{"recode.storage.retained_payload.cleanup_stage",
+                                            std::string{"remove_staging_file"}},
+                           telemetry::Field{"recode.storage.retained_payload.cleanup_outcome",
+                                            std::string{"pending"}},
+                           telemetry::Field{"recode.storage.retained_payload.cleanup_system_error_code",
+                                            static_cast<std::int64_t>(error.value())},
+                           telemetry::Field{"recode.error.code",
+                                            std::string{core::diagnostic_code_name(core::DiagnosticCode::io_failure)}}});
     }
 
     /// Project-local directory containing immutable content-addressed payload files.

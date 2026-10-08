@@ -6,11 +6,13 @@ import recode.core;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.listing_row;
+import recode.runtime.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
 
 namespace core = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
@@ -250,6 +252,8 @@ public:
     /// Returns a bounded logical listing range over canonical instructions.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue listing_range(const JsonValue& params) const {
+        telemetry::Span span{"rpc.listing.range", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "rpc"};
         context_.validate_image(params);
         const auto* start = params.find("startPosition");
         const auto* count = params.find("count");
@@ -261,10 +265,18 @@ public:
         const auto end =
             std::min<std::size_t>(begin + std::min<std::size_t>(static_cast<std::size_t>(count->integer()), 512U),
                                   context_.listing_rows.size());
+        span.attribute("recode.listing.requested_start_position", start->integer());
+        span.attribute("recode.listing.requested_count", count->integer());
+        span.attribute("recode.listing.effective_start_position", static_cast<std::int64_t>(begin));
+        span.attribute("recode.listing.effective_end_position", static_cast<std::int64_t>(end));
+        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(context_.listing_rows.size()));
+        span.attribute("recode.listing.returned_row_count", static_cast<std::int64_t>(end - begin));
+        span.attribute("recode.listing.page_limit_applied", count->integer() > 512);
         JsonValue::Array entries;
         for (std::size_t position = begin; position < end; ++position) {
             entries.push_back(listing_row_value(context_.listing_rows[position], position));
         }
+        span.result(end < context_.listing_rows.size() ? "page_returned_more_rows" : "page_reached_end");
         return object({{"imageId", context_.image_id},
                        {"startPosition", static_cast<std::int64_t>(begin)},
                        {"endPosition", static_cast<std::int64_t>(end)},
@@ -297,6 +309,8 @@ public:
     /// targets and fallthrough metadata.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue listing_edges(const JsonValue& params) const {
+        telemetry::Span span{"rpc.listing.edges", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "rpc"};
         context_.validate_image(params);
         const auto* start = params.find("startPosition");
         const auto* end = params.find("endPosition");
@@ -305,6 +319,12 @@ public:
         const auto range_start = static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer()));
         const auto range_end = std::min<std::size_t>(
             context_.listing_rows.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer())));
+        span.attribute("recode.listing.edge.requested_start_position", start->integer());
+        span.attribute("recode.listing.edge.requested_end_position", end->integer());
+        span.attribute("recode.listing.edge.effective_start_position", static_cast<std::int64_t>(range_start));
+        span.attribute("recode.listing.edge.effective_end_position", static_cast<std::int64_t>(range_end));
+        span.attribute("recode.listing.edge.instruction_scan_count",
+                       static_cast<std::int64_t>(context_.instructions.size()));
         JsonValue::Array edges;
         const auto append_edge = [&](std::size_t source_index, const core::Address& target, std::string_view kind,
                                      std::string_view reference_type, std::string_view source_kind,
@@ -363,8 +383,13 @@ public:
                 }
             }
         }
+        const auto candidate_edge_count = edges.size();
         if (edges.size() > 512U)
             edges.resize(512U);
+        span.attribute("recode.listing.edge.candidate_count", static_cast<std::int64_t>(candidate_edge_count));
+        span.attribute("recode.listing.edge.returned_count", static_cast<std::int64_t>(edges.size()));
+        span.attribute("recode.listing.edge.limit_applied", candidate_edge_count > edges.size());
+        span.result(candidate_edge_count > edges.size() ? "page_limited" : "complete");
         return object({{"imageId", context_.image_id},
                        {"edges", std::move(edges)},
                        {"version", static_cast<std::int64_t>(context_.listing_version)}});

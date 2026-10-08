@@ -567,6 +567,20 @@ private:
         std::mutex mutex;
         /// Retained debugger event notifications awaiting delivery to polling clients.
         std::deque<JsonValue> events;
+        /// Monotonic start time used to report event rate without depending on wall-clock adjustments.
+        std::chrono::steady_clock::time_point event_telemetry_started_at{std::chrono::steady_clock::now()};
+        /// Number of debugger notifications observed by this session's telemetry boundary.
+        std::uint64_t telemetry_event_count{};
+        /// Number of event spans emitted before repetitive-event sampling was applied.
+        std::uint64_t telemetry_event_span_count{};
+        /// Number of repetitive event spans emitted before the per-session cap was reached.
+        std::uint64_t telemetry_repetitive_span_count{};
+        /// Number of repetitive notifications whose event span was suppressed by the cap.
+        std::uint64_t telemetry_suppressed_count{};
+        /// Fixed event-kind totals used to explain rates without allocating from the event callback.
+        std::array<std::uint64_t, 12> telemetry_event_counts_by_kind{};
+        /// Total live notifications evicted from the bounded history during this session's lifetime.
+        std::uint64_t event_history_evicted{};
         /// Engine breakpoints indexed by their session-local identities.
         std::map<std::uint64_t, model::Breakpoint> breakpoints;
         /// Next session-local identity assigned to an emulated trace breakpoint.
@@ -590,6 +604,154 @@ private:
         /// Worker thread that advances an asynchronous continue operation.
         std::jthread continuation;
     };
+
+    /// Describes one event's telemetry accounting while leaving functional delivery untouched.
+    struct EventTelemetrySnapshot final {
+        /// Stable event category from the bounded debugger event vocabulary.
+        std::string_view event_kind_name;
+        /// Total debugger events observed by the session so far.
+        std::uint64_t session_event_count{};
+        /// Events observed for this category so far.
+        std::uint64_t event_kind_count{};
+        /// Total event spans emitted before repetitive-event sampling.
+        std::uint64_t event_span_count{};
+        /// Repetitive event spans suppressed so far.
+        std::uint64_t suppressed_count{};
+        /// Cumulative session event rate in events per second.
+        double session_event_rate_per_second{};
+        /// Whether this event should create a detailed event span.
+        bool emit_span{};
+        /// Whether this suppression count should produce a checkpoint log.
+        bool log_suppression_checkpoint{};
+    };
+
+    /// Normalizes a worker-supplied event kind into the finite debugger event vocabulary.
+    /// @param event_kind Candidate event kind from the in-process event or worker notification.
+    /// @return A known stable event kind or `unknown` when the value is outside the contract.
+    [[nodiscard]] static std::string_view normalize_event_kind_name(std::string_view event_kind) noexcept {
+        constexpr std::array known_event_kinds{"processOutput", "processCreated", "processExited", "threadCreated",
+                                               "threadExited", "moduleLoaded", "moduleUnloaded", "breakpointHit",
+                                               "watchpointHit", "exception", "executionStopped"};
+        for (const auto known_kind : known_event_kinds) {
+            if (event_kind == known_kind)
+                return known_kind;
+        }
+        return "unknown";
+    }
+
+    /// Maps the stable debugger event vocabulary to fixed per-session counter slots.
+    /// @param event_kind Normalized event category returned by `normalize_event_kind_name`.
+    /// @return One of the eleven event slots or the final slot reserved for unknown values.
+    [[nodiscard]] static std::size_t event_kind_index(std::string_view event_kind) noexcept {
+        if (event_kind == "processOutput")
+            return 0U;
+        if (event_kind == "processCreated")
+            return 1U;
+        if (event_kind == "processExited")
+            return 2U;
+        if (event_kind == "threadCreated")
+            return 3U;
+        if (event_kind == "threadExited")
+            return 4U;
+        if (event_kind == "moduleLoaded")
+            return 5U;
+        if (event_kind == "moduleUnloaded")
+            return 6U;
+        if (event_kind == "breakpointHit")
+            return 7U;
+        if (event_kind == "watchpointHit")
+            return 8U;
+        if (event_kind == "exception")
+            return 9U;
+        if (event_kind == "executionStopped")
+            return 10U;
+        return 11U;
+    }
+
+    /// Identifies event kinds that may repeat quickly without changing debugger control state.
+    /// @param event_kind Stable category name produced by `normalize_event_kind_name`.
+    /// @return True for output, thread, and module notifications eligible for bounded span sampling.
+    [[nodiscard]] static bool is_repetitive_event_kind(std::string_view event_kind) noexcept {
+        return event_kind == "processOutput" || event_kind == "threadCreated" || event_kind == "threadExited" ||
+               event_kind == "moduleLoaded" || event_kind == "moduleUnloaded";
+    }
+
+    /// Counts one event and decides whether its telemetry span fits the session's repetitive-event budget.
+    /// @param record Session telemetry state protected by `record.mutex` for the duration of this call.
+    /// @param event_kind Stable category name from the debugger event vocabulary.
+    /// @return Snapshot with cumulative event rate and the span/log decisions for this event.
+    [[nodiscard]] static EventTelemetrySnapshot account_event_telemetry_locked(SessionRecord& record,
+                                                                               std::string_view event_kind) {
+        constexpr std::uint64_t repetitive_span_cap = 128U;
+        const auto stable_kind = normalize_event_kind_name(event_kind);
+        const auto kind_count = ++record.telemetry_event_counts_by_kind[event_kind_index(stable_kind)];
+        const auto session_event_count = ++record.telemetry_event_count;
+        const auto repetitive = is_repetitive_event_kind(stable_kind);
+        const auto emit_span = !repetitive || record.telemetry_repetitive_span_count < repetitive_span_cap;
+        if (emit_span) {
+            ++record.telemetry_event_span_count;
+            if (repetitive)
+                ++record.telemetry_repetitive_span_count;
+        } else {
+            ++record.telemetry_suppressed_count;
+        }
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                           record.event_telemetry_started_at)
+                                 .count();
+        const auto rate = elapsed > 0.0 ? static_cast<double>(session_event_count) / elapsed
+                                        : static_cast<double>(session_event_count);
+        const auto suppressed_count = record.telemetry_suppressed_count;
+        return EventTelemetrySnapshot{stable_kind,
+                                      session_event_count,
+                                      kind_count,
+                                      record.telemetry_event_span_count,
+                                      suppressed_count,
+                                      rate,
+                                      emit_span,
+                                      !emit_span && (suppressed_count == 1U || suppressed_count % 256U == 0U)};
+    }
+
+    /// Adds finite event-rate and sampling fields to a debugger event span.
+    /// @param span Event span receiving aggregate telemetry attributes.
+    /// @param session_id Stable session identity associated with the event.
+    /// @param snapshot Cumulative event and sampling state captured under the session mutex.
+    static void attach_event_telemetry(telemetry::Span& span, std::string_view session_id,
+                                       const EventTelemetrySnapshot& snapshot) {
+        span.attribute("recode.debugger.session", session_id);
+        span.attribute("recode.debugger.event_kind_name", snapshot.event_kind_name);
+        span.attribute("recode.debugger.event_kind_count", static_cast<std::int64_t>(snapshot.event_kind_count));
+        span.attribute("recode.debugger.session_event_count", static_cast<std::int64_t>(snapshot.session_event_count));
+        span.attribute("recode.debugger.session_event_rate_per_second", snapshot.session_event_rate_per_second);
+        span.attribute("recode.debugger.telemetry_event_span_count",
+                       static_cast<std::int64_t>(snapshot.event_span_count));
+        span.attribute("recode.debugger.telemetry_suppressed_count",
+                       static_cast<std::int64_t>(snapshot.suppressed_count));
+        span.attribute("recode.debugger.telemetry_repetitive_span_cap", static_cast<std::int64_t>(128U));
+    }
+
+    /// Emits periodic, payload-free detail when repetitive debugger event spans are sampled out.
+    /// @param session_id Stable debugger session identity that owns the sampling counters.
+    /// @param snapshot Cumulative event totals and the suppression checkpoint decision.
+    static void log_event_telemetry_suppression(std::string_view session_id,
+                                                const EventTelemetrySnapshot& snapshot) {
+        if (!snapshot.log_suppression_checkpoint)
+            return;
+        telemetry::log(telemetry::Severity::debug, "debugger",
+                       "Debugger event telemetry sampled repetitive notifications",
+                       std::array{telemetry::Field{"recode.debugger.session", std::string{session_id}},
+                                  telemetry::Field{"recode.debugger.event_kind_name",
+                                                   std::string{snapshot.event_kind_name}},
+                                  telemetry::Field{"recode.debugger.event_kind_count",
+                                                   static_cast<std::int64_t>(snapshot.event_kind_count)},
+                                  telemetry::Field{"recode.debugger.session_event_count",
+                                                   static_cast<std::int64_t>(snapshot.session_event_count)},
+                                  telemetry::Field{"recode.debugger.session_event_rate_per_second",
+                                                   snapshot.session_event_rate_per_second},
+                                  telemetry::Field{"recode.debugger.telemetry_suppressed_count",
+                                                   static_cast<std::int64_t>(snapshot.suppressed_count)},
+                                  telemetry::Field{"recode.debugger.telemetry_repetitive_span_cap",
+                                                   static_cast<std::int64_t>(128U)}});
+    }
 
     /// Clears the per-session runtime-load guard when an RPC finishes or throws.
     struct RuntimeLibraryActivityGuard final {
@@ -1947,30 +2109,56 @@ private:
         if (!record)
             return;
         telemetry::ContextSnapshot operation_context;
+        auto event_kind = std::string_view{"unknown"};
+        if (const auto* event = notification.find("event"); event != nullptr && event->is_object()) {
+            if (const auto* kind = event->find("kind"); kind != nullptr && kind->is_string())
+                event_kind = kind->string();
+        }
+        EventTelemetrySnapshot telemetry_snapshot;
         {
             const std::scoped_lock lock(record->mutex);
             operation_context = record->operation_context;
+            telemetry_snapshot = account_event_telemetry_locked(*record, event_kind);
         }
         telemetry::ContextScope context{operation_context};
-        telemetry::Span span{"debugger.worker.event", operation_context.operation_id(), telemetry::SpanKind::internal,
-                             "debugger"};
-        span.attribute("recode.debugger.session", parent_session_id);
         auto forwarded = notification;
         if (forwarded.is_object() && forwarded.find("sessionId") != nullptr)
             forwarded.at("sessionId") = std::string{parent_session_id};
         const auto publisher = event_publisher();
-        if (!publisher) {
-            span.result("no_publisher");
-            return;
+        std::optional<telemetry::Span> span;
+        if (telemetry_snapshot.emit_span) {
+            span.emplace("debugger.worker.event", operation_context.operation_id(), telemetry::SpanKind::internal,
+                         "debugger");
+            attach_event_telemetry(*span, parent_session_id, telemetry_snapshot);
         }
-        try {
-            publisher(std::move(forwarded));
-            span.result("ok");
-        } catch (...) {
-            span.fail("Debugger worker event publication failed");
+        auto delivery = std::string_view{"no_publisher"};
+        bool publication_failed{};
+        if (publisher) {
+            try {
+                publisher(std::move(forwarded));
+                delivery = "published";
+            } catch (const std::exception& error) {
+                delivery = "failed";
+                publication_failed = true;
+                if (span)
+                    span->exception("debugger.publisher", error.what());
+            } catch (...) {
+                delivery = "failed";
+                publication_failed = true;
+                if (span)
+                    span->exception("debugger.publisher", "Non-standard exception");
+            }
+        }
+        if (publication_failed)
             telemetry::log(telemetry::Severity::error, "debugger", "Debugger worker event publication failed",
                            std::array{telemetry::Field{"recode.debugger.session", std::string{parent_session_id}}});
+        if (span) {
+            span->attribute("recode.debugger.delivery", delivery);
+            if (publication_failed)
+                span->fail("Debugger worker event publication failed");
+            span->result(delivery);
         }
+        log_event_telemetry_suppression(parent_session_id, telemetry_snapshot);
     }
 
     /// Creates and indexes a live core session before installing its event sink.
@@ -2004,46 +2192,96 @@ private:
                     stopped->reason.kind == model::StopReasonKind::step_complete)
                     return;
                 telemetry::ContextScope context{telemetry::capture_context()};
-                telemetry::Span span{"debugger.event", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                     "debugger"};
-                span.attribute("recode.debugger.session", session_id);
-                span.attribute("recode.debugger.event_kind", static_cast<std::int64_t>(event.kind));
+                const auto event_kind_name = debugger_detail::event_kind_name(event.kind);
                 auto payload = debugger_detail::serialize_event(event);
-                const auto record = weak_record.lock();
-                if (record) {
-                    std::scoped_lock lock(record->mutex);
+                EventTelemetrySnapshot telemetry_snapshot;
+                std::size_t retained_event_count{};
+                std::uint64_t evicted_event_count{};
+                {
+                    const std::scoped_lock lock(active_record->mutex);
+                    telemetry_snapshot = account_event_telemetry_locked(*active_record, event_kind_name);
                     // DbgEng removes one-shot breakpoints immediately after the callback returns; retire their RPC
                     // owners now.
                     const auto* hit = std::get_if<model::BreakpointHitEvent>(&event.payload);
                     if (hit != nullptr && hit->breakpoint.one_shot) {
                         const auto address = hit->breakpoint.location;
-                        const auto owners = record->breakpoint_owners.find(address);
-                        if (owners != record->breakpoint_owners.end()) {
+                        const auto owners = active_record->breakpoint_owners.find(address);
+                        if (owners != active_record->breakpoint_owners.end()) {
                             for (const auto& owner : owners->second) {
-                                const auto group = record->breakpoint_groups.find(owner);
-                                if (group == record->breakpoint_groups.end())
+                                const auto group = active_record->breakpoint_groups.find(owner);
+                                if (group == active_record->breakpoint_groups.end())
                                     continue;
                                 group->second.erase(address);
                                 if (group->second.empty())
-                                    record->breakpoint_groups.erase(group);
+                                    active_record->breakpoint_groups.erase(group);
                             }
-                            record->breakpoint_owners.erase(owners);
+                            active_record->breakpoint_owners.erase(owners);
                         }
-                        record->breakpoints.erase(hit->breakpoint.id.value);
+                        active_record->breakpoints.erase(hit->breakpoint.id.value);
                     }
-                    if (record->events.size() == 1'024U)
-                        record->events.pop_front();
-                    record->events.push_back(payload);
+                    if (active_record->events.size() == 1'024U) {
+                        active_record->events.pop_front();
+                        ++active_record->event_history_evicted;
+                    }
+                    active_record->events.push_back(payload);
+                    retained_event_count = active_record->events.size();
+                    evicted_event_count = active_record->event_history_evicted;
                 }
+                std::optional<telemetry::Span> span;
+                if (telemetry_snapshot.emit_span) {
+                    span.emplace("debugger.event", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                 "debugger");
+                    attach_event_telemetry(*span, session_id, telemetry_snapshot);
+                    span->attribute("recode.debugger.event_kind", static_cast<std::int64_t>(event.kind));
+                    if (stopped != nullptr)
+                        span->attribute("recode.debugger.stop_reason",
+                                        debugger_detail::stop_reason_name(stopped->reason.kind));
+                    span->attribute("recode.debugger.history_retained_count",
+                                    static_cast<std::int64_t>(retained_event_count));
+                    span->attribute("recode.debugger.history_capacity", static_cast<std::int64_t>(1'024U));
+                    span->attribute("recode.debugger.history_evicted_count",
+                                    static_cast<std::int64_t>(evicted_event_count));
+                }
+                auto delivery = std::string_view{"no_publisher"};
+                bool publication_failed{};
                 if (publisher) {
                     try {
                         publisher(object({{"sessionId", session_id}, {"event", std::move(payload)}}));
+                        delivery = "published";
+                    } catch (const std::exception& error) {
+                        delivery = "failed";
+                        publication_failed = true;
+                        if (span)
+                            span->exception("debugger.publisher", error.what());
                     } catch (...) {
+                        delivery = "failed";
+                        publication_failed = true;
+                        if (span)
+                            span->exception("debugger.publisher", "Non-standard exception");
+                    }
+                    if (publication_failed)
                         telemetry::log(telemetry::Severity::error, "debugger", "Debugger event publication failed",
                                        std::array{telemetry::Field{"recode.debugger.session", session_id}});
-                    }
                 }
-                span.result("ok");
+                if (span) {
+                    span->attribute("recode.debugger.delivery", delivery);
+                    if (publication_failed)
+                        span->fail("Debugger event publication failed");
+                    span->result(delivery);
+                }
+                log_event_telemetry_suppression(session_id, telemetry_snapshot);
+                // The bounded queue overwrites old history independently of live delivery; report occasional
+                // cumulative checkpoints so polling clients can explain missing old records without log floods.
+                if (evicted_event_count == 1U || (evicted_event_count != 0U && evicted_event_count % 256U == 0U))
+                    telemetry::log(telemetry::Severity::warning, "debugger",
+                                   "Debugger event history evicted its oldest retained notification",
+                                   std::array{telemetry::Field{"recode.debugger.session", session_id},
+                                              telemetry::Field{"recode.debugger.history_evicted_count",
+                                                               static_cast<std::int64_t>(evicted_event_count)},
+                                              telemetry::Field{"recode.debugger.history_retained_count",
+                                                               static_cast<std::int64_t>(retained_event_count)},
+                                              telemetry::Field{"recode.debugger.history_capacity",
+                                                               static_cast<std::int64_t>(1'024U)}});
             });
         if (!sink_result) {
             erase_session(record->id);

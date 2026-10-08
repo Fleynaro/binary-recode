@@ -5,6 +5,7 @@ export module recode.runtime.dispatcher.command;
 import std;
 import recode.core;
 import recode.runtime.project.session;
+import recode.runtime.telemetry;
 import recode.runtime.workers.pool;
 
 export namespace recode::runtime::dispatcher {
@@ -32,6 +33,17 @@ public:
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::contracts::Task<core::Result<core::contracts::CommandResponse>>
     dispatch_async(std::shared_ptr<project::ProjectSession> session, core::contracts::CommandRequest request) const {
+        telemetry::Span span{"command.dispatch.submit", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", request.project.value());
+        span.attribute("recode.command.id", request.id.value());
+        span.attribute("recode.command.correlation_id", request.correlation.value());
+        span.attribute("recode.command.kind", core::contracts::command_kind_name(request.payload));
+        span.attribute("recode.command.execution_mode", "queued");
+        span.attribute("recode.command.priority",
+                       request.priority == core::contracts::WorkPriority::interactive ? "interactive"
+                       : request.priority == core::contracts::WorkPriority::analysis  ? "analysis"
+                                                                                      : "background");
         auto submitted = workers_->submit(
             request.project, request.priority,
             [session = std::move(session), request = std::move(request)](core::contracts::CancellationToken token) {
@@ -40,8 +52,14 @@ public:
                         core::Error::make(core::DiagnosticCode::cancelled, "Command was cancelled before dispatch"))};
                 return session->handle(request);
             });
-        if (!submitted)
+        if (!submitted) {
+            span.fail(submitted.error(), "worker_submission");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "worker_pool", "worker_submission",
+                                      submitted.error());
             throw std::runtime_error(submitted.error().message);
+        }
+        // WorkItem captures the active context inside submit(), linking execution to this accepted command request.
+        span.result("queued");
         return std::move(*submitted);
     }
 

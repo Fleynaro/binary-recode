@@ -172,50 +172,118 @@ public:
     /// @param bus Event bus shared by the project sessions.
     static core::Result<std::shared_ptr<ProjectSession>>
     open(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus) {
+        telemetry::Span open_span{"project.open", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                  "project"};
+        open_span.attribute("recode.project.id", config.id.value());
         std::error_code error;
+        const auto fail_open = [&open_span, &config](std::string_view stage, const core::Error& diagnostic)
+            -> core::Result<std::shared_ptr<ProjectSession>> {
+            open_span.attribute("recode.project.open.failure_stage", stage);
+            open_span.attribute("recode.project.id", config.id.value());
+            open_span.fail(diagnostic, stage);
+            telemetry::log_diagnostic(telemetry::Severity::error, "project", stage, diagnostic);
+            return std::unexpected(diagnostic);
+        };
+        const bool directory_existed = std::filesystem::exists(config.directory, error);
+        if (error) {
+            auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                "Unable to inspect the project directory",
+                                                "Verify that the configured project path is accessible.");
+            return fail_open("inspect_directory", diagnostic);
+        }
+        open_span.attribute("recode.project.directory_preexisting", directory_existed);
         std::filesystem::create_directories(config.directory, error);
-        if (error)
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::io_failure, "Unable to create the project directory"));
+        if (error) {
+            auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                "Unable to create the project directory",
+                                                "Verify the configured project path and available disk permissions.");
+            return fail_open("create_directory", diagnostic);
+        }
+        telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "project"};
         auto log = event_store::AppendOnlyLog::open(config.directory / "events.log");
-        if (!log)
-            return std::unexpected(log.error());
+        if (!log) {
+            event_log_span.fail(log.error().message);
+            return fail_open("event_log", log.error());
+        }
+        event_log_span.result("opened");
         auto projection_store =
             std::make_shared<storage::SqliteProjectionStore>(config.directory / "projection.sqlite");
-        if (const auto opened = projection_store->open(config.id); !opened)
-            return std::unexpected(opened.error());
+        telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
+                                    telemetry::SpanKind::internal, "project"};
+        if (const auto opened = projection_store->open(config.id); !opened) {
+            sqlite_span.fail(opened.error().message);
+            return fail_open("sqlite_open", opened.error());
+        }
+        sqlite_span.result("opened");
         auto projection = std::make_shared<projections::SoftwareModelProjection>(config.id);
         auto session = std::shared_ptr<ProjectSession>(
             new ProjectSession(std::move(config), std::move(workers), std::move(bus), std::move(*log),
                                std::move(projection_store), std::move(projection)));
         if (const auto registered = session->analyzer_registry_->register_analyzer(
                 std::make_shared<recode::services::analyzers::EntryMaterializationAnalyzer>());
-            !registered)
-            return std::unexpected(registered.error());
-        if (const auto rebuilt = session->coordinator_.rebuild(session->config_.id); !rebuilt)
-            return std::unexpected(rebuilt.error());
+            !registered) {
+            return fail_open("register_core_analyzer", registered.error());
+        }
+        telemetry::Span rebuild_span{"project.open.recovery", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "project"};
+        if (const auto rebuilt = session->coordinator_.rebuild(session->config_.id); !rebuilt) {
+            rebuild_span.fail(rebuilt.error().message);
+            return fail_open("recovery", rebuilt.error());
+        }
+        rebuild_span.result("rebuilt");
         session->state_.status = ProjectStatus::open;
         session->state_.revision = session->projection_->checkpoint();
+        const bool created = session->state_.revision.value == 0U;
+        open_span.attribute("recode.project.open.recovery_revision",
+                            static_cast<std::int64_t>(session->state_.revision.value));
         if (session->state_.revision.value == 0) {
             const auto correlation = core::CorrelationId{core::make_identifier("open", session->next_operation_++)};
             const auto created = core::events::project_created(session->config_.id, correlation);
             if (const auto committed = session->commit(std::span{&created, 1}, std::nullopt); !committed)
-                return std::unexpected(committed.error());
+                return fail_open("create_initial_project_event", committed.error());
         }
-        if (const auto migrated = session->import_current_legacy_function_state(); !migrated)
-            return std::unexpected(migrated.error());
+        telemetry::Span migration_span{"project.open.legacy_import", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "project"};
+        if (const auto migrated = session->import_current_legacy_function_state(); !migrated) {
+            migration_span.fail(migrated.error().message);
+            return fail_open("legacy_import", migrated.error());
+        }
+        migration_span.result("complete");
+        open_span.attribute("recode.project.open.created", created);
+        open_span.attribute("recode.project.open.revision", static_cast<std::int64_t>(session->state_.revision.value));
+        open_span.result(created ? "created" : "reopened");
+        telemetry::log(telemetry::Severity::info, "project", "Project session opened",
+                       std::array{telemetry::Field{"recode.project.id", session->config_.id.value()},
+                                  telemetry::Field{"recode.project.open.created", created},
+                                  telemetry::Field{"recode.project.open.directory_preexisting", directory_existed},
+                                  telemetry::Field{"recode.project.open.revision",
+                                                   static_cast<std::int64_t>(session->state_.revision.value)}});
         return session;
     }
 
     /// Closes services and makes all later mutation requests fail.
     void close() noexcept {
+        telemetry::Span span{"project.close", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "project"};
+        span.attribute("recode.project.id", config_.id.value());
         std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed)
+        if (state_.status == ProjectStatus::closed) {
+            span.result("already_closed");
             return;
+        }
+        const auto previous_status = state_.status;
         state_.status = ProjectStatus::closing;
         if (log_)
             log_->close();
         state_.status = ProjectStatus::closed;
+        span.attribute("recode.project.close.previous_status", project_status_name(previous_status));
+        span.attribute("recode.project.close.revision", static_cast<std::int64_t>(state_.revision.value));
+        span.result("closed");
+        telemetry::log(telemetry::Severity::info, "project", "Project session closed",
+                       std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                  telemetry::Field{"recode.project.close.revision",
+                                                   static_cast<std::int64_t>(state_.revision.value)}});
     }
 
     /// Returns the stable project identity.
@@ -4704,11 +4772,21 @@ public:
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.prepare", operation_id, telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.function.address", core::format_address(function.entry));
+        span.attribute("recode.function.address_space", function.entry.space.name());
+        span.attribute("recode.function.address_offset_hex", std::format("0x{:x}", function.entry.offset));
+        span.attribute("recode.decompile.priority",
+                       priority == core::contracts::WorkPriority::interactive ? "interactive"
+                       : priority == core::contracts::WorkPriority::analysis  ? "analysis"
+                                                                              : "background");
+        span.attribute("recode.decompile.wait_for_capacity", wait_for_capacity);
         auto current = projection_->function_at(function.entry);
         if (!current || !decompiler_) {
-            span.fail("No current function/decompiler is available");
-            return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                core::DiagnosticCode::resource_unavailable, "No decoded function/decompiler is available"));
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "No decoded function/decompiler is available");
+            span.fail(error, "prepare_snapshot");
+            return submit_error<core::Result<core::Decompilation>>(error);
         }
 
         const auto hypothesis_view = projection_->hypothesis_query();
@@ -4743,6 +4821,9 @@ public:
             // committed from this one expensive decompilation result, never by scheduling a second decompiler pass.
             span.attribute("recode.hypothesis.candidate_decompile", true);
             span.attribute("recode.hypothesis.graph_publication", "same_decompilation_completion");
+            span.attribute("recode.decompile.route", "exact_body_candidate");
+            span.attribute("recode.hypothesis.candidate_id", exact_candidate->value());
+            span.result("delegated_candidate");
             return decompile_candidate(*exact_candidate, priority, wait_for_capacity);
         }
 
@@ -4755,13 +4836,24 @@ public:
         auto operation = std::make_shared<core::contracts::OperationControl>();
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
-        span.attribute("recode.function.address", static_cast<std::int64_t>(current->key.entry.offset));
-        span.result("queued");
-        return decompiler_->decompile(std::move(request),
-                                      core::contracts::OperationContext{config_.id, projection_->checkpoint(),
-                                                                        operation->cancellation(), operation,
-                                                                        operation_id},
-                                      priority, wait_for_capacity);
+        span.attribute("recode.function.address", core::format_address(current->key.entry));
+        span.attribute("recode.decompile.route", "compatibility_snapshot");
+        try {
+            auto task = decompiler_->decompile(std::move(request),
+                                               core::contracts::OperationContext{config_.id, projection_->checkpoint(),
+                                                                                 operation->cancellation(), operation,
+                                                                                 operation_id},
+                                               priority, wait_for_capacity);
+            // The service returns a task only after the worker accepts it, so this result names admission accurately.
+            span.result("queued");
+            return task;
+        } catch (const std::exception& error) {
+            span.exception("std.exception", error.what());
+            throw;
+        } catch (...) {
+            span.exception("unknown", "Decompilation submission threw a non-standard exception");
+            throw;
+        }
     }
 
     /// Queues one supported body hypothesis without replacing the compatibility function projection.
@@ -4936,6 +5028,26 @@ public:
         const auto wave_size = std::max<std::size_t>(1, std::min(workers_->worker_count(), workers_->queue_capacity()));
         span.attribute("recode.decompiler.batch_wave_size", static_cast<std::int64_t>(wave_size));
         std::size_t non_complete_count{};
+        std::array<std::size_t, 4> status_counts{};
+        std::size_t returned_error_count{};
+        std::size_t task_exception_count{};
+        std::size_t submission_exception_count{};
+        std::size_t consumer_failure_count{};
+        double consume_wave_duration_ms{};
+        std::string failure_stage{"none"};
+        const auto status_index = [](core::DecompilationStatus status) {
+            switch (status) {
+                case core::DecompilationStatus::complete:
+                    return 0U;
+                case core::DecompilationStatus::timeout:
+                    return 1U;
+                case core::DecompilationStatus::cancelled:
+                    return 2U;
+                case core::DecompilationStatus::failed:
+                    return 3U;
+            }
+            return 3U;
+        };
         for (std::size_t offset = 0; offset < functions.size(); offset += wave_size) {
             const auto count = std::min(wave_size, functions.size() - offset);
             std::vector<core::contracts::Task<core::Result<core::Decompilation>>> tasks;
@@ -4947,10 +5059,14 @@ public:
                         decompile(functions[offset + index], core::contracts::WorkPriority::background, true));
                 } catch (const std::exception& error) {
                     submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable, error.what());
+                    ++submission_exception_count;
+                    failure_stage = "submission_exception";
                     break;
                 } catch (...) {
                     submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Batch decompilation could not queue a worker task");
+                    ++submission_exception_count;
+                    failure_stage = "submission_exception";
                     break;
                 }
             }
@@ -4959,14 +5075,25 @@ public:
             for (const auto& task : tasks) {
                 try {
                     auto result = task.get();
+                    if (!result) {
+                        ++returned_error_count;
+                        if (failure_stage == "none")
+                            failure_stage = "task_returned_error";
+                    }
                     if (!result && !submission_error)
                         submission_error = result.error();
                     wave_results.push_back(std::move(result));
                 } catch (const std::exception& error) {
+                    ++task_exception_count;
+                    if (failure_stage == "none")
+                        failure_stage = "task_exception";
                     if (!submission_error)
                         submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable, error.what());
                     wave_results.push_back(std::unexpected(*submission_error));
                 } catch (...) {
+                    ++task_exception_count;
+                    if (failure_stage == "none")
+                        failure_stage = "task_exception";
                     if (!submission_error)
                         submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                              "Batch decompilation worker raised an unknown exception");
@@ -4976,24 +5103,52 @@ public:
             // Shared futures retain their results until destruction, so release them before conversion/output work.
             tasks.clear();
             if (submission_error) {
-                span.fail("A bounded batch failed to submit or decompile");
+                span.attribute("recode.decompiler.batch.failure_stage", failure_stage);
+                span.attribute("recode.decompiler.batch.returned_error_count",
+                               static_cast<std::int64_t>(returned_error_count));
+                span.attribute("recode.decompiler.batch.task_exception_count",
+                               static_cast<std::int64_t>(task_exception_count));
+                span.attribute("recode.decompiler.batch.submission_exception_count",
+                               static_cast<std::int64_t>(submission_exception_count));
+                span.fail(*submission_error, failure_stage);
                 return std::unexpected(std::move(*submission_error));
             }
             std::vector<core::Decompilation> completed_wave;
             completed_wave.reserve(wave_results.size());
             for (auto& result : wave_results) {
                 completed_wave.push_back(std::move(*result));
+                ++status_counts[status_index(completed_wave.back().status)];
                 if (completed_wave.back().status != core::DecompilationStatus::complete)
                     ++non_complete_count;
             }
+            const auto consume_started_at = std::chrono::steady_clock::now();
             auto consumed = consume_wave(offset, completed_wave);
+            consume_wave_duration_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - consume_started_at)
+                    .count();
             if (!consumed) {
-                span.fail("Batch result consumer rejected a completed wave");
+                ++consumer_failure_count;
+                failure_stage = "consume_wave";
+                span.attribute("recode.decompiler.batch.failure_stage", failure_stage);
+                span.fail(consumed.error(), failure_stage);
                 return std::unexpected(consumed.error());
             }
         }
         span.attribute("recode.decompiler.batch_completed_count", static_cast<std::int64_t>(functions.size()));
         span.attribute("recode.decompiler.batch_non_complete_count", static_cast<std::int64_t>(non_complete_count));
+        span.attribute("recode.decompiler.batch_status.complete_count", static_cast<std::int64_t>(status_counts[0]));
+        span.attribute("recode.decompiler.batch_status.timeout_count", static_cast<std::int64_t>(status_counts[1]));
+        span.attribute("recode.decompiler.batch_status.cancelled_count", static_cast<std::int64_t>(status_counts[2]));
+        span.attribute("recode.decompiler.batch_status.failed_count", static_cast<std::int64_t>(status_counts[3]));
+        span.attribute("recode.decompiler.batch.returned_error_count",
+                       static_cast<std::int64_t>(returned_error_count));
+        span.attribute("recode.decompiler.batch.task_exception_count",
+                       static_cast<std::int64_t>(task_exception_count));
+        span.attribute("recode.decompiler.batch.submission_exception_count",
+                       static_cast<std::int64_t>(submission_exception_count));
+        span.attribute("recode.decompiler.batch.consumer_failure_count",
+                       static_cast<std::int64_t>(consumer_failure_count));
+        span.attribute("recode.decompiler.batch.consume_wave_duration_ms", consume_wave_duration_ms);
         span.result(non_complete_count == 0 ? "completed" : "completed_with_non_complete_results");
         telemetry::log(
             telemetry::Severity::info, "decompiler", "Function decompilation batch returned all function results",
@@ -5001,7 +5156,16 @@ public:
                 telemetry::Field{"recode.decompiler.batch_function_count", static_cast<std::int64_t>(functions.size())},
                 telemetry::Field{"recode.decompiler.batch_wave_size", static_cast<std::int64_t>(wave_size)},
                 telemetry::Field{"recode.decompiler.batch_non_complete_count",
-                                 static_cast<std::int64_t>(non_complete_count)}});
+                                 static_cast<std::int64_t>(non_complete_count)},
+                telemetry::Field{"recode.decompiler.batch_status.complete_count",
+                                 static_cast<std::int64_t>(status_counts[0])},
+                telemetry::Field{"recode.decompiler.batch_status.timeout_count",
+                                 static_cast<std::int64_t>(status_counts[1])},
+                telemetry::Field{"recode.decompiler.batch_status.cancelled_count",
+                                 static_cast<std::int64_t>(status_counts[2])},
+                telemetry::Field{"recode.decompiler.batch_status.failed_count",
+                                 static_cast<std::int64_t>(status_counts[3])},
+                telemetry::Field{"recode.decompiler.batch.consume_wave_duration_ms", consume_wave_duration_ms}});
         return {};
     }
 
@@ -5009,7 +5173,71 @@ public:
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle(const core::contracts::CommandRequest& request) override {
-        return std::visit([&](const auto& command) { return handle_command(command, request); }, request.payload);
+        telemetry::Span span{"command.handle", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "project"};
+        const auto command_kind = core::contracts::command_kind_name(request.payload);
+        span.attribute("recode.project.id", request.project.value());
+        span.attribute("recode.command.id", request.id.value());
+        span.attribute("recode.command.correlation_id", request.correlation.value());
+        span.attribute("recode.command.kind", command_kind);
+        span.attribute("recode.command.execution_mode",
+                       request.mode == core::contracts::ExecutionMode::queued ? "queued" : "inline");
+        span.attribute("recode.command.priority",
+                       request.priority == core::contracts::WorkPriority::interactive ? "interactive"
+                       : request.priority == core::contracts::WorkPriority::analysis  ? "analysis"
+                                                                                      : "background");
+        if (request.causation)
+            span.attribute("recode.command.causation_id", request.causation->value());
+        if (request.expected_revision)
+            span.attribute("recode.command.expected_revision",
+                           static_cast<std::int64_t>(request.expected_revision->value));
+        try {
+            auto response = std::visit([&](const auto& command) { return handle_command(command, request); },
+                                       request.payload);
+            if (!response) {
+                span.fail(response.error(), "command_execution");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "project", "command_execution",
+                                          response.error());
+                return std::unexpected(response.error());
+            }
+            const auto status = core::contracts::command_status_name(response->status);
+            span.attribute("recode.command.status", status);
+            span.attribute("recode.command.appended_event_count",
+                           static_cast<std::int64_t>(response->appended_events.size()));
+            span.attribute("recode.command.diagnostic_count", static_cast<std::int64_t>(response->diagnostics.size()));
+            if (response->committed_revision)
+                span.attribute("recode.command.committed_revision",
+                               static_cast<std::int64_t>(response->committed_revision->value));
+            span.result(status);
+            const auto severity = response->status == core::contracts::CommandStatus::failed ||
+                                          response->status == core::contracts::CommandStatus::rejected
+                                      ? telemetry::Severity::warning
+                                  : response->appended_events.empty() ? telemetry::Severity::debug
+                                                                      : telemetry::Severity::info;
+            std::vector<telemetry::Field> completion_fields{
+                telemetry::Field{"recode.project.id", request.project.value()},
+                telemetry::Field{"recode.command.id", request.id.value()},
+                telemetry::Field{"recode.command.kind", std::string{command_kind}},
+                telemetry::Field{"recode.command.execution_mode",
+                                 std::string{request.mode == core::contracts::ExecutionMode::queued ? "queued"
+                                                                                                    : "inline"}},
+                telemetry::Field{"recode.command.status", std::string{status}},
+                telemetry::Field{"recode.command.appended_event_count",
+                                 static_cast<std::int64_t>(response->appended_events.size())},
+                telemetry::Field{"recode.command.diagnostic_count",
+                                 static_cast<std::int64_t>(response->diagnostics.size())}};
+            if (response->committed_revision)
+                completion_fields.emplace_back(telemetry::Field{
+                    "recode.command.committed_revision", static_cast<std::int64_t>(response->committed_revision->value)});
+            telemetry::log(severity, "project", "Typed project command completed", completion_fields);
+            return response;
+        } catch (const std::exception& error) {
+            span.exception("std.exception", error.what());
+            throw;
+        } catch (...) {
+            span.exception("unknown", "Typed command handler threw a non-standard exception");
+            throw;
+        }
     }
 
 private:
@@ -5230,9 +5458,26 @@ private:
         core::Address entry,
         const core::CorrelationId& /* Correlation identity attached to decoded instructions and emitted events. */,
         std::optional<core::Address> upper_bound) const {
-        if (!decoder_)
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::resource_unavailable, "Sleigh decoder is not initialized"));
+        const auto current_operation_id = telemetry::current_operation_id();
+        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
+        telemetry::Span span{"project.decode_entry", operation_id, telemetry::SpanKind::internal, "sleigh"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.decode.entry", core::format_address(entry));
+        span.attribute("recode.decode.entry_space", entry.space.name());
+        span.attribute("recode.decode.entry_offset_hex", std::format("0x{:x}", entry.offset));
+        span.attribute("recode.decode.upper_bound", upper_bound ? core::format_address(*upper_bound) : "unbounded");
+        if (upper_bound) {
+            span.attribute("recode.decode.upper_bound_space", upper_bound->space.name());
+            span.attribute("recode.decode.upper_bound_offset_hex", std::format("0x{:x}", upper_bound->offset));
+        }
+        span.attribute("recode.decode.processor_context", "x86_64_pe32_plus");
+        span.attribute("recode.decode.instruction_limit", std::int64_t{256});
+        if (!decoder_) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Sleigh decoder is not initialized");
+            span.fail(error, "decoder_acquisition");
+            return std::unexpected(error);
+        }
         core::contracts::DecodeBatchResult result;
         // The x86-64 SLA requires the same processor context used by the
         // Sleigh contract tests; an empty context silently selects legacy
@@ -5240,36 +5485,129 @@ private:
         const core::ProcessorContext context{{{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}}};
         std::set<core::Address> pending{entry};
         std::set<core::Address> visited;
+        std::size_t image_read_failures{};
+        std::size_t decode_failures{};
+        std::size_t upper_bound_rejections{};
+        std::size_t lower_bound_rejections{};
+        std::size_t terminal_stops{};
+        std::size_t zero_length_stops{};
+        std::size_t trace_sample_count{};
+        std::size_t trace_samples_suppressed{};
+        std::string trace_samples;
+        constexpr std::size_t maximum_trace_samples = 12U;
+        const auto sample_address = [&](std::string_view reason, const core::Address& address) {
+            if (!telemetry::enabled(telemetry::Severity::trace, "sleigh"))
+                return;
+            if (trace_sample_count >= maximum_trace_samples) {
+                ++trace_samples_suppressed;
+                return;
+            }
+            if (!trace_samples.empty())
+                trace_samples.push_back(';');
+            trace_samples.append(reason);
+            trace_samples.push_back(':');
+            trace_samples.append(core::format_address(address));
+            ++trace_sample_count;
+        };
         while (!pending.empty() && result.instructions.size() < 256U) {
             const auto address = *pending.begin();
             pending.erase(pending.begin());
             if (!visited.insert(address).second)
                 continue;
-            if (upper_bound && address >= *upper_bound)
+            if (upper_bound && address >= *upper_bound) {
+                ++upper_bound_rejections;
+                sample_address("upper_bound", address);
                 continue;
+            }
             auto bytes = image_->read(address, 16);
-            if (!bytes)
+            if (!bytes) {
+                ++image_read_failures;
+                sample_address("image_read_failed", address);
                 continue;
+            }
             core::contracts::DecodeRequest request{address, std::move(*bytes), context};
             auto decoded = decoder_->decode(request);
-            if (!decoded)
+            if (!decoded) {
+                ++decode_failures;
+                sample_address("decode_failed", address);
                 continue;
+            }
             result.instructions.push_back(std::move(*decoded));
             const auto& instruction = result.instructions.back();
-            if (instruction.flow.terminal || instruction.length == 0)
+            if (instruction.flow.terminal) {
+                ++terminal_stops;
                 continue;
+            }
+            if (instruction.length == 0) {
+                ++zero_length_stops;
+                continue;
+            }
             const auto next = instruction.address + instruction.length;
-            if (instruction.flow.has_fallthrough && (!upper_bound || next < upper_bound->offset))
-                pending.insert(core::Address{entry.space, next});
+            if (instruction.flow.has_fallthrough) {
+                const core::Address fallthrough{entry.space, next};
+                if (!upper_bound || fallthrough < *upper_bound)
+                    pending.insert(fallthrough);
+                else {
+                    ++upper_bound_rejections;
+                    sample_address("fallthrough_upper_bound", fallthrough);
+                }
+            }
             if (instruction.flow.target && (instruction.flow.kind == core::FlowKind::branch ||
                                             instruction.flow.kind == core::FlowKind::conditional_branch)) {
                 const core::Address target{entry.space, instruction.flow.target->offset};
-                if ((!upper_bound || target < *upper_bound) && target.offset >= entry.offset)
+                if (upper_bound && target >= *upper_bound) {
+                    ++upper_bound_rejections;
+                    sample_address("branch_upper_bound", target);
+                } else if (target.offset < entry.offset) {
+                    ++lower_bound_rejections;
+                    sample_address("branch_before_entry", target);
+                } else {
                     pending.insert(target);
+                }
             }
         }
+        const bool instruction_limit_reached = result.instructions.size() >= 256U && !pending.empty();
+        const auto stop_reason = result.instructions.empty() ? "no_decoded_instructions"
+                                 : instruction_limit_reached ? "instruction_cap_reached"
+                                                             : "window_exhausted";
         std::ranges::sort(result.instructions,
                           [](const auto& left, const auto& right) { return left.address < right.address; });
+        span.attribute("recode.decode.visited_address_count", static_cast<std::int64_t>(visited.size()));
+        span.attribute("recode.decode.instruction_count", static_cast<std::int64_t>(result.instructions.size()));
+        span.attribute("recode.decode.image_read_failure_count", static_cast<std::int64_t>(image_read_failures));
+        span.attribute("recode.decode.instruction_decode_failure_count", static_cast<std::int64_t>(decode_failures));
+        span.attribute("recode.decode.upper_bound_rejection_count", static_cast<std::int64_t>(upper_bound_rejections));
+        span.attribute("recode.decode.lower_bound_rejection_count", static_cast<std::int64_t>(lower_bound_rejections));
+        span.attribute("recode.decode.terminal_stop_count", static_cast<std::int64_t>(terminal_stops));
+        span.attribute("recode.decode.zero_length_stop_count", static_cast<std::int64_t>(zero_length_stops));
+        span.attribute("recode.decode.pending_address_count", static_cast<std::int64_t>(pending.size()));
+        span.attribute("recode.decode.instruction_limit_reached", instruction_limit_reached);
+        span.attribute("recode.decode.stop_reason", stop_reason);
+        span.result(result.instructions.empty() ? "no_decoded_instructions" : stop_reason);
+        telemetry::log(telemetry::Severity::debug, "sleigh", "Entry-point decode window completed",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.decode.entry", core::format_address(entry)},
+                                  telemetry::Field{"recode.decode.stop_reason", std::string{stop_reason}},
+                                  telemetry::Field{"recode.decode.visited_address_count",
+                                                   static_cast<std::int64_t>(visited.size())},
+                                  telemetry::Field{"recode.decode.instruction_count",
+                                                   static_cast<std::int64_t>(result.instructions.size())},
+                                  telemetry::Field{"recode.decode.image_read_failure_count",
+                                                   static_cast<std::int64_t>(image_read_failures)},
+                                  telemetry::Field{"recode.decode.instruction_decode_failure_count",
+                                                   static_cast<std::int64_t>(decode_failures)},
+                                  telemetry::Field{"recode.decode.pending_address_count",
+                                                   static_cast<std::int64_t>(pending.size())},
+                                  telemetry::Field{"recode.decode.instruction_limit_reached",
+                                                   instruction_limit_reached}});
+        telemetry::log(telemetry::Severity::trace, "sleigh", "Entry-point decode decision samples",
+                       std::array{telemetry::Field{"recode.decode.decision_samples", std::move(trace_samples)},
+                                  telemetry::Field{"recode.decode.decision_sample_limit",
+                                                   static_cast<std::int64_t>(maximum_trace_samples)},
+                                  telemetry::Field{"recode.decode.decision_samples_suppressed",
+                                                   static_cast<std::int64_t>(trace_samples_suppressed)},
+                                  telemetry::Field{"recode.decode.decision_samples_truncated",
+                                                   trace_samples_suppressed > 0U}});
         return result;
     }
 

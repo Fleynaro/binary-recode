@@ -21,6 +21,35 @@ enum class ProjectStatus : std::uint8_t {
     failed,
 };
 
+/// Returns a stable readable name for one project lifecycle state.
+/// @param status Current project state value to expose in diagnostics and telemetry.
+/// @return The lowercase state label retained in logs and spans.
+[[nodiscard]] constexpr std::string_view project_status_name(ProjectStatus status) noexcept {
+    switch (status) {
+        case ProjectStatus::unopened:
+            return "unopened";
+        case ProjectStatus::opening:
+            return "opening";
+        case ProjectStatus::open:
+            return "open";
+        case ProjectStatus::loading:
+            return "loading";
+        case ProjectStatus::ready:
+            return "ready";
+        case ProjectStatus::analyzing:
+            return "analyzing";
+        case ProjectStatus::closing:
+            return "closing";
+        case ProjectStatus::closed:
+            return "closed";
+        case ProjectStatus::recovery_required:
+            return "recovery_required";
+        case ProjectStatus::failed:
+            return "failed";
+    }
+    return "unknown";
+}
+
 /// Stores lifecycle status and revision without borrowing runtime objects.
 struct ProjectState {
     /// Current lifecycle or completion state.

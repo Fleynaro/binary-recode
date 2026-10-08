@@ -5,11 +5,13 @@ export module recode.runtime.rpc.service.project;
 import recode.core;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
+import recode.runtime.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
 
 namespace core = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
@@ -116,42 +118,77 @@ public:
     /// @return The generated source tree for the active or newly opened project.
     /// @throws RpcError when the descriptor is malformed or a required callback is missing.
     [[nodiscard]] static JsonValue workspace_initialize(const JsonValue& params, const ProjectRpcContext& context) {
+        telemetry::Span span{"rpc.project.workspace_initialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "project"};
+        span.attribute("recode.project.open_before", context.project_open);
         const auto* descriptor = params.find("project");
-        if (descriptor != nullptr && !descriptor->is_object())
+        if (descriptor != nullptr && !descriptor->is_object()) {
+            span.attribute("rpc.error.code", static_cast<std::int64_t>(-32602));
+            span.attribute("recode.project.lifecycle_action", "rejected_invalid_descriptor");
+            span.fail("Workspace initialization project descriptor must be an object");
             throw RpcError{-32602, "project must be an object"};
+        }
         if (!context.project_open && descriptor != nullptr) {
             require_callback(static_cast<bool>(context.open_project), "Project open callback is not configured");
+            span.attribute("recode.project.lifecycle_action", "open_requested_project");
             context.open_project(*descriptor);
+        } else {
+            span.attribute("recode.project.lifecycle_action", context.project_open ? "reuse_open_project"
+                                                                                    : "no_project_descriptor");
         }
         const auto& source_tree = context.source_tree_background ? context.source_tree_background : context.source_tree;
         require_callback(static_cast<bool>(source_tree), "Source tree callback is not configured");
-        return source_tree();
+        auto result = source_tree();
+        span.attribute("recode.project.open_after",
+                       context.current_project ? context.current_project().open : context.project_open);
+        span.result("workspace_initialized");
+        return result;
     }
 
     /// Opens the required project descriptor and maps the resulting lifecycle state.
     /// @param params JSON-RPC parameter object supplied by the caller.
     /// @param context RPC context containing the project services needed by this endpoint.
     [[nodiscard]] static JsonValue create(const JsonValue& params, const ProjectRpcContext& context) {
+        telemetry::Span span{"rpc.project.create", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "project"};
         const auto* descriptor = params.find("project");
-        if (descriptor == nullptr || !descriptor->is_object())
+        if (descriptor == nullptr || !descriptor->is_object()) {
+            span.attribute("rpc.error.code", static_cast<std::int64_t>(-32602));
+            span.attribute("recode.project.lifecycle_action", "rejected_invalid_descriptor");
+            span.fail("Project create requires an object descriptor");
             throw RpcError{-32602, "Missing or invalid object parameter: project"};
+        }
         require_callback(static_cast<bool>(context.open_project), "Project open callback is not configured");
         require_callback(static_cast<bool>(context.current_project), "Project state callback is not configured");
         context.open_project(*descriptor);
-        return status(context.current_project());
+        const auto project = context.current_project();
+        span.attribute("recode.project.open_after", project.open);
+        span.attribute("recode.project.analysis_complete", project.analyzed);
+        span.result("created_or_opened");
+        return status(project);
     }
 
     /// Closes the active project, reports cleanup failure, and serializes the closed state.
     /// @param context RPC context containing the project services needed by this endpoint.
     [[nodiscard]] static JsonValue close(const ProjectRpcContext& context) {
+        telemetry::Span span{"rpc.project.close", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "project"};
+        span.attribute("recode.project.open_before", context.project_open);
         require_callback(static_cast<bool>(context.close_project), "Project close callback is not configured");
         require_callback(static_cast<bool>(context.take_cleanup_error), "Project cleanup callback is not configured");
         require_callback(static_cast<bool>(context.current_project), "Project state callback is not configured");
         context.close_project();
         auto failure = context.take_cleanup_error();
-        if (!failure.empty())
+        if (!failure.empty()) {
+            span.attribute("recode.project.cleanup_status", "failed");
+            span.fail(failure);
             throw RpcError{-32001, std::move(failure)};
-        return status(context.current_project());
+        }
+        const auto project = context.current_project();
+        span.attribute("recode.project.open_after", project.open);
+        span.attribute("recode.project.cleanup_status", "complete");
+        span.result("closed");
+        return status(project);
     }
 
 private:

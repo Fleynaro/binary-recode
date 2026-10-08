@@ -41,7 +41,41 @@ public:
     [[nodiscard]] int run(std::string_view service_name = "recode-backend") {
         telemetry::initialize(service_name);
         while (true) {
-            const auto body = transport_.read_body();
+            std::optional<std::string> body;
+            try {
+                body = transport_.read_body();
+            } catch (const TransportReadError& error) {
+                telemetry::Span span{"rpc.transport.read", telemetry::make_operation_id(),
+                                     telemetry::SpanKind::server, "rpc"};
+                span.attribute("rpc.transport", "stdio");
+                span.attribute("rpc.request.stage", "framing");
+                span.attribute("rpc.request.id_present", false);
+                span.attribute("rpc.transport.failure_category", error.category_name());
+                if (const auto known_body_bytes = error.known_body_bytes())
+                    span.attribute("rpc.request.body_bytes_known", static_cast<std::int64_t>(*known_body_bytes));
+                const auto diagnostic = next_ingress_diagnostic(transport_read_failure_count_);
+                attach_ingress_diagnostic(span, diagnostic);
+                span.exception("transport.read_error", error.what());
+                span.result(error.category_name());
+                if (diagnostic.emit_log) {
+                    telemetry::log(telemetry::Severity::warning, "rpc.transport",
+                                   "JSON-RPC transport framing failed",
+                                   std::array{telemetry::Field{"rpc.transport.failure_category",
+                                                               std::string{error.category_name()}},
+                                              telemetry::Field{"rpc.request.id_present", false},
+                                              telemetry::Field{"rpc.request.body_bytes_known",
+                                                               error.known_body_bytes()
+                                                                   ? static_cast<std::int64_t>(
+                                                                         *error.known_body_bytes())
+                                                                   : std::int64_t{-1}},
+                                              telemetry::Field{"rpc.ingress.occurrence_count",
+                                                               static_cast<std::int64_t>(diagnostic.occurrence_count)},
+                                              telemetry::Field{"rpc.ingress.log_suppressed_count",
+                                                               static_cast<std::int64_t>(diagnostic.suppressed_count)}});
+                    transport_.log(error.what());
+                }
+                throw;
+            }
             if (!body)
                 break;
             try {
@@ -49,10 +83,38 @@ public:
                 if (const auto response = process(request, "stdio"))
                     transport_.write(*response);
             } catch (const RpcError& error) {
-                transport_.log(error.what());
+                telemetry::Span span{"rpc.parse", telemetry::make_operation_id(), telemetry::SpanKind::server, "rpc"};
+                span.exception("json.parse_error", "JSON-RPC input is not valid JSON");
+                span.attribute("rpc.transport", "stdio");
+                span.attribute("rpc.request.body_bytes", static_cast<std::int64_t>(body->size()));
+                span.attribute("rpc.request.id_present", false);
+                const auto diagnostic = next_ingress_diagnostic(invalid_json_diagnostic_count_);
+                attach_ingress_diagnostic(span, diagnostic);
+                span.result("invalid_json");
+                if (diagnostic.emit_log)
+                    transport_.log(error.what());
                 transport_.write(error_response(nullptr, error));
             } catch (const std::exception& error) {
-                transport_.log(error.what());
+                telemetry::Span span{"rpc.parse", telemetry::make_operation_id(), telemetry::SpanKind::server, "rpc"};
+                span.exception("json.parse_error", "JSON-RPC input is not valid JSON");
+                span.attribute("rpc.transport", "stdio");
+                span.attribute("rpc.request.body_bytes", static_cast<std::int64_t>(body->size()));
+                span.attribute("rpc.request.id_present", false);
+                const auto diagnostic = next_ingress_diagnostic(invalid_json_diagnostic_count_);
+                attach_ingress_diagnostic(span, diagnostic);
+                span.result("invalid_json");
+                if (diagnostic.emit_log) {
+                    telemetry::log(telemetry::Severity::warning, "rpc", "JSON-RPC request could not be parsed",
+                                   std::array{telemetry::Field{"recode.error.type", std::string{"parse_error"}},
+                                              telemetry::Field{"rpc.transport", std::string{"stdio"}},
+                                              telemetry::Field{"rpc.request.body_bytes",
+                                                               static_cast<std::int64_t>(body->size())},
+                                              telemetry::Field{"rpc.ingress.occurrence_count",
+                                                               static_cast<std::int64_t>(diagnostic.occurrence_count)},
+                                              telemetry::Field{"rpc.ingress.log_suppressed_count",
+                                                               static_cast<std::int64_t>(diagnostic.suppressed_count)}});
+                    transport_.log(error.what());
+                }
                 transport_.write(error_response(nullptr, RpcError{-32700, error.what()}));
             }
         }
@@ -63,13 +125,36 @@ public:
     /// @param request JSON-RPC request parameters to validate and dispatch.
     /// @param transport_name Name of the RPC transport being processed.
     [[nodiscard]] std::optional<JsonValue> process(const JsonValue& request, std::string_view transport_name) {
+        const auto reject_envelope = [&](std::string_view reason, std::string_view message) {
+            telemetry::Span rejected{"rpc.server.reject", telemetry::make_operation_id(),
+                                     telemetry::SpanKind::server, "rpc"};
+            rejected.attribute("rpc.transport", transport_name);
+            rejected.attribute("rpc.request.stage", "envelope_validation");
+            rejected.attribute("rpc.request.id_present", request.find("id") != nullptr);
+            rejected.attribute("recode.result.reason", reason);
+            const auto diagnostic = next_ingress_diagnostic(envelope_rejection_count_);
+            attach_ingress_diagnostic(rejected, diagnostic);
+            rejected.result("rejected");
+            if (diagnostic.emit_log)
+                telemetry::log(telemetry::Severity::warning, "rpc", "JSON-RPC request envelope rejected",
+                               std::array{telemetry::Field{"rpc.transport", std::string{transport_name}},
+                                          telemetry::Field{"rpc.request.stage", std::string{"envelope_validation"}},
+                                          telemetry::Field{"rpc.request.id_present",
+                                                           request.find("id") != nullptr},
+                                          telemetry::Field{"recode.result.reason", std::string{reason}},
+                                          telemetry::Field{"rpc.ingress.occurrence_count",
+                                                           static_cast<std::int64_t>(diagnostic.occurrence_count)},
+                                          telemetry::Field{"rpc.ingress.log_suppressed_count",
+                                                           static_cast<std::int64_t>(diagnostic.suppressed_count)}});
+            return error_response(nullptr, RpcError{-32600, std::string{message}});
+        };
         if (!request.is_object())
-            return error_response(nullptr, RpcError{-32600, "JSON-RPC request must be an object"});
+            return reject_envelope("request_not_object", "JSON-RPC request must be an object");
         const auto* version = request.find("jsonrpc");
         const auto* method = request.find("method");
         if (version == nullptr || !version->is_string() || version->string() != "2.0" || method == nullptr ||
             !method->is_string())
-            return error_response(nullptr, RpcError{-32600, "invalid JSON-RPC envelope"});
+            return reject_envelope("invalid_jsonrpc_envelope", "invalid JSON-RPC envelope");
 
         const auto* id = request.find("id");
         const auto* params = request.find("params");
@@ -90,13 +175,49 @@ public:
         const auto tracestate = tracestate_member != nullptr && tracestate_member->is_string()
                                     ? tracestate_member->string()
                                     : std::string{};
-        const auto context = telemetry::extract_context(traceparent, tracestate, core::OperationId{operation_text});
+        const auto extracted =
+            telemetry::extract_context_diagnostic(traceparent, tracestate, core::OperationId{operation_text});
+        const auto& context = extracted.context;
         telemetry::ContextScope operation_scope{context};
-        const std::string method_name = method->string().substr(0, 128U);
+        constexpr std::size_t method_attribute_limit = 128U;
+        const bool method_name_truncated = method->string().size() > method_attribute_limit;
         telemetry::Span span{"rpc.server", context.operation_id(), telemetry::SpanKind::server, "rpc", &context};
         span.attribute("rpc.system", "jsonrpc");
-        span.attribute("rpc.method", method_name);
         span.attribute("rpc.transport", transport_name);
+        const auto* method_metadata = protocol::find_method(method->string());
+        const bool debugger_method = method->string().starts_with("debug/");
+        const auto method_category = method_metadata != nullptr ? "catalogued"
+                                   : debugger_method          ? "debugger_prefix"
+                                                              : "unknown";
+        const std::string telemetry_method_name = method_metadata != nullptr ? method->string()
+                                                   : debugger_method          ? "debug/*"
+                                                                              : "unknown";
+        span.attribute("rpc.method", telemetry_method_name);
+        span.attribute("rpc.method.category", method_category);
+        span.attribute("rpc.method.original_length", static_cast<std::int64_t>(method->string().size()));
+        span.attribute("rpc.method.truncated", method_name_truncated);
+        span.attribute("rpc.method.attribute_truncated", method_metadata == nullptr || method_name_truncated);
+        span.attribute("recode.trace_context.disposition",
+                       telemetry::trace_context_disposition_name(extracted.trace_context));
+        span.attribute("recode.traceparent.disposition",
+                       telemetry::traceparent_disposition_name(extracted.traceparent));
+        span.attribute("recode.tracestate.disposition",
+                       telemetry::tracestate_disposition_name(extracted.tracestate));
+        span.attribute("recode.operation_id.source", telemetry::operation_id_source_name(extracted.operation_id_source));
+        span.attribute("recode.operation_id.regenerated", extracted.operation_id_regenerated);
+        if (extracted.traceparent == telemetry::TraceparentDisposition::rejected ||
+            extracted.traceparent == telemetry::TraceparentDisposition::oversized ||
+            extracted.tracestate == telemetry::TracestateDisposition::oversized ||
+            extracted.tracestate == telemetry::TracestateDisposition::ignored_without_parent) {
+            telemetry::log(telemetry::Severity::warning, "rpc", "Inbound trace metadata was rejected or ignored",
+                           std::array{telemetry::Field{"rpc.transport", std::string{transport_name}},
+                                      telemetry::Field{"recode.traceparent.disposition",
+                                                       std::string{telemetry::traceparent_disposition_name(
+                                                           extracted.traceparent)}},
+                                      telemetry::Field{"recode.tracestate.disposition",
+                                                       std::string{telemetry::tracestate_disposition_name(
+                                                           extracted.tracestate)}}});
+        }
         const auto response_metadata = [&] {
             return object({{"trace_id", span.trace_id()}, {"operation_id", context.operation_id().value()}});
         };
@@ -105,10 +226,10 @@ public:
             const auto result = handler_(method->string(), actual_params);
             span.result("ok");
             std::vector<telemetry::Field> completion_fields{
-                telemetry::Field{"rpc.method", method_name},
+                telemetry::Field{"rpc.method", telemetry_method_name},
                 telemetry::Field{"recode.result", std::string{"ok"}},
             };
-            const bool write_method = is_write_method(method_name);
+            const bool write_method = is_write_method(method->string());
             if (write_method) {
                 // Promote only writes to INFO and keep their outcome fields bounded and payload-free.
                 span.attribute("recode.operation.kind", "write");
@@ -121,7 +242,7 @@ public:
                 };
                 add_string_summary("entityId", "recode.mutation.entity_id", "recode.mutation.entity_id");
 
-                if (method_name == "source/renameSymbol") {
+                if (method->string() == "source/renameSymbol") {
                     if (const auto* symbol = actual_params.find("symbolId"); symbol != nullptr && symbol->is_string()) {
                         span.attribute("recode.symbol.id", std::string_view{symbol->string()});
                         completion_fields.emplace_back(telemetry::Field{"recode.symbol.id", symbol->string()});
@@ -133,7 +254,7 @@ public:
                     }
                 }
 
-                if (method_name == "type/create" || method_name == "type/update") {
+                if (method->string() == "type/create" || method->string() == "type/update") {
                     const auto* type = actual_params.find("type");
                     if (type == nullptr)
                         type = &actual_params;
@@ -207,7 +328,7 @@ public:
         } catch (const RpcError& error) {
             span.fail("JSON-RPC request failed");
             telemetry::log(telemetry::Severity::error, "rpc", "JSON-RPC request failed",
-                           std::array{telemetry::Field{"rpc.method", method_name},
+                           std::array{telemetry::Field{"rpc.method", telemetry_method_name},
                                       telemetry::Field{"rpc.error.code", error.code()}});
             if (id == nullptr) {
                 transport_.log(error.what());
@@ -215,9 +336,9 @@ public:
             }
             return error_response(id, error, response_metadata());
         } catch (const std::exception&) {
-            span.fail("Backend request raised an exception");
+            span.exception("std.exception", "Backend request raised an exception");
             telemetry::log(telemetry::Severity::error, "rpc", "Backend request raised an exception",
-                           std::array{telemetry::Field{"rpc.method", method_name},
+                           std::array{telemetry::Field{"rpc.method", telemetry_method_name},
                                       telemetry::Field{"recode.error.type", std::string{"exception"}}});
             if (id == nullptr) {
                 transport_.log("Backend notification handler failed");
@@ -225,9 +346,9 @@ public:
             }
             return error_response(id, RpcError{-32001, "Backend request failed"}, response_metadata());
         } catch (...) {
-            span.fail("Backend request raised a non-standard exception");
+            span.exception("unknown", "Backend request raised a non-standard exception");
             telemetry::log(telemetry::Severity::error, "rpc", "Backend request raised a non-standard exception",
-                           std::array{telemetry::Field{"rpc.method", method_name}});
+                           std::array{telemetry::Field{"rpc.method", telemetry_method_name}});
             if (id == nullptr) {
                 transport_.log("Backend notification handler failed");
                 return std::nullopt;
@@ -254,6 +375,36 @@ public:
     }
 
 private:
+    /// Carries the repeated-request count and warning-sampling decision for one ingress diagnostic.
+    struct IngressDiagnosticSnapshot final {
+        /// Total occurrences of the bounded rejection category in this server instance.
+        std::uint64_t occurrence_count{};
+        /// Number of repeated warning records suppressed before this occurrence.
+        std::uint64_t suppressed_count{};
+        /// Whether this occurrence is the first or one of the fixed periodic checkpoints.
+        bool emit_log{};
+    };
+
+    /// Counts one ingress diagnostic and samples its normal warning record.
+    /// @param counter Atomic per-category occurrence counter owned by the server.
+    /// @return Occurrence total, suppressed-log total, and first/every-256th log decision.
+    [[nodiscard]] static IngressDiagnosticSnapshot next_ingress_diagnostic(std::atomic_uint64_t& counter) noexcept {
+        constexpr std::uint64_t log_interval = 256U;
+        const auto occurrence = counter.fetch_add(1U, std::memory_order_relaxed) + 1U;
+        const auto emitted_log_count = 1U + (occurrence - 1U) / log_interval;
+        return IngressDiagnosticSnapshot{occurrence, occurrence - emitted_log_count,
+                                         occurrence == 1U || occurrence % log_interval == 0U};
+    }
+
+    /// Attaches aggregate count and sampling evidence to every rejected-ingress span.
+    /// @param span Rejected request span receiving the bounded fields.
+    /// @param snapshot Cumulative category occurrence and warning-suppression state.
+    static void attach_ingress_diagnostic(telemetry::Span& span, const IngressDiagnosticSnapshot& snapshot) {
+        span.attribute("rpc.ingress.occurrence_count", static_cast<std::int64_t>(snapshot.occurrence_count));
+        span.attribute("rpc.ingress.log_suppressed_count", static_cast<std::int64_t>(snapshot.suppressed_count));
+        span.attribute("rpc.ingress.log_sampled", snapshot.emit_log);
+    }
+
     /// Publishes a write event without turning a committed mutation into a failed RPC on transport errors.
     /// @param method RPC method name or HTTP verb selected for dispatch.
     /// @param result Result value to inspect or return.
@@ -307,6 +458,12 @@ private:
     Handler handler_;
     /// Optional callback invoked after a write request completes successfully.
     std::function<void(std::string_view, const JsonValue&)> write_completed_hook_;
+    /// Counts malformed parsed envelopes so repeated input does not flood warning logs.
+    std::atomic_uint64_t envelope_rejection_count_{};
+    /// Counts invalid JSON bodies so parse diagnostics can retain spans while sampling logs.
+    std::atomic_uint64_t invalid_json_diagnostic_count_{};
+    /// Counts malformed stream framing while preserving a distinct span for each unusable body.
+    std::atomic_uint64_t transport_read_failure_count_{};
 };
 
 } // namespace recode::runtime::rpc
