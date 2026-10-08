@@ -83,8 +83,9 @@ using recode::runtime::rpc::service::source::TypeRendering;
 /// RPC DTOs. Presentation indexes and marker state stay process-local, while
 /// analytical rows always originate from the native query view. Separate
 /// lifecycle, canonical-query, listing-presentation, and source-presentation
-/// state bundles make those ownership boundaries explicit; the request mutex
-/// serializes access to every bundle and the debugger registry.
+/// state bundles make those ownership boundaries explicit. The request gate
+/// serializes RPC calls, while the state mutex also coordinates background
+/// source generation and can be released during a gated lifecycle drain.
 class BackendService final {
 public:
     /// Starts one process-wide runtime core and selects parent-managed or private-worker debugger ownership.
@@ -95,11 +96,13 @@ public:
           hypothesis_snapshot_leases_(std::make_shared<HypothesisSnapshotLeaseRegistry>()),
           trace_test_snapshots_(create_trace_test_snapshot_service()) {}
 
-    /// Closes the active project before the runtime worker pool is destroyed.
+    /// Drains generated-source work and closes the active project before runtime services are destroyed.
     ~BackendService() {
         trace_recording_.shutdown();
         debug_sessions_.shutdown();
-        close_project();
+        std::unique_lock request_lock{request_mutex_};
+        std::unique_lock state_lock{mutex_};
+        close_project(state_lock);
     }
 
     /// Routes asynchronous core debug events to the shared stdio notification transport.
@@ -118,10 +121,11 @@ public:
         trace_recording_.shutdown();
     }
 
-    /// Dispatches one validated method under the lock that protects all service state and returns its JSON result.
+    /// Dispatches one validated method under request and state locks and returns its JSON result.
     /// @param method RPC method name or HTTP verb selected for dispatch.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
+        std::unique_lock request_lock{request_mutex_, std::defer_lock};
         std::unique_lock lock{mutex_, std::defer_lock};
         {
             telemetry::Span lock_wait_span{"rpc.backend.lock_wait", telemetry::current_operation_id(),
@@ -129,6 +133,7 @@ public:
             lock_wait_span.attribute("rpc.method", method.substr(0, 128U));
             const auto wait_started = std::chrono::steady_clock::now();
             try {
+                request_lock.lock();
                 lock.lock();
             } catch (...) {
                 lock_wait_span.fail("Backend RPC dispatch lock could not be acquired");
@@ -189,15 +194,15 @@ public:
             return result;
         }
         if (method == "workspace/load")
-            return ProjectRpcService::workspace_load(project_rpc_context().current_workspace());
+            return ProjectRpcService::workspace_load(project_rpc_context(lock).current_workspace());
         if (method == "workspace/initialize")
-            return ProjectRpcService::workspace_initialize(params, project_rpc_context());
+            return ProjectRpcService::workspace_initialize(params, project_rpc_context(lock));
         if (method == "project/status")
-            return ProjectRpcService::status(project_rpc_context().current_project());
+            return ProjectRpcService::status(project_rpc_context(lock).current_project());
         if (method == "project/create")
-            return ProjectRpcService::create(params, project_rpc_context());
+            return ProjectRpcService::create(params, project_rpc_context(lock));
         if (method == "project/close")
-            return ProjectRpcService::close(project_rpc_context());
+            return ProjectRpcService::close(project_rpc_context(lock));
         if (method == "analysis/catalog")
             return AnalysisRpcService::catalog();
         if (method == "analysis/start")
@@ -2114,6 +2119,66 @@ private:
         source_state_.materialized_function_ids.erase(std::string{function_id});
     }
 
+    /// Evicts function artifacts whose canonical signatures or locals depend on a changed data type.
+    /// @param changed_type_id Stable identity of the type whose declaration or layout has changed.
+    void invalidate_function_source_artifacts_for_type(std::string_view changed_type_id) {
+        telemetry::Span span{"source.type_dependents.invalidate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        if (!project_state_.facade || changed_type_id.empty()) {
+            span.result("no_project_or_type");
+            return;
+        }
+
+        const auto types = project_state_.facade->query()->data_types();
+        std::set<std::string> affected_types{std::string{changed_type_id}};
+        bool expanded = true;
+        while (expanded) {
+            expanded = false;
+            for (const auto& type : types) {
+                if (affected_types.contains(type.id))
+                    continue;
+                const bool references_affected_type =
+                    affected_types.contains(type.element_type) ||
+                    std::ranges::any_of(type.fields, [&](const auto& field) {
+                        return affected_types.contains(field.type_id);
+                    }) ||
+                    (type.function_signature &&
+                     (affected_types.contains(type.function_signature->return_type) ||
+                      std::ranges::any_of(type.function_signature->parameters, [&](const auto& parameter) {
+                          return affected_types.contains(parameter.type_id);
+                      })));
+                if (references_affected_type)
+                    expanded = affected_types.insert(type.id).second || expanded;
+            }
+        }
+
+        /// Checks whether one type identity lies in the changed type's dependency closure.
+        /// @param type_id Type identity referenced by a function signature or local variable.
+        /// @return True when re-decompilation can observe the changed declaration or layout.
+        const auto depends_on_changed_type = [&](std::string_view type_id) {
+            return affected_types.contains(std::string{type_id});
+        };
+        std::size_t invalidated_count{};
+        for (const auto& function : query_state_.functions) {
+            const bool signature_depends =
+                function.signature &&
+                (depends_on_changed_type(function.signature->return_type.value()) ||
+                 std::ranges::any_of(function.signature->parameters, [&](const auto& parameter) {
+                     return depends_on_changed_type(parameter.type.value());
+                 }));
+            const bool local_depends = std::ranges::any_of(function.variables, [&](const auto& variable) {
+                return depends_on_changed_type(variable.type.value());
+            });
+            if (!signature_depends && !local_depends)
+                continue;
+            invalidate_function_source_artifacts(function.key.entity.value());
+            ++invalidated_count;
+        }
+        span.attribute("recode.source.type_dependents.invalidated_function_count",
+                       static_cast<std::int64_t>(invalidated_count));
+        span.result(invalidated_count == 0U ? "no_dependents" : "invalidated");
+    }
+
     /// Writes the user-visible project descriptor after successful PE loading.
     void write_descriptor() {
         std::error_code error;
@@ -2144,18 +2209,54 @@ private:
             project_state_.cleanup_error = *failure;
     }
 
-    /// Closes the active facade and clears every project-scoped process-local value.
-    void close_project() noexcept {
+    /// Stops project source generation before releasing files and clears every project-scoped process-local value.
+    /// @param state_lock Owned backend-state lock temporarily released while the worker drains; the request gate keeps
+    /// concurrent RPC dispatch from observing the lifecycle transition.
+    void close_project(std::unique_lock<std::mutex>& state_lock) noexcept {
+        telemetry::Span span{"rpc.backend.project_close", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
         const auto previous_root = project_state_.descriptor.rootPath;
         ++source_state_.generation_epoch;
         source_state_.generation_pending = false;
         source_state_.generation_complete = false;
+        source_state_.generation_worker_running = false;
         source_state_.generation_project_id.clear();
         source_state_.generation_errors.clear();
         source_state_.generation_completed_functions = 0U;
         source_state_.generation_total_functions = 0U;
-        if (source_generation_worker_.joinable())
+        if (source_generation_worker_.joinable()) {
+            span.attribute("recode.source.generation.worker_joined", true);
             source_generation_worker_.request_stop();
+            const auto drain_started = std::chrono::steady_clock::now();
+            try {
+                // The worker may need the state lock to observe cancellation and release its retained project facade.
+                // The request gate remains held, so no competing RPC can enter during this brief unlock.
+                state_lock.unlock();
+                source_generation_worker_.join();
+                state_lock.lock();
+            } catch (const std::exception& error) {
+                if (!state_lock.owns_lock())
+                    state_lock.lock();
+                project_state_.cleanup_error =
+                    "Unable to stop generated-source work before project cleanup: " + std::string{error.what()};
+                span.attribute("recode.source.generation.drain_ms",
+                               static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                             std::chrono::steady_clock::now() - drain_started)
+                                                             .count()));
+                span.fail(project_state_.cleanup_error);
+                return;
+            } catch (...) {
+                if (!state_lock.owns_lock())
+                    state_lock.lock();
+                project_state_.cleanup_error = "Unable to stop generated-source work before project cleanup.";
+                span.fail(project_state_.cleanup_error);
+                return;
+            }
+            span.attribute("recode.source.generation.drain_ms",
+                           static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                         std::chrono::steady_clock::now() - drain_started)
+                                                         .count()));
+        }
         hypothesis_snapshot_leases_->clear();
         clear_listing_breakpoints_from_debug_sessions();
         if (project_state_.facade)
@@ -2190,11 +2291,13 @@ private:
         query_state_.preferred_image_base = 0;
         query_state_.image_id = "no-image";
         project_state_.analyzed = false;
+        span.result("closed");
     }
 
     /// Opens and loads a descriptor through the native runtime facade.
     /// @param descriptor Analyzer descriptor used to decide whether its implementation is triggered.
-    void open_descriptor(JsonValue descriptor) {
+    /// @param state_lock Owned backend-state lock that protects this lifecycle transition.
+    void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock) {
         Descriptor next;
         next.id = required_string(descriptor, "id");
         next.name = required_string(descriptor, "name");
@@ -2209,7 +2312,7 @@ private:
         }
         if (!std::filesystem::is_regular_file(next.binaryPath))
             throw RpcError{-32001, "Binary does not exist: " + next.binaryPath};
-        close_project();
+        close_project(state_lock);
         if (!project_state_.cleanup_error.empty()) {
             const auto failure = std::exchange(project_state_.cleanup_error, {});
             throw RpcError{-32001, failure};
@@ -2508,8 +2611,10 @@ private:
     }
 
     /// Builds the narrow lifecycle adapter used by project and workspace endpoints.
-    /// The caller holds the backend request mutex for every callback invocation.
-    [[nodiscard]] ProjectRpcContext project_rpc_context() {
+    /// The caller holds the request gate and state lock for every callback invocation.
+    /// @param state_lock Backend-state lock passed to callbacks that drain workers during a transition.
+    [[nodiscard]] ProjectRpcContext project_rpc_context(std::unique_lock<std::mutex>& state_lock) {
+        auto* state_lock_ptr = &state_lock;
         return ProjectRpcContext{
             .project_open = static_cast<bool>(project_state_.facade),
             .current_project =
@@ -2545,8 +2650,10 @@ private:
                         .functions = std::move(functions),
                     };
                 },
-            .open_project = [this](const JsonValue& descriptor) { open_descriptor(descriptor); },
-            .close_project = [this] { close_project(); },
+            .open_project = [this, state_lock_ptr](const JsonValue& descriptor) {
+                open_descriptor(descriptor, *state_lock_ptr);
+            },
+            .close_project = [this, state_lock_ptr] { close_project(*state_lock_ptr); },
             .take_cleanup_error = [this] { return std::exchange(project_state_.cleanup_error, {}); },
             .source_tree = [this] { return source_tree(); },
             .source_tree_background = [this] { return source_tree(true); },
@@ -3650,6 +3757,11 @@ private:
                 [this](const auto& target, std::string_view source_text) {
                     return function_signature_for_source(target, source_text);
                 },
+            .render_function_declaration =
+                [this](const auto& target, std::string_view source_text, const auto& signature) {
+                    return source::GeneratedSourceTextBuilder::render_function_declaration(
+                        target, source_text, signature, generated_source_text_context());
+                },
             .type_name = [this](std::string_view type_id) { return type_name_for_id(type_id); },
             .called_functions = [this](const auto& target) { return called_functions(target); },
             .function_source_relative_path =
@@ -3836,10 +3948,39 @@ private:
         if (!project_state_.facade || source.empty())
             return std::nullopt;
 
-        const auto open = source.find('(');
-        const auto name_offset =
-            open == std::string_view::npos ? std::string_view::npos : source.rfind(function.name, open);
-        if (name_offset == std::string_view::npos)
+        // The native decompiler can retain an address-derived token such as `FUN_...`
+        // after a user rename, so recover the declarator from its body boundary instead
+        // of assuming the current analysis name appears in generated C.
+        const auto body_open = source.find('{');
+        if (body_open == std::string_view::npos)
+            return std::nullopt;
+        const auto close = source.rfind(')', body_open);
+        if (close == std::string_view::npos)
+            return std::nullopt;
+        std::size_t open = std::string_view::npos;
+        std::size_t parenthesis_depth = 0;
+        for (auto cursor = close + 1U; cursor > 0U;) {
+            const auto character = source[--cursor];
+            if (character == ')')
+                ++parenthesis_depth;
+            else if (character == '(' && --parenthesis_depth == 0U) {
+                open = cursor;
+                break;
+            }
+        }
+        if (open == std::string_view::npos)
+            return std::nullopt;
+        auto name_end = open;
+        while (name_end > 0U && std::isspace(static_cast<unsigned char>(source[name_end - 1U])))
+            --name_end;
+        auto name_offset = name_end;
+        while (name_offset > 0U) {
+            const auto character = static_cast<unsigned char>(source[name_offset - 1U]);
+            if (!std::isalnum(character) && character != '_' && character != ':' && character != '~')
+                break;
+            --name_offset;
+        }
+        if (name_offset == name_end)
             return std::nullopt;
         const auto line_start = source.rfind('\n', name_offset);
         auto return_type =
@@ -3855,6 +3996,38 @@ private:
             text = text.substr(first, last - first + 1U);
         };
         trim(return_type);
+        // Ghidra places convention markers such as `__thiscall` before the result type in some declarations.
+        // Remove ABI and storage modifiers before matching the remaining spelling to the project's type table.
+        /// Recognizes ABI/storage words that are not part of a return type's canonical spelling.
+        /// @param token One whitespace-delimited declaration token preceding the function name.
+        /// @return True when the token should be removed before type lookup.
+        const auto is_return_declaration_modifier = [](std::string_view token) {
+            constexpr std::array modifiers{
+                std::string_view{"__cdecl"},      std::string_view{"__stdcall"},   std::string_view{"__fastcall"},
+                std::string_view{"__thiscall"},  std::string_view{"__vectorcall"}, std::string_view{"__ptr64"},
+                std::string_view{"__unaligned"}, std::string_view{"__restrict"},  std::string_view{"static"},
+                std::string_view{"extern"},      std::string_view{"inline"},     std::string_view{"register"},
+            };
+            return std::ranges::find(modifiers, token) != modifiers.end();
+        };
+        std::string type_spelling;
+        for (std::size_t cursor = 0; cursor < return_type.size();) {
+            const auto token_start = return_type.find_first_not_of(" \t\r\n", cursor);
+            if (token_start == std::string::npos)
+                break;
+            const auto token_end = return_type.find_first_of(" \t\r\n", token_start);
+            const auto token = std::string_view{return_type}.substr(
+                token_start, token_end == std::string::npos ? return_type.size() - token_start : token_end - token_start);
+            if (!is_return_declaration_modifier(token)) {
+                if (!type_spelling.empty())
+                    type_spelling.push_back(' ');
+                type_spelling.append(token);
+            }
+            if (token_end == std::string::npos)
+                break;
+            cursor = token_end + 1U;
+        }
+        return_type = std::move(type_spelling);
         const auto normalize = [](std::string_view spelling) {
             std::string normalized;
             for (const auto character : spelling)
@@ -3888,10 +4061,6 @@ private:
         const auto return_type_id = resolve_return_type(return_type);
         if (!return_type_id)
             return std::nullopt;
-        const auto close = source.find(')', open + 1U);
-        if (open == std::string_view::npos || close == std::string_view::npos)
-            return std::nullopt;
-
         core::FunctionSignature signature;
         signature.return_type = *return_type_id;
         auto cursor = open + 1U;
@@ -4194,7 +4363,8 @@ private:
         return TypeRpcService{TypeRpcContext{
             project_state_.facade, project_state_.descriptor.rootPath, listing_state_.marker_sequence,
             [this](std::string_view id) { return type_name_for_id(id); },
-            [this](std::string_view id) { return entity_last_modified(id); }, [this] { return source_tree(); }}};
+            [this](std::string_view id) { return entity_last_modified(id); }, [this] { return source_tree(); },
+            [this](std::string_view id) { invalidate_function_source_artifacts_for_type(id); }}};
     }
 
     /// Shapes source-mutation responses through the type service's shared impact and DTO mapping.
@@ -4237,12 +4407,16 @@ private:
                                                         query_state_.instructions, query_state_.symbols));
     }
 
-    /// Returns the revision visible to generated-source consumers, including
-    /// process-local variable renames that have no canonical event yet.
+    /// Returns a monotonic generated-source version that advances for canonical project revisions and process-local
+    /// source overlays. Adding the local counter ensures an overlay still invalidates the manifest when the project
+    /// already has a numerically larger persisted revision.
     [[nodiscard]] std::uint64_t source_version() const {
         const auto canonical =
             project_state_.facade ? project_state_.facade->query()->current_revision().value : std::uint64_t{};
-        return std::max(canonical, source_state_.source_revision);
+        const auto maximum = std::numeric_limits<std::uint64_t>::max();
+        if (source_state_.source_revision > maximum - canonical)
+            return maximum;
+        return canonical + source_state_.source_revision;
     }
 
     /// Stores the frontend project identity while the runtime facade owns project resources.
@@ -4380,6 +4554,8 @@ private:
     /// Generated-source repository and process-local naming overlays.
     SourcePresentationState source_state_;
     /// Mutex that protects the associated mutable state from concurrent access.
+    /// Serializes RPC lifecycles while a project transition releases the state mutex to drain background work.
+    mutable std::mutex request_mutex_;
     mutable std::mutex mutex_;
     /// Background worker for generated function sources; decompilation runs without the backend request lock.
     std::jthread source_generation_worker_;

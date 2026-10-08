@@ -246,27 +246,26 @@ thread_local std::array<std::uintptr_t, 2> snapshot_update_entity_trampolines{};
     return callback_result + 1U;
 }
 
-/// Replays update_entity with its recovered pointer expressions and PDB-selected global reference unchanged.
-/// @param param_1 Object-shaped root whose first qword points at the two captured function-pointer slots.
-/// @return The first mock's low 32-bit result, matching the decompiler's final mask.
+/// Replays update_entity with its object pointer, tick value, virtual calls, and PDB-selected global reference intact.
+/// @param param_1 Entity object whose first qword contains the captured virtual-function table pointer.
+/// @param tick Integer forwarded unchanged to the first virtual update call.
+/// @return The first mock's signed 32-bit result, matching the source function's `int` return ABI.
 /// @throws std::runtime_error After returning when either trampoline dispatch rejects recorded identity or effects.
-[[nodiscard]] std::uint64_t snapshot_update_entity_reimplementation(std::int64_t* param_1) {
-    using code = std::uint64_t(...);
-    std::uint32_t uVar1{};
-    char* pcVar2{};
-    std::uint64_t uVar3{};
-
+[[nodiscard]] std::int32_t snapshot_update_entity_reimplementation(std::int64_t* param_1, std::int32_t tick) {
+    using UpdateFunction = std::int32_t (*)(std::int64_t*, std::int32_t);
+    using KindFunction = const char* (*)(std::int64_t*);
     const auto table_address = static_cast<std::uintptr_t>(*param_1);
     const auto* table = reinterpret_cast<const std::uintptr_t*>(table_address);
     snapshot_update_entity_trampolines[0] = table[0];
     snapshot_update_entity_trampolines[1] = table[1];
-    uVar1 = static_cast<std::uint32_t>((**(code**)*param_1)());
-    uVar3 = static_cast<std::uint64_t>(uVar1);
-    pcVar2 = reinterpret_cast<char*>((**(code**)(*param_1 + 8))(param_1));
+    const auto update = reinterpret_cast<UpdateFunction>(table[0]);
+    const auto kind = reinterpret_cast<KindFunction>(table[1]);
+    const std::int32_t value = update(param_1, tick);
+    const char* kind_name = kind(param_1);
     auto global = recode::patch::data_reference<std::int32_t>(
         recode::patch::TargetAddress::named_module(snapshot_update_entity_module, snapshot_engine_state_rva));
-    global.get() = global.get() ^ static_cast<std::int32_t>(*pcVar2);
-    return uVar3 & 0xffffffffULL;
+    global.get() = global.get() ^ static_cast<std::int32_t>(*kind_name);
+    return value;
 }
 
 /// Resolves a function-pointer relocation back to its module-global RVA for direct-call test source.
@@ -660,8 +659,50 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
 
     const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto target_function_id = function_id_for_export("update_entity_pointer");
+    const auto target_function = service().handle("function/get", object({{"functionId", target_function_id}}));
     const auto callee_function_id = function_id_for_export("update_entity");
     const auto callee_function = service().handle("function/get", object({{"functionId", callee_function_id}}));
+    const auto original_target_prototype = target_function.at("prototype");
+    const auto original_callee_prototype = callee_function.at("prototype");
+    // The analyzer may render an implicit reference as `*param_1`; keep its recovered ABI fields but restore valid names.
+    auto restorable_callee_prototype = original_callee_prototype;
+    auto restorable_callee_parameters = restorable_callee_prototype.at("parameters").array();
+    for (std::size_t ordinal = 0U; ordinal < restorable_callee_parameters.size(); ++ordinal)
+        restorable_callee_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
+    restorable_callee_prototype.object()["parameters"] = JsonValue{std::move(restorable_callee_parameters)};
+    const JsonValue::Array entity_tick_parameters{
+        object({{"id", "snapshot.parameter.0"},
+                {"name", "entity"},
+                {"typeId", "type.integration.entity_pointer"},
+                {"ordinal", std::int64_t{0}}}),
+        object({{"id", "snapshot.parameter.1"},
+                {"name", "tick"},
+                {"typeId", "type.int4"},
+                {"ordinal", std::int64_t{1}}}),
+    };
+    const auto entity_tick_prototype = object({{"returnTypeId", "type.int4"},
+                                               {"callingConvention", "unknown"},
+                                               {"compilerSpecId", "windows"},
+                                               {"varargs", false},
+                                               {"noReturn", false},
+                                               {"inline", false},
+                                               {"thisCall", false},
+                                               {"parameters", JsonValue{entity_tick_parameters}}});
+    // The PE fixture returns int from both functions; use that same explicit source ABI so the tail-JMP test does not
+    // compare the callee's incomplete width-only prototype with the caller's unrelated eight-byte default.
+    SnapshotPrototypeRestore restore_prototypes{
+        [target_function_id, callee_function_id, original_target_prototype, restorable_callee_prototype] {
+            static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                "function/prototype/set",
+                object({{"functionId", target_function_id}, {"prototype", original_target_prototype}})));
+            static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                "function/prototype/set",
+                object({{"functionId", callee_function_id}, {"prototype", restorable_callee_prototype}})));
+        }};
+    static_cast<void>(service().handle(
+        "function/prototype/set", object({{"functionId", target_function_id}, {"prototype", entity_tick_prototype}})));
+    static_cast<void>(service().handle(
+        "function/prototype/set", object({{"functionId", callee_function_id}, {"prototype", entity_tick_prototype}})));
     const auto callee_entry = std::stoull(callee_function.at("entry").string(), nullptr, 0);
     const auto preferred_image_base = std::stoull(
         service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(), nullptr, 0);
@@ -692,7 +733,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
     }
     ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
     const auto& target = result.at("targets").array().front();
-    ASSERT_EQ(target.at("status").string(), "created") << target.at("diagnostics").stringify();
+    ASSERT_EQ(target.at("status").string(), "created")
+        << target.at("diagnostics").stringify() << "\nCallee prototype: " << callee_function.stringify()
+        << "\nTarget prototype: "
+        << service().handle("function/get", object({{"functionId", target_function_id}})).stringify();
     ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
     ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer()) << target.stringify();
 
@@ -716,26 +760,34 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
                   callee_entry - preferred_image_base)
             << snapshot.stringify();
         EXPECT_EQ(mock.at("completion").string(), "normal_return");
-        ASSERT_EQ(mock.at("arguments").array().size(), 1U) << snapshot.stringify();
-        EXPECT_EQ(mock.at("arguments").array().front().at("kind").string(), "scalar") << snapshot.stringify();
+        ASSERT_EQ(mock.at("arguments").array().size(), 2U) << snapshot.stringify();
+        EXPECT_EQ(mock.at("arguments").array()[0].at("kind").string(), "object_pointer") << snapshot.stringify();
+        EXPECT_EQ(mock.at("arguments").array()[0].stringify(), snapshot.at("arguments").array()[0].stringify())
+            << snapshot.stringify();
+        EXPECT_EQ(mock.at("arguments").array()[1].at("typeFingerprint").string(), "type.int4")
+            << snapshot.stringify();
         observed_tail_callee = true;
 
-        // The trace also contains a specific invocation whose ABI and scalar result are documented by the RPC sample.
+        // The trace also contains a specific invocation whose object, transformed tick, and scalar result are documented.
         const auto& target_arguments = snapshot.at("arguments").array();
-        if (target_arguments.size() == 2U && target_arguments[0].at("typeFingerprint").string() == "type.int8" &&
-            snapshot_bytes_equal(target_arguments[0].at("bytes"), {56, 250, 143, 197, 135, 0, 0, 0}) &&
+        if (target_arguments.size() == 2U && target_arguments[0].at("kind").string() == "object_pointer" &&
+            target_arguments[0].at("typeFingerprint").string() == "type.integration.entity_pointer" &&
             target_arguments[1].at("typeFingerprint").string() == "type.int4" &&
             snapshot_bytes_equal(target_arguments[1].at("bytes"), {3, 0, 0, 0}) &&
+            mock.at("arguments").array()[1].at("typeFingerprint").string() == "type.int4" &&
+            snapshot_bytes_equal(mock.at("arguments").array()[1].at("bytes"), {4, 0, 0, 0}) &&
             static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == update_entity_rva &&
-            mock.at("result").at("typeFingerprint").string() == "type.uint8" &&
-            snapshot_bytes_equal(mock.at("result").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}) &&
-            snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined8" &&
-            snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}))
+            mock.at("result").at("typeFingerprint").string() == "type.int4" &&
+            snapshot_bytes_equal(mock.at("result").at("bytes"), {180, 0, 0, 0}) &&
+            snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
+            snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0}))
             observed_documented_invocation = true;
-        if (target_arguments.size() == 2U && target_arguments[0].at("typeFingerprint").string() == "type.int8" &&
+        if (target_arguments.size() == 2U && target_arguments[0].at("kind").string() == "object_pointer" &&
+            target_arguments[0].at("typeFingerprint").string() == "type.integration.entity_pointer" &&
             target_arguments[1].at("typeFingerprint").string() == "type.int4" &&
             static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == update_entity_rva &&
-            snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined8" &&
+            mock.at("result").at("typeFingerprint").string() == "type.int4" &&
+            snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
             snapshot_byte_arrays_equal(mock.at("result").at("bytes"), snapshot.at("expectedReturn").at("bytes")))
             observed_tail_return_provenance = true;
     }
@@ -1812,6 +1864,45 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     const auto mutual_beta_rva = fixture_symbols.function_rva("mutual_beta");
     const auto engine_selector_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector"));
     const auto engine_state_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state"));
+    const auto update_entity_function_id = function_id_for_pdb_name("update_entity");
+    const auto update_entity_function =
+        service().handle("function/get", object({{"functionId", update_entity_function_id}}));
+    const auto original_update_entity_prototype = update_entity_function.at("prototype");
+    // Preserve the original ABI/storage while replacing a native `*param` rendering with valid RPC identifiers.
+    auto restorable_update_entity_prototype = original_update_entity_prototype;
+    auto restorable_update_entity_parameters = restorable_update_entity_prototype.at("parameters").array();
+    for (std::size_t ordinal = 0U; ordinal < restorable_update_entity_parameters.size(); ++ordinal)
+        restorable_update_entity_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
+    restorable_update_entity_prototype.object()["parameters"] = JsonValue{std::move(restorable_update_entity_parameters)};
+    const JsonValue::Array update_entity_parameters{
+        object({{"id", "snapshot.parameter.0"},
+                {"name", "entity"},
+                {"typeId", "type.integration.entity_pointer"},
+                {"ordinal", std::int64_t{0}}}),
+        object({{"id", "snapshot.parameter.1"},
+                {"name", "tick"},
+                {"typeId", "type.int4"},
+                {"ordinal", std::int64_t{1}}}),
+    };
+    const auto update_entity_prototype = object({{"returnTypeId", "type.int4"},
+                                                 {"callingConvention", "unknown"},
+                                                 {"compilerSpecId", "windows"},
+                                                 {"varargs", false},
+                                                 {"noReturn", false},
+                                                 {"inline", false},
+                                                 {"thisCall", false},
+                                                 {"parameters", JsonValue{update_entity_parameters}}});
+    // The compiled fixture is `int update_entity(Entity&, int)`; supplying that source ABI keeps its nested virtual
+    // calls, object graph, and return width in the test contract instead of inheriting incomplete decompiler guesses.
+    SnapshotPrototypeRestore restore_update_entity_prototype{
+        [update_entity_function_id, restorable_update_entity_prototype] {
+            static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                "function/prototype/set",
+                object({{"functionId", update_entity_function_id}, {"prototype", restorable_update_entity_prototype}})));
+        }};
+    static_cast<void>(service().handle(
+        "function/prototype/set",
+        object({{"functionId", update_entity_function_id}, {"prototype", update_entity_prototype}})));
     const std::array<std::string_view, 7> requested_targets{
         "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
         "engine::ScriptAsset::size", "mutual_alpha", "update_entity",
@@ -2022,9 +2113,11 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             snapshot.at("targetFunction").at("module").string() != fixture_module ||
             snapshot.at("targetFunction").at("relativeEntry").integer() !=
                 static_cast<std::int64_t>(update_entity_rva) ||
-            arguments.size() != 1U ||
-            arguments.front().at("kind").string() != "object_pointer" ||
-            arguments.front().at("object").at("offset").integer() != 0 || objects.size() < 3U ||
+            arguments.size() != 2U || arguments[0].at("kind").string() != "object_pointer" ||
+            arguments[0].at("typeFingerprint").string() != "type.integration.entity_pointer" ||
+            arguments[0].at("object").at("offset").integer() != 0 ||
+            arguments[1].at("kind").string() != "scalar" ||
+            arguments[1].at("typeFingerprint").string() != "type.int4" || objects.size() < 3U ||
             mock_calls.size() != 2U || function_pointers.size() != 2U ||
             snapshot.at("abi").at("callingConvention").string() != "windows-x64" ||
             snapshot.at("invocation").at("completion").string() != "normal_return" ||
@@ -2044,9 +2137,13 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         }
         const auto& first_call = mock_calls[0];
         const auto& second_call = mock_calls[1];
+        const auto& first_call_arguments = first_call.at("arguments").array();
+        const auto& second_call_arguments = second_call.at("arguments").array();
         const auto& first_result = first_call.at("result");
         const auto& first_result_bytes = first_result.at("bytes");
         const auto& second_result = second_call.at("result");
+        // Native metadata omits the dynamic virtual receivers, so this trace uses callee identity, call order, and
+        // results as the contract while still checking the observed raw register width and known scalar argument.
         const auto returned_pointer_effect =
             std::ranges::find_if(second_call.at("effects").array(), [](const JsonValue& effect) {
                 const auto& root = effect.at("path").at("root");
@@ -2058,7 +2155,14 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         if (global_output == nullptr || returned_pointer_effect == second_call.at("effects").array().end() ||
             global_output->at("bytes").array().size() != 4U || first_result_bytes.array().size() != 4U ||
             first_result.at("kind").string() != "scalar" || second_result.at("kind").string() != "object_pointer" ||
-            !second_result.at("object").is_object() || returned_pointer_effect->at("bytes").array().size() != 1U)
+            !second_result.at("object").is_object() || returned_pointer_effect->at("bytes").array().size() != 1U ||
+            first_call_arguments.size() != 2U || second_call_arguments.size() != 0U ||
+            first_call_arguments[0].at("kind").string() != "scalar" ||
+            first_call_arguments[0].at("typeFingerprint").string() != "type.int8" ||
+            first_call_arguments[0].at("bytes").array().size() != 8U ||
+            first_call_arguments[1].at("kind").string() != "scalar" ||
+            first_call_arguments[1].at("typeFingerprint").string() != "type.int4" ||
+            !snapshot_bytes_equal(first_call_arguments[1].at("bytes"), {4, 0, 0, 0}))
             return false;
         const auto returned_object_id = second_result.at("object").at("objectId").integer();
         const auto returned_object = std::ranges::find_if(objects, [&](const JsonValue& candidate) {
@@ -2070,13 +2174,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             return false;
         const auto first_result_value = snapshot_u32(first_result_bytes);
         const auto& snapshot_return_bytes = snapshot.at("expectedReturn").at("bytes").array();
-        bool return_matches_first_result =
-            snapshot_return_bytes.size() == 8U && first_result_bytes.array().size() == 4U;
+        bool return_matches_first_result = snapshot_return_bytes.size() == first_result_bytes.array().size();
         for (std::size_t index = 0U; return_matches_first_result && index < first_result_bytes.array().size(); ++index)
             return_matches_first_result =
                 snapshot_return_bytes[index].integer() == first_result_bytes.array()[index].integer();
-        for (std::size_t index = 4U; return_matches_first_result && index < snapshot_return_bytes.size(); ++index)
-            return_matches_first_result = snapshot_return_bytes[index].integer() == 0;
         const auto returned_character =
             static_cast<std::int8_t>(returned_pointer_effect->at("bytes").array().front().integer());
         const JsonValue* global_before_caller_write_bytes = nullptr;
@@ -2119,8 +2220,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                returned_pointer_effect != second_call.at("effects").array().end() && expected_global_after &&
                snapshot_u32(global_output->at("bytes")) == expected_global_after &&
                snapshot.at("expectedReturn").at("kind").string() == "scalar" &&
-               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.uint8" &&
-               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}) &&
+               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0}) &&
                return_matches_first_result;
     };
     EXPECT_TRUE(has_matching_snapshot("update_entity", update_entity_snapshot_matches))

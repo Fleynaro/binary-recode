@@ -2713,14 +2713,44 @@ create_function_graph_hypothesis_records(const HypothesisRecord& function_body, 
         if (instruction.pcode.operations.size() > maximum_graph_records - dfg.raw_low_pcode.size())
             return std::unexpected(
                 Error::make(DiagnosticCode::resource_unavailable, "A DFG exceeds the raw Low P-Code operation limit"));
-        for (std::size_t ordinal = 0U; ordinal < instruction.pcode.operations.size(); ++ordinal)
+        for (std::size_t ordinal = 0U; ordinal < instruction.pcode.operations.size(); ++ordinal) {
+            auto operation = instruction.pcode.operations[ordinal];
+            // Pseudo-space values and LOAD/STORE space selectors encode native object pointers in their offsets.
+            // Keep the space and access kind, while relying on the High graph or memory_space field for durable
+            // relationships; real constant call targets and ordinary storage offsets remain exact evidence.
+            const bool memory_operation = operation.opcode == PcodeOpcode::load || operation.opcode == PcodeOpcode::store;
+            const auto normalize_internal_pointer = [](StorageLocation& storage) {
+                if (storage.space.name() == "iop" || storage.space.name() == "fspec")
+                    storage.offset = 0U;
+            };
+            if (operation.output)
+                normalize_internal_pointer(*operation.output);
+            for (auto& input : operation.inputs)
+                normalize_internal_pointer(input);
+            if (memory_operation && !operation.inputs.empty() && operation.inputs.front().space.name() == "const")
+                operation.inputs.front().offset = 0U;
             dfg.raw_low_pcode.push_back(RawLowPcodeOperationObservation{
-                pcode_instruction_address, static_cast<std::uint32_t>(ordinal), instruction.pcode.operations[ordinal]});
+                pcode_instruction_address, static_cast<std::uint32_t>(ordinal), std::move(operation)});
+        }
+    }
+    // Only retain iop pseudo-values that are real High-operation operands. Native Funcdata may keep dead iop
+    // temporaries whose raw operation pointers resolve to allocation-order artifacts that have no graph edge.
+    std::set<std::uint32_t> retained_high_value_ids;
+    for (const auto& operation : decompilation.pcode_provenance) {
+        if (operation.output_varnode)
+            retained_high_value_ids.insert(*operation.output_varnode);
+        retained_high_value_ids.insert(operation.input_varnodes.begin(), operation.input_varnodes.end());
     }
     dfg.values.reserve(decompilation.varnode_provenance.size());
-    for (const auto& value : decompilation.varnode_provenance)
+    for (const auto& value : decompilation.varnode_provenance) {
+        if (value.space == "iop" && !retained_high_value_ids.contains(value.create_index))
+            continue;
         dfg.values.push_back(HighPcodeValue{value.create_index, value.space, value.offset, value.size,
                                             value.defining_op, value.high_variable_name, value.referenced_operation});
+    }
+    // Funcdata's location set orders iop Varnodes by their raw pointer offsets before normalization; order the
+    // durable collection by its graph-local value ID so process allocation order cannot change payload identity.
+    std::ranges::sort(dfg.values, {}, &HighPcodeValue::id);
     dfg.operations.reserve(decompilation.pcode_provenance.size());
     for (const auto& operation : decompilation.pcode_provenance)
         dfg.operations.push_back(HighPcodeOperation{

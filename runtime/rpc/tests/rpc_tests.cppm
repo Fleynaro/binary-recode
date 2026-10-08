@@ -580,7 +580,8 @@ TEST(RuntimeRpcTransport, WritesFramedResponseAndDiagnosticsSeparately) {
     transport.log("diagnostic");
     EXPECT_TRUE(output.str().starts_with("Content-Length: "));
     EXPECT_NE(output.str().find("\r\n\r\n{\"id\":7"), std::string::npos);
-    EXPECT_EQ(diagnostics.str(), "[backend] diagnostic\n");
+    EXPECT_EQ(output.str().find("diagnostic"), std::string::npos);
+    EXPECT_EQ(diagnostics.str(), "[backend] diagnostic (occurrence 1, suppressed logs 0)\n");
 }
 
 /// Verifies request dispatch, unknown-method errors, and clean EOF handling.

@@ -394,10 +394,24 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         if (argument >= 4U && (parameter_storage.empty() ||
                                (parameter_storage.size() == 1U && parameter_storage.front().space.name() == "stack")))
             continue;
-        if (parameter_storage.size() != 1U || parameter_storage.front().space.name() != "register")
+        std::optional<core::StorageLocation> inferred_parameter_storage;
+        const core::StorageLocation* pointer_storage =
+            parameter_storage.size() == 1U ? std::addressof(parameter_storage.front()) : nullptr;
+        if (pointer_storage == nullptr && parameter_storage.empty() && argument < plan.parameter_sizes.size() &&
+            argument < plan.parameter_floating_point.size()) {
+            // ABI validation infers default register slots in its private target copy; reuse only that proven slot here.
+            const auto location = locate_windows_x64_argument(argument, plan.parameter_floating_point[argument],
+                                                               plan.parameter_sizes[argument],
+                                                               WindowsX64ArgumentBoundary::pre_call);
+            if (location && location->kind == WindowsX64ArgumentLocationKind::integer_register) {
+                inferred_parameter_storage.emplace("register", location->register_space_offset,
+                                                   location->value_size);
+                pointer_storage = std::addressof(*inferred_parameter_storage);
+            }
+        }
+        if (pointer_storage == nullptr || pointer_storage->space.name() != "register")
             return unsupported("A pointer parameter has no single positional register or Windows x64 stack ABI slot.");
-        const auto& storage = parameter_storage.front();
-        origins.emplace(PcodeStorageKey{storage.space.name(), storage.offset, storage.size},
+        origins.emplace(PcodeStorageKey{pointer_storage->space.name(), pointer_storage->offset, pointer_storage->size},
                         PointerOrigin{.argument_index = argument});
     }
     using PathByteState = std::map<std::uint64_t, ByteState>;

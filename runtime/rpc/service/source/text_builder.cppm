@@ -438,6 +438,189 @@ public:
         return {include_paths.begin(), include_paths.end()};
     }
 
+    /// Renders simple pointer types in the generated declaration style `Target* value` while preserving complex
+    /// array and function-pointer precedence from the shared declarator builder.
+    /// @param type_id Canonical type identity requested by the prototype.
+    /// @param declarator Parameter name or function name to place after the pointer spelling.
+    /// @param context Type lookup and spelling callbacks for the active project.
+    /// @return A readable pointer declaration or the general declarator result for a complex type.
+    [[nodiscard]] static std::string render_signature_type_declaration(std::string_view type_id, std::string declarator,
+                                                                       const GeneratedSourceTextContext& context) {
+        if (!context.source_type_declaration || !context.find_type)
+            return {};
+        const auto root = context.find_type(type_id);
+        if (!root || root->kind != core::DataTypeKind::pointer)
+            return context.source_type_declaration(type_id, std::move(declarator));
+
+        std::set<std::string> visited;
+        std::string current_id = root->element_type;
+        bool simple_pointee = false;
+        for (std::size_t depth = 0; !current_id.empty() && depth < 16U && visited.insert(current_id).second; ++depth) {
+            const auto pointee = context.find_type(current_id);
+            if (!pointee) {
+                simple_pointee = false;
+                break;
+            }
+            if (pointee->kind == core::DataTypeKind::pointer || pointee->kind == core::DataTypeKind::typedef_type) {
+                current_id = pointee->element_type;
+                continue;
+            }
+            simple_pointee = pointee->kind != core::DataTypeKind::array &&
+                             pointee->kind != core::DataTypeKind::function_definition;
+            break;
+        }
+        if (simple_pointee && context.source_type_spelling) {
+            const auto spelling = context.source_type_spelling(type_id);
+            if (!spelling.empty())
+                return spelling + (declarator.empty() ? std::string{} : " " + declarator);
+        }
+        return context.source_type_declaration(type_id, std::move(declarator));
+    }
+
+    /// Rebuilds a native function declaration from its current canonical prototype while retaining its source name.
+    /// @param function Canonical function whose source identity and linkage metadata are being rendered.
+    /// @param source Decompiled function source containing the original declaration and body.
+    /// @param signature Current analyzed or user-assigned prototype; absent signatures preserve native text.
+    /// @param context Type lookup and declarator callbacks needed to emit valid pointer and array parameters.
+    /// @return One declaration line with the signature's return type, parameter types, and parameter names.
+    [[nodiscard]] static std::string render_function_declaration(
+        const core::FunctionSnapshot& function, std::string_view source,
+        const std::optional<core::FunctionSignature>& signature, const GeneratedSourceTextContext& context) {
+        const auto open_brace = source.find('{');
+        if (open_brace == std::string_view::npos)
+            return {};
+        auto line_end = open_brace;
+        while (line_end != 0U) {
+            const auto line_start = source.rfind('\n', line_end - 1U);
+            const auto content_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
+            auto declaration = std::string(source.substr(content_start, line_end - content_start));
+            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.front())))
+                declaration.erase(declaration.begin());
+            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
+                declaration.pop_back();
+            if (declaration.empty()) {
+                if (line_start == std::string_view::npos)
+                    break;
+                line_end = line_start;
+                continue;
+            }
+            if (!signature || !context.source_type_declaration)
+                return omit_unknown_calling_convention(std::move(declaration));
+
+            // Prefer the project name when the decompiler emitted it; otherwise retain its address-derived token.
+            std::string function_name;
+            std::size_t name_start = std::string::npos;
+            if (!function.name.empty()) {
+                name_start = declaration.rfind(function.name);
+                if (name_start != std::string::npos) {
+                    const auto after_name = name_start + function.name.size();
+                    const auto next = declaration.find_first_not_of(" \t", after_name);
+                    if (next == std::string::npos || declaration[next] != '(')
+                        name_start = std::string::npos;
+                    else
+                        function_name = function.name;
+                }
+            }
+            if (name_start == std::string::npos) {
+                // Export/PDB names can differ from the decompiler's emitted identifier; locate that token from `(`.
+                const auto open_parenthesis = declaration.find('(');
+                if (open_parenthesis == std::string::npos)
+                    return omit_unknown_calling_convention(std::move(declaration));
+                auto end = open_parenthesis;
+                while (end > 0U && std::isspace(static_cast<unsigned char>(declaration[end - 1U])))
+                    --end;
+                auto start = end;
+                while (start > 0U) {
+                    const auto character = static_cast<unsigned char>(declaration[start - 1U]);
+                    if (!std::isalnum(character) && declaration[start - 1U] != '_' && declaration[start - 1U] != ':' &&
+                        declaration[start - 1U] != '~')
+                        break;
+                    --start;
+                }
+                if (start == end)
+                    return omit_unknown_calling_convention(std::move(declaration));
+                name_start = start;
+                function_name = declaration.substr(start, end - start);
+            }
+
+            const auto original_prefix = declaration.substr(0U, name_start);
+            const auto has_word = [](std::string_view text, std::string_view word) {
+                auto offset = text.find(word);
+                while (offset != std::string_view::npos) {
+                    const auto identifier = [](char value) {
+                        const auto character = static_cast<unsigned char>(value);
+                        return std::isalnum(character) != 0 || value == '_';
+                    };
+                    const bool left_boundary = offset == 0U || !identifier(text[offset - 1U]);
+                    const auto end = offset + word.size();
+                    const bool right_boundary = end == text.size() || !identifier(text[end]);
+                    if (left_boundary && right_boundary)
+                        return true;
+                    offset = text.find(word, end);
+                }
+                return false;
+            };
+            std::string declaration_prefix;
+            for (const auto keyword : {std::string_view{"static"}, std::string_view{"extern"},
+                                       std::string_view{"inline"}, std::string_view{"constexpr"}})
+                if (has_word(original_prefix, keyword))
+                    declaration_prefix += std::string{keyword} + " ";
+            if (signature->inline_hint && !has_word(declaration_prefix, "inline"))
+                declaration_prefix += "inline ";
+            if (signature->no_return)
+                declaration_prefix += "[[noreturn]] ";
+
+            auto convention = signature->calling_convention.name;
+            if (convention.empty() || convention == "unknown" || convention == "default" ||
+                convention == "windows-x64") {
+                convention.clear();
+                for (const auto candidate : {std::string_view{"__cdecl"}, std::string_view{"__stdcall"},
+                                             std::string_view{"__fastcall"}, std::string_view{"__thiscall"},
+                                             std::string_view{"__vectorcall"}})
+                    if (has_word(original_prefix, candidate)) {
+                        convention = candidate;
+                        break;
+                    }
+            } else if (!convention.starts_with("__")) {
+                if (convention == "cdecl" || convention == "stdcall" || convention == "fastcall" ||
+                    convention == "thiscall" || convention == "vectorcall")
+                    convention = "__" + convention;
+                else
+                    convention.clear();
+            }
+
+            auto result = render_signature_type_declaration(signature->return_type.value(), function_name, context);
+            if (result.empty())
+                return omit_unknown_calling_convention(std::move(declaration));
+            if (!convention.empty()) {
+                const auto rendered_name = result.rfind(function_name);
+                if (rendered_name != std::string::npos)
+                    result.insert(rendered_name, convention + " ");
+            }
+            result.insert(0U, declaration_prefix);
+            const auto open_parenthesis = declaration.find('(', name_start + function_name.size());
+            if (open_parenthesis == std::string::npos)
+                return omit_unknown_calling_convention(std::move(declaration));
+            result.push_back('(');
+            for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
+                if (index != 0U)
+                    result += ", ";
+                const auto& parameter = signature->parameters[index];
+                result += render_signature_type_declaration(parameter.type.value(), parameter.name, context);
+            }
+            if (signature->variadic) {
+                if (!signature->parameters.empty())
+                    result += ", ";
+                result += "...";
+            } else if (signature->parameters.empty()) {
+                result += "void";
+            }
+            result.push_back(')');
+            return result;
+        }
+        return {};
+    }
+
     /// Produces a compilable read-only declaration header corresponding to one generated function implementation.
     /// Unknown decompiler conventions are omitted because the `default` label is metadata, not a C++ ABI keyword.
     /// @param function Function identity or snapshot to process.
@@ -455,27 +638,9 @@ public:
         if (!type_includes.empty())
             header.push_back('\n');
 
-        const auto open_brace = source.find('{');
-        if (open_brace != std::string::npos) {
-            auto line_end = open_brace;
-            while (line_end != 0) {
-                const auto line_start = source.rfind('\n', line_end - 1U);
-                const auto content_start = line_start == std::string::npos ? 0U : line_start + 1U;
-                auto declaration = std::string(source.substr(content_start, line_end - content_start));
-                while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.front())))
-                    declaration.erase(declaration.begin());
-                while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
-                    declaration.pop_back();
-                if (!declaration.empty()) {
-                    declaration = omit_unknown_calling_convention(std::move(declaration));
-                    return header + (signature ? function_comment_text(*signature) : std::string{}) + declaration +
-                           ";\n";
-                }
-                if (line_start == std::string::npos)
-                    break;
-                line_end = line_start;
-            }
-        }
+        const auto declaration = render_function_declaration(function, source, signature, context);
+        if (!declaration.empty())
+            return header + (signature ? function_comment_text(*signature) : std::string{}) + declaration + ";\n";
         return header + (signature ? function_comment_text(*signature) : std::string{}) + "void " + function.name +
                "();\n";
     }

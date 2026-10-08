@@ -4824,7 +4824,7 @@ public:
             span.attribute("recode.decompile.route", "exact_body_candidate");
             span.attribute("recode.hypothesis.candidate_id", exact_candidate->value());
             span.result("delegated_candidate");
-            return decompile_candidate(*exact_candidate, priority, wait_for_capacity);
+            return decompile_candidate(*exact_candidate, priority, wait_for_capacity, *current);
         }
 
         core::contracts::DecompileRequest request;
@@ -4860,11 +4860,14 @@ public:
     /// @param candidate_id Durable identity of an eligible FunctionBodyHypothesis.v1 record.
     /// @param priority Scheduling priority assigned to the candidate-specific work.
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
+    /// @param compatibility_function Optional current function metadata whose body exactly matches this selected
+    /// candidate; it is preserved only for compatibility decompilation, while direct candidate requests stay isolated.
     /// @return A task tagged with the exact body hypothesis, or a failed task when ownership/evidence is stale.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile_candidate(core::HypothesisId candidate_id,
                         core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
-                        bool wait_for_capacity = false) {
+                        bool wait_for_capacity = false,
+                        std::optional<core::FunctionSnapshot> compatibility_function = std::nullopt) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.candidate.prepare", operation_id, telemetry::SpanKind::internal,
@@ -4914,6 +4917,18 @@ public:
         function->thunk_target.reset();
         function->external = false;
         function->source = "hypothesis:" + candidate_id.value();
+
+        if (compatibility_function && compatibility_function->key == function->key) {
+            // A matching body candidate supplies immutable code evidence, but the compatibility caller still owns
+            // the current user prototype and variable names needed for typed native rendering.
+            function->name = compatibility_function->name;
+            function->signature = compatibility_function->signature;
+            function->variables = compatibility_function->variables;
+            function->stack_frame = compatibility_function->stack_frame;
+            function->no_return = compatibility_function->no_return;
+            function->thunk_target = compatibility_function->thunk_target;
+            function->external = compatibility_function->external;
+        }
 
         // Reusing a current decode is safe only when its exact bytes agree with the immutable candidate evidence.
         for (const auto& evidence : body->instruction_evidence)

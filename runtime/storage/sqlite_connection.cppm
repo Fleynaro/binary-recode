@@ -8,6 +8,7 @@ export module recode.runtime.storage.sqlite_connection;
 
 import std;
 import recode.core.diagnostics;
+import recode.runtime.telemetry;
 import recode.runtime.storage.sqlite.statement;
 
 export namespace recode::runtime::storage {
@@ -39,10 +40,29 @@ public:
         return connection;
     }
 
-    /// Closes the owned SQLite connection.
+    /// Closes the owned SQLite connection, deferring finalization when active statements still borrow it.
     ~SqliteConnection() {
-        if (handle_)
-            sqlite3_close(handle_);
+        if (handle_ == nullptr)
+            return;
+        const auto close_result = sqlite3_close(handle_);
+        if (close_result == SQLITE_OK) {
+            handle_ = nullptr;
+            return;
+        }
+
+        // sqlite3_close leaves the native handle open on SQLITE_BUSY; close_v2 prevents losing that handle while
+        // outstanding borrowed statements finish their RAII finalization.
+        const auto deferred_result = sqlite3_close_v2(handle_);
+        telemetry::log(deferred_result == SQLITE_OK ? telemetry::Severity::warning : telemetry::Severity::error,
+                       "storage", "SQLite connection close required deferred finalization",
+                       std::array{telemetry::Field{"recode.storage.sqlite.close_result",
+                                                   static_cast<std::int64_t>(close_result)},
+                                  telemetry::Field{"recode.storage.sqlite.deferred_close_result",
+                                                   static_cast<std::int64_t>(deferred_result)},
+                                  telemetry::Field{"recode.storage.sqlite.close_error",
+                                                   std::string{sqlite3_errstr(close_result)}}});
+        if (deferred_result == SQLITE_OK)
+            handle_ = nullptr;
     }
 
     /// Prevents copying a native database handle.

@@ -149,7 +149,8 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
     }
 }
 
-/// Writes one generated semantic scenario report and compares its complete bytes with the reviewed RPC golden.
+/// Writes one generated semantic scenario report and compares its complete text with the reviewed RPC golden after
+/// normalizing platform line endings.
 /// @param report_name Stable report filename stem without a directory or extension.
 /// @param report Complete deterministic English Markdown generated from the production endpoint result.
 void expect_hypothesis_rpc_report(std::string_view report_name, const std::string& report) {
@@ -169,8 +170,25 @@ void expect_hypothesis_rpc_report(std::string_view report_name, const std::strin
     std::ifstream golden(golden_path, std::ios::binary);
     ASSERT_TRUE(golden) << "Reviewed hypothesis RPC report is missing: " << golden_path.string();
     const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
-    EXPECT_EQ(report, expected) << "Complete hypothesis RPC report differs from its reviewed baseline. Generated: "
-                                << generated_path.string();
+    /// Converts CRLF and lone CR delimiters to LF while preserving every Markdown content character.
+    /// @param text Complete generated or reviewed Markdown text to compare.
+    /// @return The same full text with platform-dependent line delimiters normalized to LF.
+    const auto normalize_line_endings = [](std::string_view text) {
+        std::string normalized;
+        normalized.reserve(text.size());
+        for (std::size_t index = 0; index < text.size(); ++index) {
+            if (text[index] == '\r') {
+                if (index + 1U < text.size() && text[index + 1U] == '\n')
+                    ++index;
+                normalized.push_back('\n');
+            } else {
+                normalized.push_back(text[index]);
+            }
+        }
+        return normalized;
+    };
+    EXPECT_EQ(normalize_line_endings(report), normalize_line_endings(expected))
+        << "Complete hypothesis RPC report differs from its reviewed baseline. Generated: " << generated_path.string();
 }
 
 /// Returns the first generated type summary with the requested stable ID.
@@ -714,7 +732,8 @@ protected:
     static void SetUpTestSuite() {
         fixture_path_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
         suite_token_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        project_root_ = std::filesystem::temp_directory_path() / ("recode-runtime-rpc-real-project-" + suite_token_);
+        // Nested MSVC build logs exceed legacy Windows path limits unless the shared integration root stays short.
+        project_root_ = std::filesystem::temp_directory_path() / ("rrpc-" + suite_token_);
         std::error_code error;
         make_tree_writable(project_root_);
         std::filesystem::remove_all(project_root_, error);
@@ -747,18 +766,33 @@ protected:
         }
     }
 
-    /// Closes the service and removes generated readonly files after the suite.
+    /// Closes the service and removes generated readonly files after the suite, naming any leftover tree on failure.
     static void TearDownTestSuite() {
         service_.reset();
         std::error_code error;
+        std::filesystem::path failed_root;
         for (const auto& root : project_roots_) {
             make_tree_writable(root);
             std::filesystem::remove_all(root, error);
-            if (error)
+            if (error) {
+                failed_root = root;
                 break;
+            }
         }
-        if (error)
-            ADD_FAILURE() << "Unable to clean integration project root: " << error.message();
+        if (error) {
+            std::string remaining_entries;
+            std::error_code scan_error;
+            std::size_t listed_entries{};
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(failed_root, scan_error)) {
+                if (scan_error || listed_entries == 24U)
+                    break;
+                remaining_entries += (remaining_entries.empty() ? "" : ", ") +
+                                     entry.path().lexically_relative(failed_root).generic_string();
+                ++listed_entries;
+            }
+            ADD_FAILURE() << "Unable to clean integration project root '" << failed_root.string() << "': "
+                          << error.message() << "; remaining entries: " << remaining_entries;
+        }
     }
 
     /// Fails each scenario clearly when the one-time fixture setup did not complete.
@@ -774,9 +808,8 @@ protected:
             return;
         try {
             std::error_code error;
-            project_root_ =
-                std::filesystem::temp_directory_path() /
-                ("recode-runtime-rpc-real-project-reopened-" + suite_token_ + "-" + std::to_string(++reopen_count_));
+            project_root_ = std::filesystem::temp_directory_path() /
+                            ("rrpc-open-" + suite_token_ + "-" + std::to_string(++reopen_count_));
             std::filesystem::create_directories(project_root_, error);
             if (error)
                 throw std::runtime_error("Unable to create reopened project root: " + error.message());
@@ -4236,7 +4269,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
     EXPECT_NE(source.find("snapshot_eight_argument_callee("), std::string::npos) << source;
 }
 
-/// Verifies RPC graph pages retain a stable operation identity for native iop varnodes.
+/// Verifies repeated PDB-selected candidate export preserves complete durable graph identity after prior RPC traffic.
 TEST_F(BackendServiceIntegrationTest, NativeOperationIdentityUsesDurablePdbSelectedFunction) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("update_entity");
@@ -4288,7 +4321,62 @@ TEST_F(BackendServiceIntegrationTest, NativeOperationIdentityUsesDurablePdbSelec
     const auto repeated_decompiled = service().handle(
         "decompiler/candidateGet", object({{"candidateId", selected_candidate->at("candidateId").string()}}));
     ASSERT_EQ(repeated_decompiled.at("status").string(), "complete");
+    EXPECT_EQ(repeated_decompiled.at("candidateId").string(), selected_candidate->at("candidateId").string());
+    EXPECT_EQ(repeated_decompiled.at("graphHypotheses").at("highCfgId").string(),
+              decompiled.at("graphHypotheses").at("highCfgId").string())
+        << "Repeated candidate graph publication must reuse the same durable CFG proposition";
+    EXPECT_EQ(repeated_decompiled.at("graphHypotheses").at("exportFingerprint").string(),
+              decompiled.at("graphHypotheses").at("exportFingerprint").string())
+        << "Repeated candidate graph publication must keep the same producer/content fingerprint";
     EXPECT_EQ(repeated_decompiled.at("graphHypotheses").at("dataFlowId").string(), dfg_id);
+
+    /// Collects all serialized rows from one immutable DFG section across its snapshot-bound pages.
+    /// @param graph_id Durable DFG identity returned by candidate decompilation.
+    /// @param section Typed DFG page section whose exact serialized rows are compared.
+    /// @return Ordered row JSON strings from the complete section.
+    const auto collect_graph_section = [&](std::string_view graph_id, std::string_view section) {
+        std::vector<std::string> rows;
+        std::optional<std::string> cursor;
+        for (;;) {
+            JsonValue::Object request{{"hypothesisId", std::string{graph_id}},
+                                      {"section", std::string{section}},
+                                      {"pageSize", std::int64_t{256}}};
+            if (cursor)
+                request.emplace("cursor", *cursor);
+            const auto page = service().handle("hypothesis/graph/page", JsonValue{std::move(request)});
+            for (const auto& item : page.at("items").array())
+                rows.push_back(item.stringify());
+            const auto& next_cursor = page.at("nextCursor");
+            if (!next_cursor.is_string())
+                break;
+            cursor = next_cursor.string();
+        }
+        return rows;
+    };
+    const std::array graph_sections{"rawLowPcode", "prototypeAssumptions", "abiRegisterInputs", "abiCallBoundaries",
+                                    "abiRegisterSlots", "abiHighValueCandidates", "abiHighCallTargets", "values",
+                                    "operations", "instructionProvenance"};
+    for (const auto section : graph_sections) {
+        const auto first_rows = collect_graph_section(dfg_id, section);
+        const auto repeated_rows = collect_graph_section(
+            repeated_decompiled.at("graphHypotheses").at("dataFlowId").string(), section);
+        if (first_rows == repeated_rows)
+            continue;
+
+        // Report only the first differing row so a single state-dependent field is identifiable without dumping a
+        // complete multi-page function graph into the test log.
+        std::size_t differing_index{};
+        while (differing_index < first_rows.size() && differing_index < repeated_rows.size() &&
+               first_rows[differing_index] == repeated_rows[differing_index])
+            ++differing_index;
+        ADD_FAILURE() << "Repeated candidate graph section " << section << " changed at row " << differing_index
+                      << " (first count=" << first_rows.size() << ", repeated count=" << repeated_rows.size()
+                      << "); first="
+                      << (differing_index < first_rows.size() ? first_rows[differing_index].substr(0U, 600U) : "<none>")
+                      << "; repeated="
+                      << (differing_index < repeated_rows.size() ? repeated_rows[differing_index].substr(0U, 600U)
+                                                                 : "<none>");
+    }
 }
 
 /// Verifies a PDB-identified member's entry-object field load is discoverable through its function-scoped list.
@@ -6042,7 +6130,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionGetRecoversUndefinedDecompilerPara
                                                    << inspected_declarations << "First function summaries:\n"
                                                    << inspected_summaries;
     const auto metadata = service().handle("function/get", object({{"functionId", *recovered_function_id}}));
-    ASSERT_NE(metadata.find("prototype"), nullptr) << "The recovered prototype must be exposed to the editor";
+    const auto recovered_source =
+        service().handle("decompiler/get", object({{"functionId", *recovered_function_id}})).at("source").string();
+    ASSERT_NE(metadata.find("prototype"), nullptr)
+        << "The recovered prototype must be exposed to the editor. Metadata: " << metadata.stringify()
+        << "\nNative declaration and body:\n" << recovered_source;
     const auto& parameters = metadata.at("prototype").at("parameters").array();
     ASSERT_FALSE(parameters.empty());
     const auto placeholder_type = service().handle("type/get", object({{"typeId", "type." + *recovered_placeholder}}));
@@ -6679,7 +6771,18 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     ASSERT_TRUE(error_response->find("error") != nullptr) << error_response->stringify();
     EXPECT_TRUE(error_response->at("error").is_object());
     EXPECT_EQ(error_response->at("error").at("code").integer(), -32601);
-    EXPECT_TRUE(diagnostics.str().empty());
+    const auto diagnostic_text = diagnostics.str();
+    // Telemetry owns bounded stderr summaries during process shutdown; RPC diagnostics and frames must stay separate.
+    EXPECT_EQ(diagnostic_text.find("[backend]"), std::string::npos) << diagnostic_text;
+    EXPECT_EQ(diagnostic_text.find("Content-Length:"), std::string::npos) << diagnostic_text;
+    EXPECT_EQ(diagnostic_text.find("\"jsonrpc\""), std::string::npos) << diagnostic_text;
+    std::istringstream diagnostic_lines{diagnostic_text};
+    std::string diagnostic_line;
+    while (std::getline(diagnostic_lines, diagnostic_line)) {
+        EXPECT_TRUE(diagnostic_line.starts_with("ReCode telemetry provider phase=") ||
+                    diagnostic_line.starts_with("OpenTelemetry SDK warning/error "))
+            << diagnostic_line;
+    }
     output_file.close();
     diagnostics_file.close();
 

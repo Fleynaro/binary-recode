@@ -36,6 +36,10 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Callback that resolves the signature used to render a function declaration.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         signature_for_source;
+    /// Callback that rebuilds a source declaration from the current signature and canonical type spellings.
+    std::function<std::string(const core::FunctionSnapshot&, std::string_view,
+                              const std::optional<core::FunctionSignature>&)>
+        render_function_declaration;
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
     /// Callback that returns functions directly called by the supplied function.
@@ -270,6 +274,29 @@ public:
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
+        if (context.render_function_declaration && artifact.signature) {
+            const auto declaration = context.render_function_declaration(function, artifact.source, artifact.signature);
+            const auto open_brace = artifact.source.find('{');
+            if (!declaration.empty() && open_brace != std::string::npos) {
+                auto line_end = open_brace;
+                while (line_end != 0U) {
+                    const auto line_start = artifact.source.rfind('\n', line_end - 1U);
+                    const auto content_start = line_start == std::string::npos ? 0U : line_start + 1U;
+                    const auto line = std::string_view{artifact.source}.substr(content_start, line_end - content_start);
+                    const auto first = line.find_first_not_of(" \t\r");
+                    if (first != std::string_view::npos) {
+                        const auto last = line.find_last_not_of(" \t\r");
+                        // Keep the body from native decompilation while aligning its declaration with RPC metadata.
+                        artifact.source.replace(content_start + first, last - first + 1U, declaration);
+                        break;
+                    }
+                    if (line_start == std::string::npos)
+                        break;
+                    line_end = line_start;
+                }
+            }
+        }
+
         std::map<std::string, GeneratedGlobalSymbol> globals;
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
@@ -321,9 +348,9 @@ public:
         if (artifact.signature) {
             const auto comments = function_comment_text(*artifact.signature);
             if (!comments.empty()) {
-                const auto name_offset = artifact.source.find(function.name, source_body_offset);
-                if (name_offset != std::string::npos) {
-                    const auto line_start = artifact.source.rfind('\n', name_offset);
+                const auto declaration_offset = artifact.source.find_first_not_of(" \t\r\n", source_body_offset);
+                if (declaration_offset != std::string::npos) {
+                    const auto line_start = artifact.source.rfind('\n', declaration_offset);
                     const auto insertion = line_start == std::string::npos ? source_body_offset : line_start + 1U;
                     artifact.source.insert(insertion, comments);
                     function_declaration_search_start = insertion + comments.size();

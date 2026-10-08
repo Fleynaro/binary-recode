@@ -382,6 +382,86 @@ Result<AbiCallEndpointStructFieldInference> derive_entry_pointer_fixture_fields(
                                                body_record.identity.scope, 100U);
 }
 
+/// Builds a retained graph where the first raw entry-slot observation precedes a direct High field access.
+/// @return Exact body and graph records for testing later direct uses of one complete pointer input.
+Result<std::tuple<HypothesisRecord, FunctionBodyHypothesisPayload, FunctionGraphHypothesisRecords>>
+make_later_direct_entry_field_fixture() {
+    constexpr std::uint64_t entry_address = 0x2000U;
+    auto body = make_abi_candidate_body(entry_address, 3U);
+    const auto encoded_body = encode_function_body_hypothesis_payload(body);
+    if (!encoded_body)
+        return std::unexpected(encoded_body.error());
+    auto body_record = HypothesisRecord::create(HypothesisIdentity{
+        "FunctionBodyHypothesis.v1", function_body_subject("later-entry-field-fixture", body.entry), *encoded_body,
+        ScopeRef{"resource:later-entry-field-fixture"}, {}});
+
+    Decompilation decompilation;
+    decompilation.function = FunctionKey{EntityId{"later-entry-field-fixture"}, body.entry};
+    decompilation.body_hypothesis = body_record.id;
+    decompilation.status = DecompilationStatus::complete;
+    decompilation.high_control_flow_blocks.push_back(
+        DecompilationHighControlFlowBlock{0U, "ram", entry_address});
+    decompilation.varnode_provenance = {
+        {0U, "register", 8U, 8U, std::nullopt, "param_1", {}},
+        {1U, "const", 0x10U, 8U, std::nullopt, {}, {}},
+        {2U, "unique", 0x80U, 8U, 10U, "field_address", {}},
+        {3U, "const", 1U, 4U, std::nullopt, {}, {}},
+        {4U, "unique", 0x88U, 4U, 11U, "field_value", {}},
+    };
+    decompilation.pcode_provenance = {
+        {10U, "INT_ADD", std::to_underlying(PcodeOpcode::int_add), "ram", entry_address + 1U, 2U, {0U, 1U}, {},
+         0U, {}, std::nullopt},
+        {11U, "LOAD", std::to_underlying(PcodeOpcode::load), "ram", entry_address + 2U, 4U, {3U, 2U}, {},
+         0U, {}, "ram"},
+    };
+    decompilation.instruction_provenance = {
+        {"ram", entry_address + 1U, 1U, {10U}, {}},
+        {"ram", entry_address + 2U, 1U, {11U}, {}},
+    };
+
+    /// Creates one exact raw instruction while keeping its Low-Pcode sequence at the supplied body address.
+    /// @param offset Instruction address within the retained function body.
+    /// @param operations Ordered Low-Pcode operations emitted by that instruction.
+    /// @return Instruction snapshot consumed by the production High graph publisher.
+    const auto make_instruction = [](std::uint64_t offset, std::vector<PcodeOp> operations) {
+        Instruction instruction;
+        instruction.key =
+            InstructionKey{EntityId{"later-entry-field-instruction"}, Address{AddressSpaceId{"ram"}, offset}};
+        instruction.length = 1U;
+        instruction.pcode.instruction = instruction.key.address;
+        instruction.pcode.operations = std::move(operations);
+        return instruction;
+    };
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address,
+        {PcodeOp{PcodeOpcode::copy, StorageLocation{"unique", 0x40U, 8U},
+                 {StorageLocation{"register", 8U, 8U}}}}));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 1U,
+        {PcodeOp{PcodeOpcode::int_add, StorageLocation{"unique", 0x80U, 8U},
+                 {StorageLocation{"register", 8U, 8U}, StorageLocation{"const", 0x10U, 8U}}}}));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 2U,
+        {PcodeOp{PcodeOpcode::load, StorageLocation{"unique", 0x88U, 4U},
+                 {StorageLocation{"const", 1U, 4U}, StorageLocation{"unique", 0x80U, 8U}},
+                 AddressSpaceId{"ram"}}}));
+
+    const std::array register_spaces{make_abi_test_space("register", 1U, AddressSpaceKind::reg)};
+    AbiCallingConventionProfile profile;
+    profile.id = "later-entry-field-fixture.v1";
+    profile.compiler_spec_id = "later-entry-field-fixture";
+    profile.argument_register_slots.push_back(
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, StorageLocation{"register", 8U, 8U}});
+    profile.stack_argument_alignment = 8U;
+    const std::array profiles{profile};
+    auto graph_records = create_function_graph_hypothesis_records(body_record, decompilation,
+                                                                   "later-entry-field-producer-v1", register_spaces,
+                                                                   profiles);
+    if (!graph_records)
+        return std::unexpected(graph_records.error());
+    return std::tuple{std::move(body_record), std::move(body), std::move(*graph_records)};
+}
+
 /// Names one deliberately damaged CFG/DFG pair for the graph-invariant mutation matrix.
 struct GraphInvariantMutation final {
     /// Stable report label describing the single invariant intentionally changed.
@@ -1557,9 +1637,18 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     const auto changed_producer = create_function_graph_hypothesis_records(
         body, decompilation, "native-x64-test-config-v2", abi_spaces, convention_profiles);
     ASSERT_TRUE(changed_producer);
+    // Reversing provider traversal models location-tree ordering when native pointer offsets allocate differently.
+    auto reordered_values = decompilation;
+    std::ranges::reverse(reordered_values.varnode_provenance);
+    const auto reordered_value_export = create_function_graph_hypothesis_records(
+        body, reordered_values, "native-x64-test-config-v1", abi_spaces, convention_profiles);
+    ASSERT_TRUE(reordered_value_export)
+        << (reordered_value_export ? "" : reordered_value_export.error().message);
 
     EXPECT_EQ(first->high_cfg.id, second->high_cfg.id);
     EXPECT_EQ(first->data_flow.id, second->data_flow.id);
+    EXPECT_EQ(first->data_flow.id, reordered_value_export->data_flow.id);
+    EXPECT_EQ(first->export_fingerprint, reordered_value_export->export_fingerprint);
     EXPECT_NE(first->export_fingerprint, changed_producer->export_fingerprint);
     EXPECT_EQ(first->high_cfg.id, changed_producer->high_cfg.id);
     EXPECT_EQ(first->data_flow.id, changed_producer->data_flow.id);
@@ -1575,6 +1664,56 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     ASSERT_TRUE(transient_pointer_export) << (transient_pointer_export ? "" : transient_pointer_export.error().message);
     EXPECT_EQ(first->data_flow.id, transient_pointer_export->data_flow.id);
     EXPECT_EQ(first->export_fingerprint, transient_pointer_export->export_fingerprint);
+
+    // Low P-Code retains the same native pseudo-space pointers as High provenance, so their offsets must not split
+    // one semantic graph identity across repeated native decompilations.
+    auto raw_pointer_export = decompilation;
+    raw_pointer_export.raw_instructions.front().pcode.operations.push_back(
+        PcodeOp{PcodeOpcode::copy, StorageLocation{"unique", 0x50U, 8U},
+                {StorageLocation{"iop", 0x1FDC19BFA60U, 8U}}, std::nullopt, 2U, std::nullopt});
+    raw_pointer_export.raw_instructions.front().pcode.operations.push_back(
+        PcodeOp{PcodeOpcode::copy, StorageLocation{"unique", 0x58U, 8U},
+                {StorageLocation{"fspec", 0x1FDA0388C90U, 8U}}, std::nullopt, 3U, std::nullopt});
+    raw_pointer_export.raw_instructions.front().pcode.operations.push_back(
+        PcodeOp{PcodeOpcode::load, StorageLocation{"unique", 0x60U, 8U},
+                {StorageLocation{"const", 0x1FDC8585040U, 8U}, StorageLocation{"register", 8U, 8U}},
+                AddressSpaceId{"ram"}, 4U, std::nullopt});
+    const auto first_raw_pointer_export = create_function_graph_hypothesis_records(
+        body, raw_pointer_export, "native-x64-test-config-v1", abi_spaces, convention_profiles);
+    ASSERT_TRUE(first_raw_pointer_export)
+        << (first_raw_pointer_export ? "" : first_raw_pointer_export.error().message);
+    const auto normalized_raw_pointer_graph = decode_function_data_flow_graph_payload(
+        first_raw_pointer_export->data_flow.identity.payload_key);
+    ASSERT_TRUE(normalized_raw_pointer_graph)
+        << (normalized_raw_pointer_graph ? "" : normalized_raw_pointer_graph.error().message);
+    EXPECT_EQ(normalized_raw_pointer_graph->raw_low_pcode[1].operation.inputs.front().offset, 0x2000U)
+        << "A real direct-call target remains an exact constant address";
+    EXPECT_EQ(normalized_raw_pointer_graph->raw_low_pcode[2].operation.inputs.front().offset, 0U);
+    EXPECT_EQ(normalized_raw_pointer_graph->raw_low_pcode[3].operation.inputs.front().offset, 0U);
+    EXPECT_EQ(normalized_raw_pointer_graph->raw_low_pcode[4].operation.inputs.front().offset, 0U);
+    raw_pointer_export.raw_instructions.front().pcode.operations[2].inputs.front().offset += 0x100000U;
+    raw_pointer_export.raw_instructions.front().pcode.operations[3].inputs.front().offset += 0x100000U;
+    raw_pointer_export.raw_instructions.front().pcode.operations[4].inputs.front().offset += 0x100000U;
+    const auto repeated_raw_pointer_export = create_function_graph_hypothesis_records(
+        body, raw_pointer_export, "native-x64-test-config-v1", abi_spaces, convention_profiles);
+    ASSERT_TRUE(repeated_raw_pointer_export)
+        << (repeated_raw_pointer_export ? "" : repeated_raw_pointer_export.error().message);
+    EXPECT_EQ(first_raw_pointer_export->data_flow.id, repeated_raw_pointer_export->data_flow.id);
+    EXPECT_EQ(first_raw_pointer_export->export_fingerprint, repeated_raw_pointer_export->export_fingerprint);
+    EXPECT_NE(first_raw_pointer_export->data_flow.id, first->data_flow.id)
+        << "Additional stable raw operations still contribute to exact graph identity";
+    auto dead_iop_value = decompilation;
+    dead_iop_value.varnode_provenance.push_back(
+        {10U, "iop", 0x1FDC19BFA60U, 8U, std::nullopt, {}, {}, 43U});
+    const auto dead_iop_export = create_function_graph_hypothesis_records(
+        body, dead_iop_value, "native-x64-test-config-v1", abi_spaces, convention_profiles);
+    ASSERT_TRUE(dead_iop_export) << (dead_iop_export ? "" : dead_iop_export.error().message);
+    const auto dead_iop_graph = decode_function_data_flow_graph_payload(dead_iop_export->data_flow.identity.payload_key);
+    ASSERT_TRUE(dead_iop_graph) << (dead_iop_graph ? "" : dead_iop_graph.error().message);
+    EXPECT_EQ(dead_iop_export->data_flow.id, first->data_flow.id);
+    EXPECT_EQ(dead_iop_export->export_fingerprint, first->export_fingerprint);
+    EXPECT_EQ(std::ranges::find(dead_iop_graph->values, 10U, &HighPcodeValue::id), dead_iop_graph->values.end())
+        << "A dead native pseudo-value has no durable High-operation relation to preserve";
     const auto normalized_dfg = decode_function_data_flow_graph_payload(first->data_flow.identity.payload_key);
     ASSERT_TRUE(normalized_dfg);
     EXPECT_EQ(first->data_flow.identity.payload_key.find("\"referencedOperation\":null"), std::string::npos)
@@ -1752,6 +1891,20 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
         first->high_cfg.id == second->high_cfg.id && first->data_flow.id == second->data_flow.id;
     const bool producer_change_reuses_both_ids =
         first->high_cfg.id == changed_producer->high_cfg.id && first->data_flow.id == changed_producer->data_flow.id;
+    const bool value_collection_order_is_canonical = first->data_flow.id == reordered_value_export->data_flow.id &&
+                                                     first->export_fingerprint ==
+                                                         reordered_value_export->export_fingerprint;
+    const bool native_pointer_bit_changes_reuse_graph_ids =
+        first->data_flow.id == transient_pointer_export->data_flow.id &&
+        first->export_fingerprint == transient_pointer_export->export_fingerprint &&
+        indirect_reference->referenced_operation == 41U &&
+        first_raw_pointer_export->data_flow.id == repeated_raw_pointer_export->data_flow.id &&
+        first_raw_pointer_export->export_fingerprint == repeated_raw_pointer_export->export_fingerprint;
+    const bool unused_iop_values_are_excluded = dead_iop_export->data_flow.id == first->data_flow.id &&
+                                                std::ranges::find(dead_iop_graph->values, 10U,
+                                                                  &HighPcodeValue::id) == dead_iop_graph->values.end();
+    const bool absent_optional_iop_relation_is_omitted =
+        first->data_flow.identity.payload_key.find("\"referencedOperation\":null") == std::string::npos;
     const bool raw_evidence_change_keeps_cfg_and_changes_dfg = first->high_cfg.id == changed_raw_export->high_cfg.id &&
                                                                first->data_flow.id != changed_raw_export->data_flow.id;
     const bool legacy_shared_identity_remains_readable = production_accepts_graph_bundle(legacy_cfg, legacy_merge_dfg);
@@ -1769,15 +1922,19 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
         << "## Identity scenarios\n\n| Scenario | Observed contract | Result |\n|---|---|---|\n"
         << "| Repeat one exact body, CFG, DFG, and producer | Both proposition IDs remain stable | "
         << mark(exact_rerun_reuses_both_ids) << " |\n"
+        << "| Reorder captured Varnodes while keeping their IDs | DFG values and export fingerprint remain stable | "
+        << mark(value_collection_order_is_canonical) << " |\n"
         << "| Change producer configuration only | CFG and DFG IDs remain stable; export provenance changes | "
         << mark(producer_change_reuses_both_ids && first->export_fingerprint != changed_producer->export_fingerprint)
         << " |\n"
-        << "| Change native iop/fspec/memory-space pointer bits only | DFG ID and export provenance remain stable; iop "
-           "target is retained by stable operation ID | "
-        << mark(first->data_flow.id == transient_pointer_export->data_flow.id &&
-                first->export_fingerprint == transient_pointer_export->export_fingerprint &&
-                indirect_reference->referenced_operation == 41U)
+        << "| Change native iop/fspec/memory-space pointer bits in High and raw Low P-Code only | DFG ID and export "
+           "provenance remain stable; iop target is retained by stable operation ID | "
+        << mark(native_pointer_bit_changes_reuse_graph_ids)
         << " |\n"
+        << "| Add an unreferenced native iop pseudo-value | No dangling operation pointer enters durable DFG identity | "
+        << mark(unused_iop_values_are_excluded) << " |\n"
+        << "| Add an optional iop relation field without a target | Existing canonical DFG bytes and IDs remain unchanged | "
+        << mark(absent_optional_iop_relation_is_omitted) << " |\n"
         << "| Change only raw/DFG evidence | CFG ID remains stable and DFG ID changes | "
         << mark(raw_evidence_change_keeps_cfg_and_changes_dfg) << " |\n\n"
         << "## Compatibility and corruption checks\n\n"
@@ -2973,6 +3130,75 @@ TEST(AbiCallEndpointStructField, RecoversEntryPointerFieldOnlyWithPreservedCopyP
     expect_no_field(true, false, false, "the ABI profile does not preserve the target register");
     expect_no_field(false, true, false, "the entry pointer has no exact raw register copy");
     expect_no_field(true, true, true, "the target register is overwritten before the load");
+}
+
+/// Verifies a later direct High use remains tied to the exact entry slot when raw ABI sampling happened earlier.
+TEST(AbiCallEndpointStructField, RecoversDirectEntryFieldAfterEarlierSlotObservation) {
+    const auto fixture = make_later_direct_entry_field_fixture();
+    ASSERT_TRUE(fixture) << (fixture ? "" : fixture.error().message);
+    const auto& [body_record, body, graph_records] = *fixture;
+    const auto cfg = decode_high_control_flow_graph_payload(graph_records.high_cfg.identity.payload_key);
+    const auto dfg = decode_function_data_flow_graph_payload(graph_records.data_flow.identity.payload_key);
+    ASSERT_TRUE(cfg) << (cfg ? "" : cfg.error().message);
+    ASSERT_TRUE(dfg) << (dfg ? "" : dfg.error().message);
+
+    const auto entry_slot = std::ranges::find(
+        dfg->abi_register_inputs.register_slot_observations, AbiRegisterSlotObservationSite::function_entry_input,
+        &AbiRegisterSlotObservation::site);
+    ASSERT_NE(entry_slot, dfg->abi_register_inputs.register_slot_observations.end());
+    EXPECT_EQ(entry_slot->instruction_address.offset, body.entry.offset);
+    const auto slot_index = static_cast<std::uint32_t>(
+        std::distance(dfg->abi_register_inputs.register_slot_observations.begin(), entry_slot));
+    const auto entry_value = std::ranges::find_if(dfg->values, [](const auto& value) {
+        return !value.defining_operation && value.address_space == "register" && value.offset == 8U &&
+               value.width_bytes == 8U;
+    });
+    ASSERT_NE(entry_value, dfg->values.end());
+    EXPECT_FALSE(std::ranges::any_of(dfg->abi_high_value_candidates, [&](const auto& candidate) {
+        return candidate.slot_observation_index == slot_index && candidate.high_value_id == entry_value->id;
+    })) << "The generic ABI-use relation stays same-instruction scoped; this field proof supplies narrower evidence";
+
+    const auto inference = derive_function_entry_struct_fields(
+        body_record.id, body, graph_records.data_flow.id, *cfg, *dfg, body_record.identity.scope, 100U);
+    ASSERT_TRUE(inference) << (inference ? "" : inference.error().message);
+    ASSERT_TRUE(inference->evidence_complete);
+    ASSERT_FALSE(inference->budget_exceeded);
+    const auto field = std::ranges::find_if(inference->candidates, [](const auto& candidate) {
+        const auto payload = decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
+        return payload && payload->byte_offset == 0x10U && payload->storage_width_bytes == 4U;
+    });
+    std::ostringstream evidence_summary;
+    evidence_summary << "slot storage=" << entry_slot->slot_storage.space.name() << ':' << entry_slot->slot_storage.offset
+                     << '+' << entry_slot->slot_storage.size << " backed-pieces=" << entry_slot->entry_backed_pieces.size()
+                     << " site=" << static_cast<int>(entry_slot->site) << " overapprox="
+                     << entry_slot->control_flow_overapproximated << " class=" << static_cast<int>(entry_slot->value_class)
+                     << " inference-candidates=" << inference->candidates.size();
+    for (const auto& value : dfg->values)
+        if (value.address_space == "register" && value.offset == 8U)
+            evidence_summary << " value=" << value.id << '/' << value.width_bytes << "/defined="
+                             << value.defining_operation.has_value();
+    const auto accesses = derive_memory_access_observations(graph_records.data_flow.id.value(), dfg->values,
+                                                            dfg->operations);
+    if (accesses)
+        for (const auto& access : *accesses) {
+            evidence_summary << " access=" << access.operation_id << '/' << access.instruction_address;
+            if (access.address_expression)
+                for (const auto& term : access.address_expression->terms)
+                    evidence_summary << ":term=" << term.value_id << '/' << term.coefficient << '/'
+                                     << static_cast<int>(term.atom_kind);
+        }
+    for (const auto& operation : dfg->operations) {
+        evidence_summary << " op=" << operation.id << '/' << operation.address << '/' << operation.opcode
+                         << "/block=" << (operation.parent_block ? std::to_string(*operation.parent_block) : "none");
+        for (const auto input : operation.input_values)
+            evidence_summary << "/in=" << input;
+    }
+    ASSERT_NE(field, inference->candidates.end()) << evidence_summary.str();
+    ASSERT_EQ(field->access_operation_ids, (std::vector<std::uint64_t>{11U}));
+    ASSERT_EQ(field->derivations.size(), 1U);
+    EXPECT_TRUE(validate_function_entry_struct_field_derivation_against_graph(
+        field->hypothesis, field->derivations.front(), body_record.id, body, graph_records.data_flow.id, *cfg, *dfg,
+        body_record.identity.scope));
 }
 
 } // namespace

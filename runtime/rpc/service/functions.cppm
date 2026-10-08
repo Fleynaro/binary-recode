@@ -2604,7 +2604,11 @@ public:
     }
 
     /// Validates and durably replaces an ordinary function prototype through the shared core command.
+    /// It also preserves ordinal parameter identity by mapping the native decompiler names to the new editable names,
+    /// so generated declarations and body references remain consistent after a prototype edit.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return Mutation result containing the stable function ID, revision, and generated-file impact.
+    /// @throws RpcError when the project, prototype, referenced types, or durable command is invalid.
     [[nodiscard]] JsonValue function_prototype_set(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -2664,10 +2668,39 @@ public:
             signature.parameters.push_back(std::move(parameter));
         }
         auto previous_signature = function.signature;
+        std::vector<std::string> native_source_parameter_names;
         if (!previous_signature && context_.facade) {
             const auto decompiled = context_.facade->decompile(function.key).get();
-            if (decompiled && !decompiled->c_source.empty())
+            if (decompiled && !decompiled->c_source.empty()) {
                 previous_signature = context_.recover_signature(function, decompiled->c_source);
+                native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
+            }
+        } else if (context_.facade) {
+            // The analyzed signature can use PDB names while the body still uses the decompiler's `param_N` names.
+            const auto decompiled = context_.facade->decompile(function.key).get();
+            if (decompiled && !decompiled->c_source.empty())
+                native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
+        }
+        std::vector<std::string> native_parameter_names;
+        std::vector<std::string> requested_parameter_names;
+        native_parameter_names.reserve(signature.parameters.size());
+        requested_parameter_names.reserve(signature.parameters.size());
+        for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+            const auto parameter_id = function_id + ".parameter." + std::to_string(index);
+            requested_parameter_names.push_back(signature.parameters[index].name);
+            if (const auto existing = context_.variable_renames.find(parameter_id);
+                existing != context_.variable_renames.end()) {
+                native_parameter_names.push_back(existing->second.first);
+            } else if (index < native_source_parameter_names.size() && !native_source_parameter_names[index].empty()) {
+                native_parameter_names.push_back(native_source_parameter_names[index]);
+            } else if (previous_signature && index < previous_signature->parameters.size()) {
+                native_parameter_names.push_back(previous_signature->parameters[index].name);
+            } else if (const auto known = context_.parameter_symbol_names.find(parameter_id);
+                       known != context_.parameter_symbol_names.end()) {
+                native_parameter_names.push_back(known->second);
+            } else {
+                native_parameter_names.emplace_back();
+            }
         }
         signature.comment = prototype->find("comment") == nullptr
                                 ? (previous_signature ? previous_signature->comment : std::string{})
@@ -2713,12 +2746,21 @@ public:
             throw RpcError{-32602, committed.error().message};
         if (committed->status != core::contracts::CommandStatus::completed)
             throw RpcError{-32001, "Function prototype assignment did not complete"};
-        // A complete prototype replaces every parameter name, so discard stale process-local parameter overlays.
+        // Rebuild name overlays from native spellings so parameter identifiers in the retained decompiler body follow
+        // the persisted prototype by ordinal, including edits made after an earlier rename overlay.
         const auto parameter_prefix = function_id + ".parameter.";
         std::erase_if(context_.variable_renames,
                       [&](const auto& rename) { return rename.first.starts_with(parameter_prefix); });
         std::erase_if(context_.parameter_symbol_names,
                       [&](const auto& parameter) { return parameter.first.starts_with(parameter_prefix); });
+        for (std::size_t index = 0; index < requested_parameter_names.size(); ++index) {
+            const auto parameter_id = parameter_prefix + std::to_string(index);
+            const auto& native_name = native_parameter_names[index];
+            const auto& requested_name = requested_parameter_names[index];
+            if (!native_name.empty() && native_name != requested_name)
+                context_.variable_renames[parameter_id] = {native_name, requested_name};
+            context_.parameter_symbol_names[parameter_id] = requested_name;
+        }
         // A full prototype edit affects only this function's declaration and source artifact.
         context_.refresh_model(true);
         context_.invalidate_function_source_artifacts(function_id);
@@ -2965,6 +3007,88 @@ public:
     }
 
 private:
+    /// Extracts native parameter identifiers from one decompiler declaration for prototype-to-body overlays.
+    /// @param source Decompiled function text whose declaration and body remain owned by the facade.
+    /// @param function_name Canonical function name used to locate the declaration before its parameter list.
+    /// @return Parameter names in declaration order, excluding the special empty `void` parameter list.
+    [[nodiscard]] static std::vector<std::string> source_parameter_names(std::string_view source,
+                                                                          std::string_view function_name) {
+        auto name_offset = function_name.empty() ? std::string_view::npos : source.find(function_name);
+        auto open = name_offset == std::string_view::npos ? std::string_view::npos
+                                                         : source.find('(', name_offset + function_name.size());
+        if (open == std::string_view::npos)
+            open = source.find('(');
+        if (open == std::string_view::npos)
+            return {};
+
+        std::size_t close = open + 1U;
+        std::size_t depth = 1U;
+        for (; close < source.size() && depth != 0U; ++close) {
+            if (source[close] == '(')
+                ++depth;
+            else if (source[close] == ')')
+                --depth;
+        }
+        if (depth != 0U)
+            return {};
+        --close;
+
+        /// Removes only surrounding declaration whitespace before extracting one identifier.
+        /// @param value One native C parameter declaration or subrange.
+        /// @return The same view without leading or trailing ASCII whitespace.
+        const auto trim = [](std::string_view value) {
+            const auto start = value.find_first_not_of(" \t\r\n");
+            if (start == std::string_view::npos)
+                return value.substr(value.size());
+            const auto end = value.find_last_not_of(" \t\r\n");
+            return value.substr(start, end - start + 1U);
+        };
+        std::vector<std::string> names;
+        std::size_t parameter_start = open + 1U;
+        std::size_t nested_parentheses = 0U;
+        std::size_t nested_brackets = 0U;
+        /// Appends the final ordinary identifier from one comma-delimited parameter declaration.
+        /// @param parameter Parameter declaration text with nested function/array commas already isolated.
+        /// @return No value; unidentifiable declarations are skipped so only exact source names become overlays.
+        const auto append_parameter_name = [&](std::string_view parameter) {
+            parameter = trim(parameter);
+            if (parameter.empty() || parameter == "void" || parameter == "...")
+                return;
+            auto end = parameter.size();
+            while (end > 0U && std::isspace(static_cast<unsigned char>(parameter[end - 1U])))
+                --end;
+            auto start = end;
+            while (start > 0U) {
+                const auto character = static_cast<unsigned char>(parameter[start - 1U]);
+                if (std::isalnum(character) == 0 && parameter[start - 1U] != '_')
+                    break;
+                --start;
+            }
+            if (start == end)
+                return;
+            const auto candidate = parameter.substr(start, end - start);
+            if (!std::isalpha(static_cast<unsigned char>(candidate.front())) && candidate.front() != '_')
+                return;
+            names.emplace_back(candidate);
+        };
+        for (std::size_t cursor = open + 1U; cursor < close; ++cursor) {
+            if (source[cursor] == '(')
+                ++nested_parentheses;
+            else if (source[cursor] == ')' && nested_parentheses != 0U)
+                --nested_parentheses;
+            else if (source[cursor] == '[')
+                ++nested_brackets;
+            else if (source[cursor] == ']' && nested_brackets != 0U)
+                --nested_brackets;
+            else if (source[cursor] == ',' && nested_parentheses == 0U && nested_brackets == 0U) {
+                append_parameter_name(source.substr(parameter_start, cursor - parameter_start));
+                parameter_start = cursor + 1U;
+            }
+        }
+        append_parameter_name(source.substr(parameter_start, close - parameter_start));
+        return names;
+    }
+
     /// Encodes arbitrary UTF-8 filter bytes as lowercase hexadecimal for an unambiguous opaque cursor.
     /// @param value Subject, kind, or scope string carried by the query.
     /// @return Two lowercase hexadecimal digits for every input byte.

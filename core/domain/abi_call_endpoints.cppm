@@ -1580,10 +1580,18 @@ namespace recode::core {
                 &value);
 
     std::map<std::uint32_t, std::vector<const HighPcodeOperation*>> indirect_uses_by_input;
+    std::map<std::uint32_t, std::vector<std::pair<const HighPcodeOperation*, std::uint32_t>>> high_uses_by_input;
     std::map<std::pair<std::string, std::uint64_t>, std::vector<const HighPcodeOperation*>> calls_by_instruction;
     for (const auto& operation : data_flow_graph.operations) {
         if (operation.opcode_value == std::to_underlying(PcodeOpcode::indirect) && !operation.input_values.empty())
             indirect_uses_by_input[operation.input_values.front()].push_back(&operation);
+        for (std::size_t input_ordinal = 0U; input_ordinal < operation.input_values.size(); ++input_ordinal) {
+            if (input_ordinal > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "A High operation input ordinal exceeds its ABI evidence bound"));
+            high_uses_by_input[operation.input_values[input_ordinal]].emplace_back(
+                &operation, static_cast<std::uint32_t>(input_ordinal));
+        }
         if (operation.opcode_value == std::to_underlying(PcodeOpcode::call) ||
             operation.opcode_value == std::to_underlying(PcodeOpcode::call_ind))
             calls_by_instruction[{operation.address_space, operation.address}].push_back(&operation);
@@ -1608,6 +1616,71 @@ namespace recode::core {
     std::vector<AbiHighValueCandidate> entry_inputs = data_flow_graph.abi_high_value_candidates;
     std::map<EntryAliasKey, PreservedAliasEvidence> preserved_indirect_aliases;
     constexpr std::size_t maximum_entry_alias_candidates = 100'000U;
+
+    // The general ABI-use pass intentionally binds observations to same-instruction High operands. A direct field
+    // proof can be narrower: the entry slot must be complete and unique, and the exact entry value must be the sole
+    // unscaled root of an entry-block memory address. Reconstruct only the exact High operand uses needed by that proof
+    // when the raw slot observation was recorded at an earlier instruction.
+    for (std::size_t slot_index = 0U;
+         slot_index < data_flow_graph.abi_register_inputs.register_slot_observations.size(); ++slot_index) {
+        const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[slot_index];
+        if (slot.site != AbiRegisterSlotObservationSite::function_entry_input || slot.control_flow_overapproximated ||
+            slot.value_class != AbiValueClass::integer_or_pointer || slot.slot_storage.size == 0U ||
+            slot.entry_backed_pieces.size() != 1U || slot.entry_backed_pieces.front() != slot.slot_storage)
+            continue;
+
+        const auto entry_value = entry_values_by_storage.find(
+            storage_key(slot.slot_storage.space.name(), slot.slot_storage.offset, slot.slot_storage.size));
+        if (entry_value == entry_values_by_storage.end() || entry_value->second.size() != 1U)
+            continue;
+        const auto input_value_id = entry_value->second.front()->id;
+        const auto has_exact_direct_access = std::ranges::any_of(*accesses, [&](const auto& access) {
+            if (!access.address_expression || !access.access_width_bytes || *access.access_width_bytes == 0U ||
+                access.instruction_address_space != body.entry.space.name())
+                return false;
+            const auto& expression = *access.address_expression;
+            if (expression.graph_scope != data_flow_hypothesis_id.value() || !expression.memory_space ||
+                expression.pointer_width_bytes != entry_value->second.front()->width_bytes ||
+                expression.terms.size() != 1U)
+                return false;
+            const auto& term = expression.terms.front();
+            if (term.value_id != input_value_id || term.atom_kind != MemoryExpressionAtomKind::value ||
+                term.coefficient != 1U)
+                return false;
+            const auto operation = std::ranges::find(data_flow_graph.operations, access.operation_id,
+                                                     &HighPcodeOperation::id);
+            return operation != data_flow_graph.operations.end() && operation->parent_block &&
+                   *operation->parent_block == entry_block->id &&
+                   std::ranges::any_of(body.body_ranges, [&](const auto& range) {
+                       return range.start <= access.instruction_address && access.instruction_address < range.end_exclusive;
+                   });
+        });
+        if (!has_exact_direct_access)
+            continue;
+
+        const auto high_uses = high_uses_by_input.find(input_value_id);
+        if (high_uses == high_uses_by_input.end())
+            continue;
+        for (const auto& [operation, input_ordinal] : high_uses->second) {
+            if (!operation->parent_block || *operation->parent_block != entry_block->id ||
+                operation->address_space != body.entry.space.name() ||
+                !std::ranges::any_of(body.body_ranges, [&](const auto& range) {
+                    return range.start <= operation->address && operation->address < range.end_exclusive;
+                }))
+                continue;
+            const AbiHighValueCandidate candidate{static_cast<std::uint32_t>(slot_index), operation->id,
+                                                  input_ordinal, input_value_id, {slot.slot_storage}, false};
+            if (std::ranges::find(entry_inputs, candidate) != entry_inputs.end())
+                continue;
+            if (entry_inputs.size() >= maximum_entry_alias_candidates) {
+                inference.evidence_complete = false;
+                inference.candidates.clear();
+                return inference;
+            }
+            entry_inputs.push_back(candidate);
+        }
+    }
+
     for (std::size_t slot_index = 0U;
          slot_index < data_flow_graph.abi_register_inputs.register_slot_observations.size(); ++slot_index) {
         const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[slot_index];
