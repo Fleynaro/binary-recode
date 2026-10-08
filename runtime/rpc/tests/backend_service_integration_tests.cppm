@@ -2855,6 +2855,44 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_EQ(second_values_page.at("revision").integer(), first_values_page.at("revision").integer());
     EXPECT_NE(second_values_page.at("items").array().front().at("id").integer(),
               first_values_page.at("items").array().front().at("id").integer());
+
+    // Every register value must carry an architecture-resolved name, even when another graph has no matching SSA row.
+    std::size_t register_values_with_names = 0U;
+    /// Checks one bounded values page and increments the enclosing register-name count for every named register.
+    /// @param values_page Typed values page from the retained DFG graph; every register row must include a name.
+    const auto expect_page_register_names = [&register_values_with_names](const JsonValue& values_page) {
+        for (const auto& item : values_page.at("items").array()) {
+            if (item.at("addressSpace").string() != "register")
+                continue;
+            const auto* register_name = item.find("registerName");
+            ASSERT_TRUE(register_name != nullptr) << item.stringify();
+            ASSERT_TRUE(register_name->is_string()) << item.stringify();
+            EXPECT_FALSE(register_name->string().empty()) << item.stringify();
+            ++register_values_with_names;
+        }
+    };
+    auto all_register_values_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id},
+                {"section", "values"},
+                {"snapshot", candidate_snapshot_id},
+                {"pageSize", std::int64_t{256}}}));
+    for (;;) {
+        expect_page_register_names(all_register_values_page);
+        const auto& register_cursor = all_register_values_page.at("nextCursor");
+        if (register_cursor.is_null())
+            break;
+        all_register_values_page = service().handle(
+            "hypothesis/graph/page",
+            object({{"hypothesisId", graph_id}, {"cursor", register_cursor.string()}}));
+    }
+    std::size_t expected_register_values = 0U;
+    for (const auto& value : decoded_graph_payload.at("values").array())
+        if (value.at("addressSpace").string() == "register")
+            ++expected_register_values;
+    EXPECT_GT(expected_register_values, 0U);
+    EXPECT_EQ(register_values_with_names, expected_register_values);
+
     // Normalized metadata is derived from the retained opcode and cannot replace its exact native spelling.
     const auto operation_page = service().handle(
         "hypothesis/graph/page",

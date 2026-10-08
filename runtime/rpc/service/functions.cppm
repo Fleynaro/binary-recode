@@ -699,8 +699,31 @@ public:
             constexpr std::size_t maximum_page_bytes = 1024U * 1024U;
             constexpr std::size_t response_metadata_reserve = 512U;
             std::size_t encoded_items_bytes = 0U;
+            std::size_t resolved_register_name_count = 0U;
+            std::size_t register_name_resolution_failure_count = 0U;
+            std::map<std::tuple<std::string, std::uint64_t, std::uint32_t>, std::string> register_names_by_storage;
             for (const auto& item : page->items) {
                 auto encoded_item = graph_page_item_json(item);
+                if (const auto* value = std::get_if<core::HighPcodeValue>(&item);
+                    value != nullptr && value->address_space == "register") {
+                    // Resolve each exact byte range through Sleigh once per page so names cover registers absent from
+                    // the companion native SSA graph without repeatedly taking the decoder lock for aliases.
+                    const auto storage = std::tuple{value->address_space, value->offset, value->width_bytes};
+                    const auto [register_name, inserted] = register_names_by_storage.try_emplace(storage);
+                    if (inserted) {
+                        try {
+                            register_name->second = context_.facade->register_name(
+                                value->address_space, value->offset, value->width_bytes);
+                        } catch (const std::exception&) {
+                            // Register labels are optional presentation data; a decoder failure must not hide the DFG.
+                            ++register_name_resolution_failure_count;
+                        }
+                    }
+                    if (!register_name->second.empty()) {
+                        encoded_item.object().emplace("registerName", register_name->second);
+                        ++resolved_register_name_count;
+                    }
+                }
                 const auto item_bytes = encoded_item.stringify().size() + 1U;
                 if (item_bytes > maximum_page_bytes - response_metadata_reserve - encoded_items_bytes)
                     throw RpcError{
@@ -722,6 +745,10 @@ public:
             span.attribute("recode.hypothesis.graph_item_count", static_cast<std::int64_t>(page->items.size()));
             span.attribute("recode.hypothesis.graph_total_items", static_cast<std::int64_t>(page->total_items));
             span.attribute("recode.hypothesis.graph_page_bytes", static_cast<std::int64_t>(encoded_items_bytes));
+            span.attribute("recode.hypothesis.register_name_count",
+                           static_cast<std::int64_t>(resolved_register_name_count));
+            span.attribute("recode.hypothesis.register_name_resolution_failures",
+                           static_cast<std::int64_t>(register_name_resolution_failure_count));
             span.attribute("recode.hypothesis.has_next_page", has_more);
             span.result("completed");
             return object({{"hypothesisId", hypothesis_id},
