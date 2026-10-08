@@ -47,6 +47,29 @@ public:
         return session_->state();
     }
 
+    /// Reads one bounded project event-history page using backend-validated filters and a pinned sequence view.
+    /// @param filter Exact query constraints, snapshot, cursor, and page size supplied by the RPC boundary.
+    /// @return Newest-first readable metadata for the selected page, or a storage diagnostic.
+    [[nodiscard]] core::Result<core::events::EventHistoryPage>
+    event_history_page(const core::events::EventHistoryFilter& filter) const {
+        return session_->event_history_page(filter);
+    }
+
+    /// Loads technical provenance and canonical payload only for one selected history event.
+    /// @param event_id Stable identity of the selected list item.
+    /// @param snapshot_sequence High-water mark that bounded the originating list view.
+    /// @return Event detail when it belongs to that snapshot, or an empty optional for a stale selection.
+    [[nodiscard]] core::Result<std::optional<core::events::EventHistoryDetail>>
+    event_history_detail(std::string_view event_id, std::uint64_t snapshot_sequence) const {
+        return session_->event_history_detail(event_id, snapshot_sequence);
+    }
+
+    /// Reads event-kind, source, and target filters from the complete durable history index.
+    /// @return Sorted distinct filter choices, or a storage diagnostic.
+    [[nodiscard]] core::Result<core::events::EventHistoryFacets> event_history_facets() const {
+        return session_->event_history_facets();
+    }
+
     /// Returns the read-only current query view.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> query() const {
         return session_->query();

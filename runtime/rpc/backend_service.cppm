@@ -14,6 +14,7 @@ import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.service.types;
 import recode.runtime.rpc.service.analysis;
+import recode.runtime.rpc.service.events;
 import recode.runtime.rpc.service.project;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
@@ -50,6 +51,7 @@ namespace ttd_analysis = recode::services::debugger::win_ttd::analysis;
 namespace source = recode::runtime::rpc::service::source;
 using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::AnalysisRpcService;
+using recode::runtime::rpc::service::EventsRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
 using recode::runtime::rpc::service::FunctionRpcService;
 using recode::runtime::rpc::service::HypothesisSnapshotLeaseRegistry;
@@ -165,6 +167,12 @@ public:
             return AnalysisRpcService::catalog();
         if (method == "analysis/start")
             return analysis_start(params);
+        if (method == "events/list")
+            return EventsRpcService::list(params, project_state_.facade);
+        if (method == "events/get")
+            return EventsRpcService::get(params, project_state_.facade);
+        if (method == "events/facets")
+            return EventsRpcService::facets(project_state_.facade);
         if (method == "function/get")
             return function_rpc_service().function_get(params);
         if (method == "function/candidates")

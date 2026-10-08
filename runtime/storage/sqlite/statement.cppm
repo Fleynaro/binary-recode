@@ -114,6 +114,22 @@ public:
         return sqlite3_column_int64(statement_, static_cast<int>(index));
     }
 
+    /// Copies one SQLite text column, preserving its exact byte length until the statement is finalized.
+    /// @param index Zero-based result-column index.
+    /// @return Column bytes as text; SQL NULL maps to an empty string and callers distinguish that via schema.
+    [[nodiscard]] std::string column_text(std::size_t index) const {
+        const auto* value = sqlite3_column_text(statement_, static_cast<int>(index));
+        const auto length = sqlite3_column_bytes(statement_, static_cast<int>(index));
+        return value == nullptr || length <= 0
+                   ? std::string{}
+                   : std::string{reinterpret_cast<const char*>(value), static_cast<std::size_t>(length)};
+    }
+
+    /// Returns the number of result columns exposed by the active SELECT statement.
+    [[nodiscard]] std::size_t column_count() const noexcept {
+        return static_cast<std::size_t>(sqlite3_column_count(statement_));
+    }
+
     /// Finalizes the statement now and reports SQLite's finalization result.
     /// @return Success or the deferred step/finalization diagnostic; later destruction is a no-op.
     [[nodiscard]] core::Result<void> finish() {

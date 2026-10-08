@@ -229,6 +229,29 @@ public:
         return state_;
     }
 
+    /// Reads one bounded project-history page from the durable SQLite event index.
+    /// @param filter Backend-validated query, exact filters, snapshot watermark, and page boundary.
+    /// @return Newest-first event metadata with a stable next sequence, or the storage diagnostic.
+    [[nodiscard]] core::Result<core::events::EventHistoryPage>
+    event_history_page(const core::events::EventHistoryFilter& filter) const {
+        return projection_store_->event_history_page(filter);
+    }
+
+    /// Reads payload bytes only for one event selected in an existing immutable history view.
+    /// @param event_id Stable event identity supplied by the selected list item.
+    /// @param snapshot_sequence Maximum sequence recorded by the list view.
+    /// @return Inspector detail when the item belongs to that view, or an empty optional after invalidation.
+    [[nodiscard]] core::Result<std::optional<core::events::EventHistoryDetail>>
+    event_history_detail(std::string_view event_id, std::uint64_t snapshot_sequence) const {
+        return projection_store_->event_history_detail(event_id, snapshot_sequence);
+    }
+
+    /// Reads the complete-history kind/source/target choices without hydrating event pages.
+    /// @return Sorted distinct facet values or a storage diagnostic.
+    [[nodiscard]] core::Result<core::events::EventHistoryFacets> event_history_facets() const {
+        return projection_store_->event_history_facets();
+    }
+
     /// Returns the current revision-stamped project query.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> query() const noexcept {
         return projection_;

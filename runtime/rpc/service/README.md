@@ -2,12 +2,17 @@
 
 This package contains the endpoint collaborators and service-owned values
 composed by [`../backend_service.cppm`](../backend_service.cppm). Function, listing,
-type, project, search, and analyzer endpoints receive narrow snapshots and
+type, project, search, analyzer, and project event-history endpoints receive narrow snapshots and
 callbacks; the composition root retains project/session ownership and the
 request lock. Generated-source algorithms live in the `source/` child package.
 
 ## Navigation
 
+- [`events.cppm`](events.cppm) validates full-history search, exact event-kind/source/target/time and explicit
+  operation filters, snapshot-bound keyset pages, complete-history facets, and selected-event inspector reads.
+  Opaque IDs and canonical payload bytes stay in the selected detail response; list rows carry readable titles.
+  Known hypothesis records are decoded through their versioned schema, while unknown payload formats use an explicit
+  opaque/Base64 inspector representation instead of being mislabeled as text.
 - [`analysis.cppm`](analysis.cppm) owns the built-in analyzer catalog, option
   validation, and analysis response mapping; it invokes project work through a
   narrow callback supplied by the backend composition root.

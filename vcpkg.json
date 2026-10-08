@@ -13,7 +13,10 @@
     "pugixml",
     "openssl",
     "zlib",
-    "sqlite3",
+    {
+      "name": "sqlite3",
+      "features": ["fts5"]
+    },
     {
       "name": "opentelemetry-cpp",
       "features": ["otlp-http"]

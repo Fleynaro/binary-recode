@@ -107,6 +107,16 @@ The five paginated hypothesis read methods accept an optional `snapshot` lease a
 | `project/create` | `{ project: ProjectDescriptor }`; descriptor fields: `id`, `name`, `rootPath`, `binaryPath`, `architecture`, `compiler`, optional `analysisComplete`. | `ProjectStatus`. Opens/loads the described binary project. |
 | `project/close` | `{}` | `ProjectStatus`. Closes the active project and clears its process-local generated-source and listing state. |
 
+### Project Event History
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `events/facets` | `{}` | `{ kinds, sources, targetKinds }`, each derived from the complete indexed project history rather than the currently loaded page. |
+| `events/list` | Optional `query` (up to 256 UTF-8 bytes), exact `kind`, `source`, `targetKind`, `targetId`, `operationId`, inclusive `fromMilliseconds`, exclusive `toMilliseconds`, `snapshotSequence`, `beforeSequence`, and `pageSize` (`1..100`, default `50`). Sequence and timestamp values are unsigned decimal strings. Search terms are matched as literal substrings across readable event facts. | `{ items, snapshotSequence, nextSequence, pageSize }`. Returns readable newest-first summaries from backend trigram FTS search and exact filters. The first page pins a high-water sequence; pass it with `nextSequence` as `beforeSequence` to continue that same view. |
+| `events/get` | `{ eventId, snapshotSequence }` from a list result. | Selected event summary, schema-decoded field values when supported, and technical event/aggregate/correlation/causation/idempotency/checksum provenance. The payload prefix is capped at 64 KiB; `payloadEncoding` identifies the event schema, `payloadTransferEncoding` is `utf8` or `base64`, and `detailsAvailability` reports `available`, `partial`, or `unsupported`. Stale selections return `null`. |
+
+Event rows keep opaque identities and addresses out of their prominent presentation. The inspector exposes these details explicitly. Legacy events are grouped only when an explicit logical `operation_id` was stored in the event payload; the backend never treats a correlation ID as a transaction identity. Older persisted projects rebuild the SQLite history index from their append-only event log as the project opens.
+
 ### Debugging
 
 Each live launch/attach and trace open owns a separate opaque `sessionId`, so multiple sessions for the same executable can be controlled concurrently. The backend remains the single RPC/HTTP owner and runs each live DbgEng session in a private sibling worker process; this isolates continue/step/pause across sessions. Worker requests and asynchronous events are forwarded through the existing framed stdio channel, with no worker HTTP listener or discovery entry. Session DTOs identify live versus trace sessions and stable states. The supported native implementations are reported by `debug/capabilities`; unavailable platform services return a diagnostic rather than a mock capability.
