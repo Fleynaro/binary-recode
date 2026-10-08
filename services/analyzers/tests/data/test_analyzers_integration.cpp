@@ -38,14 +38,56 @@ extern "C" __declspec(dllimport) int __stdcall LoadStringW(void* instance, unsig
                                                            int buffer_length);
 extern "C" __declspec(dllimport) void __stdcall OutputDebugStringA(const char* message);
 extern "C" __declspec(dllimport) unsigned long __stdcall GetTickCount(void);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+/// Allocates a fixed local-heap block for the bounded fresh-object snapshot case.
+/// @param flags LocalAlloc behavior flags; this fixture requests fixed, zero-initialized storage.
+/// @param bytes Number of bytes requested, bounded by the snapshot adapter during trace capture.
+/// @return The allocated block or null when Windows cannot satisfy the request.
+extern "C" __declspec(dllimport) void* __stdcall LocalAlloc(unsigned int flags, unsigned long long bytes);
+/// Reproduces the Windows FILETIME layout so PDB can describe the external API's eight-byte output object.
+struct SnapshotFileTime {
+    /// Low-order DWORD written by GetSystemTimeAsFileTime.
+    unsigned int low_date_time;
+    /// High-order DWORD written by GetSystemTimeAsFileTime.
+    unsigned int high_date_time;
+};
+extern "C" __declspec(dllimport) void __stdcall GetSystemTimeAsFileTime(SnapshotFileTime* output);
+/// Global slot through which the target publishes an object returned by the bounded LocalAlloc adapter.
+extern "C" __declspec(dllexport) SnapshotFileTime* snapshot_heap_published_object = nullptr;
 extern "C" __declspec(dllimport) __declspec(noreturn) void __stdcall ExitProcess(unsigned int code);
+/// Sorts a caller-owned sequence using the statically linked Universal CRT implementation.
+/// @param base Mutable first element; the pointer must address at least `element_count * element_width` bytes.
+/// @param element_count Number of elements to sort; zero is accepted by the CRT contract.
+/// @param element_width Size of each element in bytes; this fixture always passes `sizeof(int)`.
+/// @param compare Callback that returns a negative, zero, or positive ordering result for two elements.
+/// @return No value; the function reorders the supplied sequence in place.
+extern "C" void __cdecl qsort(void* base, unsigned __int64 element_count, unsigned __int64 element_width,
+                              int(__cdecl* compare)(const void*, const void*));
 // MSVC emits this marker when floating-point code is linked without the CRT.
 extern "C" int _fltused = 0;
 
 extern "C" __declspec(dllexport) volatile unsigned int engine_state = 0U;
+extern "C" __declspec(dllexport) volatile unsigned int snapshot_output_only_global = 0U;
 extern "C" __declspec(dllexport) volatile int engine_selector = 3;
 extern "C" __declspec(dllexport) volatile unsigned long long engine_global_ticks = 0ULL;
 static volatile unsigned int engine_static_cache = 0U;
+
+/// One linked-list node used to prove that snapshots preserve pointer-slot retargeting.
+struct SnapshotLinkNode {
+    /// Link followed by the fixture target before it replaces the root's edge.
+    SnapshotLinkNode* next;
+    /// Value read through the old or replacement node to make both objects part of the captured graph.
+    unsigned int value;
+};
+
+/// Original linked-list destination preserved in the entry snapshot object graph.
+extern "C" __declspec(dllexport) SnapshotLinkNode snapshot_retarget_old{nullptr, 17U};
+/// Replacement linked-list destination whose final identity must appear in the retargeted edge.
+extern "C" __declspec(dllexport) SnapshotLinkNode snapshot_retarget_new{nullptr, 43U};
+/// Stable entry-graph link that keeps the replacement node available for normalized pointer-edge replay.
+extern "C" __declspec(dllexport) SnapshotLinkNode* snapshot_retarget_replacement{&snapshot_retarget_new};
+/// Root object whose pointer slot changes from the original node to the replacement node.
+extern "C" __declspec(dllexport) SnapshotLinkNode snapshot_retarget_root{&snapshot_retarget_old, 5U};
 
 // These initialized values provide ordinary global, array, structure, pointer,
 // and cross-section data references for Reference and Data Reference.
@@ -469,6 +511,164 @@ extern "C" __declspec(dllexport) __declspec(noinline) void system_calls() {
     engine_global_ticks += static_cast<unsigned long long>(GetTickCount());
 }
 
+/// Calls a Kernel32 API and makes its captured return part of the target result.
+/// @param seed Caller-owned input mixed with the API result after the call returns.
+/// @return The seed and observed tick count combined with a stable additive constant.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_kernel_api(unsigned int seed) {
+    const unsigned int ticks = static_cast<unsigned int>(GetTickCount());
+    return (seed ^ ticks) + 0x51U;
+}
+
+/// Calls a cross-module API that writes a structured result through a caller-owned pointer.
+/// @param output Bounded eight-byte FILETIME-layout object written by the Windows API; null returns zero.
+/// @return The two written halves combined so the caller observes the API's output object.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_kernel_filetime(SnapshotFileTime* output) {
+    if (output == nullptr)
+        return 0U;
+    GetSystemTimeAsFileTime(output);
+    return output->low_date_time ^ output->high_date_time;
+}
+
+/// Allocates, initializes, and publishes a fresh object through an imported Windows API result.
+/// @return The initialized fields combined; allocation failure returns zero without changing the global slot.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_kernel_heap_publish() {
+    auto* created = static_cast<SnapshotFileTime*>(LocalAlloc(0x40U, sizeof(SnapshotFileTime)));
+    if (created == nullptr)
+        return 0U;
+    // The caller writes both fields before reading them, so the mock-return object needs no guessed entry bytes.
+    created->low_date_time = 0x345U;
+    created->high_date_time = 0x789U;
+    snapshot_heap_published_object = created;
+    return created->low_date_time ^ created->high_date_time;
+}
+
+/// Delegates its complete result through a terminal indirect Windows API transfer when MSVC enables tail calls.
+/// @return Process identifier supplied directly by GetCurrentProcessId.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_kernel_api_tail() {
+    return static_cast<unsigned int>(GetCurrentProcessId());
+}
+
+/// Writes a module global without requiring its caller to read the value after this boundary.
+/// @param value Scalar input that determines the output-only global mutation.
+/// @return A separate scalar value retained as the ordinary direct-call result.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_global_write_helper(unsigned int value) {
+    snapshot_output_only_global = value * 13U + 0x5a5a5a5aU;
+    return value ^ 0x11223344U;
+}
+
+/// Calls the global-writing helper and returns only its scalar result.
+/// @param value Scalar forwarded to the helper's Windows x64 call boundary.
+/// @return The helper result plus a caller-side constant; the global is intentionally never read here.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_global_write_caller(unsigned int value) {
+    return snapshot_global_write_helper(value) + 3U;
+}
+
+/// Compares two integer elements using the ordering contract required by qsort.
+/// @param left Pointer to the first four-byte integer element.
+/// @param right Pointer to the second four-byte integer element.
+/// @return A negative value, zero, or a positive value according to integer ordering.
+extern "C" __declspec(dllexport) __declspec(noinline) int __cdecl snapshot_compare_ints(const void* left,
+                                                                                       const void* right) {
+    const int left_value = *static_cast<const int*>(left);
+    const int right_value = *static_cast<const int*>(right);
+    return (left_value > right_value) - (left_value < right_value);
+}
+
+/// Sorts caller-owned integers through the MSVC static CRT and returns one selected element.
+/// @param values Mutable integer sequence passed to the CRT routine; it must be non-null when count is nonzero.
+/// @param count Number of initialized integer elements in `values`.
+/// @param selected_index Index requested from the sorted sequence; it is reduced modulo `count`.
+/// @return The selected sorted element, or -1 when the supplied sequence is empty or null.
+extern "C" __declspec(dllexport) __declspec(noinline) int
+snapshot_static_qsort(int* values, unsigned int count, unsigned int selected_index) {
+    // A zero-length sequence has no valid element to return, and qsort cannot access a null base.
+    if (values == nullptr || count == 0U)
+        return -1;
+    // This static CRT call deliberately mutates caller-owned bytes across a compiled function boundary.
+    qsort(values, count, sizeof(*values), snapshot_compare_ints);
+    // Observe every sorted element so the snapshot retains the complete caller-visible qsort effect range.
+    if (count >= 5U && (values[0] > values[1] || values[1] > values[2] || values[2] > values[3] ||
+                        values[3] > values[4]))
+        return -2;
+    return values[selected_index % count];
+}
+
+/// Applies nested branch and loop work before returning a directly callable leaf result.
+/// @param value Input value mixed with the loop index at each iteration.
+/// @param depth Additional branch selector that changes the update path.
+/// @return A deterministic accumulated value after three nested iterations.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_nested_leaf(unsigned int value,
+                                                                                         unsigned int depth) {
+    unsigned int result = value;
+    // Alternating depth and result bits select distinct nested paths without nondeterministic inputs.
+    for (unsigned int index = 0U; index < 3U; ++index) {
+        if (((depth + index) & 1U) != 0U) {
+            if ((result & 4U) != 0U)
+                result += (index + 1U) * 7U;
+            else
+                result ^= depth + index + 0x31U;
+        } else if ((result & 2U) != 0U) {
+            result -= index + 1U;
+        } else {
+            result += depth ^ index;
+        }
+    }
+    return result;
+}
+
+/// Exercises nested loops, data-dependent branches, direct calls, and indirect callbacks.
+/// @param seed Scalar seed controlling the branch paths and callback-table entries.
+/// @return The accumulated result after all helper and callback effects are observed.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_nested_control_flow(unsigned int seed) {
+    unsigned int result = seed;
+    // The outer selector exercises both direct-helper-heavy and callback-heavy paths for the recorded seed.
+    for (unsigned int outer = 0U; outer < 3U; ++outer) {
+        if (((seed + outer) & 1U) != 0U) {
+            const unsigned int branch_value = snapshot_nested_leaf(result + outer, outer + 1U);
+            for (unsigned int inner = 0U; inner < 3U; ++inner) {
+                if (((branch_value + inner + result) & 2U) != 0U) {
+                    result += snapshot_nested_leaf(branch_value ^ inner, inner + seed);
+                } else {
+                    // The computed table index forces replay to preserve distinct indirect destinations.
+                    const EngineCallback callback = engine_callbacks[(outer + inner) & 3U];
+                    result ^= callback(result + branch_value + inner);
+                }
+            }
+        } else {
+            for (unsigned int inner = 0U; inner < 2U; ++inner) {
+                if ((result & (1U << inner)) != 0U)
+                    result += snapshot_nested_leaf(seed + outer, inner + 2U);
+                else
+                    result ^= snapshot_nested_leaf(result + inner, seed + outer);
+            }
+        }
+        // Make this final branch depend on the accumulated loop and call results.
+        if (result > 0x80000000U)
+            result = (result >> 1U) ^ seed;
+    }
+    return result;
+}
+
+/// Retargets a captured global pointer slot from one captured object to another.
+/// @return The sum of both node values, which keeps the pre-store graph reads observable.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_pointer_retarget() {
+    SnapshotLinkNode* previous = snapshot_retarget_root.next;
+    SnapshotLinkNode* replacement = snapshot_retarget_replacement;
+    // Treat a malformed initial graph as a stable scalar case rather than dereferencing a null link.
+    if (previous == nullptr || replacement == nullptr)
+        return 0U;
+
+    const unsigned int previous_value = previous->value;
+    const unsigned int replacement_value = replacement->value;
+    // Only the known initial node values trigger the recorded edge transition.
+    if (previous_value == 17U && replacement_value == 43U)
+        snapshot_retarget_root.next = replacement;
+    return previous_value + replacement_value;
+}
+
 /// Provides a no-return wrapper around the imported process termination API.
 extern "C" __declspec(dllexport) __declspec(noinline) __declspec(noreturn) void shutdown_engine() {
     ExitProcess(engine_state);
@@ -597,6 +797,19 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     engine_state ^= static_cast<unsigned int>(snapshot_damage(nullptr, 7));
     engine_global_ticks ^= engine_table_sentinel;
     engine_global_ticks ^= reinterpret_cast<unsigned long long>(engine_pointer_data[0]);
+    // Append the new snapshot stress paths after the original stateful cases so existing trace examples retain their
+    // documented input values while the added API, CRT, control-flow, and graph changes remain reachable.
+    engine_state ^= snapshot_kernel_api(0x12345678U);
+    int snapshot_sort_values[] = {41, 7, 23, 9, 18};
+    engine_state ^= static_cast<unsigned int>(snapshot_static_qsort(snapshot_sort_values, 5U, 2U));
+    engine_state ^= snapshot_nested_leaf(0x1234U, 3U);
+    engine_state ^= snapshot_nested_control_flow(5U);
+    engine_state ^= snapshot_pointer_retarget();
+    SnapshotFileTime snapshot_filetime{};
+    engine_state ^= snapshot_kernel_filetime(&snapshot_filetime);
+    engine_state ^= snapshot_kernel_heap_publish();
+    engine_state ^= snapshot_kernel_api_tail();
+    static_cast<void>(snapshot_global_write_caller(0x24U));
 }
 
 /// Adds every positional argument so values five through eight exercise stack-passed mock capture.

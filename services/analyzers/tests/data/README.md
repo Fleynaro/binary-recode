@@ -21,7 +21,11 @@ their sources.
   Windows string-table, dialog, and menu resources.
 - [`resource.h`](resource.h) defines resource identifiers used by the source.
 - [`build.bat`](build.bat) invokes MSVC, the Windows resource compiler, and the
-  linker with `/NODEFAULTLIB`, `/OPT:NOREF`, `/OPT:NOICF`, and `/DEBUG:FULL`.
+  linker with `/MT`, explicit static CRT support libraries, `/NODEFAULTLIB`,
+  `/OPT:REF`, `/OPT:NOICF`, and `/DEBUG:FULL`. Exported fixture functions stay
+  as analysis roots while unreferenced CRT routines are discarded. Its custom
+  `fixture_entry` entry point bypasses CRT startup while allowing the fixture
+  to call the statically linked MSVC `qsort` implementation.
 - `test_analyzers_integration.exe` and its PDB are generated inputs, not runtime
   report data.
 - [`hypothesis_f10_fixture.cpp`](hypothesis_f10_fixture.cpp) and
@@ -43,8 +47,21 @@ propositions to verify that an explicitly selected partial aggregate can record
 one caller-declared union slot through the production endpoint while an
 ungrouped request remains rejected.
 
-The fixture has no graphics, network, timing, randomness, templates, or
-third-party dependencies. `GetTickCount` is retained only as an imported API
-reference; the test never executes the fixture.
+The fixture has no graphics, network, randomness, templates, or third-party
+dependencies. Its snapshot scenarios execute `GetTickCount`, so that API's
+captured value is intentionally trace-specific. The separate F10 hypothesis
+fixture remains a no-PDB, no-CRT binary.
+
+Snapshot-recorder coverage includes imported Kernel32 calls with scalar
+results (`GetTickCount`, `GetCurrentProcessId`) and a pointer output
+(`GetSystemTimeAsFileTime`), statically linked `qsort` mutations through a
+caller-owned array, and nested loops and conditionals that combine direct
+helper calls with three distinct function-pointer callbacks. A direct helper
+also writes an exported module global that its caller never reloads, exercising
+output-only callee effects.
+It also includes a global linked-node pointer retarget between two captured
+objects. A separate global pointer keeps the replacement node reachable in the
+entry graph, so snapshots can compare the normalized entry and final edges. The
+paired `.run` trace must be regenerated whenever this executable changes.
 
 F10 multi-support update (2026-10-05): the dedicated callee reads its `+0x20` member twice through a volatile pointer, compelling MSVC to retain two separate four-byte loads in the optimized PE. The project integration test uses those exact operations to check independent field recipes and withdrawable support; the fixture is still never executed and remains no-PDB/no-CRT.

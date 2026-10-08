@@ -77,9 +77,13 @@ struct SnapshotDynamicOffsetPlan {
     bool signed_parameter{};
     /// Optional constant mask applied to the entry value before scaling, for bounded dispatch-table indexes.
     std::optional<std::uint64_t> bitwise_and_mask;
+    /// Optional unsigned scalar parameter that bounds the index with an exact remainder operation.
+    std::optional<std::size_t> modulo_parameter_index;
+    /// Width of the divisor argument that makes the indexed expression invocation-specific.
+    std::uint32_t modulo_parameter_size{};
     /// Orders equivalent indexed routes consistently while keeping unrelated scalar arguments separate.
     /// @param other Candidate offset plan to compare with this decoded expression.
-    /// @return Strong ordering over argument, scale, displacement, width, signedness, and any exact index mask.
+    /// @return Strong ordering over both scalar arguments and the exact supported index transformations.
     auto operator<=>(const SnapshotDynamicOffsetPlan&) const = default;
 };
 
@@ -133,6 +137,8 @@ struct SnapshotMockCallPlan {
     bool tail_call{};
     /// Whether TTD supplies the concrete callee identity for this indirect CALL or terminal indirect tail JMP.
     bool indirect_call{};
+    /// Whether the selected code pointer must be relocated from a slot in the portable object/global graph.
+    bool requires_pointer_slot_relocation{};
     /// Whether the edited source preserves a call ABI precise enough to compare arguments at replay.
     bool verify_arguments{true};
     /// Stable callee identity used by function_reference in the generated test.
@@ -191,12 +197,18 @@ struct SnapshotStackMemoryRangePlan {
 
 /// Represents one Windows x64 register ABI shape and its conservative memory-access proof.
 struct ScalarAbiPlan {
+    /// Canonical target signature after implicit-receiver and evidenced entry-register normalization.
+    std::optional<core::FunctionSignature> normalized_target_signature;
+    /// ABI descriptors paired with the canonical target signature used by path-specific proof.
+    std::vector<core::contracts::TraceTestSnapshotAbiType> normalized_parameter_types;
     /// Function signature type IDs retained in each portable argument value.
     std::vector<std::string> parameter_fingerprints;
     /// Resolved scalar widths retained for register capture and return decoding.
     std::vector<std::uint32_t> parameter_sizes;
     /// Number of positional parameter locations inferred because a default Windows x64 signature omitted storage.
     std::uint32_t inferred_parameter_storage_count{};
+    /// Number of trailing positional parameters recovered from entry-register read-before-write p-code.
+    std::uint32_t inferred_entry_register_parameter_count{};
     /// Whether the return register was inferred from the default Windows x64 convention.
     bool inferred_return_storage{};
     /// Marks positional XMM-register values whose canonical bytes encode IEEE floating-point data.
@@ -233,6 +245,8 @@ struct ScalarAbiPlan {
     std::map<std::uint64_t, SnapshotIndirectCallResultPlan> indirect_call_results;
     /// Stack-local and shadow-space ranges used by the original machine body but private to isolated C++ execution.
     std::vector<SnapshotStackMemoryRangePlan> stack_memory_ranges;
+    /// Exact raw P-code memory operations normalized into proof-local register-save copies.
+    std::set<std::pair<std::uint64_t, std::size_t>> normalized_stack_memory_operations;
     /// Observed-path result-pointer memory indexed by the invocation-local mock call ordinal.
     std::vector<SnapshotMockReturnMemoryPlan> mock_return_memory;
     /// Whether the analyzed return type is void and therefore has no RAX expectation.
@@ -257,6 +271,16 @@ struct ResolvedCallee {
     core::SnapshotFunctionIdentity identity;
     /// Register-only argument and return layout validated from the analyzed callee prototype.
     ScalarAbiPlan abi;
+};
+
+/// Retains one loaded PE identity so indirect transfers can normalize external module boundaries.
+struct LoadedSnapshotModule {
+    /// Stable basename written into portable call records.
+    std::string name;
+    /// ASLR-loaded image base used only during this replay.
+    std::uint64_t base{};
+    /// Loaded image extent used to validate a concrete destination RVA.
+    std::uint64_t size{};
 };
 
 /// Describes one requested target after module-relative addresses are resolved against a trace.
@@ -301,6 +325,26 @@ struct PendingDynamicMockEffectCapture {
     std::uint64_t result_pointer_address{};
     /// Original pointer argument values retained only for querying effect bytes at the saved boundary.
     std::vector<std::uint64_t> pointer_argument_addresses;
+};
+
+/// Keeps one pointer slot's call-entry identity so mock return can emit only a stable topology change.
+struct SnapshotMockPointerSlotEntry {
+    /// Stable object containing the pointer slot.
+    std::uint64_t source_object_id{};
+    /// Byte offset of the pointer slot within its source object.
+    std::uint64_t source_offset{};
+    /// Normalized object or null value observed when the mock call began.
+    std::optional<core::SnapshotObjectReference> target;
+};
+
+/// Retains one externally rooted callee write until the tested function's final state is queried.
+struct PendingMockOutputObservation {
+    /// Stable tested-function argument or module-global path that owns the changed bytes.
+    core::SnapshotMemoryPath path;
+    /// Trace address queried again at the target's actual completion boundary.
+    std::uint64_t trace_address{};
+    /// Exact changed byte count, bounded by the captured source object.
+    std::uint32_t size{};
 };
 
 /// Retains one instruction-local concrete memory observation until its target invocation is proven and finalized.
@@ -367,6 +411,8 @@ struct ActiveInvocation {
     std::vector<std::uint64_t> pointer_root_addresses;
     /// Callback-local object bases used to normalize later mock pointer arguments without persisting addresses.
     std::map<std::uint64_t, std::uint64_t> trace_object_addresses;
+    /// Output-only mock writes rooted in target-visible objects, sampled again at target return.
+    std::vector<PendingMockOutputObservation> pending_mock_outputs;
 };
 
 /// Describes one replay-local address range whose mutation could invalidate a portable snapshot.
@@ -429,6 +475,10 @@ struct ActiveMockCall {
     ScalarAbiPlan abi;
     /// Callback-local absolute values for pointer arguments, never serialized into the snapshot.
     std::vector<std::uint64_t> pointer_argument_addresses;
+    /// Bytes of each modeled pointer argument object at the call boundary, used to isolate output-only callee writes.
+    std::vector<std::vector<std::uint8_t>> pointer_argument_entry_bytes;
+    /// Entry values of pointer slots inside modeled pointer arguments, used to normalize callee topology changes.
+    std::vector<SnapshotMockPointerSlotEntry> pointer_slot_entry_values;
     /// Caller-observed ranges captured after this call returns and applied only at this mock boundary.
     std::map<std::uint32_t, std::vector<SnapshotMemoryRangePlan>> effect_ranges_by_argument;
     /// Caller-observed image-global ranges captured after this call returns and applied at this mock boundary.
@@ -447,6 +497,8 @@ struct ReplayRun {
     const core::contracts::TraceTestSnapshotRequest* request{};
     /// Target metadata indexed by call-entry and return lookup tables.
     std::vector<TargetRuntime> targets;
+    /// Loaded module mappings used to identify cross-image call and function-pointer destinations.
+    std::vector<LoadedSnapshotModule> loaded_modules;
     /// Normalized decoded instruction bodies retained once so path replay does not normalize per invocation.
     std::vector<std::vector<core::Instruction>> normalized_instructions_by_target;
     /// RVA-to-decoded-instruction indexes used by execute callbacks for bounded constant-time lookup.
@@ -493,6 +545,10 @@ struct ReplayRun {
     std::uint64_t dynamic_memory_access_observation_count{};
     /// Aggregate number of instruction observations whose memory operation could not be concretely evaluated.
     std::uint64_t dynamic_pcode_failure_count{};
+    /// Number of explicitly allowlisted external API boundaries captured with a verified positional ABI.
+    std::uint64_t external_api_boundary_count{};
+    /// Number of external API boundary attempts rejected for unsupported ABI or incomplete concrete values.
+    std::uint64_t external_api_rejected_count{};
 };
 
 /// Reads one scalar argument from the positional Windows x64 integer or XMM register.
@@ -538,10 +594,11 @@ struct ReplayRun {
     return bytes;
 }
 
-/// Evaluates one bounded nonnegative indexed byte offset using only the captured integer argument value.
+/// Evaluates one bounded nonnegative indexed byte offset using captured scalar argument values.
 /// @param range Memory range whose fixed offset is relative to the selected indexed element.
-/// @param arguments Typed function-entry values already captured for this invocation.
-/// @return Stable object-relative byte offset, or no value for invalid, negative, overflowing, or oversized indexes.
+/// @param arguments Typed function-entry values already captured for this invocation, including any exact divisor.
+/// @return Stable object-relative byte offset, or no value for invalid, negative, zero-divisor, overflowing, or
+/// oversized indexes.
 [[nodiscard]] inline std::optional<std::uint64_t>
 resolve_snapshot_range_offset(const SnapshotMemoryRangePlan& range, std::span<const core::SnapshotValue> arguments) {
     if (!range.dynamic_offset)
@@ -562,6 +619,23 @@ resolve_snapshot_range_offset(const SnapshotMemoryRangePlan& range, std::span<co
         return std::nullopt;
     if (expression.bitwise_and_mask)
         index &= *expression.bitwise_and_mask;
+    if (expression.modulo_parameter_index) {
+        if (*expression.modulo_parameter_index >= arguments.size() || expression.modulo_parameter_size == 0U ||
+            expression.modulo_parameter_size > sizeof(std::uint64_t))
+            return std::nullopt;
+        const auto& divisor_argument = arguments[*expression.modulo_parameter_index];
+        if (divisor_argument.kind != core::SnapshotValueKind::scalar ||
+            divisor_argument.bytes.size() != expression.modulo_parameter_size)
+            return std::nullopt;
+        std::uint64_t divisor{};
+        for (std::size_t byte = 0U; byte < divisor_argument.bytes.size(); ++byte)
+            divisor |= static_cast<std::uint64_t>(divisor_argument.bytes[byte]) << (byte * 8U);
+        // A zero divisor is unreachable for the observed path only when control flow proves it; still fail closed if
+        // the edited or malformed snapshot supplies it during boundary resolution.
+        if (divisor == 0U)
+            return std::nullopt;
+        index %= divisor;
+    }
     if (index > std::numeric_limits<std::uint64_t>::max() / expression.scale)
         return std::nullopt;
     auto offset = index * expression.scale;

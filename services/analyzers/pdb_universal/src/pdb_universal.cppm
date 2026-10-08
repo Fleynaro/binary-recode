@@ -1,6 +1,6 @@
 // Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies only supported function and global
-// names to the legacy analyzer model. The raw parser retains TPI and procedure-signature information for validation,
-// while the applicator deliberately leaves type recovery to later project workflows.
+// names to the legacy analyzer model. The raw parser exposes bounded procedure and C++ member-function ABI evidence
+// for consumers such as TTD snapshots, while general PDB type application remains outside this analyzer's contract.
 export module analyzer_pdb_universal;
 
 import analyzer;
@@ -48,26 +48,87 @@ struct PdbType {
     std::vector<std::pair<std::string, std::string>> fields;
 };
 
-/// Contains parsed identity, declarations, symbols, and supported signatures.
+/// Describes one CodeView LF_MFUNCTION signature without assigning target-machine storage.
+struct PdbMemberFunctionSignature {
+    /// CodeView type index of the owning class or structure.
+    std::uint32_t class_type_index{};
+    /// Readable owner type spelling used to associate the member with its containing class.
+    std::string class_type;
+    /// CodeView type index of the method's return value.
+    std::uint32_t return_type_index{};
+    /// Readable return type spelling, including pointer and qualifier syntax where supported.
+    std::string return_type;
+    /// Ordered explicit parameter spellings; the LF_MFUNCTION record identifies the hidden receiver separately.
+    std::vector<std::string> parameter_types;
+    /// CodeView calling-convention spelling; Win64 callers still use the unified x64 register ABI.
+    std::string calling_convention;
+    /// Whether the final argument-list entry uses CodeView's variadic sentinel.
+    bool variadic{};
+    /// Whether this-pointer adjustment is nonzero and therefore needs thunk-specific treatment.
+    bool has_this_adjustment{};
+};
+
+/// Describes one CodeView LF_PROCEDURE signature without assigning target-machine storage.
+struct PdbProcedureAbiSignature {
+    /// CodeView type index of the procedure's return value.
+    std::uint32_t return_type_index{};
+    /// Readable return type spelling, including pointer syntax where supported.
+    std::string return_type;
+    /// Ordered explicit parameter spellings from LF_ARGLIST; the variadic sentinel is not included.
+    std::vector<std::string> parameter_types;
+    /// CodeView source calling convention; Win64 callers use the unified x64 register ABI.
+    std::string calling_convention;
+    /// Whether the final argument-list entry uses CodeView's variadic sentinel.
+    bool variadic{};
+};
+
+/// Owns the immutable metadata collected from one PDB parse for analyzer and ABI consumers.
 struct PdbFile {
+    /// Identity stream copied from the PDB so consumers can validate its PE CodeView reference.
     PdbIdentity identity;
+    /// Named aggregate and enumeration declarations supported by the analyzer-facing applicator.
     std::vector<PdbType> types;
+    /// Function and data symbols whose section/offset coordinates belong to the original image.
     std::vector<PdbSymbol> symbols;
+    /// Legacy return/parameter spellings keyed by ordinary procedure type index.
     std::map<std::uint32_t, std::pair<std::string, std::vector<std::string>>> procedure_signatures;
+    /// ABI evidence for ordinary LF_PROCEDURE records keyed by the symbol's CodeView type index.
+    std::map<std::uint32_t, PdbProcedureAbiSignature> procedure_abi_signatures;
+    /// ABI evidence for LF_MFUNCTION records, including hidden receiver and adjustment state.
+    std::map<std::uint32_t, PdbMemberFunctionSignature> member_function_signatures;
+    /// Readable type spellings keyed by CodeView TPI index for this parsed file's lifetime.
     std::map<std::uint32_t, std::string> type_names;
 
     /// Returns the stable source-level type spelling for a CodeView type index.
+    /// @param type_index Type index whose stable spelling is requested.
+    /// @return Primitive or named source spelling, or `undefined` when the parsed PDB has no known name.
     [[nodiscard]] std::string type_name(std::uint32_t type_index) const;
 
     /// Returns the source-level return and parameter spellings for a procedure type.
+    /// @param type_index CodeView procedure type index stored by the referenced function symbol.
+    /// @return Legacy source-level signature, or no value when this parsed PDB has no signature for the index.
     [[nodiscard]] std::optional<std::pair<std::string, std::vector<std::string>>>
     procedure_signature(std::uint32_t type_index) const;
+
+    /// Returns explicit parameter and return spellings plus calling-convention evidence for an LF_PROCEDURE.
+    /// @param type_index Type index stored on one procedure symbol.
+    /// @return The procedure ABI evidence, or no value when the record is not a supported LF_PROCEDURE.
+    [[nodiscard]] std::optional<PdbProcedureAbiSignature>
+    procedure_abi_signature(std::uint32_t type_index) const;
+
+    /// Returns explicit parameters, return spelling, and hidden-receiver evidence for one LF_MFUNCTION.
+    /// @param type_index CodeView member-function type index stored on a member symbol.
+    /// @return The member ABI evidence, or no value when the record is not a supported LF_MFUNCTION.
+    [[nodiscard]] std::optional<PdbMemberFunctionSignature>
+    member_function_signature(std::uint32_t type_index) const;
 };
 
 /// Reads Microsoft PDB 7.0 MSF containers, TPI records, and CodeView symbols.
 class PdbReader final {
 public:
     /// Reads a complete raw PDB file and rejects truncated or unsupported streams.
+    /// @param path Filesystem path to one Microsoft PDB 7.0 container.
+    /// @return Parsed immutable metadata, or a diagnostic explaining why the file could not be read safely.
     [[nodiscard]] static std::expected<PdbFile, PdbError> parse(const std::filesystem::path& path);
 };
 
@@ -798,6 +859,14 @@ void parse_module_symbols(const std::vector<std::uint8_t>& dbi, const MsfFile& m
 [[nodiscard]] std::optional<std::pair<std::string, std::vector<std::string>>>
 procedure_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index);
 
+/// Builds bounded LF_PROCEDURE ABI evidence, including its calling convention and variadic sentinel.
+[[nodiscard]] std::optional<PdbProcedureAbiSignature>
+procedure_abi_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index);
+
+/// Builds a member signature from an LF_MFUNCTION and LF_ARGLIST pair while preserving implicit receiver identity.
+[[nodiscard]] std::optional<PdbMemberFunctionSignature>
+member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index);
+
 /// Parses PDB identity, TPI declarations, DBI module symbols, and global symbols.
 [[nodiscard]] std::expected<PdbFile, PdbError> parse_pdb(const std::filesystem::path& path) {
     auto bytes = read_file(path);
@@ -890,8 +959,69 @@ procedure_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32
         if (symbol.function)
             if (const auto procedure = procedure_from_nodes(*type_nodes, symbol.type_index))
                 file.procedure_signatures.emplace(symbol.type_index, *procedure);
+    for (const auto& symbol : symbols)
+        if (symbol.function)
+            if (const auto procedure = procedure_abi_from_nodes(*type_nodes, symbol.type_index))
+                file.procedure_abi_signatures.emplace(symbol.type_index, *procedure);
+    for (const auto& symbol : symbols)
+        if (symbol.function)
+            if (const auto member = member_function_from_nodes(*type_nodes, symbol.type_index))
+                file.member_function_signatures.emplace(symbol.type_index, *member);
     file.symbols = std::move(symbols);
     return file;
+}
+
+/// Parses LF_PROCEDURE and LF_ARGLIST records into bounded ABI evidence for runtime consumers.
+/// @param nodes Parsed TPI records whose referenced indexes remain valid for this PDB parse.
+/// @param index LF_PROCEDURE type index referenced by a function symbol.
+/// @return Return type, explicit parameters, calling convention, and variadic evidence, or no value for unsupported
+/// or malformed records.
+[[nodiscard]] std::optional<PdbProcedureAbiSignature>
+procedure_abi_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index) {
+    const auto iterator = nodes.find(index);
+    if (iterator == nodes.end() || iterator->second.leaf != 0x1008U)
+        return std::nullopt;
+    const auto bytes = payload(iterator->second);
+    if (bytes.size() < 12U)
+        return std::nullopt;
+    ByteReader reader(bytes);
+    const auto return_index = reader.u32();
+    const auto callconv = reader.u8();
+    const auto attributes = reader.u8();
+    const auto parameter_count = reader.u16();
+    const auto argument_list = reader.u32();
+    static_cast<void>(attributes);
+    if (!return_index || !callconv || !parameter_count || !argument_list || *parameter_count > 0x10000U)
+        return std::nullopt;
+    const auto arguments = nodes.find(*argument_list);
+    if (arguments == nodes.end() || arguments->second.leaf != 0x1201U)
+        return std::nullopt;
+    ByteReader argument_reader(payload(arguments->second));
+    const auto listed_count = argument_reader.u32();
+    if (!listed_count || *listed_count != *parameter_count || *listed_count > 0x10000U)
+        return std::nullopt;
+
+    PdbProcedureAbiSignature signature;
+    signature.return_type_index = *return_index;
+    signature.calling_convention = calling_convention(*callconv);
+    std::set<std::uint32_t> visiting;
+    signature.return_type = describe_type(nodes, *return_index, visiting);
+    signature.parameter_types.reserve(*listed_count);
+    for (std::uint32_t ordinal = 0U; ordinal < *listed_count; ++ordinal) {
+        const auto parameter_index = argument_reader.u32();
+        if (!parameter_index)
+            return std::nullopt;
+        if (*parameter_index == std::numeric_limits<std::uint32_t>::max()) {
+            // CodeView includes the sentinel in the list count but it is metadata, not a callable parameter.
+            signature.variadic = true;
+            if (ordinal + 1U != *listed_count)
+                return std::nullopt;
+            break;
+        }
+        visiting.clear();
+        signature.parameter_types.push_back(describe_type(nodes, *parameter_index, visiting));
+    }
+    return signature;
 }
 
 /// Returns a procedure's source spelling and argument types from TPI records.
@@ -929,6 +1059,66 @@ procedure_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32
     return std::pair{return_type + " " + calling_convention(callconv), arguments};
 }
 
+/// Builds one bounded member-function prototype from the CodeView method and argument-list records.
+/// @param nodes Parsed TPI nodes retained for this synchronous PDB read.
+/// @param index LF_MFUNCTION type index referenced by an S_GPROC32 or S_LPROC32 symbol.
+/// @return Return/parameter spellings and hidden-receiver evidence, or no value for unsupported/truncated records.
+[[nodiscard]] std::optional<PdbMemberFunctionSignature>
+member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index) {
+    const auto iterator = nodes.find(index);
+    if (iterator == nodes.end() || iterator->second.leaf != 0x1009U)
+        return std::nullopt;
+    const auto bytes = payload(iterator->second);
+    if (bytes.size() < 24U)
+        return std::nullopt;
+    ByteReader reader(bytes);
+    const auto return_index = reader.u32();
+    const auto class_index = reader.u32();
+    const auto this_index = reader.u32();
+    const auto callconv = reader.u8();
+    const auto attributes = reader.u8();
+    const auto parameter_count = reader.u16();
+    const auto argument_list = reader.u32();
+    const auto this_adjust = reader.u32();
+    static_cast<void>(attributes);
+    if (!return_index || !class_index || !this_index || !callconv || !parameter_count || !argument_list || !this_adjust ||
+        *parameter_count > 0x10000U)
+        return std::nullopt;
+
+    PdbMemberFunctionSignature signature;
+    signature.class_type_index = *class_index;
+    signature.return_type_index = *return_index;
+    signature.calling_convention = calling_convention(*callconv);
+    signature.has_this_adjustment = static_cast<std::int32_t>(*this_adjust) != 0;
+    std::set<std::uint32_t> visiting;
+    signature.class_type = describe_type(nodes, *class_index, visiting);
+    visiting.clear();
+    signature.return_type = describe_type(nodes, *return_index, visiting);
+    const auto arguments = nodes.find(*argument_list);
+    if (arguments == nodes.end() || arguments->second.leaf != 0x1201U)
+        return std::nullopt;
+    ByteReader argument_reader(payload(arguments->second));
+    const auto listed_count = argument_reader.u32();
+    if (!listed_count || *listed_count != *parameter_count || *listed_count > 0x10000U)
+        return std::nullopt;
+    signature.parameter_types.reserve(*listed_count);
+    for (std::uint32_t ordinal = 0U; ordinal < *listed_count; ++ordinal) {
+        const auto parameter_index = argument_reader.u32();
+        if (!parameter_index)
+            return std::nullopt;
+        if (*parameter_index == std::numeric_limits<std::uint32_t>::max()) {
+            // The sentinel counts as LF_ARGLIST metadata but does not describe a formal parameter.
+            signature.variadic = true;
+            if (ordinal + 1U != *listed_count)
+                return std::nullopt;
+            break;
+        }
+        visiting.clear();
+        signature.parameter_types.push_back(describe_type(nodes, *parameter_index, visiting));
+    }
+    return signature;
+}
+
 } // namespace
 
 /// Formats the PDB GUID with the same field order used by CodeView RSDS records.
@@ -959,11 +1149,29 @@ std::string PdbFile::type_name(std::uint32_t type_index) const {
     return iterator == type_names.end() || iterator->second.empty() ? "undefined" : iterator->second;
 }
 
-/// Returns no procedure signature when the compact public result lacks TPI index data.
+/// Returns no legacy procedure signature when the compact result lacks matching TPI index data.
+/// @param type_index CodeView procedure type index stored by the referenced function symbol.
+/// @return Return and explicit parameter spellings, or no value when the index was not parsed.
 std::optional<std::pair<std::string, std::vector<std::string>>>
 PdbFile::procedure_signature(std::uint32_t type_index) const {
     const auto iterator = procedure_signatures.find(type_index);
     return iterator == procedure_signatures.end() ? std::nullopt : std::optional{iterator->second};
+}
+
+/// Returns bounded calling-convention evidence when the compact PDB result contains an LF_PROCEDURE.
+/// @param type_index CodeView type index stored on an ordinary function symbol.
+/// @return Parsed ordinary procedure ABI evidence, or no value when the index is absent or unsupported.
+std::optional<PdbProcedureAbiSignature> PdbFile::procedure_abi_signature(std::uint32_t type_index) const {
+    const auto iterator = procedure_abi_signatures.find(type_index);
+    return iterator == procedure_abi_signatures.end() ? std::nullopt : std::optional{iterator->second};
+}
+
+/// Returns bounded hidden-receiver evidence when the compact PDB result contains an LF_MFUNCTION.
+/// @param type_index CodeView type index stored on a member function symbol.
+/// @return Parsed member ABI evidence, or no value when the index is absent or unsupported.
+std::optional<PdbMemberFunctionSignature> PdbFile::member_function_signature(std::uint32_t type_index) const {
+    const auto iterator = member_function_signatures.find(type_index);
+    return iterator == member_function_signatures.end() ? std::nullopt : std::optional{iterator->second};
 }
 
 /// Opens and parses one raw Microsoft PDB 7.0 file.
@@ -1003,6 +1211,14 @@ void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& 
         const auto address = pdb_address(context, symbol.section, symbol.offset);
         if (!address)
             continue;
+        if (symbol.function && !context.options().pdb_function_rvas.empty()) {
+            // A focused analysis still imports data names but disassembles only the caller-selected PDB procedures.
+            const auto image_base = context.image().optional_header().image_base;
+            if (*address < image_base ||
+                std::ranges::find(context.options().pdb_function_rvas, *address - image_base) ==
+                    context.options().pdb_function_rvas.end())
+                continue;
+        }
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
         static_cast<void>(context.add_pdb_symbol(
             PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false}));

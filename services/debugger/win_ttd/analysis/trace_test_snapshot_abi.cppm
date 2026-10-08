@@ -25,6 +25,59 @@ enum class WindowsX64ArgumentLocationKind : std::uint8_t {
     stack_slot = 3,
 };
 
+/// Recognizes the architectural stack write that records a Windows x64 call's fallthrough address.
+/// @param instruction Decoded instruction whose control-flow kind, address, and encoded length define the call edge.
+/// @param operation P-code operation considered as a possible stack return-address store.
+/// @param pointer_width Width of addresses in the analyzed target, in bits.
+/// @return True only for a RAM STORE of the exact fallthrough address through the x64 RSP register.
+/// @pre The operation has already been normalized to canonical p-code inputs without a raw space selector.
+[[nodiscard]] inline bool is_windows_x64_call_return_address_store(const core::Instruction& instruction,
+                                                                   const core::PcodeOp& operation,
+                                                                   std::uint8_t pointer_width) {
+    const bool is_call = instruction.flow.kind == core::FlowKind::call ||
+                         instruction.flow.kind == core::FlowKind::conditional_call ||
+                         instruction.flow.kind == core::FlowKind::indirect_call;
+    if (!is_call || pointer_width != 64U || instruction.length == 0U ||
+        instruction.key.address.offset > std::numeric_limits<std::uint64_t>::max() - instruction.length)
+        return false;
+
+    return operation.opcode == core::PcodeOpcode::store && operation.memory_space &&
+           operation.memory_space->name() == "ram" && operation.inputs.size() == 2U &&
+           operation.inputs.front().space.name() == "register" && operation.inputs.front().offset == 0x20U &&
+           operation.inputs.front().size == sizeof(std::uint64_t) &&
+           operation.inputs.back().space.name() == "const" &&
+           operation.inputs.back().offset == instruction.key.address.offset + instruction.length &&
+           operation.inputs.back().size == sizeof(std::uint64_t);
+}
+
+/// Identifies an indirect same-image callee whose return class comes from one observed caller CALLIND use.
+/// @param target Caller body containing decoded direct and indirect call instructions.
+/// @param callee Candidate identity whose recovered return type may be incomplete.
+/// @return True when the caller has an indirect call and no direct callsite names this candidate.
+/// @pre Caller and candidate identities use the same image-relative address base.
+[[nodiscard]] inline bool indirect_candidate_uses_caller_return_contract(
+    const core::contracts::TraceTestSnapshotTarget& target,
+    const core::contracts::TraceTestSnapshotCallTarget& callee) {
+    if (target.identity.module != callee.identity.module ||
+        target.function.key.entry.offset < target.identity.relative_entry)
+        return false;
+    const auto image_base = target.function.key.entry.offset - target.identity.relative_entry;
+    const bool has_indirect_call = std::ranges::any_of(target.instructions, [](const core::Instruction& instruction) {
+        return instruction.flow.kind == core::FlowKind::indirect_call ||
+               std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                   return operation.opcode == core::PcodeOpcode::call_ind;
+               });
+    });
+    const bool has_matching_direct_call = std::ranges::any_of(target.instructions, [&](const core::Instruction& instruction) {
+        return (instruction.flow.kind == core::FlowKind::call ||
+                instruction.flow.kind == core::FlowKind::conditional_call) &&
+               instruction.flow.target && instruction.flow.target->space == target.function.key.entry.space &&
+               instruction.flow.target->offset >= image_base &&
+               instruction.flow.target->offset - image_base == callee.identity.relative_entry;
+    });
+    return has_indirect_call && !has_matching_direct_call;
+}
+
 /// Contains the validated storage location for one scalar Windows x64 argument.
 struct WindowsX64ArgumentLocation final {
     /// Location class used to select the register or stack access method.
@@ -34,6 +87,14 @@ struct WindowsX64ArgumentLocation final {
     /// Byte displacement from the callback-boundary stack pointer for a stack argument; zero for registers.
     std::uint64_t stack_pointer_displacement{};
     /// Number of low-order value bytes to capture from this ABI location.
+    std::uint32_t value_size{};
+};
+
+/// Records one Windows x64 entry register whose value p-code reads before the function overwrites that slot.
+struct WindowsX64EntryParameterEvidence final {
+    /// True when the positional value is read from its XMM slot rather than its GPR slot.
+    bool floating_point{};
+    /// Widest low-order byte width read before the entry slot is defined in the ordered instruction listing.
     std::uint32_t value_size{};
 };
 
@@ -138,6 +199,96 @@ locate_windows_x64_argument(std::size_t ordinal, bool floating_point, std::uint3
         .stack_pointer_displacement = first_argument_displacement + stack_ordinal * 8U,
         .value_size = value_size,
     };
+}
+
+/// Finds positional register values consumed before a decoded function body overwrites their entry slots.
+/// @param instructions Decoded Low-P-code instructions for one Windows x64 function body.
+/// @return Four optional ABI observations; a missing value means that slot is not proven as an entry input.
+/// @remarks This conservative fallback recovers incomplete prototypes only for register positions evidenced by
+/// read-before-write p-code. A CALL kills volatile positional-register evidence so later callee setup is not mistaken
+/// for a function-entry parameter.
+[[nodiscard]] inline std::array<std::optional<WindowsX64EntryParameterEvidence>, 4U>
+infer_windows_x64_entry_register_parameters(const std::vector<core::Instruction>& instructions) {
+    constexpr std::array<std::uint64_t, 4U> integer_registers{8U, 16U, 128U, 136U};
+    constexpr std::array<std::uint64_t, 4U> floating_registers{0x1200U, 0x1210U, 0x1220U, 0x1230U};
+    std::array<std::optional<WindowsX64EntryParameterEvidence>, 4U> evidence{};
+    std::array<bool, 4U> integer_slot_defined{};
+    std::array<bool, 4U> floating_slot_defined{};
+    std::array<bool, 4U> conflicting_register_classes{};
+    std::vector<const core::Instruction*> ordered;
+    ordered.reserve(instructions.size());
+    for (const auto& instruction : instructions)
+        ordered.push_back(std::addressof(instruction));
+    std::ranges::sort(ordered, {}, [](const core::Instruction* instruction) {
+        return instruction->key.address.offset;
+    });
+
+    for (const auto* instruction : ordered) {
+        for (const auto& operation : instruction->pcode.operations) {
+            for (const auto& input : operation.inputs) {
+                if (input.space.name() != "register" || input.size == 0U || input.size > sizeof(std::uint64_t))
+                    continue;
+                for (std::size_t ordinal = 0U; ordinal < evidence.size(); ++ordinal) {
+                    if (input.offset == integer_registers[ordinal] && !integer_slot_defined[ordinal]) {
+                        if (evidence[ordinal] && evidence[ordinal]->floating_point)
+                            conflicting_register_classes[ordinal] = true;
+                        const auto width = std::max(input.size, evidence[ordinal] ? evidence[ordinal]->value_size : 0U);
+                        evidence[ordinal] = WindowsX64EntryParameterEvidence{.floating_point = false,
+                                                                             .value_size = width};
+                    } else if (input.offset == floating_registers[ordinal] && !floating_slot_defined[ordinal]) {
+                        if (evidence[ordinal] && !evidence[ordinal]->floating_point)
+                            conflicting_register_classes[ordinal] = true;
+                        const auto width = std::max(input.size, evidence[ordinal] ? evidence[ordinal]->value_size : 0U);
+                        evidence[ordinal] = WindowsX64EntryParameterEvidence{.floating_point = true,
+                                                                             .value_size = width};
+                    }
+                }
+            }
+
+            if (operation.output && operation.output->space.name() == "register") {
+                for (std::size_t ordinal = 0U; ordinal < evidence.size(); ++ordinal) {
+                    if (operation.output->offset == integer_registers[ordinal])
+                        integer_slot_defined[ordinal] = true;
+                    if (operation.output->offset == floating_registers[ordinal])
+                        floating_slot_defined[ordinal] = true;
+                }
+            }
+            if (operation.opcode == core::PcodeOpcode::call || operation.opcode == core::PcodeOpcode::call_ind ||
+                operation.opcode == core::PcodeOpcode::call_other) {
+                // Windows x64 caller-saved argument registers no longer identify the target's entry parameters.
+                integer_slot_defined.fill(true);
+                floating_slot_defined.fill(true);
+            }
+        }
+    }
+    for (std::size_t ordinal = 0U; ordinal < evidence.size(); ++ordinal)
+        if (conflicting_register_classes[ordinal])
+            evidence[ordinal].reset();
+    return evidence;
+}
+
+/// Restores validated positional register storage onto a signature copy used for observed-path proof.
+/// @param signature Mutable prototype copy whose analyzer-recovered parameters may omit ABI locations.
+/// @param parameter_sizes Validated byte widths paired with the signature's positional parameter order.
+/// @param parameter_floating_point Marks positional arguments carried in XMM registers.
+/// @post Fills only absent register locations; explicit locations and stack arguments remain unchanged.
+inline void restore_windows_x64_parameter_storage(core::FunctionSignature& signature,
+                                                  const std::vector<std::uint32_t>& parameter_sizes,
+                                                  const std::vector<bool>& parameter_floating_point) {
+    const auto count = std::min({signature.parameters.size(), parameter_sizes.size(),
+                                 parameter_floating_point.size()});
+    for (std::size_t ordinal = 0U; ordinal < count; ++ordinal) {
+        auto& parameter = signature.parameters[ordinal];
+        if (!parameter.storage.empty())
+            continue;
+        const auto location = locate_windows_x64_argument(ordinal, parameter_floating_point[ordinal],
+                                                           parameter_sizes[ordinal],
+                                                           WindowsX64ArgumentBoundary::pre_call);
+        if (!location || location->kind == WindowsX64ArgumentLocationKind::stack_slot)
+            continue;
+        // ABI validation already established the width and positional class; downstream proof needs that same root.
+        parameter.storage.emplace_back("register", location->register_space_offset, parameter_sizes[ordinal]);
+    }
 }
 
 } // namespace recode::services::debugger::win_ttd::analysis

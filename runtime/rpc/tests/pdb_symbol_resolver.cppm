@@ -108,7 +108,12 @@ PdbSymbolResolver::PdbSymbolResolver(const std::filesystem::path& binary_path, c
         throw std::runtime_error("Unable to parse fixture PDB for symbol lookup: " + parsed_pdb.error().message);
 
     const MicrosoftDemangler demangler;
+    // PDB section-map dumps can contain one synthetic absolute-address segment after the PE's real sections.
+    // Public, global-data, and guard symbols in that segment are linker constants rather than image RVAs.
+    const auto absolute_address_section = parsed_image->sections().size() + 1U;
     for (const auto& symbol : parsed_pdb->symbols) {
+        if (static_cast<std::size_t>(symbol.section) == absolute_address_section)
+            continue;
         auto is_function = symbol.function;
         auto is_global = symbol.kind == "data" && symbol.global;
         auto is_data = symbol.kind == "data";

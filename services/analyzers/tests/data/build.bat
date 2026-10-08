@@ -28,12 +28,13 @@ rc /nologo /I . /fo test_analyzers_integration.res test_analyzers_integration.rc
 if errorlevel 1 exit /b 1
 
 cl /nologo /c test_analyzers_integration.cpp /Fo:test_analyzers_integration.obj ^
-    /Zi /O2 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- /W4 /WX /Brepro
+    /Zi /O2 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- /MT /W4 /WX /Brepro
 if errorlevel 1 exit /b 1
 
 link /nologo test_analyzers_integration.obj test_analyzers_integration.res kernel32.lib user32.lib ^
+    libcmt.lib libucrt.lib libvcruntime.lib bufferoverflowU.lib ^
     /OUT:test_analyzers_integration.exe /PDB:test_analyzers_integration.pdb /DEBUG:FULL ^
-    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:REF /OPT:NOICF ^
     /INCREMENTAL:NO /BREPRO
 if errorlevel 1 exit /b 1
 if not exist test_analyzers_integration.pdb (

@@ -69,9 +69,22 @@ struct SnapshotPcodeInterpreterFailure final {
 
 namespace snapshot_interpreter_detail {
 
-/// Forms the exact storage key used for register overrides and instruction-local unique temporaries.
-[[nodiscard]] inline auto storage_key(const recode::core::StorageLocation& storage) {
-    return std::tuple{storage.space.name(), storage.offset, storage.size};
+/// Recognizes the architectural one-byte x86 NOP even when the disassembler spells opcode 0x90 as `xchg eax, eax`.
+/// @param instruction_bytes Exact decoded bytes for one instruction.
+/// @return True only for the single-byte instruction whose execution has no data or control effect.
+[[nodiscard]] inline bool is_architectural_nop(std::span<const std::uint8_t> instruction_bytes) noexcept {
+    return instruction_bytes.size() == 1U && instruction_bytes.front() == 0x90U;
+}
+
+/// Decides whether a missing decoded instruction belongs to the selected path or an intentionally opaque callee.
+/// @param in_selected_image True when the concrete PC is inside the selected target's loaded image.
+/// @param has_decoded_instruction True when the analyzed instruction catalog contains this PC.
+/// @param nested_call_depth Number of active opaque callee frames between the selected target and this PC.
+/// @return True when an unmapped selected-image instruction makes the observed target path incomplete.
+[[nodiscard]] inline bool unmapped_target_instruction_requires_rejection(bool in_selected_image,
+                                                                         bool has_decoded_instruction,
+                                                                         std::size_t nested_call_depth) noexcept {
+    return in_selected_image && !has_decoded_instruction && nested_call_depth == 0U;
 }
 
 /// Decodes at most eight little-endian bytes into the bit-vector used by integer P-code operations.
@@ -146,6 +159,49 @@ evaluate_scalar(recode::core::PcodeOpcode opcode, std::span<const std::vector<st
                 return std::nullopt;
             result = *first * *second;
             break;
+        case PcodeOpcode::int_carry:
+            if (!second)
+                return std::nullopt;
+            result = (*first & mask) > mask - (*second & mask);
+            break;
+        case PcodeOpcode::int_scarry:
+        case PcodeOpcode::int_sborrow: {
+            if (!second)
+                return std::nullopt;
+            const auto left = *first & mask;
+            const auto right = *second & mask;
+            const auto sign = std::uint64_t{1U} << (output_width * 8U - 1U);
+            const auto combined = opcode == PcodeOpcode::int_scarry ? left + right : left - right;
+            result = opcode == PcodeOpcode::int_scarry ? ((~(left ^ right) & (left ^ combined) & sign) != 0U)
+                                                       : (((left ^ right) & (left ^ combined) & sign) != 0U);
+            break;
+        }
+        case PcodeOpcode::int_div:
+        case PcodeOpcode::int_rem:
+            if (!second || *second == 0U)
+                return std::nullopt;
+            result = opcode == PcodeOpcode::int_div ? *first / *second : *first % *second;
+            break;
+        case PcodeOpcode::int_sdiv:
+        case PcodeOpcode::int_srem: {
+            if (!second || *second == 0U)
+                return std::nullopt;
+            const auto left = signed_bits(*first, static_cast<std::uint32_t>(inputs[0].size()));
+            const auto right = signed_bits(*second, static_cast<std::uint32_t>(inputs[1].size()));
+            if (left == std::numeric_limits<std::int64_t>::min() && right == -1)
+                return std::nullopt;
+            result = static_cast<std::uint64_t>(opcode == PcodeOpcode::int_sdiv ? left / right : left % right);
+            break;
+        }
+        case PcodeOpcode::popcount:
+            result = static_cast<std::uint64_t>(std::popcount(*first));
+            break;
+        case PcodeOpcode::lzcount:
+            if (inputs[0].empty() || inputs[0].size() > sizeof(std::uint64_t))
+                return std::nullopt;
+            result = static_cast<std::uint64_t>(
+                std::countl_zero(*first) - (sizeof(std::uint64_t) * 8U - inputs[0].size() * 8U));
+            break;
         case PcodeOpcode::ptradd: {
             if (inputs.size() != 3U)
                 return std::nullopt;
@@ -173,8 +229,16 @@ evaluate_scalar(recode::core::PcodeOpcode opcode, std::span<const std::vector<st
         case PcodeOpcode::int_left:
         case PcodeOpcode::int_right:
         case PcodeOpcode::int_sright: {
-            if (!second || *second >= output_width * 8U)
+            if (!second)
                 return std::nullopt;
+            const auto bit_width = output_width * 8U;
+            if (*second >= bit_width) {
+                result = opcode == PcodeOpcode::int_sright &&
+                                 signed_bits(*first, static_cast<std::uint32_t>(inputs[0].size())) < 0
+                             ? mask
+                             : 0U;
+                break;
+            }
             const auto shift = static_cast<unsigned>(*second);
             if (opcode == PcodeOpcode::int_left)
                 result = *first << shift;
@@ -229,6 +293,126 @@ evaluate_scalar(recode::core::PcodeOpcode opcode, std::span<const std::vector<st
             else
                 result = *first != 0U || *second != 0U;
             break;
+        case PcodeOpcode::float_equal:
+        case PcodeOpcode::float_not_equal:
+        case PcodeOpcode::float_less:
+        case PcodeOpcode::float_less_equal:
+        case PcodeOpcode::float_add:
+        case PcodeOpcode::float_div:
+        case PcodeOpcode::float_mult:
+        case PcodeOpcode::float_sub: {
+            if (!second || inputs[0].size() != inputs[1].size() ||
+                (inputs[0].size() != sizeof(float) && inputs[0].size() != sizeof(double)))
+                return std::nullopt;
+            if (inputs[0].size() == sizeof(float)) {
+                const auto left_bits = scalar_bits(inputs[0]);
+                const auto right_bits = scalar_bits(inputs[1]);
+                if (!left_bits || !right_bits)
+                    return std::nullopt;
+                const float left = std::bit_cast<float>(static_cast<std::uint32_t>(*left_bits));
+                const float right = std::bit_cast<float>(static_cast<std::uint32_t>(*right_bits));
+                if (opcode == PcodeOpcode::float_equal)
+                    result = left == right;
+                else if (opcode == PcodeOpcode::float_not_equal)
+                    result = left != right;
+                else if (opcode == PcodeOpcode::float_less)
+                    result = left < right;
+                else if (opcode == PcodeOpcode::float_less_equal)
+                    result = left <= right;
+                else {
+                    const float value = opcode == PcodeOpcode::float_add   ? left + right
+                                        : opcode == PcodeOpcode::float_div ? left / right
+                                        : opcode == PcodeOpcode::float_mult ? left * right
+                                                                           : left - right;
+                    result = std::bit_cast<std::uint32_t>(value);
+                }
+            } else {
+                const auto left_bits = scalar_bits(inputs[0]);
+                const auto right_bits = scalar_bits(inputs[1]);
+                if (!left_bits || !right_bits)
+                    return std::nullopt;
+                const double left = std::bit_cast<double>(*left_bits);
+                const double right = std::bit_cast<double>(*right_bits);
+                if (opcode == PcodeOpcode::float_equal)
+                    result = left == right;
+                else if (opcode == PcodeOpcode::float_not_equal)
+                    result = left != right;
+                else if (opcode == PcodeOpcode::float_less)
+                    result = left < right;
+                else if (opcode == PcodeOpcode::float_less_equal)
+                    result = left <= right;
+                else {
+                    const double value = opcode == PcodeOpcode::float_add   ? left + right
+                                         : opcode == PcodeOpcode::float_div ? left / right
+                                         : opcode == PcodeOpcode::float_mult ? left * right
+                                                                            : left - right;
+                    result = std::bit_cast<std::uint64_t>(value);
+                }
+            }
+            break;
+        }
+        case PcodeOpcode::float_neg:
+        case PcodeOpcode::float_abs:
+        case PcodeOpcode::float_sqrt:
+        case PcodeOpcode::float_nan:
+        case PcodeOpcode::float_float_to_float:
+        case PcodeOpcode::float_int_to_float:
+        case PcodeOpcode::float_trunc:
+        case PcodeOpcode::float_ceil:
+        case PcodeOpcode::float_floor:
+        case PcodeOpcode::float_round: {
+            if (inputs[0].empty() || inputs[0].size() > sizeof(std::uint64_t))
+                return std::nullopt;
+            const auto input_bits = scalar_bits(inputs[0]);
+            if (!input_bits)
+                return std::nullopt;
+            const auto float_value = [&]() -> std::optional<double> {
+                if (opcode == PcodeOpcode::float_int_to_float)
+                    return static_cast<double>(signed_bits(*input_bits, static_cast<std::uint32_t>(inputs[0].size())));
+                if (inputs[0].size() == sizeof(float))
+                    return static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(*input_bits)));
+                if (inputs[0].size() == sizeof(double))
+                    return std::bit_cast<double>(*input_bits);
+                return std::nullopt;
+            }();
+            if (!float_value)
+                return std::nullopt;
+            if (opcode == PcodeOpcode::float_nan) {
+                result = std::isnan(*float_value);
+                break;
+            }
+            if (opcode == PcodeOpcode::float_trunc) {
+                const auto truncated = std::trunc(*float_value);
+                if (!std::isfinite(truncated) || truncated < static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
+                    truncated > static_cast<double>(std::numeric_limits<std::int64_t>::max()))
+                    return std::nullopt;
+                result = static_cast<std::uint64_t>(static_cast<std::int64_t>(truncated));
+                break;
+            }
+            double value = *float_value;
+            if (opcode == PcodeOpcode::float_neg)
+                value = -value;
+            else if (opcode == PcodeOpcode::float_abs)
+                value = std::fabs(value);
+            else if (opcode == PcodeOpcode::float_sqrt)
+                value = std::sqrt(value);
+            else if (opcode == PcodeOpcode::float_ceil)
+                value = std::ceil(value);
+            else if (opcode == PcodeOpcode::float_floor)
+                value = std::floor(value);
+            else if (opcode == PcodeOpcode::float_round)
+                value = std::nearbyint(value);
+            if (output_width == sizeof(float))
+                result = std::bit_cast<std::uint32_t>(static_cast<float>(value));
+            else if (output_width == sizeof(double))
+                result = std::bit_cast<std::uint64_t>(value);
+            else
+                return std::nullopt;
+            break;
+        }
+        case PcodeOpcode::indirect:
+            result = *first;
+            break;
         default:
             return std::nullopt;
     }
@@ -251,8 +435,6 @@ interpret_snapshot_instruction(const recode::core::Instruction& instruction, Sto
                                MemoryReader&& read_memory) {
     using namespace snapshot_interpreter_detail;
     using recode::core::PcodeOpcode;
-    std::map<decltype(storage_key(recode::core::StorageLocation{})), std::vector<std::uint8_t>> values;
-    std::set<decltype(storage_key(recode::core::StorageLocation{}))> unknown_values;
     std::vector<SnapshotPcodeMemoryAccess> accesses;
     const auto fail = [&](const recode::core::PcodeOp& operation, std::string reason) {
         return std::unexpected(SnapshotPcodeInterpreterFailure{.instruction_address = instruction.key.address.offset,
@@ -260,21 +442,63 @@ interpret_snapshot_instruction(const recode::core::Instruction& instruction, Sto
                                                                .opcode = operation.opcode,
                                                                .reason = std::move(reason)});
     };
-    const auto read_input =
-        [&](const recode::core::StorageLocation& storage) -> std::optional<std::vector<std::uint8_t>> {
+    std::map<std::pair<std::string, std::uint64_t>, std::uint8_t> storage_overlay;
+    std::map<std::uint64_t, std::uint8_t> memory_overlay;
+    const auto read_overlaid_storage = [&](const recode::core::StorageLocation& storage)
+        -> std::optional<std::vector<std::uint8_t>> {
+        auto bytes = std::invoke(read_storage, storage);
+        if (!bytes || bytes->size() != storage.size) {
+            const bool fully_defined = std::ranges::all_of(
+                std::views::iota(std::uint32_t{0U}, storage.size), [&](std::uint32_t index) {
+                    return storage_overlay.contains({storage.space.name(), storage.offset + index});
+                });
+            if (!fully_defined)
+                return std::nullopt;
+            bytes = std::vector<std::uint8_t>(storage.size);
+        }
+        for (std::uint32_t index = 0U; index < storage.size; ++index) {
+            const auto byte_key = std::pair{storage.space.name(), storage.offset + index};
+            if (const auto overlaid = storage_overlay.find(byte_key); overlaid != storage_overlay.end())
+                (*bytes)[index] = overlaid->second;
+        }
+        return bytes;
+    };
+    const auto read_input = [&](const recode::core::StorageLocation& storage)
+        -> std::optional<std::vector<std::uint8_t>> {
         if (storage.size == 0U || storage.size > 64U)
             return std::nullopt;
         if (storage.space.name() == "const")
             return scalar_bytes(storage.offset, storage.size);
-        const auto key = storage_key(storage);
-        if (unknown_values.contains(key))
-            return std::nullopt;
-        if (const auto local = values.find(key); local != values.end())
-            return local->second;
-        return std::invoke(read_storage, storage);
+        return read_overlaid_storage(storage);
     };
-
-    for (const auto& operation : instruction.pcode.operations) {
+    const auto write_storage_overlay = [&](const recode::core::StorageLocation& storage,
+                                           std::span<const std::uint8_t> bytes) {
+        for (std::size_t index = 0U; index < bytes.size(); ++index) {
+            const auto key = std::pair{storage.space.name(), storage.offset + index};
+            storage_overlay.insert_or_assign(key, bytes[index]);
+        }
+    };
+    const auto branch_index = [&](const recode::core::StorageLocation& target) -> std::optional<std::size_t> {
+        if (target.space.name() != "const")
+            return std::nullopt;
+        const auto operation = std::ranges::find(instruction.pcode.operations, target.offset,
+                                                 [](const recode::core::PcodeOp& candidate) {
+                                                     return candidate.sequence_index;
+                                                 });
+        if (operation == instruction.pcode.operations.end())
+            return std::nullopt;
+        return static_cast<std::size_t>(operation - instruction.pcode.operations.begin());
+    };
+    std::size_t operation_cursor{};
+    std::size_t executed_operations{};
+    const auto operation_limit = std::max<std::size_t>(instruction.pcode.operations.size() * 1024U, 1024U);
+    while (operation_cursor < instruction.pcode.operations.size()) {
+        if (++executed_operations > operation_limit) {
+            const auto& operation = instruction.pcode.operations[operation_cursor];
+            return fail(operation, "Instruction-local p-code control flow exceeded its bounded operation limit.");
+        }
+        const auto& operation = instruction.pcode.operations[operation_cursor];
+        ++operation_cursor;
         if (operation.opcode == PcodeOpcode::load) {
             if (!operation.output || operation.inputs.size() != 1U || !operation.memory_space ||
                 operation.memory_space->name() != "ram" || operation.output->size == 0U ||
@@ -284,11 +508,15 @@ interpret_snapshot_instruction(const recode::core::Instruction& instruction, Sto
             const auto address = address_bytes ? scalar_bits(*address_bytes) : std::nullopt;
             if (!address)
                 return fail(operation, "LOAD effective address is unavailable from callback state and prior P-code.");
-            const auto bytes = std::invoke(read_memory, *address, operation.output->size);
+            if (*address > std::numeric_limits<std::uint64_t>::max() - operation.output->size)
+                return fail(operation, "LOAD address range overflows the guest address domain.");
+            auto bytes = std::invoke(read_memory, *address, operation.output->size);
             if (!bytes || bytes->size() != operation.output->size)
                 return fail(operation, "LOAD bytes are not fully readable at the current TTD instruction boundary.");
-            values.insert_or_assign(storage_key(*operation.output), *bytes);
-            unknown_values.erase(storage_key(*operation.output));
+            for (std::size_t index = 0U; index < bytes->size(); ++index)
+                if (const auto overlaid = memory_overlay.find(*address + index); overlaid != memory_overlay.end())
+                    (*bytes)[index] = overlaid->second;
+            write_storage_overlay(*operation.output, *bytes);
             accesses.push_back(SnapshotPcodeMemoryAccess{.kind = SnapshotPcodeAccessKind::read,
                                                          .address = *address,
                                                          .bytes = *bytes,
@@ -310,17 +538,48 @@ interpret_snapshot_instruction(const recode::core::Instruction& instruction, Sto
             const auto value = read_input(value_location);
             if (!address || !value || value->empty() || value->size() > 64U)
                 return fail(operation, "STORE address or value is unavailable from callback state and prior P-code.");
+            if (*address > std::numeric_limits<std::uint64_t>::max() - value->size())
+                return fail(operation, "STORE address range overflows the guest address domain.");
+            for (std::size_t index = 0U; index < value->size(); ++index)
+                memory_overlay.insert_or_assign(*address + index, (*value)[index]);
             accesses.push_back(SnapshotPcodeMemoryAccess{.kind = SnapshotPcodeAccessKind::write,
                                                          .address = *address,
                                                          .bytes = *value,
                                                          .operation_index = operation.sequence_index});
-            if (direct_global_copy)
-                continue;
             continue;
         }
 
-        if (!operation.output)
+        if (operation.opcode == PcodeOpcode::branch || operation.opcode == PcodeOpcode::cbranch) {
+            if (operation.inputs.empty() ||
+                (operation.opcode == PcodeOpcode::cbranch && operation.inputs.size() != 2U))
+                return fail(operation, "Control-flow operation has an invalid p-code target or condition.");
+            const auto internal_target = branch_index(operation.inputs.front());
+            if (!internal_target) {
+                // Machine-level branches are already resolved by TTD's next executed PC; their condition need not be
+                // re-evaluated merely to observe memory effects earlier in this instruction.
+                break;
+            }
+            bool take_branch = operation.opcode == PcodeOpcode::branch;
+            if (operation.opcode == PcodeOpcode::cbranch) {
+                const auto condition = read_input(operation.inputs[1]);
+                const auto condition_bits = condition ? scalar_bits(*condition) : std::nullopt;
+                if (!condition_bits)
+                    return fail(operation, "Conditional-branch condition is unavailable from current instruction state.");
+                take_branch = *condition_bits != 0U;
+            }
+            if (!take_branch)
+                continue;
+            operation_cursor = *internal_target;
             continue;
+        }
+        if (operation.opcode == PcodeOpcode::branch_ind || operation.opcode == PcodeOpcode::return_op)
+            break;
+        if (operation.opcode == PcodeOpcode::call || operation.opcode == PcodeOpcode::call_ind)
+            continue;
+
+        if (!operation.output) {
+            return fail(operation, "Executed P-code operation has no modeled instruction-local side-effect handler.");
+        }
         std::vector<std::vector<std::uint8_t>> inputs;
         inputs.reserve(operation.inputs.size());
         bool inputs_known = true;
@@ -350,13 +609,10 @@ interpret_snapshot_instruction(const recode::core::Instruction& instruction, Sto
                 inputs.size() == 1U && operation.output->size <= inputs[0].size())
                 result = std::vector<std::uint8_t>(inputs[0].begin(), inputs[0].begin() + operation.output->size);
         }
-        const auto key = storage_key(*operation.output);
         if (result) {
-            values.insert_or_assign(key, std::move(*result));
-            unknown_values.erase(key);
+            write_storage_overlay(*operation.output, *result);
         } else {
-            values.erase(key);
-            unknown_values.insert(key);
+            return fail(operation, "Executed P-code output depends on unavailable inputs or unsupported semantics.");
         }
     }
     return accesses;

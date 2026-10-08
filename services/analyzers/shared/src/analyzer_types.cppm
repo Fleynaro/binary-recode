@@ -457,6 +457,8 @@ struct AnalysisOptions {
     std::vector<std::filesystem::path> data_archive_paths;
     std::vector<std::filesystem::path> fid_database_paths;
     std::filesystem::path pdb_path;
+    /// Optional PE-relative procedure starts imported by PDB Universal; empty keeps the complete PDB function set.
+    std::vector<std::uint64_t> pdb_function_rvas;
     std::string source_language;
     bool apply_source_language_archives{true};
     bool demangler_apply_function_signatures{true};

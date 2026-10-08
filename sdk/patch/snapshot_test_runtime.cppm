@@ -189,6 +189,8 @@ public:
             static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
         // Only state observed across this callee boundary is restored; target-owned computations remain untouched.
         apply_memory_values(expected.at("effects"), arguments);
+        if (expected.contains("pointerEffects"))
+            apply_pointer_edges(expected.at("pointerEffects"));
         auto result = decode_mock_result(expected, return_type);
         ++next_mock_;
         active_mock_arguments_ = {};
@@ -227,6 +229,8 @@ public:
             static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
         // Restore only recorded callee-owned changes before returning its value to the unchanged call expression.
         apply_memory_values(expected.at("effects"), arguments);
+        if (expected.contains("pointerEffects"))
+            apply_pointer_edges(expected.at("pointerEffects"));
         const auto result = expected.at("result");
         frame.integer_result = 0U;
         frame.floating_result.fill(0U);
@@ -335,7 +339,7 @@ private:
         validate_header(target_identity, prototype_fingerprint);
         allocate_objects();
         // Pointer paths must resolve into the allocated graph before ordinary entry bytes are restored.
-        apply_pointer_edges();
+        apply_pointer_edges(snapshot_.at("pointerEdges"));
         apply_memory_values(snapshot_.at("inputs"), {});
         apply_function_pointer_relocations();
     }
@@ -528,6 +532,8 @@ private:
         for (const auto field : {"objects", "inputs", "mockCalls", "expectedOutputs", "pointerEdges"})
             if (!snapshot_.at(field).is_array())
                 throw std::runtime_error{"Snapshot is missing a required schema-v1 collection."};
+        if (snapshot_.contains("expectedPointerEdges") && !snapshot_.at("expectedPointerEdges").is_array())
+            throw std::runtime_error{"Snapshot expected pointer edges must be an array."};
         if (snapshot_.contains("functionPointers") && !snapshot_.at("functionPointers").is_array())
             throw std::runtime_error{"Snapshot executable pointer relocations must be an array."};
     }
@@ -898,10 +904,11 @@ private:
         }
     }
 
-    /// Fixes pointer fields only after entry bytes are written so no trace-process pointer can remain in the arena.
+    /// Applies normalized pointer relationships at the entry or an ordered mock return boundary.
+    /// @param edges JSON pointer-edge array using the same object-relative representation at both boundaries.
     /// @throws std::runtime_error When an edge does not fit its source allocation or names an unknown target.
-    void apply_pointer_edges() {
-        for (const auto& edge : snapshot_.at("pointerEdges")) {
+    void apply_pointer_edges(const snapshot_runtime_detail::Json& edges) {
+        for (const auto& edge : edges) {
             auto& source = allocation(snapshot_runtime_detail::unsigned_field(edge, "sourceObjectId"));
             const auto offset = snapshot_runtime_detail::unsigned_field(edge, "sourceOffset");
             if (offset > source.size || sizeof(void*) > source.size - offset)
@@ -922,9 +929,9 @@ private:
     void verify_call_arguments(const snapshot_runtime_detail::Json& expected,
                                std::span<const SnapshotDispatchArgument> actual) const {
         const auto& values = expected.at("arguments");
-        // Decompiled zero-argument syntax intentionally omits stale recovered parameters, but added edited arguments
-        // are behavioral changes and must not bypass a known empty trace boundary.
-        if (actual.empty())
+        // Only an explicit unprototyped-boundary policy may skip ABI comparison; an empty edited call with known
+        // recorded parameters is an arity mismatch just like any other changed call expression.
+        if (!expected.value("verifyArguments", true))
             return;
         if (values.size() != actual.size())
             throw std::runtime_error{"Mock call argument count differs from the recorded caller boundary."};
@@ -989,6 +996,7 @@ private:
                                      std::to_string(snapshot_.at("mockCalls").size()) + ")."};
         compare_return(actual_return, return_size, is_pointer);
         compare_memory_values(snapshot_.at("expectedOutputs"));
+        compare_pointer_edges();
     }
 
     /// Compares an actual return against scalar bytes or a normalized null/object pointer.
@@ -1046,6 +1054,31 @@ private:
                 throw std::runtime_error{"Snapshot output path exceeds its resolved arena object."};
             if (!std::ranges::equal(bytes, std::span{reinterpret_cast<const std::uint8_t*>(actual), bytes.size()}))
                 throw std::runtime_error{"Edited function output differs at a normalized memory path."};
+        }
+    }
+
+    /// Compares final object-pointer identities after the edited function has completed.
+    /// @throws std::runtime_error When a pointer slot changes its nullness, object identity, or interior offset.
+    void compare_pointer_edges() const {
+        if (!snapshot_.contains("expectedPointerEdges"))
+            return;
+        for (const auto& edge : snapshot_.at("expectedPointerEdges")) {
+            const auto& source = allocation(snapshot_runtime_detail::unsigned_field(edge, "sourceObjectId"));
+            const auto offset = snapshot_runtime_detail::unsigned_field(edge, "sourceOffset");
+            if (offset > source.size || sizeof(void*) > source.size - offset)
+                throw std::runtime_error{"Snapshot final pointer check exceeds its source allocation."};
+            void* actual{};
+            std::memcpy(std::addressof(actual), source.bytes.get() + static_cast<std::size_t>(offset), sizeof(actual));
+            const auto& expected = edge.at("target");
+            if (expected.is_null()) {
+                if (actual != nullptr)
+                    throw std::runtime_error{"Edited function left a non-null pointer where the trace ended null."};
+                continue;
+            }
+            const auto normalized = normalize_pointer(actual);
+            if (!normalized || normalized->first != snapshot_runtime_detail::unsigned_field(expected, "objectId") ||
+                normalized->second != snapshot_runtime_detail::unsigned_field(expected, "offset"))
+                throw std::runtime_error{"Edited function final pointer topology differs from the trace."};
         }
     }
 
