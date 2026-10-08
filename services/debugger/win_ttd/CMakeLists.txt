@@ -1,5 +1,3 @@
-option(RECODE_REQUIRE_TTD_REPLAY "Fail configuration unless real Microsoft TTD Replay is available" OFF)
-
 if(WIN32)
     add_custom_target(recode_win_ttd_setup
         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/setup_dependencies.bat"
@@ -55,13 +53,8 @@ if(WIN32)
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TTD_RUNTIME_DIR}/TTDReplay.dll" "$<TARGET_FILE_DIR:recode_win_ttd_replay>"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TTD_RUNTIME_DIR}/TTDReplayCPU.dll" "$<TARGET_FILE_DIR:recode_win_ttd_replay>"
             )
-        elseif(RECODE_REQUIRE_TTD_REPLAY)
-            message(FATAL_ERROR "Real TTD Replay was requested, but TTDReplay.dll and TTDReplayCPU.dll were not found. Set TTD_RUNTIME_DIR or run win_ttd/setup_dependencies.bat.")
         endif()
     else()
-        if(RECODE_REQUIRE_TTD_REPLAY)
-            message(FATAL_ERROR "Real TTD Replay was requested, but Microsoft.TimeTravelDebugging.Apis was not found. Run win_ttd/setup_dependencies.bat or set TTD_APIS_PACKAGE_DIR.")
-        endif()
         message(WARNING "Microsoft TTD Replay API package not found; WinTtd service will report unsupported")
     endif()
 endif()

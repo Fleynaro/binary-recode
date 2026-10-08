@@ -1,3 +1,5 @@
+// Module purpose: Validates offline TTD call-count analysis using a committed executable/trace pair. The fixed inputs
+// keep callback and aggregation coverage part of ordinary test runs without starting a recording process.
 module;
 
 #include <gtest/gtest.h>
@@ -17,7 +19,10 @@ namespace {
 namespace api = recode::core::contracts;
 namespace model = recode::core;
 
-/// Loads one exported fixture function and converts its ASLR address to a module RVA.
+/// Loads one exported fixture function and converts its ASLR address to a module-relative virtual address.
+/// @param executable Checked-in fixture image whose export table supplies the stable function location.
+/// @param name Exact exported symbol name requested from the Windows loader.
+/// @return The function RVA, or zero when the export cannot be loaded or resolved.
 [[nodiscard]] std::uint64_t fixture_rva(const std::filesystem::path& executable, std::string_view name) {
 #if defined(_WIN32)
     const auto module = LoadLibraryExW(executable.wstring().c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
@@ -35,6 +40,8 @@ namespace model = recode::core;
 }
 
 /// Creates the stable module-relative catalog used by every real analysis assertion.
+/// @param executable Checked-in fixture image that owns all catalogued exports.
+/// @return One trace-function entry for each analysis scenario exercised by the checked-in recording.
 [[nodiscard]] std::vector<model::TraceFunction> fixture_catalog(const std::filesystem::path& executable) {
     constexpr std::array names{
         "debugger_main_entry", "worker_thread",       "worker_nested",        "worker_leaf",
@@ -45,17 +52,25 @@ namespace model = recode::core;
     return catalog;
 }
 
+/// Locates the executable whose recorded exports define the offline analysis fixture.
+/// @return The checked-in Windows x64 debuggee path, relative to the CTest source-root working directory.
+[[nodiscard]] std::filesystem::path fixture_executable_path() {
+    return std::filesystem::path{"services/debugger/win_ttd/tests/data/debugger_debuggee.exe"};
+}
+
+/// Locates the immutable trace recorded once from the fixture executable.
+/// @return The checked-in `.run` file, relative to the CTest source-root working directory.
+[[nodiscard]] std::filesystem::path fixture_trace_path() {
+    return std::filesystem::path{"services/debugger/win_ttd/tests/data/debugger_debuggee.run"};
+}
+
 /// Verifies one real bulk segment analysis returns deterministic fixture call counts.
 TEST(WinTtdFunctionAnalysis, CountsFixtureFunctionEntries) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    const char* trace_name = std::getenv("TTD_TEST_TRACE");
-    const char* program_name = std::getenv("TTD_ANALYSIS_PROGRAM");
-    if (trace_name == nullptr || program_name == nullptr || *trace_name == '\0' || *program_name == '\0')
-        GTEST_SKIP() << "Run \build.bat ttd_all or set TTD_TEST_TRACE and TTD_ANALYSIS_PROGRAM";
-    const std::filesystem::path trace{trace_name};
-    const std::filesystem::path program{program_name};
+    const auto trace = fixture_trace_path();
+    const auto program = fixture_executable_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(trace));
     ASSERT_TRUE(std::filesystem::is_regular_file(program));
     const auto catalog = fixture_catalog(program);
@@ -97,14 +112,14 @@ TEST(WinTtdFunctionAnalysis, DoesNotInventUncataloguedFunctions) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    const char* trace_name = std::getenv("TTD_TEST_TRACE");
-    const char* program_name = std::getenv("TTD_ANALYSIS_PROGRAM");
-    if (trace_name == nullptr || program_name == nullptr || *trace_name == '\0' || *program_name == '\0')
-        GTEST_SKIP() << "Run \build.bat ttd_all or set TTD_TEST_TRACE and TTD_ANALYSIS_PROGRAM";
+    const auto trace = fixture_trace_path();
+    const auto program = fixture_executable_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace)) << trace.string();
+    ASSERT_TRUE(std::filesystem::is_regular_file(program)) << program.string();
     const auto analyzer = recode::services::debugger::win_ttd::analysis::create_win_ttd_function_call_analyzer();
     ASSERT_TRUE(analyzer);
-    const auto catalog = fixture_catalog(std::filesystem::path{program_name});
-    const auto result = (*analyzer)->analyze({std::filesystem::path{trace_name}, catalog}, {}).get();
+    const auto catalog = fixture_catalog(program);
+    const auto result = (*analyzer)->analyze({trace, catalog}, {}).get();
     ASSERT_TRUE(result) << result.error().message;
     EXPECT_TRUE(std::ranges::none_of(result->functions, [](const model::FunctionCallCount& count) {
         return count.function.display_name == "RaiseException";

@@ -26,6 +26,13 @@ import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+/// Resolves the checked-in TTD trace shared by all RPC snapshot replay cases.
+/// @return The trace path under the repository root configured for the RPC test target.
+[[nodiscard]] std::filesystem::path snapshot_ttd_fixture_trace_path() {
+    return std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} /
+           "services/analyzers/tests/data/test_analyzers_integration.run";
+}
+
 /// Finds a stable type summary so snapshot tests can edit and restore the exact analyzed prototype.
 /// @param summaries Type summary array returned by the project RPC.
 /// @param id Stable type identity expected by the snapshot test.
@@ -474,9 +481,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes the analyzer callback table";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
     const auto function_id = function_id_for_export("invoke_callback");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
@@ -532,7 +538,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     std::filesystem::create_directories(trace_directory, error);
     ASSERT_FALSE(error) << error.message();
     const auto project_trace = trace_directory / "test_analyzers_integration.run";
-    std::filesystem::copy_file(std::filesystem::path{recorded_trace_value}, project_trace,
+    std::filesystem::copy_file(recorded_trace_value, project_trace,
                                std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
@@ -656,9 +662,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes update_entity_pointer";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
     const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto target_function_id = function_id_for_export("update_entity_pointer");
@@ -679,7 +684,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
     std::filesystem::create_directories(trace_directory, error);
     ASSERT_FALSE(error) << error.message();
     const auto project_trace = trace_directory / "test_analyzers_integration.run";
-    std::filesystem::copy_file(std::filesystem::path{recorded_trace_value}, project_trace,
+    std::filesystem::copy_file(recorded_trace_value, project_trace,
                                std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
@@ -757,9 +762,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesComputedDirectTail
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes update_entity_pointer";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
     const auto target_function_id = function_id_for_export("update_entity_pointer");
     const auto target_function = service().handle("function/get", object({{"functionId", target_function_id}}));
@@ -815,7 +819,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesComputedDirectTail
     std::filesystem::create_directories(trace_directory, error);
     ASSERT_FALSE(error) << error.message();
     const auto project_trace = trace_directory / "test_analyzers_integration.run";
-    std::filesystem::copy_file(std::filesystem::path{recorded_trace_value}, project_trace,
+    std::filesystem::copy_file(recorded_trace_value, project_trace,
                                std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -866,9 +870,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerSupportE
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes the eight-argument snapshot fixture";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
     const auto function_id = function_id_for_export("snapshot_eight_argument_caller");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
@@ -896,7 +899,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerSupportE
     const auto preferred_image_base = std::stoull(
         service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(), nullptr, 0);
 
-    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    const auto trace_source = recorded_trace_value;
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
     const auto trace_directory = project_root_ / "recode" / "traces";
     std::error_code error;
@@ -1167,9 +1170,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerRejectWr
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a fresh recording of the analyzer fixture";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
     const auto function_id = function_id_for_export("snapshot_damage");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
@@ -1204,7 +1206,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerRejectWr
                                           {"parameters", JsonValue{damage_parameters}}});
     static_cast<void>(service().handle("function/prototype/set",
                                        object({{"functionId", function_id}, {"prototype", damage_prototype}})));
-    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    const auto trace_source = recorded_trace_value;
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
 
     // Snapshot creation accepts only project-owned traces, so use a suite-owned copy of the supplied fresh recording.
@@ -1456,11 +1458,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes engine::Entity::~Entity";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
-    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    const auto trace_source = recorded_trace_value;
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
     const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto image = service().handle("workspace/load", object({})).at("image");
@@ -1550,11 +1551,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes mutual_alpha and mutual_beta";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
-    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    const auto trace_source = recorded_trace_value;
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
     const auto function_id = function_id_for_export("mutual_alpha");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
@@ -1668,12 +1668,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes engine::ScriptAsset::size and "
-                        "engine::Asset::size";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
-    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    const auto trace_source = recorded_trace_value;
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
     const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto image = service().handle("workspace/load", object({})).at("image");
@@ -1757,11 +1755,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes abort_path_two";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
-    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    const auto trace_source = recorded_trace_value;
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
     const PdbSymbolResolver fixture_symbols{fixture_path_};
     const auto image = service().handle("workspace/load", object({})).at("image");
@@ -1835,11 +1832,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
-    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to the analyzer integration recording";
+    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
-    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    const auto trace_source = recorded_trace_value;
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
     const auto trace_directory = project_root_ / "recode" / "traces";
     std::error_code error;

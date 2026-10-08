@@ -30,6 +30,13 @@ namespace {
 
 namespace debugger_model = recode::core::debugger;
 
+/// Resolves the checked-in TTD recording used by replay RPC integration cases.
+/// @return The repository fixture path, independent of the CTest working directory.
+[[nodiscard]] std::filesystem::path ttd_fixture_trace_path() {
+    return std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} /
+           "services/debugger/win_ttd/tests/data/debugger_debuggee.run";
+}
+
 /// Decodes one Base64 page using OpenSSL so the integration assertion checks the RPC encoder independently.
 /// @param encoded Standard padded Base64 payload returned by `hypothesis/get`.
 /// @return Exact opaque source bytes after removing only the encoder's required padding.
@@ -7364,15 +7371,14 @@ TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcSupportsReplayInspectionAn
 #ifndef _WIN32
     GTEST_SKIP() << "Windows TTD replay integration requires the Microsoft Replay API";
 #else
-    const char* trace_path = std::getenv("TTD_TEST_TRACE");
-    if (trace_path == nullptr || *trace_path == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a finalized .run file for replay RPC coverage";
+    const auto trace_path = ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace_path)) << trace_path.string();
     const auto capabilities = service().handle("debug/capabilities", object({}));
     if (!capabilities.at("traceAvailable").boolean())
         GTEST_SKIP() << capabilities.at("traceDiagnostic").string();
 
     DebugSessionCleanup cleanup{service()};
-    const auto opened = service().handle("debug/trace/open", object({{"tracePath", trace_path}}));
+    const auto opened = service().handle("debug/trace/open", object({{"tracePath", trace_path.string()}}));
     const auto session_id = opened.at("session").at("sessionId").string();
     cleanup.track(session_id, "close");
     EXPECT_EQ(opened.at("session").at("kind").string(), "trace");
@@ -7439,15 +7445,14 @@ TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcStepOverAndOutStayAtCaller
 #ifndef _WIN32
     GTEST_SKIP() << "Windows TTD replay integration requires the Microsoft Replay API";
 #else
-    const char* trace_path = std::getenv("TTD_TEST_TRACE");
-    if (trace_path == nullptr || *trace_path == '\0')
-        GTEST_SKIP() << "Set TTD_TEST_TRACE to a finalized .run file for replay RPC coverage";
+    const auto trace_path = ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace_path)) << trace_path.string();
     const auto capabilities = service().handle("debug/capabilities", object({}));
     if (!capabilities.at("traceAvailable").boolean())
         GTEST_SKIP() << capabilities.at("traceDiagnostic").string();
 
     DebugSessionCleanup cleanup{service()};
-    const auto opened = service().handle("debug/trace/open", object({{"tracePath", trace_path}}));
+    const auto opened = service().handle("debug/trace/open", object({{"tracePath", trace_path.string()}}));
     const auto session_id = opened.at("session").at("sessionId").string();
     cleanup.track(session_id, "close");
     const auto compute = service().handle("debug/session/symbol/resolve",
