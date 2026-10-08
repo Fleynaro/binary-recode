@@ -3848,6 +3848,112 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         -32602, "non-negative");
 }
 
+/// Verifies exact operation markup keeps CMP on the condition and CMOVNZ on sparse_mode's assignment statement.
+TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOperationStatementOwners) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001260");
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+
+    const auto source_path = source_file->at("absolutePath").string();
+    std::ifstream generated_file(source_path, std::ios::binary);
+    ASSERT_TRUE(generated_file) << "Unable to read generated sparse_mode source " << source_path;
+    const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
+    const auto source_map = service().handle(
+        "source/map", object({{"documentPath", source_path}, {"includeHighPcodeSourceNodes", true}}));
+    const auto& mappings = source_map.at("instructionMappings").array();
+    const auto high_pcode = service().handle("highPcode/get", object({{"functionId", function_id}}));
+
+    /// Finds one zero-based source line so assertions remain stable if generated declarations above the function move.
+    /// @param marker Unique source fragment whose owning line is expected.
+    /// @return Zero-based line containing the marker, or nullopt when the fixture source changed unexpectedly.
+    const auto line_containing = [&source](std::string_view marker) -> std::optional<std::int64_t> {
+        const auto offset = source.find(marker);
+        if (offset == std::string::npos)
+            return std::nullopt;
+        return static_cast<std::int64_t>(std::ranges::count(std::string_view{source}.substr(0U, offset), '\n'));
+    };
+    /// Finds the semantic mapping that contains one exact preferred-image instruction address.
+    /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
+    /// @return The first source mapping containing that instruction address.
+    const auto mapping_for_address = [&mappings](std::string_view address) {
+        return std::ranges::find_if(mappings, [&](const auto& mapping) {
+            return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
+                return candidate.string() == address;
+            });
+        });
+    };
+    /// Counts instruction-map entries that claim one address so a duplicated source owner cannot pass by order.
+    /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
+    /// @return Number of instruction mappings that include the selected address.
+    const auto mapping_count_for_address = [&mappings](std::string_view address) {
+        return std::ranges::count_if(mappings, [&](const auto& mapping) {
+            return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
+                return candidate.string() == address;
+            });
+        });
+    };
+
+    const auto condition_line = line_containing("if (param_1 != 1000)");
+    const auto assignment_line = line_containing("xVar1 = 0;");
+    ASSERT_TRUE(condition_line.has_value()) << source;
+    ASSERT_TRUE(assignment_line.has_value()) << source;
+    const auto comparison_mapping = mapping_for_address("0x140001271");
+    const auto conditional_move_mapping = mapping_for_address("0x140001277");
+    ASSERT_NE(comparison_mapping, mappings.end()) << "CMP has no semantic source mapping";
+    ASSERT_NE(conditional_move_mapping, mappings.end()) << "CMOVNZ has no semantic source mapping";
+
+    EXPECT_EQ(comparison_mapping->at("range").at("startLine").integer(), *condition_line)
+        << comparison_mapping->stringify();
+    EXPECT_EQ(conditional_move_mapping->at("range").at("startLine").integer(), *assignment_line)
+        << conditional_move_mapping->stringify() << "\nSource:\n" << source << "\nHigh P-code:\n"
+        << high_pcode.at("operations").stringify() << "\nMarkup nodes:\n"
+        << source_map.at("highPcodeSourceNodes").stringify();
+    EXPECT_EQ(mapping_count_for_address("0x140001277"), 1);
+
+    const auto resolved_comparison =
+        service().handle("source/resolveAddress", object({{"address", "0x140001271"}}));
+    const auto resolved_conditional_move =
+        service().handle("source/resolveAddress", object({{"address", "0x140001277"}}));
+    ASSERT_FALSE(resolved_comparison.is_null());
+    ASSERT_FALSE(resolved_conditional_move.is_null());
+    EXPECT_EQ(resolved_comparison.at("line").integer(), *condition_line);
+    EXPECT_EQ(resolved_conditional_move.at("line").integer(), *assignment_line);
+
+    // The equal-operation tie-break must still keep the first expression occurrence used by the preceding LEA case.
+    const auto add_function_id = function_id_at_entry("0x140001070");
+    const auto add_source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == add_function_id;
+    });
+    ASSERT_NE(add_source_file, source_tree.at("files").array().end());
+    const auto add_source_path = add_source_file->at("absolutePath").string();
+    std::ifstream add_generated_file(add_source_path, std::ios::binary);
+    ASSERT_TRUE(add_generated_file) << "Unable to read generated add source " << add_source_path;
+    const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
+                                 std::istreambuf_iterator<char>());
+    const auto add_assignment = add_source.find("DAT_14000302c = param_2 + param_3;");
+    const auto add_return = add_source.find("return param_2 + param_3;");
+    ASSERT_NE(add_assignment, std::string::npos) << add_source;
+    ASSERT_NE(add_return, std::string::npos) << add_source;
+    const auto add_assignment_line = static_cast<std::int64_t>(
+        std::ranges::count(std::string_view{add_source}.substr(0U, add_assignment), '\n'));
+    const auto add_return_line =
+        static_cast<std::int64_t>(std::ranges::count(std::string_view{add_source}.substr(0U, add_return), '\n'));
+    const auto add_source_map = service().handle("source/map", object({{"documentPath", add_source_path}}));
+    const auto& add_mappings = add_source_map.at("instructionMappings").array();
+    const auto lea_mapping = std::ranges::find_if(add_mappings, [](const auto& mapping) {
+        return std::ranges::any_of(mapping.at("addresses").array(), [](const auto& address) {
+            return address.string() == "0x140001070";
+        });
+    });
+    ASSERT_NE(lea_mapping, add_mappings.end()) << "LEA has no source mapping";
+    EXPECT_EQ(lea_mapping->at("range").at("startLine").integer(), add_assignment_line);
+    EXPECT_NE(lea_mapping->at("range").at("startLine").integer(), add_return_line);
+}
+
 /// Verifies generated declarations and uses map to stable ordinal parameter IDs before and after a prototype edit.
 /// The fixture locates the analyzed test function, edits its prototype, then checks that the declared parameter token
 /// and later references resolve to the same ID that the F2 rename RPC consumes; it restores the shared prototype.

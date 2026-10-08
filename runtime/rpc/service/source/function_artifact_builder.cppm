@@ -397,9 +397,11 @@ public:
             node_ranges[node.id] = {start, end};
             for (const auto address : node.originating_addresses) {
                 auto& range = token_ranges[address_string(address)];
-                if (range.second == 0 || start < range.first)
-                    range.first = start;
-                range.second = std::max(range.second, end);
+                // A native address may occur in both a parent expression and a nested statement. Keep its most
+                // specific exact markup span; unioning every occurrence invents a multi-line owner and can route a
+                // statement breakpoint to a neighboring condition. Equal spans retain the first source occurrence.
+                if (range.second == 0 || end - start < range.second - range.first)
+                    range = {start, end};
             }
         }
         // Emit selectable tokens and statement anchors so the editor can resolve both variable tokens
@@ -437,13 +439,49 @@ public:
                 source_anchor_ranges.try_emplace(function_markup->id,
                                                  std::pair{function_declaration_search_start, declaration_end});
         }
+        std::map<std::uint64_t, std::uint64_t> operation_addresses;
+        for (const auto& operation : result->pcode_provenance)
+            operation_addresses.emplace(operation.sequence, operation.address);
+        using ExactOperationRange = std::pair<std::uint64_t, std::pair<std::size_t, std::size_t>>;
+        std::map<std::string, ExactOperationRange> exact_markup_statement_ranges;
+        for (const auto& node : result->markup_nodes) {
+            if (!node.primary_operation_ref || !node.statement_id)
+                continue;
+            const auto operation = operation_addresses.find(*node.primary_operation_ref);
+            const auto source_anchor = source_anchor_ranges.find(*node.statement_id);
+            // Incomplete provenance must leave the address to the debugger-anchor or token fallback below.
+            if (operation == operation_addresses.end() || source_anchor == source_anchor_ranges.end())
+                continue;
+            // The primary Clang op reference distinguishes this node from sibling operations in its statement-wide
+            // origin set. When one machine instruction lowers to several such operations, retain the final operation;
+            // if the same operation appears in repeated source text, try_emplace preserves its first occurrence.
+            auto [candidate, inserted] = exact_markup_statement_ranges.try_emplace(
+                address_string(operation->second), ExactOperationRange{*node.primary_operation_ref, source_anchor->second});
+            if (!inserted && *node.primary_operation_ref > candidate->second.first)
+                candidate->second = ExactOperationRange{*node.primary_operation_ref, source_anchor->second};
+        }
+        std::map<std::string, std::pair<std::size_t, std::size_t>> debug_statement_ranges;
+        for (const auto& mapping : result->debug_instruction_mappings) {
+            // Coverage-only anchors exist for stepping and must not replace semantic instruction owners.
+            if (mapping.kind == core::DecompilationDebugMappingKind::coverage)
+                continue;
+            const auto source_anchor = source_anchor_ranges.find(mapping.source_anchor_id);
+            if (source_anchor == source_anchor_ranges.end())
+                continue;
+            // A single instruction-to-statement anchor resolves overlaps that token provenance cannot disambiguate:
+            // native Clang may attach every operation in a statement to each token, including tokens in neighbors.
+            debug_statement_ranges.emplace(address_string(mapping.address), source_anchor->second);
+        }
         std::set<std::string> mapped_addresses;
         std::set<std::string> mapped_source_addresses;
         for (const auto& provenance : result->instruction_provenance) {
             const auto address = address_string(provenance.address);
             mapped_addresses.insert(address);
             const auto token = token_ranges.find(address);
-            if (token == token_ranges.end())
+            const auto exact_statement = exact_markup_statement_ranges.find(address);
+            const auto debug_statement = debug_statement_ranges.find(address);
+            if (token == token_ranges.end() && exact_statement == exact_markup_statement_ranges.end() &&
+                debug_statement == debug_statement_ranges.end())
                 continue;
             JsonValue::Array addresses{JsonValue{address}};
             mapped_source_addresses.insert(address);
@@ -458,8 +496,15 @@ public:
                     addresses.emplace_back(*previous_address);
                 mapped_source_addresses.insert(*previous_address);
             }
+            // Prefer the statement containing this node's exact operation reference. Debugger statement anchors
+            // repair instructions with no direct markup op, while token spans remain the compatibility fallback.
+            auto range = token == token_ranges.end() ? std::pair<std::size_t, std::size_t>{} : token->second;
+            if (debug_statement != debug_statement_ranges.end())
+                range = debug_statement->second;
+            if (exact_statement != exact_markup_statement_ranges.end())
+                range = exact_statement->second.second;
             artifact.instruction_mappings.push_back(object({
-                {"range", range_for(token->second.first, token->second.second)},
+                {"range", range_for(range.first, range.second)},
                 {"functionId", function.key.entity.value()},
                 {"addresses", std::move(addresses)},
             }));
@@ -477,6 +522,7 @@ public:
                 continue;
             }
             if (mapped_source_addresses.insert(address).second) {
+                // Preserve a statement-level mapping if this instruction was absent from the native provenance index.
                 artifact.instruction_mappings.push_back(object({{"range", range},
                                                                 {"functionId", function.key.entity.value()},
                                                                 {"addresses", JsonValue::Array{address}}}));
