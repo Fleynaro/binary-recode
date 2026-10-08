@@ -4,6 +4,7 @@ if(BUILD_TESTING)
     target_sources(recode_runtime_tests PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             call_target_currentness_tests.cppm
+            event_history_description_tests.cppm
             hypothesis_field_lift_tests.cppm
             hypothesis_durability_tests.cppm
             hypothesis_report_contract_tests.cppm
