@@ -6,6 +6,7 @@ import recode.core;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.telemetry;
 import std;
@@ -18,6 +19,7 @@ using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
 /// Supplies canonical query values and narrow presentation/debugger callbacks to search endpoints.
@@ -40,6 +42,8 @@ struct SearchRpcContext final {
     std::function<std::string(const core::Address&)> address_string;
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Callback that returns cached generated globals without scheduling additional decompilation.
+    std::function<const std::map<std::string, GeneratedGlobalSymbol>&()> generated_global_symbols;
     /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
     /// Callback that retrieves generated source and mappings for a function.
@@ -65,17 +69,70 @@ public:
     /// @param context RPC context containing the project services needed by this endpoint.
     explicit SearchRpcService(SearchRpcContext context) : context_(std::move(context)) {}
 
-    /// Searches indexed project and presentation entities with bounded deterministic paging.
+    /// Searches indexed entities and records bounded outcome metadata for the RPC operation.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return A bounded, deterministically ordered page and counts for each matching result group.
+    /// @throws RpcError when the request filter or paging parameters are invalid.
     [[nodiscard]] JsonValue search_global(const JsonValue& params) {
+        telemetry::Span span{"rpc.search.global", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "search"};
+        const auto* filter_value = params.find("filter");
+        // Keep telemetry limited to the closed filter vocabulary and never attach user-entered query text.
+        constexpr std::array<std::string_view, 8> filters{"all",       "functions", "globals", "types",
+                                                          "fields",    "strings",   "bookmarks", "breakpoints"};
+        const auto filter = filter_value != nullptr && filter_value->is_string() &&
+                                    std::ranges::find(filters, filter_value->string()) != filters.end()
+                                ? std::string_view{filter_value->string()}
+                                : std::string_view{"invalid"};
+        span.attribute("rpc.method", "search/global");
+        span.attribute("recode.search.filter", filter);
+        try {
+            auto response = search_global_impl(params);
+            span.attribute("recode.search.result_count",
+                           static_cast<std::int64_t>(response.at("results").array().size()));
+            span.attribute("recode.search.total_count", response.at("totalCount").integer());
+            span.result("completed");
+            telemetry::log(telemetry::Severity::info, "search", "Global search completed",
+                           std::array{telemetry::Field{"rpc.method", std::string{"search/global"}},
+                                      telemetry::Field{"recode.search.filter", std::string{filter}},
+                                      telemetry::Field{"recode.search.result_count",
+                                                       static_cast<std::int64_t>(response.at("results").array().size())},
+                                      telemetry::Field{"recode.search.total_count",
+                                                       response.at("totalCount").integer()}});
+            return response;
+        } catch (const RpcError& error) {
+            span.attribute("rpc.error.code", error.code());
+            span.attribute("recode.error.category", "rpc_error");
+            span.fail("Global search request failed");
+            telemetry::log(telemetry::Severity::warning, "search", "Global search request failed",
+                           std::array{telemetry::Field{"rpc.method", std::string{"search/global"}},
+                                      telemetry::Field{"recode.search.filter", std::string{filter}},
+                                      telemetry::Field{"rpc.error.code", error.code()}});
+            throw;
+        } catch (const std::exception&) {
+            span.attribute("recode.error.category", "internal_error");
+            span.fail("Global search request failed");
+            telemetry::log(telemetry::Severity::error, "search", "Global search request failed",
+                           std::array{telemetry::Field{"rpc.method", std::string{"search/global"}},
+                                      telemetry::Field{"recode.search.filter", std::string{filter}},
+                                      telemetry::Field{"recode.error.category", std::string{"internal_error"}}});
+            throw;
+        }
+    }
+
+    /// Applies the request filter and pages matching entities without logging query contents.
+    /// @param params JSON-RPC parameter object validated by the public telemetry boundary.
+    /// @return A bounded, deterministically ordered page and counts for each matching result group.
+    /// @throws RpcError when request fields, categories, or cursors violate the search contract.
+    [[nodiscard]] JsonValue search_global_impl(const JsonValue& params) {
         const auto* query_value = params.find("query");
         if (query_value == nullptr || !query_value->is_string())
             throw RpcError{-32602, "Missing or invalid parameter: query"};
         const auto raw_query = query_value->string();
         const auto filter = required_string(params, "filter");
         const auto request_id = required_string(params, "requestId");
-        static constexpr std::array<std::string_view, 7> filters{"all",     "functions", "types",      "fields",
-                                                                 "strings", "bookmarks", "breakpoints"};
+        static constexpr std::array<std::string_view, 8> filters{"all",       "functions", "globals", "types",
+                                                                 "fields",    "strings",   "bookmarks", "breakpoints"};
         if (std::ranges::find(filters, filter) == filters.end())
             throw RpcError{-32602, "Unsupported search filter: " + filter};
         const auto first_query_character = raw_query.find_first_not_of(" \t\r\n");
@@ -104,8 +161,8 @@ public:
         };
         const auto valid_group = [&](std::string_view value) {
             if (filter == "all")
-                return value == "functions" || value == "types" || value == "fields" || value == "strings" ||
-                       value == "bookmarks" || value == "breakpoints";
+                return value == "functions" || value == "globals" || value == "types" || value == "fields" ||
+                       value == "strings" || value == "bookmarks" || value == "breakpoints";
             if (filter == "functions")
                 return is_function_category(value);
             if (filter == "types")
@@ -193,6 +250,12 @@ public:
         const auto query_matches = [&lowered_query](std::string_view value) {
             return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
         };
+        // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.
+        const auto global_location_key = [this](std::string_view space, std::uint64_t offset) {
+            const auto address = context_.address_string(core::Address{core::AddressSpaceId{std::string{space}}, offset});
+            return std::string{space} + "\n" + address;
+        };
+        std::set<std::string> indexed_global_locations;
         JsonValue::Array results;
         const auto source_target = [&](std::string_view relative_path, std::int64_t line, std::int64_t column) {
             return object({{"kind", "source"},
@@ -232,41 +295,68 @@ public:
                                             {"imageId", context_.image_id},
                                             {"address", context_.address_string(function.key.entry)}})}}));
         }
-        if (query_view) {
-            for (const auto& symbol : query_view->symbols()) {
-                if (filter != "all" && filter != "functions")
+        if (filter == "all" || filter == "globals") {
+            for (const auto& [id, global] : context_.generated_global_symbols()) {
+                const auto address = core::Address{core::AddressSpaceId{global.space}, global.address};
+                const auto address_text = context_.address_string(address);
+                const auto key = global_location_key(global.space, global.address);
+                if (!query_matches(global.name + " " + id + " " + address_text))
                     continue;
-                if (!query_matches(symbol.name))
+                if (!indexed_global_locations.insert(key).second)
                     continue;
-                const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
-                const auto imported = symbol.id.value().starts_with("import-");
-                add_result(object({{"id", symbol.id.value()},
-                                   {"kind", "functions"},
-                                   {"entityKind", "functions"},
-                                   {"category", imported ? "import" : "export"},
-                                   {"name", symbol.name},
-                                   {"detail", imported ? "external symbol" : "exported symbol"},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
+                add_result(object({{"id", id},
+                                   {"kind", "globals"},
+                                   {"entityKind", "globals"},
+                                   {"name", global.name},
+                                   {"detail", "global variable at " + address_text},
+                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
                                    {"navigation", object({{"kind", "listing"},
                                                           {"imageId", context_.image_id},
-                                                          {"address", context_.address_string(address)}})}}));
+                                                          {"address", address_text}})}}));
             }
-            if (filter == "all" || filter == "strings") {
-                for (const auto& symbol : query_view->symbols()) {
-                    if (symbol.kind != core::SymbolKind::data || !symbol.address)
+        }
+        if (query_view) {
+            for (const auto& symbol : query_view->symbols()) {
+                // PDB data rows can retain a weak kind discriminator, so their source is also part of global identity.
+                const bool is_global_symbol =
+                    symbol.kind == core::SymbolKind::data || symbol.source == core::SymbolSource::pdb ||
+                    symbol.id.value().starts_with("pdb-");
+                // The legacy index can contain non-data import names without a precise function discriminator.
+                if (!is_global_symbol && (filter == "all" || filter == "functions") &&
+                    query_matches(symbol.name)) {
+                    const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
+                    const auto imported = symbol.kind == core::SymbolKind::external ||
+                                          symbol.id.value().starts_with("import-");
+                    add_result(object({{"id", symbol.id.value()},
+                                       {"kind", "functions"},
+                                       {"entityKind", "functions"},
+                                       {"category", imported ? "import" : "export"},
+                                       {"name", symbol.name},
+                                       {"detail", imported ? "external symbol" : "exported symbol"},
+                                       {"lastModified", static_cast<std::int64_t>(
+                                                            entity_last_modified(symbol.id.value()))},
+                                       {"navigation", object({{"kind", "listing"},
+                                                              {"imageId", context_.image_id},
+                                                              {"address", context_.address_string(address)}})}}));
+                } else if (is_global_symbol && symbol.address && (filter == "all" || filter == "globals")) {
+                    const auto address_text = context_.address_string(*symbol.address);
+                    const auto key = global_location_key(symbol.address->space.name(), symbol.address->offset);
+                    if (!query_matches(symbol.name + " " + symbol.id.value() + " " + address_text))
                         continue;
-                    if (!query_matches(symbol.name))
+                    if (!indexed_global_locations.insert(key).second)
                         continue;
-                    add_result(
-                        object({{"id", symbol.id.value()},
-                                {"kind", "strings"},
-                                {"entityKind", "strings"},
-                                {"name", symbol.name},
-                                {"detail", "native data string"},
-                                {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
-                                {"navigation", object({{"kind", "listing"},
-                                                       {"imageId", context_.image_id},
-                                                       {"address", context_.address_string(*symbol.address)}})}}));
+                    // The canonical symbol model distinguishes data from code, so keep a named global in one group.
+                    // Address-level de-duplication keeps its legacy and generated identities to one result row.
+                    add_result(object({{"id", symbol.id.value()},
+                                       {"kind", "globals"},
+                                       {"entityKind", "globals"},
+                                       {"name", symbol.name},
+                                       {"detail", "global variable at " + address_text},
+                                       {"lastModified", static_cast<std::int64_t>(
+                                                            entity_last_modified(symbol.id.value()))},
+                                       {"navigation", object({{"kind", "listing"},
+                                                              {"imageId", context_.image_id},
+                                                              {"address", context_.address_string(*symbol.address)}})}}));
                 }
             }
             if (filter == "all" || filter == "bookmarks") {

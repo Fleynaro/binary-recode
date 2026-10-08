@@ -846,14 +846,14 @@ protected:
     /// Resolves the project-owned snapshot test folder from the canonical generated source path for a function.
     /// @param function_id Stable function identity returned by the active workspace.
     /// @return `build/tests` beneath the generated function directory.
-    /// @note The source-tree query may materialize generated files; using its path preserves the service's folder contract.
+    /// @note The source-tree query may materialize generated files; using its path preserves the service's folder
+    /// contract.
     /// @throws std::runtime_error If `source/tree` does not publish a source file for the requested function.
     [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
         const auto source_tree = service().handle("source/tree", object({}));
         const auto& files = source_tree.at("files").array();
         const auto source = std::ranges::find_if(files, [&](const auto& file) {
-            return file.at("kind").string() == "function-source" &&
-                   file.at("entityId").string() == function_id;
+            return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
         });
         // Do not reconstruct the folder from an entry address; the canonical source path owns this layout decision.
         if (source == files.end())
@@ -1748,9 +1748,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
     EXPECT_FALSE(selected.at("title").string().empty());
     EXPECT_FALSE(selected.at("eventId").string().empty());
 
-    const auto detail = service().handle(
-        "events/get", object({{"eventId", selected.at("eventId").string()},
-                              {"snapshotSequence", first.at("snapshotSequence").string()}}));
+    const auto detail =
+        service().handle("events/get", object({{"eventId", selected.at("eventId").string()},
+                                               {"snapshotSequence", first.at("snapshotSequence").string()}}));
     ASSERT_FALSE(detail.is_null());
     EXPECT_EQ(detail.at("eventId").string(), selected.at("eventId").string());
     EXPECT_EQ(detail.at("eventType").string(), selected.at("kind").string());
@@ -1760,35 +1760,34 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
     EXPECT_EQ(detail.at("detailsAvailability").string(), "available");
     EXPECT_TRUE(detail.at("payloadComplete").boolean());
 
-    const auto older = service().handle(
-        "events/list", object({{"snapshotSequence", first.at("snapshotSequence").string()},
-                               {"beforeSequence", first.at("nextSequence").string()},
-                               {"pageSize", std::int64_t{1}}}));
+    const auto older =
+        service().handle("events/list", object({{"snapshotSequence", first.at("snapshotSequence").string()},
+                                                {"beforeSequence", first.at("nextSequence").string()},
+                                                {"pageSize", std::int64_t{1}}}));
     ASSERT_EQ(older.at("items").array().size(), 1U);
     EXPECT_NE(older.at("items").array().front().at("eventId").string(), selected.at("eventId").string());
     EXPECT_LT(std::stoull(older.at("items").array().front().at("sequence").string()),
               std::stoull(selected.at("sequence").string()));
     EXPECT_EQ(older.at("snapshotSequence").string(), first.at("snapshotSequence").string());
 
-    const auto searched = service().handle(
-        "events/list", object({{"kind", selected.at("kind").string()},
-                               {"query", selected.at("kind").string()},
-                               {"pageSize", std::int64_t{5}}}));
+    const auto searched = service().handle("events/list", object({{"kind", selected.at("kind").string()},
+                                                                  {"query", selected.at("kind").string()},
+                                                                  {"pageSize", std::int64_t{5}}}));
     ASSERT_FALSE(searched.at("items").array().empty());
     EXPECT_EQ(searched.at("items").array().front().at("kind").string(), selected.at("kind").string());
 
     // Searching a suffix must find imported symbol names even when the query is not a prefix of the stored token.
     const auto substring_search = service().handle(
         "events/list", object({{"kind", "SymbolStateChanged"}, {"query", "count"}, {"pageSize", std::int64_t{100}}}));
-    EXPECT_NE(std::ranges::find_if(substring_search.at("items").array(), [](const JsonValue& item) {
-                  return item.at("summary").string().find("GetTickCount") != std::string::npos;
-              }),
+    EXPECT_NE(std::ranges::find_if(substring_search.at("items").array(),
+                                   [](const JsonValue& item) {
+                                       return item.at("summary").string().find("GetTickCount") != std::string::npos;
+                                   }),
               substring_search.at("items").array().end());
 
     const auto facets = service().handle("events/facets", object({}));
-    EXPECT_NE(std::ranges::find_if(facets.at("kinds").array(), [&](const auto& kind) {
-                  return kind.string() == selected.at("kind").string();
-              }),
+    EXPECT_NE(std::ranges::find_if(facets.at("kinds").array(),
+                                   [&](const auto& kind) { return kind.string() == selected.at("kind").string(); }),
               facets.at("kinds").array().end());
     expect_rpc_error([&] { return service().handle("events/list", object({{"query", "***"}})); }, -32602,
                      "search must contain");
@@ -1879,19 +1878,19 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
 
 /// Verifies a ready-mode project resolves source function and global names through the PDB-enabled profile.
 TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlobalNames) {
-    const auto project_root = std::filesystem::temp_directory_path() /
-                              ("recode-runtime-rpc-pdb-name-" +
-                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto project_root =
+        std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-pdb-name-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
     BackendService pdb_service;
-    const auto created = pdb_service.handle(
-        "project/create", object({{"project", object({{"id", "rpc-pdb-name-project"},
-                                                      {"name", "RPC PDB name integration"},
-                                                      {"rootPath", project_root.string()},
-                                                      {"binaryPath", fixture_path_.string()},
-                                                      {"architecture", "x86-64"},
-                                                      {"compiler", "windows-msvc"},
-                                                      {"analysisComplete", true}})}}));
+    const auto created =
+        pdb_service.handle("project/create", object({{"project", object({{"id", "rpc-pdb-name-project"},
+                                                                         {"name", "RPC PDB name integration"},
+                                                                         {"rootPath", project_root.string()},
+                                                                         {"binaryPath", fixture_path_.string()},
+                                                                         {"architecture", "x86-64"},
+                                                                         {"compiler", "windows-msvc"},
+                                                                         {"analysisComplete", true}})}}));
     ASSERT_EQ(created.at("state").string(), "open");
     const auto status = pdb_service.handle("project/status", object({}));
     ASSERT_EQ(status.at("analysisStatus").string(), "ready") << status.stringify();
@@ -1902,9 +1901,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     // These first names map to the generated labels from the user report; the additional PDB-only records ensure the
     // complete profile actually loads the sidecar rather than passing solely because of PE export metadata.
     const auto function_results = pdb_service.handle(
-        "search/global", object({{"query", "update_entity"},
-                                 {"filter", "functions"},
-                                 {"requestId", "pdb-function-name-address"}}));
+        "search/global",
+        object({{"query", "update_entity"}, {"filter", "functions"}, {"requestId", "pdb-function-name-address"}}));
     // Require the exact source name so a generated FUN_ label cannot satisfy this address lookup.
     const auto function = std::ranges::find_if(function_results.at("results").array(), [](const auto& result) {
         return result.at("name").string() == "update_entity";
@@ -1915,42 +1913,49 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << function->stringify();
 
     const auto global_results = pdb_service.handle(
-        "search/global", object({{"query", "engine_state"},
-                                 {"filter", "all"},
-                                 {"requestId", "pdb-global-name-address"}}));
+        "search/global",
+        object({{"query", "engine_state"}, {"filter", "all"}, {"requestId", "pdb-global-name-address"}}));
     // Require the exact source name so a generated DAT_ label cannot satisfy this address lookup.
     const auto global = std::ranges::find_if(global_results.at("results").array(), [](const auto& result) {
-        return result.at("name").string() == "engine_state";
+        return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
     });
     ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
     EXPECT_EQ(global->at("navigation").at("address").string(),
               std::format("0x{:X}", fixture_symbols().global_address("engine_state", preferred_base)))
         << global->stringify();
 
-    const auto pdb_only_function_results = pdb_service.handle(
-        "search/global", object({{"query", "engine::Entity::update"},
-                                 {"filter", "functions"},
-                                 {"requestId", "pdb-only-function-name-address"}}));
+    const auto filtered_global_results = pdb_service.handle(
+        "search/global",
+        object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "pdb-global-filter"}}));
+    const auto filtered_global =
+        std::ranges::find_if(filtered_global_results.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+        });
+    ASSERT_NE(filtered_global, filtered_global_results.at("results").array().end())
+        << filtered_global_results.stringify();
+    EXPECT_EQ(filtered_global->at("navigation").at("address").string(), "0x14000302C");
+
+    const auto pdb_only_function_results =
+        pdb_service.handle("search/global", object({{"query", "engine::Entity::update"},
+                                                    {"filter", "functions"},
+                                                    {"requestId", "pdb-only-function-name-address"}}));
     // This non-exported member name proves PDB function records entered the project search index.
     const auto pdb_only_function =
-        std::ranges::find_if(pdb_only_function_results.at("results").array(), [](const auto& result) {
-            return result.at("name").string() == "engine::Entity::update";
-        });
+        std::ranges::find_if(pdb_only_function_results.at("results").array(),
+                             [](const auto& result) { return result.at("name").string() == "engine::Entity::update"; });
     ASSERT_NE(pdb_only_function, pdb_only_function_results.at("results").array().end())
         << pdb_only_function_results.stringify();
     EXPECT_EQ(pdb_only_function->at("navigation").at("address").string(),
               std::format("0x{:X}", fixture_symbols().function_address("engine::Entity::update", preferred_base)))
         << pdb_only_function->stringify();
 
-    const auto pdb_only_global_results =
-        pdb_service.handle("search/global", object({{"query", "engine_static_cache"},
-                                                     {"filter", "all"},
-                                                     {"requestId", "pdb-only-global-name-address"}}));
+    const auto pdb_only_global_results = pdb_service.handle(
+        "search/global",
+        object({{"query", "engine_static_cache"}, {"filter", "all"}, {"requestId", "pdb-only-global-name-address"}}));
     // This non-exported static name proves PDB global data records entered the project search index.
     const auto pdb_only_global =
-        std::ranges::find_if(pdb_only_global_results.at("results").array(), [](const auto& result) {
-            return result.at("name").string() == "engine_static_cache";
-        });
+        std::ranges::find_if(pdb_only_global_results.at("results").array(),
+                             [](const auto& result) { return result.at("name").string() == "engine_static_cache"; });
     ASSERT_NE(pdb_only_global, pdb_only_global_results.at("results").array().end())
         << pdb_only_global_results.stringify();
     EXPECT_EQ(pdb_only_global->at("navigation").at("address").string(),
@@ -4066,8 +4071,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
         << "direct CALL instruction has no generated source range";
 
     const auto mapped_source = source_text_for_range(source, instruction_mapping->at("range"));
-    const auto target_function = service().handle(
-        "function/get", object({{"functionId", function_id_for_pdb_name("mutual_alpha")}}));
+    const auto target_function =
+        service().handle("function/get", object({{"functionId", function_id_for_pdb_name("mutual_alpha")}}));
     EXPECT_NE(mapped_source.find(target_function.at("name").string() + "("), std::string::npos) << mapped_source;
     EXPECT_EQ(mapped_source.find("#include"), std::string::npos) << mapped_source;
 }
@@ -4128,31 +4133,29 @@ TEST_F(BackendServiceIntegrationTest, NativeOperationIdentityUsesDurablePdbSelec
     ASSERT_NE(selected_candidate, candidates.at("candidates").array().end());
 
     // CandidateGet publishes the exact graph whose native operation references are serialized by the paging API.
-    const auto decompiled = service().handle(
-        "decompiler/candidateGet", object({{"candidateId", selected_candidate->at("candidateId").string()}}));
+    const auto decompiled = service().handle("decompiler/candidateGet",
+                                             object({{"candidateId", selected_candidate->at("candidateId").string()}}));
     ASSERT_EQ(decompiled.at("status").string(), "complete");
     const auto dfg_id = decompiled.at("graphHypotheses").at("dataFlowId").string();
-    const auto graph_values_page = service().handle(
-        "hypothesis/graph/page",
-        object({{"hypothesisId", dfg_id}, {"section", "values"}, {"pageSize", std::int64_t{256}}}));
+    const auto graph_values_page =
+        service().handle("hypothesis/graph/page",
+                         object({{"hypothesisId", dfg_id}, {"section", "values"}, {"pageSize", std::int64_t{256}}}));
     const auto graph_operations_page = service().handle(
         "hypothesis/graph/page",
         object({{"hypothesisId", dfg_id}, {"section", "operations"}, {"pageSize", std::int64_t{256}}}));
 
     // A load proves this graph has native memory operations; its selector must be rendered as a stable space name.
     const auto load_operation =
-        std::ranges::find_if(graph_operations_page.at("items").array(), [](const auto& operation) {
-            return operation.at("opcode").string() == "load";
-        });
+        std::ranges::find_if(graph_operations_page.at("items").array(),
+                             [](const auto& operation) { return operation.at("opcode").string() == "load"; });
     ASSERT_NE(load_operation, graph_operations_page.at("items").array().end());
     ASSERT_FALSE(load_operation->at("memorySpace").is_null());
     EXPECT_EQ(load_operation->at("memorySpace").string(), "ram");
     ASSERT_FALSE(load_operation->at("inputValues").array().empty());
     const auto selector_value_id = load_operation->at("inputValues").array().front().integer();
     const auto memory_space_selector =
-        std::ranges::find_if(graph_values_page.at("items").array(), [&](const auto& value) {
-            return value.at("id").integer() == selector_value_id;
-        });
+        std::ranges::find_if(graph_values_page.at("items").array(),
+                             [&](const auto& value) { return value.at("id").integer() == selector_value_id; });
     ASSERT_NE(memory_space_selector, graph_values_page.at("items").array().end());
     EXPECT_EQ(memory_space_selector->at("addressSpace").string(), "const");
     EXPECT_EQ(memory_space_selector->at("offset").string(), "0");
@@ -5418,8 +5421,8 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     // This shared test profile may retain address-derived display labels, so assert the typed reference contract
     // without coupling the generated C++ spelling to whether the PDB analyzer was enabled for this project.
     const auto global_reference_start = editable_source.find("data_reference<decltype(");
-    ASSERT_NE(global_reference_start, std::string::npos)
-        << "The module-global write must use a typed data reference.\n" << editable_source;
+    ASSERT_NE(global_reference_start, std::string::npos) << "The module-global write must use a typed data reference.\n"
+                                                         << editable_source;
     const auto global_reference_end = editable_source.find(")>", global_reference_start);
     ASSERT_NE(global_reference_end, std::string::npos) << editable_source;
     EXPECT_GT(global_reference_end, global_reference_start + std::string_view{"data_reference<decltype("}.size())

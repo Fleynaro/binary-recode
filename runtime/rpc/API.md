@@ -321,7 +321,7 @@ bitfield's runtime bit position on every compiler or target ABI.
 
 | Method | Parameters | Result and behavior |
 |---|---|---|
-| `search/global` | `SearchRequest`: `query`, `filter` (`all`, `functions`, `types`, `fields`, `strings`, `bookmarks`, `breakpoints`), `requestId`; optional category filter, page category, keyset `cursor: { lastModified, id }`, and `limit`. | `SearchResponse`: echoed request ID, result page, completion flag, total count, and category counts. Page size is bounded by the backend (maximum 30). Each result includes its ID/kind/name/detail and a source/listing navigation target. |
+| `search/global` | `SearchRequest`: `query`, `filter` (`all`, `functions`, `globals`, `types`, `fields`, `strings`, `bookmarks`, `breakpoints`), `requestId`; optional category filter, page category, keyset `cursor: { lastModified, id }`, and `limit`. | `SearchResponse`: echoed request ID, result page, completion flag, total count, and category counts. Named data symbols and cached generated global declarations appear as `globals`; page size is bounded by the backend (maximum 30). Each result includes its ID/kind/name/detail and a source/listing navigation target. |
 | `search/delete` | `SearchDeleteRequest`: `id`, concrete `kind` (not `all`). | `{ deletedId }`; immutable/native entities may reject deletion. |
 
 ## Notifications

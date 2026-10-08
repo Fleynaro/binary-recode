@@ -2624,6 +2624,12 @@ private:
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .address_string = [](const core::Address& address) { return address_string(address); },
             .type_name = [this](std::string_view id) { return type_name_for_id(id); },
+            .generated_global_symbols = [this]() -> const std::map<std::string, GeneratedGlobalSymbol>& {
+                // Rebuild the lightweight map from already-created artifacts so symbol lookup never triggers decompilation.
+                if (source_state_.repository.generated_global_symbols().empty())
+                    source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
+                return source_state_.repository.generated_global_symbols();
+            },
             .source_map =
                 [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
             .generated_function_artifact = [this](const core::FunctionSnapshot& function)
