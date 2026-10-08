@@ -7,6 +7,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     protocol/methods.cppm
     protocol/parameters.cppm
     service/analysis.cppm
+    service/events.cppm
     service/functions.cppm
     service/listing_row.cppm
     service/listing.cppm

@@ -102,6 +102,112 @@ struct EventEnvelope {
     std::optional<RetainedPayloadRef> payload_reference;
 };
 
+/// Carries bounded event-envelope metadata for chronological project-history queries without hydrating payloads.
+struct EventHistorySummary final {
+    /// Stable identity of the committed event used only for selection and exact inspector lookup.
+    std::string event_id;
+    /// Monotonic, losslessly serialized sequence assigned by the append-only event log.
+    std::uint64_t global_sequence{};
+    /// Project-local commit time in Unix milliseconds.
+    std::uint64_t created_at{};
+    /// Kind of the aggregate whose state the event records.
+    std::string aggregate_kind;
+    /// Exact aggregate identity retained for target filtering and the technical inspector.
+    std::string aggregate_id;
+    /// Versioned event kind retained by the event writer.
+    std::string event_type;
+    /// Event-specific schema version used to select a presentation decoder.
+    std::uint32_t schema_version{1};
+    /// Correlation identity kept separate from a confirmed logical operation.
+    std::string correlation_id;
+    /// Optional cause that points to an earlier event or command.
+    std::optional<std::string> causation_id;
+    /// Producer service that committed the event.
+    std::string source_service;
+    /// Stable idempotency key kept out of prominent event summaries.
+    std::string idempotency_key;
+    /// Exact number of canonical payload bytes retained by the event.
+    std::uint64_t payload_length{};
+    /// Integrity checksum for the canonical event payload.
+    std::uint32_t checksum{};
+    /// Readable terms extracted by the history presenter for full-history search.
+    std::string search_text;
+    /// Human-readable headline that names the recorded change without exposing storage identifiers.
+    std::string title;
+    /// Short, human-readable event parameters suitable for a compact chronological row.
+    std::string summary;
+    /// Explicit logical operation identity, absent when the writer did not record one.
+    std::optional<std::string> operation_id;
+};
+
+/// Holds one schema-decoded event parameter for the selected-event inspector.
+struct EventHistoryField final {
+    /// Human-readable or technical field label supplied by the owning event decoder.
+    std::string key;
+    /// Exact decoded value kept in the selected-event inspector rather than the timeline row.
+    std::string value;
+};
+
+/// Carries exact payload bytes for one selected event without adding them to paginated list responses.
+struct EventHistoryDetail final {
+    /// Bounded event metadata used by the inspector header and technical provenance section.
+    EventHistorySummary summary;
+    /// Canonical serialized event payload; the UI labels its encoding and never treats it as source text.
+    std::string payload;
+    /// Owning event schema used to interpret payload bytes, or `opaque` when no decoder is registered.
+    std::string payload_encoding;
+    /// Schema-decoded event parameters, kept out of the paginated history summaries.
+    std::vector<EventHistoryField> fields;
+    /// Availability state distinguishes full decoding, a decoded prefix, and an unknown schema.
+    std::string details_availability;
+};
+
+/// Returns bounded filter choices computed from the complete indexed event history.
+struct EventHistoryFacets final {
+    /// Exact versioned event kinds available for server-side filtering.
+    std::vector<std::string> kinds;
+    /// Producer services that have committed events in this project.
+    std::vector<std::string> sources;
+    /// Aggregate kinds that have appeared as event targets.
+    std::vector<std::string> target_kinds;
+};
+
+/// Binds a bounded project-history page to the search and filter choices made at one immutable sequence.
+struct EventHistoryFilter final {
+    /// Literal Unicode words translated by the backend into a safe prefix-search expression.
+    std::string query;
+    /// Exact versioned event kind, empty when the user selected every kind.
+    std::string kind;
+    /// Exact source service, empty when the user selected every producer.
+    std::string source_service;
+    /// Exact aggregate kind, empty when no affected-object filter is selected.
+    std::string target_kind;
+    /// Exact aggregate identity, empty when no affected-object filter is selected.
+    std::string target_id;
+    /// Earliest inclusive Unix-millisecond timestamp, when time filtering is active.
+    std::optional<std::uint64_t> from_milliseconds;
+    /// Latest exclusive Unix-millisecond timestamp, when time filtering is active.
+    std::optional<std::uint64_t> to_milliseconds;
+    /// Existing logical operation identity; legacy records have none unless explicitly captured.
+    std::string operation_id;
+    /// Immutable maximum sequence for the current event-history view.
+    std::optional<std::uint64_t> snapshot_sequence;
+    /// Exclusive keyset boundary for the oldest item on the preceding page.
+    std::optional<std::uint64_t> before_sequence;
+    /// Number of rows requested, validated by the RPC boundary to remain in the supported small range.
+    std::uint32_t page_size{50};
+};
+
+/// Carries one newest-first page and an immutable sequence watermark from the project's SQLite history index.
+struct EventHistoryPage final {
+    /// Highest indexed event sequence included in the stable view.
+    std::uint64_t snapshot_sequence{};
+    /// Bounded matching event metadata ordered by descending global sequence.
+    std::vector<EventHistorySummary> items;
+    /// Next exclusive sequence cursor, absent when there are no older matches.
+    std::optional<std::uint64_t> next_sequence;
+};
+
 /// Groups committed events in one atomic project commit.
 struct EventBatch {
     /// Committed event envelopes carried by this batch.

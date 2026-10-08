@@ -142,6 +142,38 @@ public:
         return value;
     }
 
+    /// Executes a bounded parameterized query and copies its text columns before finalizing the statement.
+    /// @param sql SELECT statement with placeholders for project-owned values.
+    /// @param values Ordered text parameters bound without SQL interpolation.
+    /// @return Rows in query order, or the preparation, binding, stepping, or finalization error.
+    [[nodiscard]] core::Result<std::vector<std::vector<std::string>>>
+    query_text_rows(std::string_view sql, std::span<const std::string> values = {}) const {
+        auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
+        if (!prepared)
+            return std::unexpected(prepared.error());
+        auto statement = std::move(*prepared);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            if (const auto bound = statement.bind_text(index + 1U, values[index]); !bound)
+                return std::unexpected(bound.error());
+        }
+        std::vector<std::vector<std::string>> rows;
+        for (;;) {
+            const auto stepped = statement.step();
+            if (!stepped)
+                return std::unexpected(stepped.error());
+            if (*stepped == sqlite::StepResult::done)
+                break;
+            std::vector<std::string> row;
+            row.reserve(statement.column_count());
+            for (std::size_t column = 0; column < statement.column_count(); ++column)
+                row.push_back(statement.column_text(column));
+            rows.push_back(std::move(row));
+        }
+        if (const auto finalized = statement.finish(); !finalized)
+            return std::unexpected(finalized.error());
+        return rows;
+    }
+
 private:
     /// Stores an already-open native SQLite connection.
     /// @param handle Native database, process, or socket handle owned by the wrapper.

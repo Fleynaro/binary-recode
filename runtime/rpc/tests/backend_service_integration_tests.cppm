@@ -1738,6 +1738,62 @@ TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
                      -32602, "project must be an object");
 }
 
+/// Verifies complete-history facets, backend search, snapshot cursors, and selected-event inspection.
+/// The one-row page forces a continuation so pagination stays ordered and pinned to its first high-water mark.
+TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFullSnapshot) {
+    const auto first = service().handle("events/list", object({{"pageSize", std::int64_t{1}}}));
+    ASSERT_EQ(first.at("items").array().size(), 1U);
+    ASSERT_FALSE(first.at("nextSequence").is_null());
+    const auto& selected = first.at("items").array().front();
+    EXPECT_FALSE(selected.at("title").string().empty());
+    EXPECT_FALSE(selected.at("eventId").string().empty());
+
+    const auto detail = service().handle(
+        "events/get", object({{"eventId", selected.at("eventId").string()},
+                              {"snapshotSequence", first.at("snapshotSequence").string()}}));
+    ASSERT_FALSE(detail.is_null());
+    EXPECT_EQ(detail.at("eventId").string(), selected.at("eventId").string());
+    EXPECT_EQ(detail.at("eventType").string(), selected.at("kind").string());
+    EXPECT_EQ(detail.at("summary").at("title").string(), selected.at("title").string());
+    EXPECT_EQ(detail.at("payloadEncoding").string(), "recode-fields-v1");
+    EXPECT_EQ(detail.at("payloadTransferEncoding").string(), "utf8");
+    EXPECT_EQ(detail.at("detailsAvailability").string(), "available");
+    EXPECT_TRUE(detail.at("payloadComplete").boolean());
+
+    const auto older = service().handle(
+        "events/list", object({{"snapshotSequence", first.at("snapshotSequence").string()},
+                               {"beforeSequence", first.at("nextSequence").string()},
+                               {"pageSize", std::int64_t{1}}}));
+    ASSERT_EQ(older.at("items").array().size(), 1U);
+    EXPECT_NE(older.at("items").array().front().at("eventId").string(), selected.at("eventId").string());
+    EXPECT_LT(std::stoull(older.at("items").array().front().at("sequence").string()),
+              std::stoull(selected.at("sequence").string()));
+    EXPECT_EQ(older.at("snapshotSequence").string(), first.at("snapshotSequence").string());
+
+    const auto searched = service().handle(
+        "events/list", object({{"kind", selected.at("kind").string()},
+                               {"query", selected.at("kind").string()},
+                               {"pageSize", std::int64_t{5}}}));
+    ASSERT_FALSE(searched.at("items").array().empty());
+    EXPECT_EQ(searched.at("items").array().front().at("kind").string(), selected.at("kind").string());
+
+    // Searching a suffix must find imported symbol names even when the query is not a prefix of the stored token.
+    const auto substring_search = service().handle(
+        "events/list", object({{"kind", "SymbolStateChanged"}, {"query", "count"}, {"pageSize", std::int64_t{100}}}));
+    EXPECT_NE(std::ranges::find_if(substring_search.at("items").array(), [](const JsonValue& item) {
+                  return item.at("summary").string().find("GetTickCount") != std::string::npos;
+              }),
+              substring_search.at("items").array().end());
+
+    const auto facets = service().handle("events/facets", object({}));
+    EXPECT_NE(std::ranges::find_if(facets.at("kinds").array(), [&](const auto& kind) {
+                  return kind.string() == selected.at("kind").string();
+              }),
+              facets.at("kinds").array().end());
+    expect_rpc_error([&] { return service().handle("events/list", object({{"query", "***"}})); }, -32602,
+                     "search must contain");
+}
+
 /// Verifies project status, workspace initialization, generated source, and persisted descriptor metadata.
 TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization) {
     const auto status = service().handle("project/status", object({}));
