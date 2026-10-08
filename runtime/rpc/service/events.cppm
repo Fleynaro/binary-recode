@@ -271,6 +271,7 @@ private:
                        {"aggregateKind", summary.aggregate_kind},
                        {"title", summary.title},
                        {"summary", summary.summary},
+                       {"description", summary.description},
                        {"source", summary.source_service},
                        {"operationId", summary.operation_id ? JsonValue{*summary.operation_id} : JsonValue{nullptr}},
                        {"payloadBytes", std::to_string(summary.payload_length)}});

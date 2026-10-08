@@ -136,6 +136,8 @@ struct EventHistorySummary final {
     std::string title;
     /// Short, human-readable event parameters suitable for a compact chronological row.
     std::string summary;
+    /// Detailed explanation of the project state recorded by this event, derived by the history presenter.
+    std::string description;
     /// Explicit logical operation identity, absent when the writer did not record one.
     std::optional<std::string> operation_id;
 };

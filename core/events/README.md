@@ -2,6 +2,8 @@
 
 The event modules define persistent state-change payload construction and the append-only envelope schema.
 
+`EventHistorySummary` is the projection-facing row contract for readable project history. Its `description` is derived by the runtime history presenter from the envelope and decoded event facts; it is not appended to authoritative event payloads.
+
 - [`event.cppm`](event.cppm) owns drafts, committed envelopes, batches, deterministic fields, and checksums.
 - [`project_events.cppm`](project_events.cppm), [`memory_events.cppm`](memory_events.cppm), [`code_events.cppm`](code_events.cppm), [`function_events.cppm`](function_events.cppm), [`symbol_events.cppm`](symbol_events.cppm), [`type_events.cppm`](type_events.cppm), [`analysis_events.cppm`](analysis_events.cppm), and [`hypothesis_events.cppm`](hypothesis_events.cppm) create typed state-event drafts.
 - Hypothesis event payloads use a bounded little-endian length-prefixed format for immutable propositions, sufficient derivation recipes, support activation, and support withdrawal. Decoding checks the envelope type/schema, component lengths and counts, canonical identities, and trailing bytes before a runtime projection can apply the record. Function-body event factories also validate the versioned subject, bounded typed payload, and exact subject/payload entry match before a draft can be appended.

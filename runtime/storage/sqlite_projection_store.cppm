@@ -39,7 +39,8 @@ public:
             "aggregate_id TEXT NOT NULL, event_type TEXT NOT NULL, schema_version TEXT NOT NULL, "
             "correlation_id TEXT NOT NULL, causation_id TEXT NOT NULL, source_service TEXT NOT NULL, "
             "idempotency_key TEXT NOT NULL, payload_length TEXT NOT NULL, checksum TEXT NOT NULL, "
-            "search_text TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, operation_id TEXT NOT NULL, "
+            "search_text TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, "
+            "description TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL, "
             "PRIMARY KEY(project_id,event_id));"
             "CREATE INDEX IF NOT EXISTS event_history_recent ON event_history(project_id,sequence_key DESC);"
             "CREATE INDEX IF NOT EXISTS event_history_kind_recent ON event_history(project_id,event_type,sequence_key "
@@ -78,6 +79,20 @@ public:
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);");
         if (!schema)
             return std::unexpected(schema.error());
+        // Existing projects add this replaceable presentation column in place; startup replay repopulates it from
+        // the authoritative event log without changing durable event payloads or their compatibility contract.
+        const auto history_columns = connection_->query_text_rows("PRAGMA table_info(event_history);", {});
+        if (!history_columns)
+            return std::unexpected(history_columns.error());
+        const bool has_description_column = std::ranges::any_of(*history_columns, [](const auto& column) {
+            return column.size() > 1U && column[1] == "description";
+        });
+        if (!has_description_column) {
+            if (const auto migrated = connection_->execute(
+                    "ALTER TABLE event_history ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+                !migrated)
+                return std::unexpected(migrated.error());
+        }
         // The prior unicode-word index cannot match substrings inside identifiers such as GetTickCount. Rebuild the
         // replacement trigram index atomically from the persisted search projection before retiring that old table.
         const auto indexed_rows = connection_->query_text_rows("SELECT 1 FROM event_history_fts_v2 LIMIT 1;", {});
@@ -148,17 +163,21 @@ public:
         const auto idempotency_key = event.idempotency_key;
         const auto searchable_text = history_search_text(event, fields);
         const auto [title, summary] = history_presentation(event, fields);
+        const auto description = history_description(event, fields);
         const auto operation_id = field("operation_id");
         const std::vector<std::string> history_values{
             project_->value(), event_id, sequence_key, created_key, event.aggregate_kind, event.aggregate_id,
             event.event_type, std::to_string(event.schema_version), event.correlation.value(),
             event.causation ? event.causation->value() : std::string{}, event.source_service, idempotency_key,
             std::to_string(event.payload_length), std::to_string(event.checksum), searchable_text, title, summary,
-            operation_id};
+            description, operation_id};
         if (const auto indexed = connection_->execute(
-                "INSERT OR IGNORE INTO event_history(project_id,event_id,sequence_key,created_key,aggregate_kind,"
+                "INSERT INTO event_history(project_id,event_id,sequence_key,created_key,aggregate_kind,"
                 "aggregate_id,event_type,schema_version,correlation_id,causation_id,source_service,idempotency_key,"
-                "payload_length,checksum,search_text,title,summary,operation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
+                "payload_length,checksum,search_text,title,summary,description,operation_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,event_id) DO UPDATE SET "
+                "search_text=excluded.search_text,title=excluded.title,summary=excluded.summary,"
+                "description=excluded.description,operation_id=excluded.operation_id;",
                 history_values);
             !indexed)
             return fail(indexed.error());
@@ -349,7 +368,8 @@ public:
         std::string sql =
             "SELECT h.event_id,h.sequence_key,h.created_key,h.aggregate_kind,h.aggregate_id,h.event_type,"
             "h.schema_version,h.correlation_id,h.causation_id,h.source_service,h.idempotency_key,h.payload_length,"
-            "h.checksum,h.search_text,h.title,h.summary,h.operation_id FROM event_history h WHERE h.project_id=? AND "
+            "h.checksum,h.search_text,h.title,h.summary,h.description,h.operation_id "
+            "FROM event_history h WHERE h.project_id=? AND "
             "h.sequence_key<=?";
         std::vector<std::string> values{project_value, padded_decimal(snapshot)};
         if (!filter.kind.empty()) {
@@ -407,7 +427,7 @@ public:
         result.items.reserve(count);
         for (std::size_t index = 0; index < count; ++index) {
             const auto& row = rows->at(index);
-            if (row.size() != 17U)
+            if (row.size() != 18U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "SQLite event history row has an unexpected shape"));
             auto sequence = parse_decimal(row[1]);
@@ -436,8 +456,9 @@ public:
             summary.search_text = row[13];
             summary.title = row[14];
             summary.summary = row[15];
-            if (!row[16].empty())
-                summary.operation_id = row[16];
+            summary.description = row[16];
+            if (!row[17].empty())
+                summary.operation_id = row[17];
             result.items.push_back(std::move(summary));
         }
         if (rows->size() > filter.page_size && !result.items.empty())
@@ -459,7 +480,8 @@ public:
         auto rows = connection_->query_text_rows(
             "SELECT h.event_id,h.sequence_key,h.created_key,h.aggregate_kind,h.aggregate_id,h.event_type,"
             "h.schema_version,h.correlation_id,h.causation_id,h.source_service,h.idempotency_key,h.payload_length,"
-            "h.checksum,h.search_text,h.title,h.summary,h.operation_id,substr(p.payload,1,65536) FROM event_history h JOIN "
+            "h.checksum,h.search_text,h.title,h.summary,h.description,h.operation_id,"
+            "substr(p.payload,1,65536) FROM event_history h JOIN "
             "projection_events p ON p.event_id=h.event_id WHERE h.project_id=? AND h.event_id=? AND "
             "h.sequence_key<=? LIMIT 1;",
             values);
@@ -468,7 +490,7 @@ public:
         if (rows->empty())
             return std::optional<core::events::EventHistoryDetail>{};
         const auto& row = rows->front();
-        if (row.size() != 18U)
+        if (row.size() != 19U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite event detail row has an unexpected shape"));
         auto sequence = parse_decimal(row[1]);
@@ -497,11 +519,12 @@ public:
         summary.search_text = row[13];
         summary.title = row[14];
         summary.summary = row[15];
-        if (!row[16].empty())
-            summary.operation_id = row[16];
+        summary.description = row[16];
+        if (!row[17].empty())
+            summary.operation_id = row[17];
         core::events::EventHistoryDetail detail;
         detail.summary = std::move(summary);
-        detail.payload = row[17];
+        detail.payload = row[18];
         detail.payload_encoding = history_payload_encoding(detail.summary.event_type);
         const bool payload_complete = detail.payload.size() == detail.summary.payload_length;
         detail.fields = history_fields(detail.summary.event_type, detail.summary.schema_version, detail.payload);
@@ -828,6 +851,226 @@ private:
         if (summary.size() > 180U)
             summary.resize(180U);
         return {std::move(readable_title), std::move(summary)};
+    }
+
+    /// Builds a detailed, bounded explanation of the project state represented by one event.
+    /// @param event Committed envelope whose kind identifies the state partition being recorded.
+    /// @param fields Schema-decoded facts used only when their labels establish a readable result.
+    /// @return Human-readable state-change explanation, including a cautious fallback for unknown event kinds.
+    [[nodiscard]] static std::string history_description(
+        const core::events::EventEnvelope& event, const std::vector<core::events::EventHistoryField>& fields) {
+        const auto field = [&](std::string_view name) -> std::string_view {
+            const auto iterator = std::ranges::find(fields, name, &core::events::EventHistoryField::key);
+            return iterator == fields.end() ? std::string_view{} : iterator->value;
+        };
+        const auto readable_value = [](std::string_view value) -> std::string {
+            // Event payload text can be user supplied; omit oversized or control-filled values from the UI sentence.
+            if (value.size() > 180U || std::ranges::any_of(value, [](char raw) {
+                    return static_cast<unsigned char>(raw) < 0x20U;
+                }))
+                return {};
+            return std::string{value};
+        };
+        const auto readable_field = [&](std::string_view name) { return readable_value(field(name)); };
+        const auto named = [](std::string_view value) {
+            return value.empty() ? std::string{} : " \"" + std::string{value} + "\"";
+        };
+        const auto count_phrase = [](std::string_view value, std::string_view singular, std::string_view plural) {
+            // Count labels come from serialized payloads, so accept only a bounded decimal before placing them in text.
+            if (value.empty() || value.size() > 20U ||
+                !std::ranges::all_of(value, [](char character) { return character >= '0' && character <= '9'; }))
+                return std::string{};
+            return std::string{value} + " " + std::string{value == "1" ? singular : plural};
+        };
+
+        // Event payloads record the resulting snapshot, not a general before/after pair, so descriptions avoid
+        // claiming that an entity was newly created or that a specific old value was replaced unless encoded.
+        std::string description;
+        if (event.event_type == "ProjectCreated") {
+            description = "Created the project's event history and initialized its persisted project state.";
+        } else if (event.event_type == "ProjectInputsChanged") {
+            const auto name = readable_field("name");
+            const auto format = readable_field("format");
+            const auto size = readable_field("size");
+            description = "Updated the project's input manifest";
+            if (!name.empty())
+                description += " to identify \"" + name + "\" as its binary input";
+            if (!format.empty() || !size.empty()) {
+                description += " (";
+                if (!format.empty())
+                    description += format + " format";
+                if (!format.empty() && !size.empty())
+                    description += ", ";
+                if (!size.empty())
+                    description += size + " bytes";
+                description += ")";
+            }
+            description += ".";
+        } else if (event.event_type == "MemoryStateChanged") {
+            const auto name = readable_field("name");
+            description = "Recorded a mapped memory region";
+            if (!name.empty())
+                description += " named" + named(name);
+            description += " in the project.";
+            if (!field("r").empty() || !field("w").empty() || !field("x").empty()) {
+                std::vector<std::string> permissions;
+                if (field("r") == "1")
+                    permissions.emplace_back("readable");
+                if (field("w") == "1")
+                    permissions.emplace_back("writable");
+                if (field("x") == "1")
+                    permissions.emplace_back("executable");
+                // Permission flags are explicit in this event. An all-false set therefore records no access,
+                // rather than an unknown permission state.
+                if (permissions.empty()) {
+                    description += " It has no read, write, or execute permission.";
+                } else {
+                    description += " It is marked ";
+                    for (std::size_t index = 0; index < permissions.size(); ++index) {
+                        if (index > 0U)
+                            description += index + 1U == permissions.size() ? " and " : ", ";
+                        description += permissions[index];
+                    }
+                    description += ".";
+                }
+            }
+        } else if (event.event_type == "ListingStateChanged") {
+            const auto assembly = readable_field("assembly");
+            const auto mnemonic = readable_field("mnemonic");
+            const auto length = readable_field("length");
+            description = "Updated the project instruction listing";
+            if (!assembly.empty())
+                description += " with the decoded instruction \"" + assembly + "\"";
+            else if (!mnemonic.empty())
+                description += " with a decoded " + mnemonic + " instruction";
+            if (!length.empty())
+                description += " (" + length + " bytes)";
+            description += ". The current listing now records this instruction.";
+        } else if (event.event_type == "FunctionStateChanged") {
+            const auto name = readable_field("name");
+            const auto instructions = count_phrase(field("instruction_start_count"), "instruction start",
+                                                    "instruction starts");
+            const auto blocks = count_phrase(field("block_count"), "control-flow block", "control-flow blocks");
+            description = "Stored a function body snapshot" + named(name);
+            if (!instructions.empty() || !blocks.empty()) {
+                description += " containing ";
+                description += instructions.empty() ? blocks : instructions;
+                if (!instructions.empty() && !blocks.empty())
+                    description += " across " + blocks;
+            }
+            if (!field("status").empty())
+                description += "; its recorded analysis status is \"" + readable_field("status") + "\"";
+            description += ". This is the function body state represented by this event.";
+        } else if (event.event_type == "FunctionMetadataStateChanged") {
+            description = "Updated metadata for function" + named(readable_field("name"));
+            const auto parameters = count_phrase(field("signature.parameter_count"), "signature parameter",
+                                                 "signature parameters");
+            if (!parameters.empty())
+                description += " with " + parameters;
+            if (!field("signature.calling_convention").empty())
+                description += " using the \"" + readable_field("signature.calling_convention") +
+                               "\" calling convention";
+            description += ". This metadata-only event leaves the separately tracked function body unchanged.";
+        } else if (event.event_type == "SymbolStateChanged") {
+            const auto name = readable_field("name");
+            const auto name_space = readable_field("namespace");
+            description = "Set the current project symbol entry to";
+            if (!name_space.empty())
+                description += " \"" + name_space + "::" + (name.empty() ? std::string{"(unnamed)"} : name) + "\"";
+            else if (!name.empty())
+                description += " \"" + name + "\"";
+            else
+                description += " the recorded symbol value";
+            description += ".";
+        } else if (event.event_type == "TypeStateChanged") {
+            const auto name = readable_field("name");
+            const auto kind = readable_field("kind");
+            const auto size = readable_field("size");
+            description = "Stored data type" + named(name);
+            if (!kind.empty())
+                description += " as a " + kind;
+            if (!size.empty())
+                description += " occupying " + size + " bytes";
+            description += " in the project type registry.";
+        } else if (event.event_type == "TypeFileStateChanged") {
+            description = "Updated the generated type-file binding" + named(readable_field("relative_path"));
+            const auto types = count_phrase(field("type_count"), "data type", "data types");
+            if (!types.empty())
+                description += " to include " + types;
+            description += ".";
+        } else if (event.event_type == "TypeRemoved") {
+            description = "Removed a data type from the current project type registry. "
+                           "Its historical event remains in the project log.";
+        } else if (event.event_type == "TypeFileRemoved") {
+            description = "Removed a generated type-file binding from the project. "
+                           "Its historical event remains in the project log.";
+        } else if (event.event_type == "AnalysisRunStateChanged") {
+            const auto status = readable_field("status");
+            description = "Recorded the analysis run status";
+            if (!status.empty())
+                description += " as" + named(status);
+            description += ". This updates the durable run lifecycle state.";
+        } else if (event.event_type == "HypothesisRecorded") {
+            const auto kind = readable_field("kind");
+            description = "Recorded an immutable hypothesis candidate";
+            if (!kind.empty())
+                description += " of kind" + named(kind);
+            description += " in project evidence history. Recording a candidate alone does not activate its support.";
+        } else if (event.event_type == "DerivationRecorded") {
+            const auto recipe = readable_field("recipe key");
+            const auto premises = count_phrase(field("premise count"), "premise", "premises");
+            description = "Recorded a derivation recipe" + named(recipe);
+            if (!premises.empty())
+                description += " with " + premises;
+            description += ". This adds provenance evidence; a separate activation event determines whether "
+                           "the derivation currently supports its conclusion.";
+        } else if (event.event_type == "HypothesisSupportActivated") {
+            description = "Activated support for a recorded derivation. Its conclusion can become eligible "
+                           "when the derivation's required premises are also eligible.";
+        } else if (event.event_type == "HypothesisSupportWithdrawn") {
+            description = "Withdrew one support activation. The associated derivation no longer uses this "
+                           "assertion; its conclusion can remain eligible if other active support exists.";
+        } else if (event.event_type == "HypothesisProducerPublicationSet") {
+            const auto producer = readable_field("producer");
+            const auto version = readable_field("producer version");
+            const auto scope = readable_field("scope");
+            const auto activations = count_phrase(field("activation count"), "support activation",
+                                                   "support activations");
+            description = producer.empty() ? "Replaced a completed producer output set"
+                                            : "Replaced the completed output set published by" + named(producer);
+            if (!version.empty())
+                description += " (version \"" + version + "\")";
+            if (!scope.empty())
+                description += " in scope \"" + scope + "\"";
+            if (!activations.empty())
+                description += " with " + activations;
+            description += ". Outputs omitted from the replacement set have their prior support withdrawn.";
+        } else if (event.event_type == "SemanticAuthorityChanged") {
+            auto kind = readable_field("kind");
+            std::ranges::replace(kind, '_', ' ');
+            const auto authority = readable_field("authority");
+            description = "Changed the authority for this resource's " +
+                          (kind.empty() ? std::string{"semantic"} : kind) + " state";
+            description += authority.empty() ? " to the recorded source" : " to" + named(authority);
+            description += ". Reads for this state now follow that authority.";
+        } else {
+            // Future event kinds keep a useful history sentence without assigning a state effect this presenter
+            // cannot verify.
+            const auto event_kind = readable_value(
+                event.event_type.substr(0U, std::min<std::size_t>(event.event_type.size(), 128U)));
+            const auto kind = humanize_event_type(event_kind.empty() ? std::string_view{"unknown event"} : event_kind);
+            const auto aggregate = readable_value(event.aggregate_kind);
+            description = "Recorded a " + kind + " event";
+            if (!aggregate.empty())
+                description += " for the project's " + aggregate + " state";
+            description += ". Its precise state effect is not described here; see the recorded event "
+                           "facts for details.";
+        }
+        if (description.size() > 900U) {
+            description.resize(897U);
+            description += "...";
+        }
+        return description;
     }
 
     /// Splits an unknown future event spelling into readable words without assigning it invented semantics.
