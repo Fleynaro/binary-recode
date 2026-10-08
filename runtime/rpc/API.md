@@ -140,7 +140,7 @@ Each live launch/attach and trace open owns a separate opaque `sessionId`, so mu
 | `debug/session/frame/variables` | `{ sessionId, threadId, frameLevel, scope?, expression? }`; scope is `locals`, `arguments`, or `children`, with `expression` required for children. | `DebugNativeVariable[]` for the requested thread and zero-based stack frame. Values are sampled from DbgEng's current PDB scope and do not retain native symbol handles. |
 | `debug/session/frame/evaluate` | `{ sessionId, threadId, frameLevel, expression }` | One `DebugNativeVariable` evaluated by DbgEng in the selected native PDB frame, with type, value, child count, and optional storage address. |
 | `debug/session/memory/regions` | `{ sessionId }` | `DebugMemoryRegion[]`: readable/writable/executable target ranges. |
-| `debug/session/memory/read` | `{ sessionId, address, size }` | `DebugMemoryRead`: requested/transferred lengths, completion flag, and raw hexadecimal bytes. Reads are bounded by `maximumMemoryRead`. |
+| `debug/session/memory/read` | `{ sessionId, address, size }` | `DebugMemoryRead`: requested/transferred lengths, completion flag, and lowercase hexadecimal `hexBytes` prefixed with `0x`. Reads are bounded by `maximumMemoryRead`. |
 | `debug/session/memory/write` | `{ sessionId, address, hexBytes }` | Live-only `DebugOperationResult` with `writtenSize`; replay sessions return an unsupported/read-only error. |
 | `debug/session/modules` | `{ sessionId }` | `DebugModule[]`: full path, runtime base, size, and symbol-load state. |
 | `debug/session/symbol/resolve` | `{ sessionId, name }` | `{ name, address }` for a name resolved in that session's process. |
@@ -259,7 +259,7 @@ project returns `-32001`.
 | Method | Parameters | Result and behavior |
 |---|---|---|
 | `listing/info` | `{ imageId }` | `ListingInfoResponse`: listing identity/count/address bounds/version and current `ListingSettings`. |
-| `listing/range` | `ListingRangeRequest`: `imageId`, `startPosition`, `count`, optional `requestToken`. | `ListingRangeResponse`: page entries and listing version. |
+| `listing/range` | `ListingRangeRequest`: `imageId`, `startPosition`, `count`, optional `requestToken`, optional `debugSessionId`. | `ListingRangeResponse`: page entries and listing version. Without `debugSessionId`, rows come from the analyzed image. When supplied, it must identify a stopped live or TTD trace session containing the analyzed image; the backend overlays memory at that session's current stop or trace cursor, re-decodes instruction bytes and refreshes typed data fields, then echoes the same ID in `debugSessionId`. Rows that cannot be decoded or formatted retain their current runtime bytes as `DB` or hexadecimal fallback values. Invalid identities return `-32602`; a running or image-mismatched session returns `-32002`; memory-read failures preserve their debugger RPC error. |
 | `listing/resolvePosition` | `ListingPositionRequest`: `imageId`, `address`. | `ListingPositionResponse`: position, entry ID, and canonical address. |
 | `listing/edges` | `ListingEdgesRequest`: `imageId`, `startPosition`, `endPosition`. | `ListingEdgesResponse`: visible jump/call/return edges and listing version. |
 | `listing/bookmarks` | `{}` | `Bookmark[]`. |

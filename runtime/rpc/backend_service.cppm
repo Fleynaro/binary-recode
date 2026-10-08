@@ -262,7 +262,7 @@ public:
         if (method == "listing/info")
             return listing_rpc_service().listing_info(params);
         if (method == "listing/range")
-            return listing_rpc_service().listing_range(params);
+            return listing_range(params);
         if (method == "listing/resolvePosition")
             return listing_rpc_service().listing_resolve_position(params);
         if (method == "listing/edges")
@@ -1901,13 +1901,18 @@ private:
         return core::ProcessorContext{{{"addrsize", 1}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 0}}};
     }
 
-    /// Returns one instruction's stored or lazily decoded p-code from the bounded FIFO project cache.
+    /// Returns one instruction's stored or lazily decoded p-code, optionally bypassing the static-project cache.
     /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
-    [[nodiscard]] JsonValue::Array instruction_pcode(const core::Instruction& instruction) const {
+    /// @param bypass_cache When true, decode supplied bytes afresh and do not read or update the PE-backed cache.
+    /// @return Ordered interactive P-code operations for the supplied instruction bytes.
+    [[nodiscard]] JsonValue::Array instruction_pcode(const core::Instruction& instruction,
+                                                     bool bypass_cache = false) const {
         const auto key = address_string(instruction.key.address);
-        if (const auto cached = query_state_.instruction_pcode_cache.find(key);
-            cached != query_state_.instruction_pcode_cache.end())
-            return cached->second;
+        if (!bypass_cache) {
+            if (const auto cached = query_state_.instruction_pcode_cache.find(key);
+                cached != query_state_.instruction_pcode_cache.end())
+                return cached->second;
+        }
 
         JsonValue::Array result;
         const auto append_operations = [&](const auto& operations) {
@@ -1929,21 +1934,26 @@ private:
             }
         }
 
-        if (query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit) {
-            query_state_.instruction_pcode_cache.erase(query_state_.instruction_pcode_cache_order.front());
-            query_state_.instruction_pcode_cache_order.pop_front();
+        if (!bypass_cache) {
+            if (query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit) {
+                query_state_.instruction_pcode_cache.erase(query_state_.instruction_pcode_cache_order.front());
+                query_state_.instruction_pcode_cache_order.pop_front();
+            }
+            query_state_.instruction_pcode_cache_order.push_back(key);
+            query_state_.instruction_pcode_cache.emplace(key, result);
         }
-        query_state_.instruction_pcode_cache_order.push_back(key);
-        query_state_.instruction_pcode_cache.emplace(key, result);
         return result;
     }
 
     /// Converts one instruction snapshot into the shared instruction DTO.
     /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
-    /// @param owner Owner whose lease or resource state is being updated.
+    /// @param owner Function whose block facts determine block-entry and block-ID presentation, when available.
+    /// @param bypass_pcode_cache Whether the instruction came from runtime bytes and must avoid static P-code entries.
+    /// @return The listing wire value, including current P-code and any direct flow target.
     [[nodiscard]] JsonValue instruction_value(const core::Instruction& instruction,
-                                              const core::FunctionSnapshot* owner = nullptr) const {
-        auto pcode = instruction_pcode(instruction);
+                                              const core::FunctionSnapshot* owner = nullptr,
+                                              bool bypass_pcode_cache = false) const {
+        auto pcode = instruction_pcode(instruction, bypass_pcode_cache);
         const core::BasicBlock* owning_block = nullptr;
         if (owner != nullptr)
             for (const auto& block : owner->blocks) {
@@ -2824,6 +2834,631 @@ private:
             [this](std::string_view address, bool enabled, std::optional<std::string_view> session, bool one_shot) {
                 synchronize_listing_address(address, enabled, session, one_shot);
             }}};
+    }
+
+    /// Identifies the loaded module that belongs to the analyzed PE for one explicitly selected debugger session.
+    /// @param session_id Stable debugger-session identity supplied with the runtime listing request.
+    /// @return Module metadata whose base and size bound every runtime address used by this listing page.
+    /// @throws RpcError When the session is not stopped or does not contain the analyzed executable.
+    [[nodiscard]] JsonValue debug_image_module(std::string_view session_id) {
+        if (project_state_.descriptor.binaryPath.empty() || query_state_.preferred_image_base == 0U)
+            throw RpcError{-32002, "The analyzed image has no runtime address mapping."};
+
+        const auto session_state = debug_sessions_.handle(
+            "debug/session/state", object({{"sessionId", std::string{session_id}}}));
+        const auto& session = session_state.at("session");
+        const auto kind = session.at("kind").string();
+        if ((kind != "live" && kind != "trace") || session.at("state").string() != "stopped")
+            throw RpcError{-32002, "Runtime listing overlays require a stopped live or trace session."};
+        const auto modules = debug_sessions_.handle(
+            "debug/session/modules", object({{"sessionId", std::string{session_id}}}));
+        /// Canonicalizes Windows and DbgEng path spellings before checking module ownership.
+        const auto normalized_path = [this](std::string_view value) {
+            auto path = std::filesystem::path{value}.lexically_normal().generic_string();
+            std::ranges::replace(path, '\\', '/');
+            return lower(std::move(path));
+        };
+        const auto expected_path = normalized_path(project_state_.descriptor.binaryPath);
+        const std::filesystem::path project_path{project_state_.descriptor.binaryPath};
+        const auto expected_filename = lower(project_path.filename().generic_string());
+        const auto expected_module_name = lower(project_path.stem().generic_string());
+        const JsonValue* matching_module = nullptr;
+        for (const auto& module : modules.array()) {
+            if (const auto* path = module.find("path"); path != nullptr && path->is_string() &&
+                normalized_path(path->string()) == expected_path) {
+                matching_module = &module;
+                break;
+            }
+        }
+
+        if (matching_module == nullptr) {
+            // Some providers report only a module basename; qualify it against the selected session's process image.
+            const auto* process_state = session_state.find("process");
+            const auto* process_image = process_state == nullptr ? nullptr : process_state->find("image");
+            if (process_image != nullptr && process_image->is_string()) {
+                if (normalized_path(process_image->string()) == expected_path) {
+                    for (const auto& module : modules.array()) {
+                        const std::filesystem::path module_path{module.at("path").string()};
+                        if (module_path.has_parent_path() ||
+                            lower(module_path.filename().generic_string()) != expected_filename ||
+                            lower(module.at("name").string()) != expected_module_name)
+                            continue;
+                        matching_module = &module;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (matching_module == nullptr)
+            throw RpcError{-32002, "The selected debugger session does not contain the analyzed executable."};
+        const auto size = matching_module->at("size").integer();
+        if (size <= 0)
+            throw RpcError{-32002, "The analyzed executable has no valid mapped runtime size."};
+        const auto base = parse_address(matching_module->at("base").string());
+        const auto unsigned_size = static_cast<std::uint64_t>(size);
+        if (unsigned_size - 1U > std::numeric_limits<std::uint64_t>::max() - base.offset)
+            throw RpcError{-32002, "The analyzed executable runtime range overflows the address space."};
+        return *matching_module;
+    }
+
+    /// Decodes a debugger memory response without assuming that a partial transfer contains the full request.
+    /// @param encoded Hexadecimal byte sequence returned by the selected debugger session.
+    /// @return Exact transferred bytes in address order.
+    /// @throws RpcError When the debugger response is malformed.
+    [[nodiscard]] static std::vector<std::uint8_t> parse_runtime_bytes(std::string_view encoded) {
+        // The debugger RPC contract prefixes every hexadecimal memory buffer with `0x`; accept it before scanning digits.
+        if (encoded.starts_with("0x") || encoded.starts_with("0X"))
+            encoded.remove_prefix(2U);
+        std::vector<std::uint8_t> result;
+        result.reserve(encoded.size() / 2U);
+        int high_nibble = -1;
+        for (const auto character : encoded) {
+            if (std::isspace(static_cast<unsigned char>(character)) != 0)
+                continue;
+            /// Converts one accepted hexadecimal digit while rejecting every other non-whitespace byte.
+            const auto nibble = [](char value) -> int {
+                if (value >= '0' && value <= '9')
+                    return value - '0';
+                if (value >= 'a' && value <= 'f')
+                    return value - 'a' + 10;
+                if (value >= 'A' && value <= 'F')
+                    return value - 'A' + 10;
+                return -1;
+            }(character);
+            if (nibble < 0)
+                throw RpcError{-32001, "Debugger memory response contained malformed hexadecimal bytes."};
+            if (high_nibble < 0) {
+                high_nibble = nibble;
+            } else {
+                result.push_back(static_cast<std::uint8_t>((high_nibble << 4) | nibble));
+                high_nibble = -1;
+            }
+        }
+        if (high_nibble >= 0)
+            throw RpcError{-32001, "Debugger memory response contained an incomplete byte."};
+        return result;
+    }
+
+    /// Formats one runtime data value from its canonical type descriptor and current target bytes.
+    /// @param type_id Canonical type identity attached to the listing value.
+    /// @param type_kind Listing category used when a symbol has no stored type descriptor.
+    /// @param bytes Exact bytes read from the selected target session.
+    /// @return A bounded scalar spelling, an aggregate-empty value, or hexadecimal bytes when type facts are absent.
+    [[nodiscard]] std::string runtime_data_value(std::string_view type_id, std::string_view type_kind,
+                                                std::span<const std::uint8_t> bytes) const {
+        if (bytes.empty())
+            return {};
+        if (type_kind == "string") {
+            std::string result{"\""};
+            for (const auto byte : bytes) {
+                if (byte == 0U)
+                    break;
+                // Escape delimiters and non-printable bytes so runtime strings stay a single readable listing value.
+                if (byte == static_cast<std::uint8_t>('"') || byte == static_cast<std::uint8_t>('\\')) {
+                    result.push_back('\\');
+                    result.push_back(static_cast<char>(byte));
+                } else if (byte >= 0x20U && byte <= 0x7eU) {
+                    result.push_back(static_cast<char>(byte));
+                } else {
+                    result += std::format("\\x{:02x}", byte);
+                }
+                if (result.size() >= 512U) {
+                    result += "...";
+                    break;
+                }
+            }
+            result.push_back('"');
+            return result;
+        }
+        // Runtime scalar bytes use target little-endian order, matching PE and Windows process memory.
+        const auto raw_hex = [&] {
+            if (bytes.size() > sizeof(std::uint64_t))
+                return std::string{"0x"} + bytes_string(bytes);
+            std::uint64_t value{};
+            for (std::size_t index = 0; index < bytes.size(); ++index)
+                value |= static_cast<std::uint64_t>(bytes[index]) << (index * 8U);
+            return std::format("0x{:x}", value);
+        };
+        // Scalar formatting is deliberately limited to eight bytes; larger values remain a hexadecimal byte string.
+        const auto raw_integer = [&]() -> std::optional<std::uint64_t> {
+            if (bytes.empty() || bytes.size() > sizeof(std::uint64_t))
+                return std::nullopt;
+            std::uint64_t value{};
+            for (std::size_t index = 0; index < bytes.size(); ++index)
+                value |= static_cast<std::uint64_t>(bytes[index]) << (index * 8U);
+            return value;
+        };
+
+        auto type = project_state_.facade && !type_id.empty()
+                        ? project_state_.facade->query()->data_type(type_id)
+                        : std::optional<core::DataTypeDescriptor>{};
+        std::set<std::string> visited_types;
+        // Typedef chains are presentation aliases; the terminal descriptor carries the storage interpretation.
+        while (type && type->kind == core::DataTypeKind::typedef_type &&
+               !type->element_type.empty() && visited_types.insert(type->id).second)
+            type = project_state_.facade->query()->data_type(type->element_type);
+
+        const auto numeric = raw_integer();
+        if (type && type->kind == core::DataTypeKind::structure)
+            return {};
+        if (type && type->kind == core::DataTypeKind::union_type)
+            return {};
+        if (type && type->kind == core::DataTypeKind::boolean && numeric)
+            return *numeric == 0U ? "false" : "true";
+        if (type && type->kind == core::DataTypeKind::floating_point && numeric && bytes.size() == 4U)
+            return std::format("{:.6g}", std::bit_cast<float>(static_cast<std::uint32_t>(*numeric)));
+        if (type && type->kind == core::DataTypeKind::floating_point && numeric && bytes.size() == 8U)
+            return std::format("{:.6g}", std::bit_cast<double>(*numeric));
+        if (type && type->kind == core::DataTypeKind::pointer && numeric)
+            return address_string(core::Address{core::AddressSpaceId{"ram"}, *numeric});
+        if (type && type->kind == core::DataTypeKind::enumeration && numeric) {
+            // Sign-extend only widths below 64 bits; an enum's declared signedness controls its wire value.
+            const auto value = type->signed_value && bytes.size() < sizeof(std::uint64_t) &&
+                                       (bytes.back() & 0x80U) != 0U
+                                   ? static_cast<std::int64_t>(*numeric | (~std::uint64_t{} << (bytes.size() * 8U)))
+                                   : static_cast<std::int64_t>(*numeric);
+            const auto member = std::ranges::find(type->enum_values, value, &core::DataTypeEnumValue::value);
+            if (member != type->enum_values.end())
+                return member->name;
+            return std::to_string(value);
+        }
+        if (type && type->kind == core::DataTypeKind::signed_integer && numeric) {
+            // Extend the target's most significant stored bit to preserve negative signed globals.
+            const auto value = bytes.size() < sizeof(std::uint64_t) && (bytes.back() & 0x80U) != 0U
+                                   ? static_cast<std::int64_t>(*numeric | (~std::uint64_t{} << (bytes.size() * 8U)))
+                                   : static_cast<std::int64_t>(*numeric);
+            return std::to_string(value);
+        }
+        if (type && type->kind == core::DataTypeKind::unsigned_integer && numeric)
+            return std::to_string(*numeric);
+        if (!type && type_kind == "pointer" && numeric && (bytes.size() == 4U || bytes.size() == 8U))
+            return address_string(core::Address{core::AddressSpaceId{"ram"}, *numeric});
+        return raw_hex();
+    }
+
+    /// Maps a canonical project data type to the listing's coarser display category.
+    /// @param kind Canonical data-type kind assigned by analysis or a user type edit.
+    /// @return Listing category used by the existing data-row renderer.
+    [[nodiscard]] static std::string listing_data_type_kind(core::DataTypeKind kind) {
+        switch (kind) {
+            case core::DataTypeKind::pointer:
+                return "pointer";
+            case core::DataTypeKind::array:
+                return "array";
+            case core::DataTypeKind::structure:
+            case core::DataTypeKind::union_type:
+                return "struct";
+            case core::DataTypeKind::enumeration:
+                return "enum";
+            case core::DataTypeKind::typedef_type:
+                return "typedef";
+            case core::DataTypeKind::void_type:
+            case core::DataTypeKind::boolean:
+            case core::DataTypeKind::signed_integer:
+            case core::DataTypeKind::unsigned_integer:
+            case core::DataTypeKind::floating_point:
+            case core::DataTypeKind::function_definition:
+            case core::DataTypeKind::unknown:
+                return "primitive";
+        }
+        return "primitive";
+    }
+
+    /// Builds stable child rows for a typed aggregate without materializing generated source.
+    /// @param type_id Canonical type identity assigned to the global object.
+    /// @param depth Current aggregate nesting depth, capped to protect malformed cyclic type graphs.
+    /// @return Direct structure or union fields with recursively represented aggregate children.
+    [[nodiscard]] JsonValue::Array listing_data_fields(std::string_view type_id, std::size_t depth = 0U) const {
+        JsonValue::Array fields;
+        // A malformed or recursive descriptor must not let a viewport request expand an unbounded type graph.
+        if (depth >= 8U || !project_state_.facade)
+            return fields;
+        const auto type = project_state_.facade->query()->data_type(type_id);
+        if (!type || (type->kind != core::DataTypeKind::structure && type->kind != core::DataTypeKind::union_type))
+            return fields;
+        fields.reserve(type->fields.size());
+        for (const auto& field : type->fields) {
+            auto children = listing_data_fields(field.type_id, depth + 1U);
+            fields.push_back(object({{"id", field.id},
+                                     {"name", field.name},
+                                     {"typeId", field.type_id},
+                                     {"typeName", type_name_for_id(field.type_id)},
+                                     {"offset", static_cast<std::int64_t>(field.offset)},
+                                     {"bytes", ""},
+                                     {"value", ""},
+                                     {"children", JsonValue{std::move(children)}}}));
+        }
+        return fields;
+    }
+
+    /// Rebuilds child values from their parent runtime byte slice while retaining stable field identities.
+    /// @param children Nested listing fields to update in place.
+    /// @param parent_bytes Runtime bytes for the containing aggregate.
+    void update_runtime_data_fields(JsonValue::Array& children,
+                                    std::span<const std::uint8_t> parent_bytes) const {
+        for (auto& child : children) {
+            const auto offset_value = child.at("offset").integer();
+            if (offset_value < 0 || static_cast<std::uint64_t>(offset_value) >= parent_bytes.size())
+                continue;
+            const auto offset = static_cast<std::size_t>(offset_value);
+            std::size_t declared_size{};
+            if (project_state_.facade) {
+                const auto& type_id = child.at("typeId").string();
+                const auto type = project_state_.facade->query()->data_type(type_id);
+                if (type)
+                    declared_size = type->size;
+            }
+            if (declared_size == 0U) {
+                // Legacy fields may lack resolvable types; their existing serialized byte text still bounds the read.
+                const auto& previous_bytes = child.at("bytes").string();
+                bool inside_byte{};
+                for (const auto character : previous_bytes) {
+                    if (std::isxdigit(static_cast<unsigned char>(character)) != 0) {
+                        if (!inside_byte) {
+                            ++declared_size;
+                            inside_byte = true;
+                        }
+                    } else {
+                        inside_byte = false;
+                    }
+                }
+            }
+            if (declared_size == 0U)
+                continue;
+            const auto available_size = std::min(declared_size, parent_bytes.size() - offset);
+            const auto field_bytes = parent_bytes.subspan(offset, available_size);
+            auto& fields = child.object();
+            fields["bytes"] = bytes_string(field_bytes);
+            const auto runtime_value = runtime_data_value(child.at("typeId").string(), {}, field_bytes);
+            fields["runtimeValue"] = runtime_value;
+            if (auto* nested = child.find("children"); nested != nullptr && nested->is_array())
+                update_runtime_data_fields(nested->array(), field_bytes);
+        }
+    }
+
+    /// Re-decodes one static listing page from the explicitly selected debugger session.
+    /// @param params Image and bounded page request, optionally carrying a debugger session identity.
+    /// @return Static rows when no session is selected, otherwise the same rows overlaid with session memory facts.
+    /// @throws RpcError When the session cannot be mapped to this image or a debugger memory request fails.
+    [[nodiscard]] JsonValue listing_range(const JsonValue& params) {
+        auto response = listing_rpc_service().listing_range(params);
+        const auto* session_parameter = params.find("debugSessionId");
+        if (session_parameter == nullptr)
+            return response;
+        if (!session_parameter->is_string() || session_parameter->string().empty() ||
+            session_parameter->string().size() > 256U)
+            throw RpcError{-32602, "debugSessionId must be a non-empty debugger session identity."};
+
+        telemetry::Span span{"rpc.listing.runtime_overlay", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        span.attribute("recode.listing.runtime_overlay", true);
+        auto session_id = session_parameter->string();
+        std::string_view failure_stage{"module_resolution"};
+        try {
+            const auto module = debug_image_module(session_id);
+            const auto runtime_base = parse_address(module.at("base").string()).offset;
+            const auto module_size = static_cast<std::uint64_t>(module.at("size").integer());
+            const auto image_base = query_state_.preferred_image_base;
+            const auto maximum_read_size = static_cast<std::size_t>(1024U * 1024U);
+            const auto maximum_span_size = static_cast<std::size_t>(64U * 1024U);
+            const auto coalesce_gap = std::uint64_t{32U};
+
+            /// Associates one bounded session-memory read with its canonical row and decode address.
+            struct RuntimeListingTarget final {
+                /// Index into the response's listing row array.
+                std::size_t entry_index{};
+                /// Runtime virtual address from which this target's bytes are read.
+                std::uint64_t runtime_address{};
+                /// Static preferred-image address passed to Sleigh for relative operand formatting.
+                core::Address static_address;
+                /// Maximum number of bytes needed to render this row.
+                std::size_t size{};
+                /// Whether the row must be decoded as a machine instruction.
+                bool instruction{};
+            };
+
+            /// Coalesces nearby session reads without crossing a bounded transport request size.
+            struct RuntimeListingSpan final {
+                /// First runtime address covered by this read.
+                std::uint64_t start{};
+                /// Exclusive runtime address after the final byte covered by this read.
+                std::uint64_t end{};
+                /// Target indexes whose byte ranges are covered by this span.
+                std::vector<std::size_t> target_indexes;
+            };
+
+            auto& entries = response.at("entries").array();
+            failure_stage = "listing_metadata";
+            const auto data_objects = project_state_.facade ? project_state_.facade->query()->data_objects()
+                                                            : std::vector<core::DataObject>{};
+            for (auto& entry : entries) {
+                const auto* kind = entry.find("kind");
+                const auto* address = entry.find("address");
+                if (kind == nullptr || !kind->is_string() || kind->string() != "data" || address == nullptr ||
+                    !address->is_string())
+                    continue;
+                const auto static_address = parse_address(address->string());
+                const auto data_object = std::ranges::find_if(data_objects, [&](const auto& candidate) {
+                    return candidate.range.start == static_address;
+                });
+                if (data_object == data_objects.end())
+                    continue;
+                auto type_id = data_object->type.value();
+                if (static_address.space.name() == "ram") {
+                    const auto global_id = global_symbol_id(static_address.space.name(), static_address.offset);
+                    if (const auto override = source_state_.global_type_overrides.find(global_id);
+                        override != source_state_.global_type_overrides.end())
+                        type_id = override->second;
+                }
+                const auto type = project_state_.facade->query()->data_type(type_id);
+                if (!type)
+                    continue;
+
+                // A PE data descriptor supplies the object's real storage width and type; symbol rows alone only name its address.
+                auto& fields = entry.object();
+                fields["dataTypeId"] = type_id;
+                fields["dataTypeName"] = type_name_for_id(type_id);
+                fields["dataTypeKind"] = data_object->string_value ? "string" : listing_data_type_kind(type->kind);
+                if (type->size > 0U)
+                    fields["byteLength"] = static_cast<std::int64_t>(type->size);
+                auto children = listing_data_fields(type_id);
+                fields["expandable"] = !children.empty();
+                fields["children"] = JsonValue{std::move(children)};
+            }
+
+            failure_stage = "target_planning";
+            std::vector<RuntimeListingTarget> targets;
+            targets.reserve(entries.size());
+            for (std::size_t entry_index = 0U; entry_index < entries.size(); ++entry_index) {
+                auto& entry = entries[entry_index];
+                const auto* kind = entry.find("kind");
+                const auto* address = entry.find("address");
+                if (kind == nullptr || !kind->is_string() || address == nullptr || !address->is_string())
+                    continue;
+                const bool instruction = kind->string() == "instruction";
+                if (!instruction && kind->string() != "data")
+                    continue;
+                const auto static_address = parse_address(address->string());
+                if (static_address.offset < image_base)
+                    continue;
+                // Convert preferred-image VA to RVA, then relocate that RVA using this session's own module base.
+                const auto rva = static_address.offset - image_base;
+                if (rva >= module_size || rva > (std::numeric_limits<std::uint64_t>::max)() - runtime_base)
+                    continue;
+                // Sleigh needs at most the architecture's maximum instruction width; data uses its declared type width.
+                auto size = instruction ? std::size_t{15U}
+                                        : static_cast<std::size_t>(std::max<std::int64_t>(
+                                              0, entry.at("byteLength").integer()));
+                if (!instruction && project_state_.facade) {
+                    const auto type_id = entry.find("dataTypeId");
+                    if (type_id != nullptr && type_id->is_string()) {
+                        const auto type = project_state_.facade->query()->data_type(type_id->string());
+                        if (type && type->size > 0U)
+                            size = std::max(size, static_cast<std::size_t>(type->size));
+                    }
+                    if (const auto* type_kind = entry.find("dataTypeKind");
+                        type_kind != nullptr && type_kind->is_string() && type_kind->string() == "pointer") {
+                        const auto pointer_size = project_state_.descriptor.architecture.find("64") != std::string::npos
+                                                      ? std::size_t{8U}
+                                                      : std::size_t{4U};
+                        size = std::max(size, pointer_size);
+                    }
+                }
+                size = std::min(size, maximum_span_size);
+                size = std::min(size, static_cast<std::size_t>(module_size - rva));
+                if (size == 0U)
+                    continue;
+                targets.push_back(RuntimeListingTarget{entry_index, runtime_base + rva, static_address, size,
+                                                       instruction});
+            }
+
+            std::ranges::sort(targets, {}, &RuntimeListingTarget::runtime_address);
+            std::vector<RuntimeListingSpan> spans;
+            for (std::size_t target_index = 0U; target_index < targets.size(); ++target_index) {
+                const auto& target = targets[target_index];
+                const auto end = target.runtime_address + target.size;
+                // Nearby addresses share one backend memory request, but the span limit prevents a page from becoming unbounded.
+                const bool joins_previous = !spans.empty() &&
+                    (target.runtime_address <= spans.back().end ||
+                     target.runtime_address - spans.back().end <= coalesce_gap) &&
+                    end - spans.back().start <= maximum_span_size;
+                if (!joins_previous) {
+                    spans.push_back(RuntimeListingSpan{target.runtime_address, end, {target_index}});
+                } else {
+                    spans.back().end = std::max(spans.back().end, end);
+                    spans.back().target_indexes.push_back(target_index);
+                }
+            }
+
+            span.attribute("recode.listing.runtime_overlay.memory_read_count",
+                           static_cast<std::int64_t>(spans.size()));
+            std::size_t updated_rows{};
+            std::size_t fallback_rows{};
+            // A single decoder or type-formatting failure must not discard live bytes already read for the page.
+            const auto show_runtime_data_bytes = [](JsonValue& entry,
+                                                    std::span<const std::uint8_t> runtime_bytes) {
+                auto& fields = entry.object();
+                fields["bytes"] = bytes_string(runtime_bytes);
+                fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
+                fields["runtimeValue"] = std::string{"0x"} + bytes_string(runtime_bytes);
+                fields["runtimeOverlay"] = true;
+            };
+            // Raw instruction fallback keeps modified bytes visible without pairing them with PE assembly or P-code.
+            const auto show_runtime_instruction_byte = [this](JsonValue& entry,
+                                                              std::span<const std::uint8_t> runtime_bytes) {
+                const auto first_byte = runtime_bytes.first(1U);
+                auto& fields = entry.object();
+                fields["bytes"] = bytes_string(first_byte);
+                fields["byteLength"] = std::int64_t{1};
+                fields["mnemonic"] = "DB";
+                fields["operands"] = runtime_data_value({}, {}, first_byte);
+                fields["pcode"] = JsonValue::Array{};
+                fields.erase("branchTarget");
+                fields.erase("branchKind");
+                fields["runtimeOverlay"] = true;
+            };
+            for (const auto& read_span : spans) {
+                const auto size = static_cast<std::size_t>(read_span.end - read_span.start);
+                if (size == 0U || size > maximum_read_size)
+                    continue;
+                failure_stage = "memory_read";
+                const auto memory = debug_sessions_.handle(
+                    "debug/session/memory/read",
+                    object({{"sessionId", session_id},
+                            {"address", address_string(core::Address{core::AddressSpaceId{"ram"}, read_span.start})},
+                            {"size", static_cast<std::int64_t>(size)}}));
+                failure_stage = "memory_response";
+                const auto transferred = memory.at("transferredSize").integer();
+                if (transferred <= 0)
+                    continue;
+                const auto bytes = parse_runtime_bytes(memory.at("hexBytes").string());
+                // Honor both debugger-reported and decoded byte counts because process reads can stop at a page boundary.
+                const auto transferred_size = std::min(static_cast<std::size_t>(transferred), bytes.size());
+                for (const auto target_index : read_span.target_indexes) {
+                    const auto& target = targets[target_index];
+                    const auto offset = static_cast<std::size_t>(target.runtime_address - read_span.start);
+                    if (offset >= transferred_size)
+                        continue;
+                    const auto available_size = std::min(target.size, transferred_size - offset);
+                    const auto runtime_bytes = std::span<const std::uint8_t>{bytes}.subspan(offset, available_size);
+                    if (runtime_bytes.empty())
+                        continue;
+                    auto& entry = entries[target.entry_index];
+                    if (!target.instruction) {
+                        try {
+                            auto& fields = entry.object();
+                            fields["bytes"] = bytes_string(runtime_bytes);
+                            fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
+                            fields["runtimeValue"] =
+                                runtime_data_value(entry.at("dataTypeId").string(),
+                                                   entry.at("dataTypeKind").string(), runtime_bytes);
+                            if (auto* children = entry.find("children"); children != nullptr && children->is_array())
+                                update_runtime_data_fields(children->array(), runtime_bytes);
+                            fields["runtimeOverlay"] = true;
+                        } catch (const std::exception&) {
+                            // Preserve target bytes as hex when a type descriptor cannot format this data row.
+                            show_runtime_data_bytes(entry, runtime_bytes);
+                            ++fallback_rows;
+                        }
+                        ++updated_rows;
+                        continue;
+                    }
+
+                    try {
+                        const core::contracts::DecodeRequest decode_request{
+                            target.static_address, core::Bytes{std::vector<std::uint8_t>{runtime_bytes.begin(),
+                                                                                        runtime_bytes.end()}},
+                            instruction_processor_context()};
+                        const auto decoded = project_state_.facade
+                                                 ? project_state_.facade->decode_instruction(decode_request)
+                                                 : core::Result<core::DecodedInstruction>{std::unexpected(
+                                                       core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                                         "The project decoder is unavailable."))};
+                        if (!decoded || decoded->length == 0U || decoded->length > runtime_bytes.size()) {
+                            // A hook may contain undecodable bytes, so show those bytes instead of stale PE decode facts.
+                            show_runtime_instruction_byte(entry, runtime_bytes);
+                            ++fallback_rows;
+                            ++updated_rows;
+                            continue;
+                        }
+
+                        auto live_instruction = core::materialize_decoded_instruction(*decoded, target.static_address);
+                        // Static function ownership remains useful for stable block presentation, while decode facts are live.
+                        const auto owner = std::ranges::find_if(query_state_.functions, [&](const auto& function) {
+                            return function.body.contains(target.static_address);
+                        });
+                        const auto live_value = instruction_value(
+                            live_instruction,
+                            owner == query_state_.functions.end() ? nullptr : &*owner,
+                            true);
+                        auto& live_fields = live_value.object();
+                        auto& entry_fields = entry.object();
+                        for (const auto field : {"bytes", "mnemonic", "operands", "pcode", "blockId", "isBlockEntry"})
+                            entry_fields[field] = live_fields.at(field);
+                        entry_fields["byteLength"] = static_cast<std::int64_t>(decoded->length);
+                        entry_fields["runtimeOverlay"] = true;
+                        if (const auto* branch_target = live_value.find("branchTarget"); branch_target != nullptr)
+                            entry_fields["branchTarget"] = *branch_target;
+                        else
+                            entry_fields.erase("branchTarget");
+                        if (const auto* branch_kind = live_value.find("branchKind"); branch_kind != nullptr)
+                            entry_fields["branchKind"] = *branch_kind;
+                        else
+                            entry_fields.erase("branchKind");
+                    } catch (const std::exception&) {
+                        // Decoder exceptions are row-local; keep the rest of this session's listing useful.
+                        show_runtime_instruction_byte(entry, runtime_bytes);
+                        ++fallback_rows;
+                    }
+                    ++updated_rows;
+                }
+            }
+            response.object()["debugSessionId"] = session_id;
+            span.attribute("recode.listing.runtime_overlay.row_count", static_cast<std::int64_t>(updated_rows));
+            span.attribute("recode.listing.runtime_overlay.fallback_row_count",
+                           static_cast<std::int64_t>(fallback_rows));
+            span.result(fallback_rows == 0U ? "ok" : "partial");
+            telemetry::log(fallback_rows == 0U ? telemetry::Severity::debug : telemetry::Severity::warning,
+                           "listing", fallback_rows == 0U ? "Runtime listing page overlaid"
+                                                         : "Runtime listing page used raw-byte fallbacks",
+                           std::array{telemetry::Field{"recode.listing.runtime_overlay.row_count",
+                                                       static_cast<std::int64_t>(updated_rows)},
+                                      telemetry::Field{"recode.listing.runtime_overlay.memory_read_count",
+                                                       static_cast<std::int64_t>(spans.size())},
+                                      telemetry::Field{"recode.listing.runtime_overlay.fallback_row_count",
+                                                       static_cast<std::int64_t>(fallback_rows)}});
+            return response;
+        } catch (const RpcError& error) {
+            span.attribute("recode.listing.runtime_overlay.failure_stage", failure_stage);
+            span.attribute("recode.error.code", error.code());
+            span.fail("Runtime listing overlay could not read and decode the selected session");
+            telemetry::log(telemetry::Severity::error, "listing", "Runtime listing overlay failed",
+                           std::array{telemetry::Field{"recode.error.category",
+                                                       std::string{"runtime_listing_overlay"}},
+                                      telemetry::Field{"recode.listing.runtime_overlay.failure_stage",
+                                                       std::string{failure_stage}},
+                                      telemetry::Field{"recode.error.code", error.code()}});
+            throw;
+        } catch (const std::exception& error) {
+            span.attribute("recode.listing.runtime_overlay.failure_stage", failure_stage);
+            span.exception("std.exception", error.what());
+            telemetry::log(telemetry::Severity::error, "listing", "Runtime listing overlay threw an exception",
+                           std::array{telemetry::Field{"recode.error.category",
+                                                       std::string{"runtime_listing_overlay"}},
+                                      telemetry::Field{"recode.listing.runtime_overlay.failure_stage",
+                                                       std::string{failure_stage}}});
+            throw;
+        } catch (...) {
+            span.attribute("recode.listing.runtime_overlay.failure_stage", failure_stage);
+            span.exception("unknown", "Runtime listing overlay threw a non-standard exception");
+            telemetry::log(telemetry::Severity::error, "listing", "Runtime listing overlay threw a non-standard exception",
+                           std::array{telemetry::Field{"recode.error.category",
+                                                       std::string{"runtime_listing_overlay"}},
+                                      telemetry::Field{"recode.listing.runtime_overlay.failure_stage",
+                                                       std::string{failure_stage}}});
+            throw;
+        }
     }
 
     /// Installs or removes one persisted static listing breakpoint in every matching live process session.
