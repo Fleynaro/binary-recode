@@ -278,6 +278,11 @@ project returns `-32001`.
 | `source/refreshEntity` | `RefreshEntityRequest`: `entityId`. | `MutationResponse` after regenerating the selected entity's source. |
 | `symbol/references` | `SymbolReferencesRequest`: `symbolId`. | `SourceLocationReference[]`, each containing document path, exact range, entity type/ID, name, and `isDeclaration`. Results are gathered from generated source maps. Exact function names, global names, owned type/field declarations, and earliest local/parameter tokens are marked as declarations; global declaration type tokens are excluded from variable references. |
 
+For generated function sources, each instruction mapping first uses the statement containing its exact primary Clang
+operation reference. When one machine address has several distinct primary operations, the last operation in sequence
+order owns the mapping; repeated appearances of that same operation retain the first source occurrence. A debugger
+statement anchor is the next fallback, followed by the most specific exact markup span.
+
 ### Data Types and Type Files
 
 `DataTypeKindWire` is one of `primitive`, `pointer`, `array`, `struct`, `union`, `enum`, `typedef`, or `function-signature`. A `TypeDetail` includes identity/name/kind, path/category/declared size/alignment, `computedSize` for the maximum field end before synthesized padding, fields and enum values, optional pointer/array target metadata or function signature, dependency references, optional generated `fileBinding`, and revision. A field contains ID/name/type ID, byte offset and backend-derived storage length, optional bit layout/ordinal/comment. Type mutations ignore a submitted field length and derive it from the referenced type; by-value self references and fields whose type has no known positive size are rejected. Enum values are decimal strings to preserve signed 64-bit values. Generated type files are backend-owned read-only headers.
