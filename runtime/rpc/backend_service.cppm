@@ -1949,7 +1949,7 @@ private:
     }
 
     /// Refreshes indexed views from the canonical projection and optionally preserves unaffected source artifacts.
-    /// @param preserve_source_artifacts Keeps cached generated source for entities outside a scoped overlay mutation.
+    /// @param preserve_source_artifacts Keeps cached generated source for unaffected functions after a scoped mutation.
     void refresh_model(bool preserve_source_artifacts = false) {
         query_state_.instructions.clear();
         query_state_.function_index_by_entry.clear();
@@ -2072,7 +2072,7 @@ private:
         }
     }
 
-    /// Evicts generated source for one function after a parameter or local name overlay changes.
+    /// Evicts generated source for one function after a scoped edit changes its body or declaration.
     /// @param function_id Stable ID of the function whose source artifact must be regenerated.
     void invalidate_function_source_artifacts(std::string_view function_id) {
         source_state_.repository.invalidate_function(function_id);
@@ -2592,7 +2592,9 @@ private:
                 [this](const core::FunctionSnapshot& function, std::string_view source) {
                     return function_signature_for_source(function, source);
                 },
-            .refresh_model = [this] { refresh_model(); },
+            .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
+            .invalidate_function_source_artifacts =
+                [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
             .type_mutation_result =
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
                     return type_mutation_result(std::move(id), revision, std::move(affected_type_id));
@@ -2808,7 +2810,9 @@ private:
     /// @param background_generation Starts/reuses nonblocking materialization instead of awaiting missing functions.
     /// @return Canonical generated file inventory and current function-generation progress.
     [[nodiscard]] JsonValue source_tree(bool background_generation = false) {
-        if (!project_state_.facade)
+        telemetry::Span span{"source.tree", telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
+        if (!project_state_.facade) {
+            span.result("no_project");
             return object({{"rootRelativePath", "recode"},
                            {"rootPath", ""},
                            {"sourceVersion", std::int64_t{0}},
@@ -2819,6 +2823,7 @@ private:
                                                   {"errors", JsonValue::Array{}}})},
                            {"removedFiles", JsonValue::Array{}},
                            {"files", JsonValue::Array{}}});
+        }
 
         const auto query = project_state_.facade->query();
         const auto types = query->data_types();
@@ -2946,6 +2951,16 @@ private:
             synchronous_generation ? query_state_.functions.size() : source_state_.generation_completed_functions,
             synchronous_generation ? query_state_.functions.size() : source_state_.generation_total_functions,
             source_state_.generation_errors};
+        // These bounded counts make cache misses visible without attaching function IDs or source contents to telemetry.
+        span.attribute("recode.source.tree.function_count",
+                       static_cast<std::int64_t>(query_state_.functions.size()));
+        span.attribute("recode.source.tree.pending_function_count", static_cast<std::int64_t>(pending_keys.size()));
+        span.attribute("recode.source.tree.reusable_function_count",
+                       static_cast<std::int64_t>(query_state_.functions.size() - pending_keys.size()));
+        span.attribute("recode.source.tree.generation_mode",
+                       source_state_.generation_pending ? "background"
+                       : synchronous_generation         ? "synchronous"
+                                                        : "cached");
         const source::SourceTreeContext context{
             .project_root = std::filesystem::path(project_state_.descriptor.rootPath),
             .source_version = current_source_version,
@@ -3022,6 +3037,7 @@ private:
             for (const auto& function : query_state_.functions)
                 source_state_.materialized_function_ids.insert(function.key.entity.value());
         }
+        span.result(generation_state);
         return tree;
     }
 
@@ -3225,7 +3241,17 @@ private:
             const auto failures = source_state_.generation_errors.size();
             span.attribute("recode.source.generation.function_count", static_cast<std::int64_t>(functions.size()));
             span.attribute("recode.source.generation.failure_count", static_cast<std::int64_t>(failures));
-            span.result(failures == 0U ? "complete" : "partial");
+            const auto outcome = failures == 0U ? "complete" : "partial";
+            span.result(outcome);
+            // One aggregate lifecycle record shows whether background generation completed or degraded without
+            // turning per-function identities or failures into high-cardinality log fields.
+            telemetry::log(failures == 0U ? telemetry::Severity::info : telemetry::Severity::warning, "source",
+                           "Background generated-source pass finished",
+                           std::array{telemetry::Field{"recode.source.generation.outcome", outcome},
+                                      telemetry::Field{"recode.source.generation.function_count",
+                                                       static_cast<std::int64_t>(functions.size())},
+                                      telemetry::Field{"recode.source.generation.failure_count",
+                                                       static_cast<std::int64_t>(failures)}});
             try {
                 static_cast<void>(source_tree(true));
             } catch (const std::exception& error) {

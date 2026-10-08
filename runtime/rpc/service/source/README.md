@@ -21,9 +21,12 @@ complete. A status endpoint reports progress/errors, and the manifest lets later
 opens reuse the finished tree without re-decompilation.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
-rename overlays. `BackendService` retains canonical query adaptation,
-decompiler scheduling, resource ownership, and the lock-scoped callbacks
-consumed by these services.
+rename overlays. Function-scoped body, signature, comment, and symbol edits
+preserve cached artifacts for unrelated functions and invalidate the edited
+function so its generated files are refreshed on demand. Broader project/type
+mutations retain their wider invalidation scope. `BackendService` retains
+canonical query adaptation, decompiler scheduling, resource ownership, and the
+lock-scoped callbacks consumed by these services.
 
 ## Navigation
 
