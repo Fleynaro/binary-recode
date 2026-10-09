@@ -274,6 +274,37 @@ struct MediaMatch {
     return *length + 8U;
 }
 
+/// Quickly rejects byte positions that cannot begin any supported media container.
+/// @param bytes Candidate suffix beginning at the current mapped address.
+/// @return True when at least one format parser's required header signature matches.
+[[nodiscard]] bool has_media_signature(std::span<const std::uint8_t> bytes) noexcept {
+    constexpr std::array<std::uint8_t, 8> png_signature{0x89U, 0x50U, 0x4eU, 0x47U, 0x0dU, 0x0aU, 0x1aU, 0x0aU};
+    if (bytes.size() >= 6U &&
+        (std::memcmp(bytes.data(), "GIF87a", 6U) == 0 || std::memcmp(bytes.data(), "GIF89a", 6U) == 0)) {
+        return true;
+    }
+    if (bytes.size() >= png_signature.size() && std::equal(png_signature.begin(), png_signature.end(), bytes.begin())) {
+        return true;
+    }
+    if (bytes.size() >= 11U && bytes[0] == 0xffU && bytes[1] == 0xd8U && bytes[2] == 0xffU && bytes[6] == 'J' &&
+        bytes[7] == 'F' && bytes[8] == 'I' && bytes[9] == 'F' && bytes[10] == 0U) {
+        return true;
+    }
+    if (bytes.size() >= 16U && std::memcmp(bytes.data(), "RIFF", 4U) == 0 &&
+        std::memcmp(bytes.data() + 8U, "WAVEfmt", 7U) == 0) {
+        return true;
+    }
+    if (bytes.size() >= 18U && std::memcmp(bytes.data(), "MThd", 4U) == 0 &&
+        std::memcmp(bytes.data() + 14U, "MTrk", 4U) == 0) {
+        return true;
+    }
+    if (bytes.size() >= 12U && std::memcmp(bytes.data(), ".snd", 4U) == 0) {
+        return true;
+    }
+    return bytes.size() >= 12U && std::memcmp(bytes.data(), "FORM", 4U) == 0 &&
+           (std::memcmp(bytes.data() + 8U, "AIFF", 4U) == 0 || std::memcmp(bytes.data() + 8U, "AIFC", 4U) == 0);
+}
+
 /// Returns every media validation that succeeds at one mapped address.
 [[nodiscard]] std::vector<MediaMatch> identify_media(std::span<const std::uint8_t> bytes) {
     std::vector<MediaMatch> matches;
@@ -324,7 +355,12 @@ AnalyzerDescriptor EmbeddedMediaAnalyzer::descriptor() const {
     return {"Embedded Media", 200, {EventKind::memory_added}, {}};
 }
 
-/// Searches every loaded initialized region and applies the first valid media datatype.
+/// Scans each initialized PE region once and applies validated media containers without copying every suffix.
+/// @param context Mutable analysis listing that owns mapped memory and receives accepted media records.
+/// @param events Events that triggered this pass; ignored because detection scans every initialized region.
+/// @param cancellation Cooperative stop token checked during each region scan.
+/// @sideeffect Adds validated media data and optional analysis bookmarks to context.
+/// @invariant Candidate spans begin at the same offset in the copied region as their preferred virtual addresses.
 void EmbeddedMediaAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                     CancellationToken& cancellation) {
     // Ported from Ghidra:
@@ -341,21 +377,29 @@ void EmbeddedMediaAnalyzer::analyze(AnalysisContext& context, std::span<const An
         if (!region.initialized || region.size == 0U) {
             continue;
         }
-        for (std::uint64_t offset = 0; offset < region.size; ++offset) {
+        // read_memory returns an owned copy; doing this once avoids allocating and copying the entire remaining
+        // section at every byte offset while preserving the parser's original suffix-bounded view.
+        const auto region_bytes = context.image().read_memory(region.start, region.size);
+        if (!region_bytes) {
+            continue;
+        }
+        const std::span<const std::uint8_t> bytes{*region_bytes};
+        for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
             if (cancellation.is_cancelled()) {
                 return;
             }
-            const Address address = region.start + offset;
+            const auto candidate_bytes = bytes.subspan(offset);
+            // Format parsers only need to run at exact signatures; this keeps the byte scan linear in region size.
+            if (!has_media_signature(candidate_bytes)) {
+                continue;
+            }
+            const Address address = region.start + static_cast<std::uint64_t>(offset);
             if (is_defined(context, address)) {
                 continue;
             }
-            const auto bytes = context.image().read_memory(address, region.size - offset);
-            if (!bytes) {
-                continue;
-            }
-            const auto matches = identify_media(*bytes);
+            const auto matches = identify_media(candidate_bytes);
             for (const auto& match : matches) {
-                if (match.size > bytes->size() ||
+                if (match.size > candidate_bytes.size() ||
                     context.image().find_memory_region(address, match.size) == std::nullopt) {
                     continue;
                 }
