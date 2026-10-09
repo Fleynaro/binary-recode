@@ -9,6 +9,10 @@ with fixture verification in [`tests/decompiler_switch_analysis_tests.cppm`](tes
 
 - **Complete:** Uses the existing native decompiler flow and C/control-flow artifacts.
 - **Complete:** Persists recovered switch destinations as analysis-source computed-jump references and the observable `switchD` label.
+- **Runtime optimization, behavior preserved:** each analyzer invocation now decompiles only distinct function entries
+  named by that invocation's function-added or function-changed events. The previous implementation revisited every
+  eligible function for every event, even when the event concerned one other function. Each eligible function still
+  receives switch analysis when its own add/change event is delivered.
 - **Partial:** The adapter currently supplies the x86-64 PE register/space description because `AnalysisContext` does not expose its architecture object.
 - **Partial:** The public `DecompilationResult` exposes control-flow text and raw instructions but not native `JumpTable` objects. The port therefore intersects printed native block starts with raw instructions; it does not reproduce private jump-table labels or normalization metadata.
 - **Pending:** A first-class public jump-table result would remove the text-artifact boundary and is required for exact parity on exotic multi-stage tables.
