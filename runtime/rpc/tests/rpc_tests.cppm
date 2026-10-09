@@ -21,6 +21,9 @@ import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.debugger.dto;
+import recode.runtime.api.project;
+import recode.runtime.project.config;
+import recode.runtime.project.runtime_core;
 import recode.core;
 import std;
 
@@ -33,6 +36,122 @@ namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
 namespace http = recode::runtime::rpc::http;
 namespace rpc_service = recode::runtime::rpc::service;
+namespace runtime_api = recode::runtime::api;
+namespace runtime_project = recode::runtime::project;
+
+/// Owns an isolated event-backed project so RPC serialization tests can publish durable hypotheses directly.
+class ScopedHypothesisRpcProject final {
+public:
+    /// Opens an empty project in a unique temporary directory for one service-boundary test.
+    /// @throws std::runtime_error when the event-backed project cannot be opened.
+    ScopedHypothesisRpcProject()
+        : directory_(std::filesystem::temp_directory_path() /
+                     ("recode-rpc-hypothesis-bytes-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))),
+          runtime_(std::make_shared<runtime_project::RuntimeCore>()) {
+        runtime_project::ProjectConfig config;
+        config.id = core::ProjectId{"rpc-hypothesis-bytes-" +
+                                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())};
+        config.directory = directory_;
+        auto opened = runtime_api::ProjectFacade::open(runtime_, std::move(config));
+        if (!opened) {
+            runtime_->shutdown();
+            throw std::runtime_error("Could not open hypothesis RPC test project: " + opened.error().message);
+        }
+        facade_ = std::move(*opened);
+    }
+
+    /// Closes the project and removes its temporary durable event history without throwing during test cleanup.
+    ~ScopedHypothesisRpcProject() {
+        if (facade_)
+            static_cast<void>(facade_->close());
+        if (runtime_)
+            runtime_->shutdown();
+        facade_.reset();
+        runtime_.reset();
+        std::error_code ignored;
+        std::filesystem::remove_all(directory_, ignored);
+    }
+
+    /// Returns the shared API facade used to seed events and serve immutable query snapshots.
+    [[nodiscard]] std::shared_ptr<runtime_api::ProjectFacade> facade() const {
+        return facade_;
+    }
+
+private:
+    /// Unique directory containing this helper's project log and projection state.
+    std::filesystem::path directory_;
+    /// Runtime owner whose event, worker, and session services outlive the project facade.
+    std::shared_ptr<runtime_project::RuntimeCore> runtime_;
+    /// Facade through which the test seeds durable hypothesis records and obtains query views.
+    std::shared_ptr<runtime_api::ProjectFacade> facade_;
+};
+
+/// Verifies the production struct-field RPC rejects a serialized page that crosses its fixed 1 MiB byte budget.
+TEST(RuntimeRpcHypothesis, StructFieldPageRejectsEncodedResponseAboveOneMiB) {
+    ScopedHypothesisRpcProject project;
+    const auto facade = project.facade();
+    ASSERT_TRUE(facade);
+
+    // The RPC DTO repeats the exact type subject for every candidate, so a valid near-bound subject makes an
+    // ordinary 256-row persisted page reliably cross the handler's total encoded-response limit.
+    const core::SubjectRef type_subject{std::string(4096U, 'T')};
+    const core::ScopeRef scope{"resource:rpc-hypothesis-byte-limit"};
+    std::vector<core::events::HypothesisEvent> events;
+    events.reserve(256U * 3U);
+    for (std::size_t index = 0; index < 256U; ++index) {
+        auto record = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{type_subject, index * 4U, 4U, std::nullopt, std::nullopt,
+                                               core::GuardPrecision::exact, {}},
+            scope);
+        ASSERT_TRUE(record) << (record ? "" : record.error().message);
+        auto derivation = core::DerivationRecord::create(record->id, "rpc-byte-limit-test.v1", {}, scope);
+        const auto derivation_id = derivation.id;
+        const core::SupportActivationId activation{"rpc-byte-limit:" + std::to_string(index)};
+        events.emplace_back(std::move(*record));
+        events.emplace_back(std::move(derivation));
+        events.emplace_back(core::events::HypothesisSupportActivation{derivation_id, activation});
+    }
+    const auto seeded = facade->publish_hypothesis_events(
+        events, facade->query()->hypothesis_query()->revision());
+    ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+
+    const std::vector<core::FunctionSnapshot> functions;
+    const std::vector<core::Instruction> instructions;
+    const std::map<core::Address, std::size_t> instruction_index;
+    const std::string image_id{"rpc-hypothesis-byte-limit-image"};
+    const std::uint64_t listing_version{};
+    const std::string project_id{"rpc-hypothesis-byte-limit-project"};
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::uint64_t source_revision{};
+    rpc_service::FunctionRpcContext context{
+        .functions = functions,
+        .instructions = instructions,
+        .instruction_index_by_address = instruction_index,
+        .image_id = image_id,
+        .listing_version = listing_version,
+        .facade = facade,
+        .project_id = project_id,
+        .variable_renames = variable_renames,
+        .parameter_symbol_names = parameter_symbol_names,
+        .source_revision = source_revision,
+    };
+    rpc_service::FunctionRpcService endpoint{std::move(context)};
+    const auto request = object({{"target", object({{"type", "typeOccurrence"},
+                                                     {"subject", type_subject.value()},
+                                                     {"level", "pointee"}})},
+                                 {"scope", scope.value()},
+                                 {"pageSize", std::int64_t{256}}});
+    // The encoded-item guard must reject before the handler can return a partial or oversized DTO page.
+    try {
+        const auto response = endpoint.hypothesis_struct_fields(request);
+        FAIL() << "The 256-candidate field page unexpectedly fit below 1 MiB: " << response.stringify().size();
+    } catch (const RpcError& error) {
+        EXPECT_EQ(error.code(), -32002);
+        EXPECT_NE(std::string{error.what()}.find("1 MiB"), std::string::npos);
+    }
+}
 
 /// Verifies HTTP header parsing normalizes lookup data and accepts an exact bounded request body length.
 TEST(RuntimeRpcHttp, ParsesAndNormalizesRequestHeaders) {
@@ -97,9 +216,12 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"highPcode/get"},
         std::string_view{"hypothesis/aggregate/build"},
         std::string_view{"hypothesis/aggregate/currentness"},
+        std::string_view{"hypothesis/aggregate/materialize"},
         std::string_view{"hypothesis/endpoint/field-accesses"},
+        std::string_view{"hypothesis/endpoint/array-fields"},
         std::string_view{"hypothesis/field/nominate"},
         std::string_view{"hypothesis/graph/neighborhood"},
+        std::string_view{"hypothesis/struct-fields"},
         std::string_view{"instruction/delete"},
         std::string_view{"instructions/get"},
         std::string_view{"listing/bookmark/create"},
@@ -633,6 +755,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"function/candidate/select"},
         std::string_view{"hypothesis/field/nominate"},
         std::string_view{"hypothesis/aggregate/build"},
+        std::string_view{"hypothesis/aggregate/materialize"},
         std::string_view{"listing/bookmark/create"},
         std::string_view{"listing/bookmark/update"},
         std::string_view{"listing/bookmark/delete"},
@@ -665,6 +788,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
     EXPECT_FALSE(Server::is_write_method("search/global"));
     EXPECT_FALSE(Server::is_write_method("function/candidates"));
     EXPECT_FALSE(Server::is_write_method("hypothesis/list"));
+    EXPECT_FALSE(Server::is_write_method("hypothesis/struct-fields"));
     EXPECT_FALSE(Server::is_write_method("decompiler/candidateGet"));
     EXPECT_FALSE(Server::is_write_method("hypothesis/graph/neighborhood"));
 }
@@ -680,6 +804,7 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
         std::string_view{"source/setComment"},
         std::string_view{"source/refreshEntity"},
         std::string_view{"function/candidate/select"},
+        std::string_view{"hypothesis/aggregate/materialize"},
         std::string_view{"type/create"},
         std::string_view{"type/update"},
         std::string_view{"type/delete"},
@@ -1068,7 +1193,7 @@ TEST(RuntimeRpcHighPcode, AbiHighValueCandidateSerializerPreservesExactUseIdenti
     EXPECT_TRUE(json.at("controlFlowOverapproximated").boolean());
 }
 
-/// Verifies target candidates keep raw call index and decimal-safe High target-use identities in their page row.
+/// Verifies storage, native function-spec, and resolved-constant target evidence retain distinct RPC payload shapes.
 TEST(RuntimeRpcHighPcode, AbiHighCallTargetSerializerPreservesTargetOperandIdentity) {
     const core::AbiHighCallTargetCandidate candidate{
         .raw_call_observation_index = 7U,
@@ -1084,6 +1209,7 @@ TEST(RuntimeRpcHighPcode, AbiHighCallTargetSerializerPreservesTargetOperandIdent
     EXPECT_EQ(json.at("highOperationId").string(), "18446744073709551615");
     EXPECT_EQ(json.at("highTargetValueId").integer(), 19);
     EXPECT_EQ(json.at("evidenceKind").string(), "storageOverlap");
+    EXPECT_TRUE(json.at("resolvedConstantValue").is_null());
     ASSERT_EQ(json.at("matchedStoragePieces").array().size(), 1U);
     EXPECT_EQ(json.at("matchedStoragePieces").array().front().at("offset").string(), "64");
     EXPECT_EQ(json.at("matchedStoragePieces").array().front().at("sizeBytes").integer(), 8);
@@ -1097,6 +1223,18 @@ TEST(RuntimeRpcHighPcode, AbiHighCallTargetSerializerPreservesTargetOperandIdent
         rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{function_spec_candidate});
     EXPECT_EQ(function_spec_json.at("evidenceKind").string(), "nativeFunctionSpec");
     EXPECT_TRUE(function_spec_json.at("matchedStoragePieces").array().empty());
+    EXPECT_TRUE(function_spec_json.at("resolvedConstantValue").is_null());
+
+    // A computed CALLIND association carries its proven address separately from target storage bytes.
+    auto constant_candidate = candidate;
+    constant_candidate.evidence_kind = core::AbiHighCallTargetEvidenceKind::high_constant_value;
+    constant_candidate.matched_storage_pieces.clear();
+    constant_candidate.resolved_constant_value = 0x2000U;
+    const auto constant_json =
+        rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{constant_candidate});
+    EXPECT_EQ(constant_json.at("evidenceKind").string(), "highConstantValue");
+    EXPECT_TRUE(constant_json.at("matchedStoragePieces").array().empty());
+    EXPECT_EQ(constant_json.at("resolvedConstantValue").string(), "8192");
 }
 
 /// Verifies may-flow rows retain candidate writers and barriers with decimal-safe graph-local IDs.

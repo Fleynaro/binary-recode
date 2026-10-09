@@ -11,6 +11,20 @@ import analyzer_test_support;
 import std;
 
 namespace recode::analyzer::tests {
+/// Verifies candidate provenance names the exact compiled specification retained by the decoder runtime.
+TEST(AnalysisContextDecoderIdentity, UsesLoadedSpecificationFingerprint) {
+    const auto context = load_shared_fixture("function_body");
+    constexpr std::string_view specification_prefix{"sleigh-spec-sha256-v1-"};
+    const auto specification = context.decoder_specification_fingerprint();
+    ASSERT_TRUE(specification.starts_with(specification_prefix));
+    ASSERT_EQ(specification.size(), specification_prefix.size() + 64U);
+
+    const auto expected_identity =
+        "sleigh-sla-sha256-v1:" + specification.substr(specification_prefix.size()) + ":pe-machine:" +
+        std::to_string(static_cast<std::uint16_t>(context.image().coff_header().machine));
+    EXPECT_EQ(context.decoder_identity(), expected_identity);
+}
+
 /// Verifies a stronger pre-existing memory reference retains its origin while later analysis refines access direction.
 TEST(AnalysisContextReferenceTest, EnrichesStrongerReferenceAccessWithoutReplacingIt) {
     auto context = load_shared_fixture("function_body");

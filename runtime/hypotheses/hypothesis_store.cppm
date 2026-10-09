@@ -235,6 +235,115 @@ public:
                 }
             }
         }
+        if (record.identity.kind == core::array_field_hypothesis_kind) {
+            const auto payload = core::decode_array_field_hypothesis_payload(record.identity.payload_key);
+            const auto typed_record = core::validate_array_field_hypothesis_record(record);
+            if (!payload || !typed_record) {
+                span.fail("ArrayField proposition failed typed payload or stable-subject validation");
+                return std::unexpected(!payload ? payload.error() : typed_record.error());
+            }
+            const auto context = payload->condition_context.value();
+            if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
+                const core::HypothesisId endpoint_id{
+                    context.substr(core::abi_call_endpoint_pointee_same_type_context_prefix.size())};
+                const auto endpoint_slot = slots_by_id_.find(endpoint_id);
+                if (endpoint_id.empty() || endpoint_slot == slots_by_id_.end() ||
+                    hypotheses_[endpoint_slot->second].identity.kind != core::abi_call_endpoint_hypothesis_kind ||
+                    hypotheses_[endpoint_slot->second].identity.scope != record.identity.scope) {
+                    span.fail("ArrayField proposition has no registered exact ABI endpoint");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An ABI-derived array proposition must follow its exact scoped call endpoint"));
+                }
+                const auto& endpoint_record = hypotheses_[endpoint_slot->second];
+                const auto endpoint =
+                    core::decode_abi_call_endpoint_hypothesis_payload(endpoint_record.identity.payload_key);
+                const auto graph_slot = endpoint ? slots_by_id_.find(endpoint->callee_data_flow_id) : slots_by_id_.end();
+                if (!endpoint || graph_slot == slots_by_id_.end() ||
+                    hypotheses_[graph_slot->second].identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[graph_slot->second].identity.scope != record.identity.scope) {
+                    span.fail("ArrayField proposition lacks its exact scoped callee DFG");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An ABI-derived array proposition must use the endpoint's exact callee DFG"));
+                }
+                const auto graph = core::decode_function_data_flow_graph_payload(
+                    hypotheses_[graph_slot->second].identity.payload_key);
+                if (!graph) {
+                    span.fail("ArrayField endpoint DFG failed typed decoding");
+                    return std::unexpected(graph.error());
+                }
+                if (const auto reproduced = core::validate_abi_call_endpoint_array_field_hypothesis_against_graph(
+                        record, endpoint_id, *endpoint, *graph, record.identity.scope);
+                    !reproduced) {
+                    span.fail("ArrayField proposition failed exact endpoint access and pointee re-derivation");
+                    return std::unexpected(reproduced.error());
+                }
+            } else if (context.starts_with(core::function_entry_array_field_context_prefix)) {
+                const auto owners = core::decode_function_entry_array_field_context(payload->condition_context);
+                if (!owners) {
+                    span.fail("Function-entry ArrayField context failed typed owner decoding");
+                    return std::unexpected(owners.error());
+                }
+                const auto body_slot = slots_by_id_.find(owners->first);
+                const auto graph_slot = slots_by_id_.find(owners->second);
+                if (body_slot == slots_by_id_.end() || graph_slot == slots_by_id_.end() ||
+                    hypotheses_[body_slot->second].identity.kind != "FunctionBodyHypothesis.v1" ||
+                    hypotheses_[graph_slot->second].identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[body_slot->second].identity.scope != record.identity.scope ||
+                    hypotheses_[graph_slot->second].identity.scope != record.identity.scope ||
+                    hypotheses_[graph_slot->second].identity.subject != hypotheses_[body_slot->second].identity.subject ||
+                    !std::ranges::contains(hypotheses_[graph_slot->second].identity.required_references,
+                                           hypotheses_[body_slot->second].id)) {
+                    span.fail("Function-entry ArrayField has no exact scoped body and DFG owners");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry array proposition requires its exact same-scope body and DFG"));
+                }
+                const auto& body_record = hypotheses_[body_slot->second];
+                const auto& graph_record = hypotheses_[graph_slot->second];
+                const auto cfg_owner = std::ranges::find_if(graph_record.identity.required_references,
+                                                             [&](const auto& reference) {
+                    const auto slot = slots_by_id_.find(reference);
+                    return slot != slots_by_id_.end() &&
+                           hypotheses_[slot->second].identity.kind == core::high_control_flow_graph_hypothesis_kind;
+                });
+                if (cfg_owner == graph_record.identity.required_references.end()) {
+                    span.fail("Function-entry ArrayField DFG has no exact CFG owner");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry array proposition requires the DFG's exact CFG owner"));
+                }
+                const auto& cfg_record = hypotheses_[slots_by_id_.at(*cfg_owner)];
+                if (cfg_record.identity.scope != record.identity.scope ||
+                    cfg_record.identity.subject != body_record.identity.subject) {
+                    span.fail("Function-entry ArrayField CFG owner has a different scope or body subject");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry array proposition must use its body's same-scope CFG"));
+                }
+                const auto body =
+                    core::decode_function_body_hypothesis_payload(body_record.identity.payload_key);
+                const auto graph =
+                    core::decode_function_data_flow_graph_payload(graph_record.identity.payload_key);
+                const auto cfg = core::decode_high_control_flow_graph_payload(cfg_record.identity.payload_key);
+                if (!body || !graph || !cfg) {
+                    span.fail("Function-entry ArrayField owner payload failed typed decoding");
+                    return std::unexpected(!body ? body.error() : !graph ? graph.error() : cfg.error());
+                }
+                if (const auto reproduced = core::validate_function_entry_array_field_hypothesis_against_graph(
+                        record, body_record.id, *body, graph_record.id, *cfg, *graph, record.identity.scope);
+                    !reproduced) {
+                    span.fail("Function-entry ArrayField failed exact ABI-slot access re-derivation");
+                    return std::unexpected(reproduced.error());
+                }
+            } else {
+                span.fail("ArrayField proposition is outside its registered producer contexts");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "An array-field proposition requires an exact endpoint or function-entry producer context"));
+            }
+        }
         if (record.identity.kind == core::type_aggregate_hypothesis_kind) {
             const auto decoded = core::decode_type_aggregate_hypothesis_payload(record.identity.payload_key);
             if (!decoded || record.identity.required_references != decoded->field_hypothesis_ids) {
@@ -1036,6 +1145,8 @@ public:
             span.attribute("recode.hypothesis.recipe_family", "complete_type_aggregate_enumeration");
         if (record.recipe_key.starts_with(core::type_aggregate_complete_same_type_rule_version))
             span.attribute("recode.hypothesis.recipe_family", "complete_type_aggregate_same_type_routes");
+        if (record.recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version))
+            span.attribute("recode.hypothesis.recipe_family", "type_aggregate_same_type_route");
         std::unique_lock lock(mutex_);
 
         if (record.id.empty() || record.conclusion.empty() || record.recipe_key.empty()) {
@@ -1127,7 +1238,9 @@ public:
         } else if (record.recipe_key.starts_with(core::type_aggregate_observed_fields_rule_version) ||
                    record.recipe_key.starts_with(core::type_aggregate_same_type_fields_rule_version) ||
                    record.recipe_key.starts_with(core::type_aggregate_complete_enumeration_rule_version) ||
-                   record.recipe_key.starts_with(core::type_aggregate_complete_same_type_rule_version)) {
+                   record.recipe_key.starts_with(core::type_aggregate_complete_same_type_rule_version) ||
+                   (record.recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version) &&
+                    conclusion_record.identity.kind != core::same_type_hypothesis_kind)) {
             span.fail("TypeAggregate support rule concluded a different hypothesis kind");
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_mismatch,
@@ -1138,6 +1251,22 @@ public:
             if (!relation) {
                 span.fail("SameType derivation conclusion failed typed decoding");
                 return std::unexpected(relation.error());
+            }
+            if (record.recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version)) {
+                std::vector<core::HypothesisRecord> route_records;
+                route_records.reserve(record.premises.size());
+                for (const auto& premise : record.premises)
+                    route_records.push_back(hypotheses_[slots_by_id_.at(premise)]);
+                const auto expected = core::create_type_aggregate_same_type_route_derivation(
+                    core::TypeAggregateSameTypeRouteInput{conclusion_record, route_records});
+                if (!expected || *expected != record) {
+                    span.fail("Transitive SameType route recipe failed exact endpoint and premise validation");
+                    return std::unexpected(expected
+                                               ? core::Error::make(
+                                                     core::DiagnosticCode::resource_mismatch,
+                                                     "A transitive SameType route recipe differs from its exact graph")
+                                               : expected.error());
+                }
             }
             const auto context = relation->payload.condition_context.value();
             if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
@@ -1216,6 +1345,144 @@ public:
                     "The ABI pointee SameType producer requires its exact endpoint-scoped condition context"));
             }
         }
+        if (conclusion_record.identity.kind == core::array_field_hypothesis_kind) {
+            const bool endpoint_array_recipe =
+                record.recipe_key.starts_with(core::abi_call_endpoint_array_field_rule_version);
+            const bool function_entry_array_recipe =
+                record.recipe_key.starts_with(core::function_entry_array_field_rule_version) ||
+                record.recipe_key.starts_with(core::function_entry_array_path_guard_rule_version);
+            if (!endpoint_array_recipe && !function_entry_array_recipe) {
+                span.fail("ArrayField conclusion was supported by an unregistered producer rule");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "An ArrayFieldHypothesis proposition accepts only a registered endpoint or function-entry recipe"));
+            }
+            const auto payload = core::decode_array_field_hypothesis_payload(conclusion_record.identity.payload_key);
+            if (!payload || !core::validate_array_field_hypothesis_record(conclusion_record)) {
+                span.fail("ArrayField derivation conclusion failed typed decoding or identity validation");
+                return std::unexpected(
+                    payload ? core::validate_array_field_hypothesis_record(conclusion_record).error()
+                            : payload.error());
+            }
+            const auto context = payload->condition_context.value();
+            if (endpoint_array_recipe) {
+                if (!context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
+                    span.fail("ArrayField recipe is outside its exact endpoint context");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An array-field producer recipe requires its endpoint-scoped condition context"));
+                }
+                const core::HypothesisId endpoint_id{
+                    context.substr(core::abi_call_endpoint_pointee_same_type_context_prefix.size())};
+                const auto endpoint_slot = slots_by_id_.find(endpoint_id);
+                if (endpoint_id.empty() || endpoint_slot == slots_by_id_.end() ||
+                    hypotheses_[endpoint_slot->second].identity.kind != core::abi_call_endpoint_hypothesis_kind ||
+                    hypotheses_[endpoint_slot->second].identity.scope != conclusion_record.identity.scope) {
+                    span.fail("ArrayField recipe has no registered exact endpoint premise");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An ABI array-field recipe requires its exact scoped endpoint and callee graph"));
+                }
+                const auto endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
+                    hypotheses_[endpoint_slot->second].identity.payload_key);
+                const auto graph_slot = endpoint ? slots_by_id_.find(endpoint->callee_data_flow_id) : slots_by_id_.end();
+                if (!endpoint || graph_slot == slots_by_id_.end() ||
+                    hypotheses_[graph_slot->second].identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[graph_slot->second].identity.scope != conclusion_record.identity.scope) {
+                    span.fail("ArrayField recipe has no exact scoped callee DFG");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An ABI array-field recipe must cite the endpoint's retained callee graph"));
+                }
+                const auto graph = core::decode_function_data_flow_graph_payload(
+                    hypotheses_[graph_slot->second].identity.payload_key);
+                if (!graph) {
+                    span.fail("ArrayField derivation graph failed typed decoding");
+                    return std::unexpected(graph.error());
+                }
+                if (const auto reproduced = core::validate_abi_call_endpoint_array_field_derivation_against_graph(
+                        conclusion_record, record, endpoint_id, *endpoint, *graph, conclusion_record.identity.scope);
+                    !reproduced) {
+                    span.fail("ArrayField derivation failed exact access-site validation");
+                    return std::unexpected(reproduced.error());
+                }
+            } else if (function_entry_array_recipe) {
+                if (!context.starts_with(core::function_entry_array_field_context_prefix)) {
+                    span.fail("Function-entry ArrayField recipe is outside its body/DFG context");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry array recipe requires its exact body and DFG context"));
+                }
+                const auto owners = core::decode_function_entry_array_field_context(payload->condition_context);
+                if (!owners) {
+                    span.fail("Function-entry ArrayField recipe context failed typed decoding");
+                    return std::unexpected(owners.error());
+                }
+                const auto body_slot = slots_by_id_.find(owners->first);
+                const auto graph_slot = slots_by_id_.find(owners->second);
+                if (body_slot == slots_by_id_.end() || graph_slot == slots_by_id_.end() ||
+                    hypotheses_[body_slot->second].identity.kind != "FunctionBodyHypothesis.v1" ||
+                    hypotheses_[graph_slot->second].identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[body_slot->second].identity.scope != conclusion_record.identity.scope ||
+                    hypotheses_[graph_slot->second].identity.scope != conclusion_record.identity.scope ||
+                    hypotheses_[graph_slot->second].identity.subject != hypotheses_[body_slot->second].identity.subject ||
+                    !std::ranges::contains(hypotheses_[graph_slot->second].identity.required_references,
+                                           hypotheses_[body_slot->second].id)) {
+                    span.fail("Function-entry ArrayField recipe lacks its exact scoped body and DFG premises");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry array recipe must cite its same-scope body and exact DFG"));
+                }
+                const auto& body_record = hypotheses_[body_slot->second];
+                const auto& graph_record = hypotheses_[graph_slot->second];
+                const auto cfg_owner = std::ranges::find_if(graph_record.identity.required_references,
+                                                             [&](const auto& reference) {
+                    const auto slot = slots_by_id_.find(reference);
+                    return slot != slots_by_id_.end() &&
+                           hypotheses_[slot->second].identity.kind == core::high_control_flow_graph_hypothesis_kind;
+                });
+                if (cfg_owner == graph_record.identity.required_references.end()) {
+                    span.fail("Function-entry ArrayField recipe DFG has no exact CFG owner");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry array recipe requires its DFG's exact CFG owner"));
+                }
+                const auto& cfg_record = hypotheses_[slots_by_id_.at(*cfg_owner)];
+                if (cfg_record.identity.scope != conclusion_record.identity.scope ||
+                    cfg_record.identity.subject != body_record.identity.subject) {
+                    span.fail("Function-entry ArrayField recipe CFG owner has a different scope or body subject");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry array recipe must use the body's same-scope CFG"));
+                }
+                const auto body = core::decode_function_body_hypothesis_payload(body_record.identity.payload_key);
+                const auto graph = core::decode_function_data_flow_graph_payload(graph_record.identity.payload_key);
+                const auto cfg = core::decode_high_control_flow_graph_payload(cfg_record.identity.payload_key);
+                if (!body || !graph || !cfg) {
+                    span.fail("Function-entry ArrayField recipe owner payload failed typed decoding");
+                    return std::unexpected(!body ? body.error() : !graph ? graph.error() : cfg.error());
+                }
+                if (const auto reproduced = core::validate_function_entry_array_field_derivation_against_graph(
+                        conclusion_record, record, body_record.id, *body, graph_record.id, *cfg, *graph,
+                        conclusion_record.identity.scope);
+                    !reproduced) {
+                    span.fail("Function-entry ArrayField recipe failed exact access-site validation");
+                    return std::unexpected(reproduced.error());
+                }
+            }
+        } else if (record.recipe_key.starts_with(core::function_entry_array_field_rule_version) ||
+                   record.recipe_key.starts_with(core::function_entry_array_path_guard_rule_version)) {
+            span.fail("Function-entry ArrayField producer does not conclude an array-field hypothesis");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The function-entry array producer can conclude only an ArrayFieldHypothesis proposition"));
+        } else if (record.recipe_key.starts_with(core::abi_call_endpoint_array_field_rule_version)) {
+            span.fail("ABI ArrayField producer does not conclude an array-field hypothesis");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The ABI array-field rule can conclude only an ArrayFieldHypothesis proposition"));
+        }
+
         if (conclusion_record.identity.kind == core::struct_field_hypothesis_kind) {
             const auto field_payload =
                 core::decode_struct_field_hypothesis_payload(conclusion_record.identity.payload_key);
@@ -1260,12 +1527,20 @@ public:
                     span.fail("Call-scoped StructField recipe failed exact access-site validation");
                     return std::unexpected(reproduced.error());
                 }
-            } else if (record.recipe_key.starts_with(core::function_entry_struct_field_rule_version)) {
-                if (!context.empty() || record.premises.size() != 2U) {
-                    span.fail("Function-entry StructField recipe has invalid context or owner premises");
+            } else if (record.recipe_key.starts_with(core::function_entry_struct_field_rule_version) ||
+                       record.recipe_key.starts_with(core::function_entry_phi_struct_field_rule_version)) {
+                const bool guarded_phi_recipe =
+                    record.recipe_key.starts_with(core::function_entry_phi_struct_field_rule_version);
+                if ((!guarded_phi_recipe && !context.empty()) ||
+                    (guarded_phi_recipe &&
+                     (!context.starts_with(core::function_entry_phi_struct_field_context_prefix) ||
+                      !field_payload->guard_expression ||
+                      field_payload->guard_precision != core::GuardPrecision::exact)) ||
+                    record.premises.size() != 2U) {
+                    span.fail("Function-entry StructField recipe has invalid guard context or owner premises");
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
-                        "A function-entry field recipe requires an unconditional subject and exact body/DFG evidence"));
+                        "A function-entry field recipe requires its exact guard context and body/DFG evidence"));
                 }
                 const auto body_owner = std::ranges::find_if(record.premises, [&](const auto& premise) {
                     const auto slot = slots_by_id_.find(premise);
@@ -1357,7 +1632,8 @@ public:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::resource_mismatch,
                                   "The ABI field producer rule can conclude only a StructFieldHypothesis proposition"));
-        } else if (record.recipe_key.starts_with(core::function_entry_struct_field_rule_version)) {
+        } else if (record.recipe_key.starts_with(core::function_entry_struct_field_rule_version) ||
+                   record.recipe_key.starts_with(core::function_entry_phi_struct_field_rule_version)) {
             span.fail("Function-entry StructField producer does not conclude a field hypothesis");
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_mismatch,
@@ -1373,7 +1649,9 @@ public:
         for (const auto& dependency : dependencies) {
             if (dependency == record.conclusion || reaches_locked(dependency, record.conclusion)) {
                 const auto error = core::Error::make(
-                    core::DiagnosticCode::conflict, "A derivation would introduce a circular proof dependency",
+                    core::DiagnosticCode::conflict,
+                    "Derivation recipe `" + record.recipe_key.substr(0U, 128U) +
+                        "` would introduce a circular proof dependency",
                     "Break the proof cycle with independent evidence or publish a grounded summary.");
                 span.fail("Circular derivation rejected");
                 return std::unexpected(error);

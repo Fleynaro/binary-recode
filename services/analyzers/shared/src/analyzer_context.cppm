@@ -26,29 +26,22 @@ class AutoAnalysisManager;
 /// independent from the Java database layer.
 export class GHIDRA_ANALYZER_MODULE_EXPORT AnalysisContext final {
 private:
-    /// Builds path-independent provenance for the exact compiled decoder and active executable machine.
-    /// @param sla_path Compiled Sleigh specification whose exact bytes configured instruction decoding.
+    /// Builds path-independent provenance from the exact compiled decoder selected by the loaded runtime.
+    /// @param decoder Already initialized decoder whose immutable compiled-byte identity produced instructions.
     /// @param machine PE machine value that selects the processor-context mode for this analysis.
     /// @return Stable schema-qualified digest that changes when the decoder bytes or machine mode changes.
-    /// @throws std::runtime_error when the already-loaded decoder file can no longer be read for provenance.
-    [[nodiscard]] static std::string decoder_identity_for(const std::filesystem::path& sla_path, pe::Machine machine) {
-        // Decoder accepts bare names by resolving them below its packaged specification directory; provenance must
-        // hash the same file rather than assuming the caller passed an explicit filesystem path.
-        const auto resolved_path = sleigh_runtime::resolve_sla_path(sla_path);
-        std::ifstream input{resolved_path, std::ios::binary};
-        if (!input) {
-            throw std::runtime_error("Cannot read the compiled SLA to record stable function-candidate provenance: " +
-                                     resolved_path.filename().string());
-        }
+    /// @throws std::runtime_error when the decoder did not expose its loaded compiled-byte identity.
+    [[nodiscard]] static std::string decoder_identity_for(const sleigh_runtime::Decoder& decoder,
+                                                         pe::Machine machine) {
+        constexpr std::string_view specification_prefix{"sleigh-spec-sha256-v1-"};
+        const auto loaded_specification = decoder.specification_fingerprint();
+        if (!loaded_specification.starts_with(specification_prefix) ||
+            loaded_specification.size() != specification_prefix.size() + 64U)
+            throw std::runtime_error("Loaded Sleigh runtime has no valid compiled-byte identity");
 
-        // The runtime owns parsed decoder state, but the candidate derivation needs a portable identity that survives
-        // moving the checkout; hashing the exact compiled bytes avoids persisting a machine-local source path.
-        const std::string specification_bytes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-        if (input.bad()) {
-            throw std::runtime_error("Failed while reading the compiled SLA for function-candidate provenance: " +
-                                     resolved_path.filename().string());
-        }
-        return "sleigh-sla-sha256-v1:" + recode::core::hypothesis_digest_hex(specification_bytes) +
+        // Candidate provenance follows the immutable translator selected at construction, even if the file path is
+        // replaced after loading; rereading the path here could misidentify the decoder that produced the evidence.
+        return "sleigh-sla-sha256-v1:" + loaded_specification.substr(specification_prefix.size()) +
                ":pe-machine:" + std::to_string(static_cast<std::uint16_t>(machine));
     }
 
@@ -524,7 +517,7 @@ public:
     /// @param sla_path Compiled decoder specification path; its content digest and PE machine form proposal provenance.
     AnalysisContext(pe::LoadedPeImage image, std::filesystem::path sla_path)
         : image_(std::move(image)), decoder_(sla_path),
-          decoder_identity_(decoder_identity_for(sla_path, image_.coff_header().machine)), processor_context_({}) {
+          decoder_identity_(decoder_identity_for(decoder_, image_.coff_header().machine)), processor_context_({}) {
         // Ghidra's x86 language defaults are part of the processor context, not
         // instruction bytes. Keeping them here is required for correct relative
         // CALL/JMP targets and prevents state leakage between decoded instructions.
@@ -1752,6 +1745,12 @@ public:
     /// @return Stable filename identity associated with decoded instruction bytes in this context.
     [[nodiscard]] const std::string& decoder_identity() const noexcept {
         return decoder_identity_;
+    }
+
+    /// Returns the versioned compiled-SLA identity of the translator that produced this context's instructions.
+    /// @return Exact loaded-byte fingerprint independent of later changes at the original specification path.
+    [[nodiscard]] std::string decoder_specification_fingerprint() const {
+        return decoder_.specification_fingerprint();
     }
 
     /// Returns retained bookmarks in deterministic insertion order.

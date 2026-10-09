@@ -25,16 +25,23 @@ keeping the event-backed rows and synchronization owned by the parent
   stable 64-row pages, cap each logical read at 4,096 rows and 16 MiB, validate
   every returned row's scope and ordering/identity, and include the exact query
   key in the token. Instruction-range membership/content and unrelated-address
-  isolation have end-to-end projection tests. The projection currently has no
-  reference-state event writer, so tests cover reference-key scope, bounded page
-  validation, and negative reads; populated reference currentness awaits that
-  event path.
+  isolation have end-to-end projection tests. Listing events now materialize
+  direct call/jump and fallthrough reference rows deterministically, so edits
+  change populated source fingerprints and replay reconstructs the same token.
+  Complete promoted legacy profiles also commit one scoped replacement event
+  for analyzer-discovered data/scalar/stack/external references. Its producer
+  fingerprint binds the loaded PE/Sleigh inputs and effective complete profile;
+  an empty complete output clears only that producer/resource scope, while
+  selected partial profiles cannot retire prior rows. The query-visible access
+  direction participates in fingerprints. Native scheduler-owned reference
+  producers remain future work.
 - Parent projection package: [`../README.md`](../README.md).
 - Parent runtime build and C++ module file set:
   [`../../CMakeLists.txt`](../../CMakeLists.txt).
 - Owning runtime tests:
-  [`../../tests/runtime_tests.cppm`](../../tests/runtime_tests.cppm), with
-  event replay coverage and project query assertions.
+  [`../../tests/runtime_tests.cppm`](../../tests/runtime_tests.cppm) and
+  [`../../project/tests/software_model_reference_tests.cppm`](../../project/tests/software_model_reference_tests.cppm), with
+  event replay coverage and populated reference-query assertions.
 - Event definitions and serialized payload decoding:
   [`../../../core/events/`](../../../core/events/) and
   [`../../../runtime/event_store/event_codec.cppm`](../../event_store/event_codec.cppm).

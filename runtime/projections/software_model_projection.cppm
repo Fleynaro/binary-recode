@@ -842,6 +842,107 @@ public:
     }
 
 private:
+    /// Returns the stable reference class for a flow with an explicit address target.
+    /// Indirect flow is omitted because its storage-location target is not an address-level cross-reference.
+    /// @param kind Decoded instruction flow discriminator.
+    /// @return Direct call/jump category, or no value for non-transfer and indirect operations.
+    [[nodiscard]] static std::optional<core::ReferenceKind> direct_flow_reference_kind(core::FlowKind kind) noexcept {
+        switch (kind) {
+            case core::FlowKind::branch:
+                return core::ReferenceKind::unconditional_jump;
+            case core::FlowKind::conditional_branch:
+                return core::ReferenceKind::conditional_jump;
+            case core::FlowKind::conditional_call:
+                return core::ReferenceKind::conditional_call;
+            case core::FlowKind::call:
+                return core::ReferenceKind::unconditional_call;
+            case core::FlowKind::none:
+            case core::FlowKind::indirect_branch:
+            case core::FlowKind::indirect_call:
+            case core::FlowKind::return_op:
+                return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    /// Returns a version-stable text key for generated flow-reference identities.
+    /// @param kind Semantic reference category to encode into the derived row ID.
+    /// @return Fixed schema text independent of enum declaration order.
+    [[nodiscard]] static std::string_view reference_kind_key(core::ReferenceKind kind) noexcept {
+        switch (kind) {
+            case core::ReferenceKind::fallthrough:
+                return "fallthrough";
+            case core::ReferenceKind::conditional_jump:
+                return "conditional-jump";
+            case core::ReferenceKind::unconditional_jump:
+                return "unconditional-jump";
+            case core::ReferenceKind::conditional_call:
+                return "conditional-call";
+            case core::ReferenceKind::unconditional_call:
+                return "unconditional-call";
+            case core::ReferenceKind::computed_jump:
+                return "computed-jump";
+            case core::ReferenceKind::computed_call:
+                return "computed-call";
+            case core::ReferenceKind::data:
+                return "data";
+            case core::ReferenceKind::scalar:
+                return "scalar";
+            case core::ReferenceKind::stack:
+                return "stack";
+            case core::ReferenceKind::external:
+                return "external";
+        }
+        return "unknown";
+    }
+
+    /// Replaces only listing-derived control-flow references for one instruction while preserving other producers.
+    /// This deterministic materialization makes direct edges available to queries after replay without running an
+    /// analyzer or inventing durable events; future data-reference producers can own separate reference identities.
+    /// @param references Mutable projection collection whose matching source rows are replaced in place.
+    /// @param instruction Complete decoded listing row whose direct flow facts define the replacement.
+    static void replace_listing_flow_references(std::vector<core::Reference>& references,
+                                                const core::Instruction& instruction) {
+        const auto source = instruction.key.address;
+        constexpr std::string_view generated_id_prefix{"listing-flow-reference.v1:"};
+        std::erase_if(references, [&](const core::Reference& reference) {
+            return reference.source == source && reference.id.value().starts_with(generated_id_prefix);
+        });
+
+        const auto append_component = [](std::string& destination, std::string_view value) {
+            destination += std::to_string(value.size());
+            destination.push_back(':');
+            destination.append(value);
+        };
+        const auto append_reference = [&](core::ReferenceKind kind, const core::Address& target, bool primary) {
+            std::string identity{generated_id_prefix};
+            append_component(identity, source.space.name());
+            append_component(identity, std::to_string(source.offset));
+            append_component(identity, reference_kind_key(kind));
+            append_component(identity, target.space.name());
+            append_component(identity, std::to_string(target.offset));
+
+            core::Reference reference;
+            reference.id = core::EntityId{std::move(identity)};
+            reference.source = source;
+            reference.target = target;
+            reference.kind = kind;
+            reference.primary = primary;
+            reference.provenance = instruction.provenance;
+            references.push_back(std::move(reference));
+        };
+
+        if (const auto kind = direct_flow_reference_kind(instruction.flow.kind);
+            kind && instruction.flow.target)
+            append_reference(*kind, *instruction.flow.target, true);
+
+        // Fallthrough is a real decoded edge, but overflow must not wrap into another address-space location.
+        if (instruction.flow.has_fallthrough &&
+            instruction.length <= std::numeric_limits<std::uint64_t>::max() - source.offset)
+            append_reference(core::ReferenceKind::fallthrough,
+                             core::Address{source.space, source.offset + instruction.length}, false);
+    }
+
     /// Copies a bounded page from an identity-ordered map without materializing unrelated rows.
     /// @tparam Map Ordered project-model row map whose key order is the canonical stable order.
     /// @param rows Complete immutable map owned by the pinned projection.
@@ -1456,7 +1557,24 @@ private:
                                       "Projection event is missing numeric field " + std::string{name}));
             return number(name);
         };
-        if (event.event_type == "TypeRemoved") {
+        if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
+            if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Analyzer reference-set event has an unexpected producer or aggregate family"));
+            const auto replacement = core::events::decode_analyzer_reference_set(
+                event.event_type, event.schema_version, event.payload);
+            if (!replacement)
+                return std::unexpected(replacement.error());
+            const auto owned_provenance = core::events::analyzer_reference_provenance(
+                replacement->scope, replacement->producer_id);
+            // A complete set replaces only the exact resource and producer rows; listing flow and other producers
+            // remain independent facts even when they share a source address.
+            std::erase_if(references_, [&](const core::Reference& reference) {
+                return reference.provenance == owned_provenance;
+            });
+            references_.insert(references_.end(), replacement->references.begin(), replacement->references.end());
+        } else if (event.event_type == "TypeRemoved") {
             auto id = require("id");
             if (!id)
                 return std::unexpected(id.error());
@@ -1719,6 +1837,7 @@ private:
             instruction.assembly = std::move(*assembly);
             instruction.pcode.instruction = instruction.key.address;
             instruction.provenance = event.source_service;
+            replace_listing_flow_references(references_, instruction);
             instructions_[instruction.key.address] = std::move(instruction);
         } else if (event.event_type == "FunctionStateChanged" || event.event_type == "FunctionMetadataStateChanged") {
             const bool metadata_only = event.event_type == "FunctionMetadataStateChanged";

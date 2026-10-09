@@ -11,6 +11,7 @@ export module recode.core.abi_call_endpoints;
 import std;
 import recode.core.abi_calling_convention;
 import recode.core.call_target;
+import recode.core.condition_expression;
 import recode.core.diagnostics;
 import recode.core.function_candidates;
 import recode.core.high_pcode_graph;
@@ -213,6 +214,11 @@ inline constexpr std::string_view abi_call_endpoint_struct_field_rule_version{
     "abi-call-endpoint-struct-field-observation.v1"};
 /// Identifies fixed-width field candidates derived from one exact function-entry ABI input and High DFG.
 inline constexpr std::string_view function_entry_struct_field_rule_version{"native-function-entry-struct-field.v1"};
+/// Identifies a function-entry field recipe split through exact one-level MULTIEQUAL predecessor routes.
+inline constexpr std::string_view function_entry_phi_struct_field_rule_version{
+    "native-function-entry-phi-struct-field.v1"};
+/// Context namespace that keeps path-dependent entry fields isolated to the exact captured DFG.
+inline constexpr std::string_view function_entry_phi_struct_field_context_prefix{"native-entry-phi-field.v1:"};
 /// Identifies the bounded rule that intersects two graph-local endpoint candidates through one exact ABI slot.
 inline constexpr std::string_view abi_call_endpoint_rule_version{"abi-call-endpoint-binding.v1"};
 /// Identifies endpoint rows backed by raw pre-clobber slots when a no-prototype High CALL has no argument operands.
@@ -333,7 +339,7 @@ struct AbiCallReturnEndpointBindingHypothesisPayload final {
 /// @param callee_graph DFG carrying the target's entry-backed ABI-slot-to-High-use candidates.
 /// @param limits Hard-bounded pair and output budgets, which may be lowered for deterministic tests.
 /// @return Sorted may-binding candidates, an explicit unmatched count, or incomplete/budget uncertainty with no rows.
-/// @errors Returns a resource-mismatch diagnostic when any identity, direct target, or exact body boundary disagrees.
+/// @errors Returns a resource-mismatch diagnostic when identities, resolved target, or exact body boundaries disagree.
 [[nodiscard]] Result<AbiCallEndpointBindingResult> derive_abi_call_endpoint_bindings(
     const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
     const FunctionBodyHypothesisPayload& caller_body, const FunctionDataFlowGraphPayload& caller_graph,
@@ -392,15 +398,15 @@ struct AbiCallReturnEndpointBindingHypothesisPayload final {
     const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
     const FunctionDataFlowGraphPayload& callee_graph, const ScopeRef& scope);
 
-/// Derives unconditional fields from exact pointer-width ABI inputs in one function's entry block.
+/// Derives unconditional entry-block fields and exact predecessor-guarded fields after one MULTIEQUAL merge.
 /// @param body_hypothesis_id Stable body candidate anchoring each ABI-slot type subject.
 /// @param body Decoded function body selecting the exact entry block.
 /// @param data_flow_hypothesis_id DFG identity scoping all graph-local values and access operations.
-/// @param control_flow_graph Exact paired CFG used to exclude path-dependent later blocks.
+/// @param control_flow_graph Exact paired CFG used to validate entry sites and MULTIEQUAL predecessor paths.
 /// @param data_flow_graph DFG carrying function-entry ABI input/value-binding evidence.
 /// @param scope Resource scope copied to each field and support recipe.
 /// @param maximum_accesses Upper bound for function-entry memory observations.
-/// @return Fixed-width type-unknown member hypotheses with independent access support recipes.
+/// @return Fixed-width type-unknown member hypotheses with independent access recipes and exact branch guards.
 /// @errors Returns mismatch/corruption diagnostics for inconsistent owners and invalid evidence bounds.
 [[nodiscard]] Result<AbiCallEndpointStructFieldInference> derive_function_entry_struct_fields(
     const HypothesisId& body_hypothesis_id, const FunctionBodyHypothesisPayload& body,
@@ -1028,8 +1034,7 @@ namespace recode::core {
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "ABI endpoint binding limits are zero or exceed implementation bounds"));
     if (caller_body_id.empty() || caller_body_id != call_target.caller_body_id || callee_body_id.empty() ||
-        callee_body_id != call_target.target_body_id || call_target.call_kind != CallTargetKind::direct ||
-        !is_supported_direct_call_target_rule_version(call_target.rule_version) ||
+        callee_body_id != call_target.target_body_id || !is_supported_call_target_rule_version(call_target.rule_version) ||
         caller_body.entry.space != call_target.call_site.space || caller_body.entry.space != callee_body.entry.space ||
         callee_body.entry != call_target.target_entry ||
         !std::ranges::any_of(caller_body.body_ranges, [&](const auto& range) {
@@ -1037,7 +1042,7 @@ namespace recode::core {
         }))
         return std::unexpected(Error::make(
             DiagnosticCode::resource_mismatch,
-            "ABI endpoint binding requires one direct call inside its exact caller body and target entry body"));
+            "ABI endpoint binding requires one resolved call inside its exact caller body and target entry body"));
     if (!std::ranges::any_of(callee_body.body_ranges, [&](const auto& range) {
             return range.start <= callee_body.entry.offset && callee_body.entry.offset < range.end_exclusive;
         }))
@@ -1056,7 +1061,7 @@ namespace recode::core {
     if (!is_supported_abi_high_call_target_rule_version(caller_graph.abi_high_call_target_binding_rule_version))
         return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                            "The caller graph target row has no supported derivation version"));
-    const auto interpreted_entry = direct_call_target_entry(caller_graph, *target_candidate);
+    const auto interpreted_entry = resolved_call_target_entry(caller_graph, *target_candidate);
     if (!interpreted_entry || !*interpreted_entry || **interpreted_entry != call_target.target_entry)
         return std::unexpected(interpreted_entry
                                    ? Error::make(DiagnosticCode::resource_mismatch,
@@ -1065,21 +1070,29 @@ namespace recode::core {
 
     const auto call_operation =
         std::ranges::find(caller_graph.operations, call_target.high_operation_id, &HighPcodeOperation::id);
-    const bool high_operation_is_direct_call = call_operation != caller_graph.operations.end() &&
-                                               (call_operation->opcode == "CALL" || call_operation->opcode == "call");
-    if (!high_operation_is_direct_call || call_operation->opcode_value != std::to_underlying(PcodeOpcode::call) ||
+    const auto expected_call_opcode = call_target.call_kind == CallTargetKind::direct ? PcodeOpcode::call
+                                                                                       : PcodeOpcode::call_ind;
+    const bool high_operation_matches =
+        call_operation != caller_graph.operations.end() && call_operation->opcode_value ==
+            std::to_underlying(expected_call_opcode) &&
+        (call_target.call_kind == CallTargetKind::direct
+             ? call_operation->opcode == "CALL" || call_operation->opcode == "call"
+             : call_operation->opcode == "CALLIND" || call_operation->opcode == "callind");
+    if (!high_operation_matches || call_operation->opcode_value != std::to_underlying(expected_call_opcode) ||
         call_operation->address_space != call_target.call_site.space.name() ||
         call_operation->address != call_target.call_site.offset || call_operation->input_values.empty() ||
         call_operation->input_values.front() != call_target.high_target_value_id ||
         call_target.raw_call_observation_index >= caller_graph.raw_low_pcode.size())
         return std::unexpected(
             Error::make(DiagnosticCode::resource_mismatch,
-                        "ABI endpoint binding call operation does not match the exact direct call target and site"));
+                        "ABI endpoint binding call operation does not match the exact resolved target and site"));
     const auto& raw_call = caller_graph.raw_low_pcode[call_target.raw_call_observation_index];
-    if (raw_call.instruction_address != call_target.call_site || raw_call.operation.opcode != PcodeOpcode::call)
+    const auto expected_raw_call = call_target.call_kind == CallTargetKind::direct ? PcodeOpcode::call
+                                                                                   : PcodeOpcode::call_ind;
+    if (raw_call.instruction_address != call_target.call_site || raw_call.operation.opcode != expected_raw_call)
         return std::unexpected(Error::make(
             DiagnosticCode::resource_mismatch,
-            "ABI endpoint binding raw call row is not the exact direct call selected by its target relation"));
+            "ABI endpoint binding raw call row is not the exact call selected by its target relation"));
 
     /// Missing or budget-truncated base overlays stay unknown instead of looking like an empty argument set.
     /// @param graph One exact function DFG whose ABI register and High-use overlays must both be complete.
@@ -1508,16 +1521,16 @@ namespace recode::core {
     return inference;
 }
 
-/// Derives unguarded fixed-width field candidates from direct uses of exact pointer-width function-entry inputs.
+/// Derives direct entry fields and guarded fixed-width fields whose address base is one exact MULTIEQUAL input.
 /// @param body_hypothesis_id Exact immutable body candidate that anchors stable ABI-slot type subjects.
 /// @param body Exact function body payload whose entry address selects the unconditional CFG block.
 /// @param data_flow_hypothesis_id Exact DFG identity that scopes all captured value and operation IDs.
-/// @param control_flow_graph Exact High CFG used to keep only accesses executed in its function-entry block.
+/// @param control_flow_graph Exact High CFG used to validate direct entry accesses and each phi predecessor route.
 /// @param data_flow_graph Retained High DFG containing ABI slot/use rows, raw copies, and normalized memory operations.
 /// @param scope Resource applicability inherited from the body/graph pair.
 /// @param maximum_accesses Maximum memory observations examined, bounded to 100,000.
-/// @return Type-unknown fixed fields with one independent DFG recipe per exact entry-block LOAD/STORE, including a
-/// register-preserved input only when raw P-Code and the ABI profile prove its path across a call.
+/// @return Type-unknown fixed fields with one independent DFG recipe per exact access, guarded per phi origin; a
+/// register-preserved input is accepted only when raw P-Code and the ABI profile prove its path across a call.
 /// @errors Returns a mismatch for forged slot/graph evidence, malformed graph provenance, or an invalid bound.
 [[nodiscard]] Result<AbiCallEndpointStructFieldInference> derive_function_entry_struct_fields(
     const HypothesisId& body_hypothesis_id, const FunctionBodyHypothesisPayload& body,
@@ -2020,6 +2033,309 @@ namespace recode::core {
             candidate->access_operation_ids.push_back(access.operation_id);
         }
     }
+
+    // Index complete entry ABI slots by their unique original SSA values so one phi route can recover an origin
+    // without turning the ordinary same-instruction ABI-use relation into a general data-flow alias claim.
+    std::unordered_map<std::uint32_t, std::vector<std::size_t>> entry_slots_by_value;
+    for (std::size_t slot_index = 0U;
+         slot_index < data_flow_graph.abi_register_inputs.register_slot_observations.size(); ++slot_index) {
+        const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[slot_index];
+        if (slot.site != AbiRegisterSlotObservationSite::function_entry_input || slot.control_flow_overapproximated ||
+            slot.value_class != AbiValueClass::integer_or_pointer || slot.slot_storage.size == 0U ||
+            slot.entry_backed_pieces.size() != 1U || slot.entry_backed_pieces.front() != slot.slot_storage)
+            continue;
+        const auto values = entry_values_by_storage.find(
+            storage_key(slot.slot_storage.space.name(), slot.slot_storage.offset, slot.slot_storage.size));
+        if (values == entry_values_by_storage.end() || values->second.size() != 1U ||
+            values->second.front()->width_bytes != slot.slot_storage.size)
+            continue;
+        if (!abi_call_endpoints_detail::profile_for(data_flow_graph, slot.profile_id))
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_mismatch,
+                "A function-entry phi route references an unavailable ABI convention profile"));
+        entry_slots_by_value[values->second.front()->id].push_back(slot_index);
+    }
+
+    // A phi input is followed only through same-block width-preserving COPY operations; arithmetic and nested phis
+    // need their own path-aware semantics and cannot be flattened into an unconditional member origin.
+    const auto phi_input_entry_value = [&](std::uint32_t input_value_id,
+                                           std::uint32_t predecessor_block) -> std::optional<std::uint32_t> {
+        std::unordered_set<std::uint32_t> visited;
+        auto current_value_id = input_value_id;
+        for (std::size_t depth = 0U; depth <= 8U; ++depth) {
+            if (!visited.insert(current_value_id).second)
+                return std::nullopt;
+            const auto value = std::ranges::find(data_flow_graph.values, current_value_id, &HighPcodeValue::id);
+            if (value == data_flow_graph.values.end())
+                return std::nullopt;
+            if (!value->defining_operation)
+                return current_value_id;
+            const auto definition = std::ranges::find(data_flow_graph.operations, *value->defining_operation,
+                                                      &HighPcodeOperation::id);
+            if (definition == data_flow_graph.operations.end() ||
+                (definition->opcode != "COPY" && definition->opcode != "copy") ||
+                definition->opcode_value != std::to_underlying(PcodeOpcode::copy) || !definition->parent_block ||
+                *definition->parent_block != predecessor_block || !definition->output_value ||
+                *definition->output_value != current_value_id || definition->input_values.size() != 1U)
+                return std::nullopt;
+            const auto source = std::ranges::find(data_flow_graph.values, definition->input_values.front(),
+                                                  &HighPcodeValue::id);
+            if (source == data_flow_graph.values.end() || source->width_bytes != value->width_bytes)
+                return std::nullopt;
+            current_value_id = source->id;
+        }
+        return std::nullopt;
+    };
+
+    // Confirms a phi predecessor transition is one explicit direct BRANCH, exact entry CBRANCH, or fall-through edge.
+    const auto is_exact_single_successor_phi_edge = [&](const DecompilationHighControlFlowEdge& edge) {
+        const auto source_block = std::ranges::find(control_flow_graph.blocks, edge.source_block,
+                                                    &DecompilationHighControlFlowBlock::id);
+        const auto target_block = std::ranges::find(control_flow_graph.blocks, edge.target_block,
+                                                    &DecompilationHighControlFlowBlock::id);
+        if (source_block == control_flow_graph.blocks.end() || target_block == control_flow_graph.blocks.end() ||
+            edge.back_edge || edge.loop_edge || edge.irreducible || edge.goto_edge || edge.loop_exit ||
+            edge.default_switch)
+            return false;
+        // A phi can receive one input directly from the entry CBRANCH target; the paired polarity is checked by the
+        // guard extractor below before that route is allowed to produce a candidate.
+        if (edge.source_block == entry_block->id &&
+            edge.condition_state == DecompilationHighControlFlowConditionState::cbranch)
+            return edge.branch_condition_value && edge.native_true_edge && edge.condition_boolean_flip &&
+                   edge.fallthrough_when_true;
+        if (edge.condition_state != DecompilationHighControlFlowConditionState::no_condition ||
+            std::ranges::count(control_flow_graph.edges, edge.source_block,
+                               &DecompilationHighControlFlowEdge::source_block) != 1U)
+            return false;
+        std::vector<const HighPcodeOperation*> source_operations;
+        for (const auto& operation : data_flow_graph.operations)
+            if (operation.parent_block == edge.source_block)
+                source_operations.push_back(&operation);
+        const auto direct_branches = std::ranges::count_if(source_operations, [](const auto* operation) {
+            return operation->opcode == "BRANCH" &&
+                   operation->opcode_value == std::to_underlying(PcodeOpcode::branch);
+        });
+        if (direct_branches == 1U) {
+            const auto branch = std::ranges::find_if(source_operations, [](const auto* operation) {
+                return operation->opcode == "BRANCH" &&
+                       operation->opcode_value == std::to_underlying(PcodeOpcode::branch);
+            });
+            if ((*branch)->input_values.size() != 1U)
+                return false;
+            const auto target = std::ranges::find(data_flow_graph.values, (*branch)->input_values.front(),
+                                                  &HighPcodeValue::id);
+            return target != data_flow_graph.values.end() && target->address_space == "const" &&
+                   target_block->entry_address && target->offset == *target_block->entry_address;
+        }
+        // An unlabelled edge is exact only when no captured operation could select a different successor.
+        return direct_branches == 0U &&
+               std::ranges::none_of(source_operations, [](const auto* operation) {
+                   return operation->opcode_value == std::to_underlying(PcodeOpcode::cbranch) ||
+                          operation->opcode_value == std::to_underlying(PcodeOpcode::branch_ind) ||
+                          operation->opcode_value == std::to_underlying(PcodeOpcode::return_op) ||
+                          operation->opcode_value == std::to_underlying(PcodeOpcode::multiequal);
+               });
+    };
+
+    // Derives only a complete two-way CBRANCH split whose branch predecessor is unique for the selected phi route.
+    const auto exact_phi_origin_guard = [&](const DecompilationHighControlFlowEdge& phi_route_edge)
+        -> Result<std::optional<ConditionEdgeGuardExtraction>> {
+        const auto predecessor_block = phi_route_edge.source_block;
+        if (predecessor_block == entry_block->id)
+            if (phi_route_edge.condition_state != DecompilationHighControlFlowConditionState::cbranch)
+                return std::optional<ConditionEdgeGuardExtraction>{};
+        const DecompilationHighControlFlowEdge* route_edge_pointer{};
+        if (predecessor_block == entry_block->id) {
+            route_edge_pointer = &phi_route_edge;
+        } else {
+            std::vector<const DecompilationHighControlFlowEdge*> incoming;
+            for (const auto& edge : control_flow_graph.edges)
+                if (edge.target_block == predecessor_block)
+                    incoming.push_back(&edge);
+            if (incoming.size() != 1U || incoming.front()->source_block != entry_block->id)
+                return std::optional<ConditionEdgeGuardExtraction>{};
+            route_edge_pointer = incoming.front();
+        }
+        std::vector<const DecompilationHighControlFlowEdge*> entry_edges;
+        for (const auto& edge : control_flow_graph.edges)
+            if (edge.source_block == entry_block->id)
+                entry_edges.push_back(&edge);
+        if (entry_edges.size() != 2U ||
+            std::ranges::any_of(entry_edges, [](const auto* edge) {
+                return edge->condition_state != DecompilationHighControlFlowConditionState::cbranch ||
+                       !edge->branch_condition_value || !edge->native_true_edge || !edge->condition_boolean_flip ||
+                       !edge->fallthrough_when_true || edge->back_edge || edge->loop_edge || edge->irreducible ||
+                       edge->goto_edge || edge->loop_exit || edge->default_switch;
+            }) || entry_edges[0]->branch_condition_value != entry_edges[1]->branch_condition_value ||
+            entry_edges[0]->native_true_edge == entry_edges[1]->native_true_edge)
+            return std::optional<ConditionEdgeGuardExtraction>{};
+        // Native High exports may spell the guarded transfer as `goto` while retaining the P-Code CBRANCH opcode and
+        // its target/condition operands; synthetic Low-Pcode exports retain the explicit CBRANCH spelling.
+        const auto is_exact_condition_transfer = [&](const HighPcodeOperation& operation) {
+            if (operation.parent_block != entry_block->id || operation.input_values.size() != 2U)
+                return false;
+            return (operation.opcode == "CBRANCH" &&
+                    operation.opcode_value == std::to_underlying(PcodeOpcode::cbranch)) ||
+                   (operation.opcode == "goto" &&
+                    operation.opcode_value == std::to_underlying(PcodeOpcode::cbranch));
+        };
+        const auto cbranches = std::ranges::count_if(data_flow_graph.operations, [&](const auto& operation) {
+            return is_exact_condition_transfer(operation);
+        });
+        if (cbranches != 1U)
+            return std::optional<ConditionEdgeGuardExtraction>{};
+        const auto& route_edge = *route_edge_pointer;
+        const auto branch_operation = std::ranges::find_if(data_flow_graph.operations, is_exact_condition_transfer);
+        if (branch_operation == data_flow_graph.operations.end() ||
+            branch_operation->input_values.back() != *route_edge.branch_condition_value)
+            return std::optional<ConditionEdgeGuardExtraction>{};
+        const auto context_text = std::string{function_entry_phi_struct_field_context_prefix} +
+                                  data_flow_hypothesis_id.value();
+        if (context_text.size() > 128U) {
+            inference.evidence_complete = false;
+            inference.budget_exceeded = true;
+            inference.candidates.clear();
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable,
+                "A function-entry phi-field context exceeds its bounded durable identity length"));
+        }
+        const ConditionContextRef guard_context{context_text};
+        const auto condition = extract_condition_expression(data_flow_hypothesis_id, data_flow_graph,
+                                                            *route_edge.branch_condition_value, guard_context);
+        if (!condition)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A phi predecessor CBRANCH condition is malformed"));
+        const auto guard = derive_condition_edge_guard(route_edge, &*condition, guard_context, 512U);
+        if (!guard)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A phi predecessor edge guard could not be reconstructed"));
+        if (guard->summary.precision != GuardPrecision::exact || !guard->dag ||
+            guard->summary.expression != guard->dag->root())
+            return std::optional<ConditionEdgeGuardExtraction>{};
+        return std::optional<ConditionEdgeGuardExtraction>{*guard};
+    };
+
+    std::unordered_map<std::uint32_t, const HighPcodeOperation*> definitions_by_value;
+    for (const auto& operation : data_flow_graph.operations)
+        if (operation.output_value)
+            definitions_by_value.insert_or_assign(*operation.output_value, &operation);
+    for (const auto& access : *accesses) {
+        if (!access.address_expression || !access.access_width_bytes || *access.access_width_bytes == 0U ||
+            access.instruction_address_space != body.entry.space.name() ||
+            !std::ranges::any_of(body.body_ranges, [&](const auto& range) {
+                return range.start <= access.instruction_address && access.instruction_address < range.end_exclusive;
+            }))
+            continue;
+        const auto& expression = *access.address_expression;
+        // The affine address walker intentionally leaves MULTIEQUAL opaque; accept its residual only after the exact
+        // value definition is independently proven to be the one phi whose predecessor routes are inspected below.
+        if (expression.graph_scope != data_flow_hypothesis_id.value() || !expression.memory_space ||
+            expression.terms.size() != 1U || expression.terms.front().atom_kind != MemoryExpressionAtomKind::residual ||
+            expression.terms.front().coefficient != 1U)
+            continue;
+        const auto access_operation = std::ranges::find(data_flow_graph.operations, access.operation_id,
+                                                        &HighPcodeOperation::id);
+        if (access_operation == data_flow_graph.operations.end() || !access_operation->parent_block)
+            continue;
+        const auto phi_definition = definitions_by_value.find(expression.terms.front().value_id);
+        if (phi_definition == definitions_by_value.end())
+            continue;
+        const auto& phi = *phi_definition->second;
+        if (phi.opcode != "MULTIEQUAL" || phi.opcode_value != std::to_underlying(PcodeOpcode::multiequal) ||
+            phi.parent_block != access_operation->parent_block || phi.input_values.size() < 2U ||
+            phi.phi_inputs.size() != phi.input_values.size())
+            continue;
+        const auto phi_value = std::ranges::find(data_flow_graph.values, expression.terms.front().value_id,
+                                                 &HighPcodeValue::id);
+        if (phi_value == data_flow_graph.values.end() || phi_value->width_bytes != expression.pointer_width_bytes)
+            continue;
+        const auto displacement = memory_expression_signed_displacement(expression);
+        if (!displacement || *displacement < 0)
+            continue;
+
+        for (std::size_t input_index = 0U; input_index < phi.input_values.size(); ++input_index) {
+            const auto& route = phi.phi_inputs[input_index];
+            if (route.operand_ordinal != input_index || !route.predecessor_block ||
+                !route.predecessor_outgoing_ordinal || !route.incoming_ordinal)
+                continue;
+            const auto incoming_edge = std::ranges::find_if(control_flow_graph.edges, [&](const auto& edge) {
+                return edge.source_block == *route.predecessor_block && edge.target_block == *phi.parent_block &&
+                       edge.outgoing_ordinal == *route.predecessor_outgoing_ordinal &&
+                       edge.incoming_ordinal == *route.incoming_ordinal;
+            });
+            if (incoming_edge == control_flow_graph.edges.end() ||
+                !is_exact_single_successor_phi_edge(*incoming_edge))
+                continue;
+            const auto origin_value = phi_input_entry_value(phi.input_values[input_index], *route.predecessor_block);
+            if (!origin_value)
+                continue;
+            const auto origin_slots = entry_slots_by_value.find(*origin_value);
+            if (origin_slots == entry_slots_by_value.end())
+                continue;
+            const auto guard = exact_phi_origin_guard(*incoming_edge);
+            if (!guard)
+                return std::unexpected(guard.error());
+            if ((incoming_edge->condition_state == DecompilationHighControlFlowConditionState::cbranch ||
+                 *route.predecessor_block != entry_block->id) &&
+                !guard->has_value())
+                continue;
+            const auto guard_expression = guard->has_value()
+                                             ? std::optional<ConditionExpressionId>{(*guard)->summary.expression}
+                                             : std::nullopt;
+            const auto guard_precision = guard->has_value() ? (*guard)->summary.precision : GuardPrecision::exact;
+            const ConditionContextRef field_context =
+                guard->has_value()
+                    ? ConditionContextRef{std::string{function_entry_phi_struct_field_context_prefix} +
+                                          data_flow_hypothesis_id.value()}
+                    : ConditionContextRef{};
+            for (const auto slot_index : origin_slots->second) {
+                const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[slot_index];
+                const auto origin = std::ranges::find(data_flow_graph.values, *origin_value, &HighPcodeValue::id);
+                if (origin == data_flow_graph.values.end() || origin->width_bytes != expression.pointer_width_bytes)
+                    continue;
+                const auto type_subject = abi_call_endpoint_callee_type_subject(
+                    body_hypothesis_id, slot.profile_id, slot.ordinal, slot.value_class);
+                auto field_record = create_struct_field_hypothesis_record(
+                    StructFieldHypothesisPayload{type_subject, static_cast<std::uint64_t>(*displacement),
+                                                 *access.access_width_bytes, std::nullopt, guard_expression,
+                                                 guard_precision, field_context},
+                    scope);
+                if (!field_record)
+                    return std::unexpected(field_record.error());
+                auto candidate = std::ranges::find(inference.candidates, field_record->id,
+                                                   [](const auto& row) { return row.hypothesis.id; });
+                if (candidate == inference.candidates.end()) {
+                    inference.candidates.push_back(
+                        AbiCallEndpointStructFieldCandidate{std::move(*field_record), {}, {}});
+                    candidate = std::prev(inference.candidates.end());
+                } else if (candidate->hypothesis.canonical_key != field_record->canonical_key) {
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::conflict,
+                        "Distinct phi-origin field payloads share one field hypothesis ID"));
+                }
+                const auto& recipe_version = guard->has_value() ? function_entry_phi_struct_field_rule_version
+                                                                 : function_entry_struct_field_rule_version;
+                std::string recipe_key = std::string{recipe_version} + ":" + body_hypothesis_id.value() + ":" +
+                                         data_flow_hypothesis_id.value() + ":" + data_flow_graph.export_fingerprint +
+                                         ":" + slot.profile_id + ":" + std::to_string(slot.ordinal) + ":" +
+                                         std::string{abi_call_endpoints_detail::class_token(slot.value_class)} + ":" +
+                                         std::to_string(access.operation_id) + ":phi:" + std::to_string(phi.id) + ":" +
+                                         std::to_string(route.operand_ordinal) + ":" +
+                                         std::to_string(*route.predecessor_block) + ":" +
+                                         std::to_string(*route.predecessor_outgoing_ordinal) + ":" +
+                                         std::to_string(*route.incoming_ordinal);
+                if (guard_expression)
+                    recipe_key += ":" + guard_expression->value();
+                auto derivation = DerivationRecord::create(candidate->hypothesis.id, recipe_key,
+                                                           {body_hypothesis_id, data_flow_hypothesis_id}, scope);
+                if (std::ranges::find(candidate->derivations, derivation.id, &DerivationRecord::id) ==
+                    candidate->derivations.end())
+                    candidate->derivations.push_back(std::move(derivation));
+                candidate->access_operation_ids.push_back(access.operation_id);
+            }
+        }
+    }
+
     for (auto& candidate : inference.candidates) {
         std::ranges::sort(candidate.derivations, {}, &DerivationRecord::id);
         std::ranges::sort(candidate.access_operation_ids);
@@ -2528,8 +2844,8 @@ namespace abi_call_endpoints_detail {
 
 } // namespace abi_call_endpoints_detail
 
-/// Derives call-result may-bindings only when exact CALL/RETURN High values overlap a shared profile return slot.
-/// @param call_target Supported direct relation selecting the exact callsite and callee body alternative.
+/// Derives call-result may-bindings only when exact CALL/CALLIND and RETURN values overlap a shared profile slot.
+/// @param call_target Supported direct or resolved-indirect relation selecting the exact callsite and callee body.
 /// @param caller_body_id Stable caller body identity owning `caller_body` and `caller_graph`.
 /// @param caller_body Exact caller body extent used to validate the callsite.
 /// @param caller_graph DFG with the selected CALL output and captured ABI profile.
@@ -2550,14 +2866,13 @@ Result<AbiCallReturnEndpointBindingResult> derive_abi_call_return_endpoint_bindi
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "ABI call-return limits are zero or exceed implementation bounds"));
     if (caller_body_id.empty() || caller_body_id != call_target.caller_body_id || callee_body_id.empty() ||
-        callee_body_id != call_target.target_body_id || call_target.call_kind != CallTargetKind::direct ||
-        !is_supported_direct_call_target_rule_version(call_target.rule_version) ||
+        callee_body_id != call_target.target_body_id || !is_supported_call_target_rule_version(call_target.rule_version) ||
         caller_body.entry.space != call_target.call_site.space || caller_body.entry.space != callee_body.entry.space ||
         callee_body.entry != call_target.target_entry || !contains_return_site(caller_body, call_target.call_site) ||
         !contains_return_site(callee_body, callee_body.entry))
         return std::unexpected(
             Error::make(DiagnosticCode::resource_mismatch,
-                        "ABI call-return binding requires one direct call inside its exact caller and callee bodies"));
+                        "ABI call-return binding requires one resolved call inside its exact caller and callee bodies"));
 
     const auto target_candidate =
         std::ranges::find_if(caller_graph.abi_high_call_target_candidates, [&](const auto& row) {
@@ -2571,10 +2886,12 @@ Result<AbiCallReturnEndpointBindingResult> derive_abi_call_return_endpoint_bindi
         return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
                                            "ABI call-return binding lacks the exact raw-to-High target evidence"));
     const auto& raw_call = caller_graph.raw_low_pcode[call_target.raw_call_observation_index];
-    if (raw_call.instruction_address != call_target.call_site || raw_call.operation.opcode != PcodeOpcode::call)
+    const auto expected_raw_call = call_target.call_kind == CallTargetKind::direct ? PcodeOpcode::call
+                                                                                   : PcodeOpcode::call_ind;
+    if (raw_call.instruction_address != call_target.call_site || raw_call.operation.opcode != expected_raw_call)
         return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                           "ABI call-return binding target row is not the selected raw direct call"));
-    const auto interpreted_entry = direct_call_target_entry(caller_graph, *target_candidate);
+                                           "ABI call-return binding target row is not the selected raw call"));
+    const auto interpreted_entry = resolved_call_target_entry(caller_graph, *target_candidate);
     if (!interpreted_entry || !*interpreted_entry || **interpreted_entry != call_target.target_entry)
         return std::unexpected(interpreted_entry
                                    ? Error::make(DiagnosticCode::resource_mismatch,
@@ -2582,14 +2899,20 @@ Result<AbiCallReturnEndpointBindingResult> derive_abi_call_return_endpoint_bindi
                                    : interpreted_entry.error());
     const auto call_operation =
         std::ranges::find(caller_graph.operations, call_target.high_operation_id, &HighPcodeOperation::id);
-    const bool high_operation_is_direct_call = call_operation != caller_graph.operations.end() &&
-                                               (call_operation->opcode == "CALL" || call_operation->opcode == "call");
-    if (!high_operation_is_direct_call || call_operation->opcode_value != std::to_underlying(PcodeOpcode::call) ||
+    const auto expected_call_opcode = call_target.call_kind == CallTargetKind::direct ? PcodeOpcode::call
+                                                                                       : PcodeOpcode::call_ind;
+    const bool high_operation_matches =
+        call_operation != caller_graph.operations.end() && call_operation->opcode_value ==
+            std::to_underlying(expected_call_opcode) &&
+        (call_target.call_kind == CallTargetKind::direct
+             ? call_operation->opcode == "CALL" || call_operation->opcode == "call"
+             : call_operation->opcode == "CALLIND" || call_operation->opcode == "callind");
+    if (!high_operation_matches || call_operation->opcode_value != std::to_underlying(expected_call_opcode) ||
         call_operation->address_space != call_target.call_site.space.name() ||
         call_operation->address != call_target.call_site.offset || call_operation->input_values.empty() ||
         call_operation->input_values.front() != call_target.high_target_value_id)
         return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                           "ABI call-return binding does not identify the selected direct High CALL"));
+                                           "ABI call-return binding does not identify the selected High CALL form"));
 
     AbiCallReturnEndpointBindingResult result;
     if (!call_operation->output_value || !return_profile_evidence_complete(caller_graph) ||

@@ -7,6 +7,7 @@ import std;
 import recode.core.address;
 import recode.core.bytes;
 import recode.core.decoded_instruction;
+import recode.core.diagnostics;
 import recode.core.processor_context;
 import recode.core.contracts.operation;
 
@@ -39,6 +40,17 @@ class IPCodeDecoder {
 public:
     /// Releases a decoder through its contract.
     virtual ~IPCodeDecoder() = default;
+
+    /// Returns a stable identity for the loaded decoder rules and semantic adapter version.
+    /// @return Versioned fingerprint for the exact configuration used by this decoder, or `unsupported` when the
+    /// implementation cannot provide reproducible configuration identity.
+    [[nodiscard]] virtual Result<std::string> configuration_fingerprint() const {
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "P-code decoder does not expose a stable configuration fingerprint",
+            "Provide a fingerprint for the exact loaded language/compiler rules before declaring decoder input "
+            "currentness."));
+    }
 
     /// Decodes one instruction synchronously.
     /// @param request Typed request containing the caller's inputs for this operation.

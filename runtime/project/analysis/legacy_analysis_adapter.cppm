@@ -7,9 +7,92 @@ export module recode.runtime.project.analysis.legacy_analysis_adapter;
 import analyzer;
 import pe_loader;
 import recode.core;
+import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.project.config;
 import recode.runtime.telemetry;
 import std;
+
+namespace recode::runtime::project::analysis {
+namespace {
+
+/// Owns temporary copies of external legacy-analysis inputs so a file cannot change between fingerprinting and use.
+class LegacyInputStaging final {
+public:
+    /// Creates a private per-operation directory for staged PDB/archive inputs.
+    /// @param correlation Operation identity used to derive a non-sensitive, collision-resistant directory name.
+    /// @return Staging owner, or an error when the temporary directory cannot be created safely.
+    [[nodiscard]] static recode::core::Result<std::unique_ptr<LegacyInputStaging>> create(
+        const recode::core::CorrelationId& correlation) {
+        std::error_code error;
+        const auto root = std::filesystem::temp_directory_path(error);
+        if (error)
+            return std::unexpected(recode::core::Error::make(
+                recode::core::DiagnosticCode::resource_unavailable,
+                "Temporary storage for immutable legacy analyzer inputs is unavailable",
+                "Check the system temporary directory and retry analysis."));
+        const auto directory = root / ("recode-legacy-inputs-" +
+                                       recode::core::hypothesis_digest_hex(correlation.value()));
+        if (!std::filesystem::create_directory(directory, error) || error)
+            return std::unexpected(recode::core::Error::make(
+                recode::core::DiagnosticCode::conflict,
+                "A unique temporary directory for legacy analyzer inputs could not be reserved",
+                "Retry analysis after removing abandoned ReCode analysis temporary files."));
+        return std::unique_ptr<LegacyInputStaging>{new LegacyInputStaging{directory}};
+    }
+
+    /// Deletes every staged copy when analysis exits, including early-error and exception paths.
+    ~LegacyInputStaging() {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory_, ignored);
+    }
+
+    /// Copies one verified external resource and confirms the staged bytes match its captured identity.
+    /// @param resource Resource identity captured before compatibility analysis, including its runtime-only source path.
+    /// @return Staged path for the analyzer, or a conflict if source bytes changed before the copy completed.
+    [[nodiscard]] recode::core::Result<std::filesystem::path> stage(const recode::core::ResourceIdentity& resource) {
+        if (!resource.managed_location || resource.sha256.size() != 64U)
+            return std::unexpected(recode::core::Error::make(
+                recode::core::DiagnosticCode::resource_unavailable,
+                "External analyzer input has no verified content identity or source location"));
+        const std::filesystem::path source{*resource.managed_location};
+        const auto extension = source.extension().string();
+        const auto destination = directory_ / ("input-" + std::to_string(next_file_index_++) + extension);
+        std::error_code copy_error;
+        std::filesystem::copy_file(source, destination, std::filesystem::copy_options::none, copy_error);
+        if (copy_error)
+            return std::unexpected(recode::core::Error::make(
+                recode::core::DiagnosticCode::resource_unavailable,
+                "External analyzer input could not be staged for immutable use",
+                "Check the configured file and temporary storage, then retry analysis."));
+
+        const auto staged = recode::runtime::analysis::capture_external_file_resource(
+            resource.kind, resource.logical_id, destination, resource.format_version);
+        if (!staged) {
+            std::filesystem::remove(destination, copy_error);
+            return std::unexpected(staged.error());
+        }
+        if (staged->sha256 != resource.sha256 || staged->byte_size != resource.byte_size) {
+            std::filesystem::remove(destination, copy_error);
+            return std::unexpected(recode::core::Error::make(
+                recode::core::DiagnosticCode::conflict,
+                "External analyzer input changed before its immutable snapshot could be staged",
+                "Retry analysis after the configured input file has stopped changing."));
+        }
+        return destination;
+    }
+
+private:
+    /// @param directory Private temporary directory exclusively owned until this object is destroyed.
+    explicit LegacyInputStaging(std::filesystem::path directory) : directory_{std::move(directory)} {}
+
+    /// Directory removed when the owning analysis finishes.
+    std::filesystem::path directory_;
+    /// Monotonic suffix that prevents two staged resources from sharing one destination name.
+    std::size_t next_file_index_{};
+};
+
+} // namespace
+} // namespace recode::runtime::project::analysis
 
 export namespace recode::runtime::project::analysis {
 
@@ -22,6 +105,8 @@ namespace telemetry = recode::runtime::telemetry;
 struct LegacyAnalysisOutput final {
     /// Analyzer identifiers that completed during this run.
     std::vector<std::string> executed_analyzers;
+    /// Exact immutable provider partitions consumed by promoted output.
+    core::contracts::AnalyzerReadSet input_read_set;
     /// Legacy analysis mutations converted into durable events.
     std::vector<core::events::EventDraft> promoted_mutations;
     /// Typed hypothesis records, recipes, and any complete output replacement produced by this run.
@@ -100,11 +185,17 @@ public:
     /// @param span Active analysis span used for failure reporting and bounded provider-repair attributes.
     /// @param hypothesis_body_authority Whether function-body writes must use candidate hypotheses for this resource.
     /// @param hypothesis_view Pinned hypothesis state used to retain live output tags from the prior complete run.
+    /// @param snapshot Immutable project providers and artifact identities captured before compatibility work began.
+    /// @param expected_primary_sha256 Digest of the immutable PE image already loaded by the project session.
+    /// @param expected_primary_byte_size Exact source-byte length of the PE image already loaded by the project session.
+    /// @param expected_sla_fingerprint Exact compiled-SLA identity retained by the project's decoder runtime.
     /// @return Executed analyzer identities and promoted events, or a diagnostic when loading or execution fails.
     [[nodiscard]] static core::Result<LegacyAnalysisOutput>
     run(const ProjectConfig& config, std::optional<legacy::AnalysisOptions> selected_options,
         const core::CorrelationId& correlation, telemetry::Span& span,
-        const core::contracts::IHypothesisQuery& hypothesis_view, bool hypothesis_body_authority = false) {
+        const core::contracts::IHypothesisQuery& hypothesis_view, bool hypothesis_body_authority,
+        const core::contracts::AnalysisSnapshot& snapshot, std::string_view expected_primary_sha256,
+        std::uint64_t expected_primary_byte_size, std::string_view expected_sla_fingerprint) {
         auto legacy_image = pe::PeLoader::load_file(config.primary_artifact.locator);
         if (!legacy_image) {
             span.fail("Legacy analyzer profile could not load the PE image");
@@ -112,7 +203,36 @@ public:
                                                      "Legacy analyzer profile could not load the primary PE: " +
                                                          legacy_image.error().message));
         }
+        if (config.promote_legacy_analysis) {
+            const auto loaded_primary_sha256 = core::hypothesis_digest_hex(legacy_image->file_bytes());
+            const auto loaded_primary_byte_size = static_cast<std::uint64_t>(legacy_image->file_bytes().size());
+            // The compatibility adapter opens the path independently; require byte-for-byte identity with the
+            // session image so candidates cannot be attributed to a file replaced during an unlocked analysis run.
+            if (expected_primary_sha256.empty() || expected_sla_fingerprint.empty() ||
+                config.primary_artifact.sha256 != expected_primary_sha256 ||
+                config.primary_artifact.byte_size != expected_primary_byte_size ||
+                loaded_primary_sha256 != expected_primary_sha256 ||
+                loaded_primary_byte_size != expected_primary_byte_size) {
+                span.attribute("recode.analysis.legacy_input_status", "source_identity_mismatch");
+                span.fail("Legacy analyzer inputs no longer match the pinned project artifact");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Legacy analysis source bytes do not match the immutable project artifact identity",
+                    "Restore the pinned artifact bytes and retry analysis."));
+            }
+        }
         legacy::AnalysisContext legacy_context(std::move(*legacy_image), config.sleigh_specification.string());
+        // Equal file names are insufficient provenance: compare compiled bytes after the translator has loaded them.
+        if (config.promote_legacy_analysis &&
+            legacy_context.decoder_specification_fingerprint() != expected_sla_fingerprint) {
+            span.attribute("recode.analysis.legacy_input_status", "decoder_identity_mismatch");
+            span.fail("Legacy analyzer decoder no longer matches the pinned project decoder");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Legacy analysis compiled-SLA bytes do not match the immutable project decoder identity",
+                "Restore the pinned language specification and retry analysis."));
+        }
+        core::contracts::AnalyzerReadSet input_read_set;
         const bool complete_profile = !selected_options.has_value();
         std::string pdb_configuration_source = complete_profile ? "automatic_sibling_sidecar" : "explicit_profile";
         if (selected_options)
@@ -161,6 +281,85 @@ public:
         span.attribute("recode.analysis.primary_artifact_sha256",
                        config.primary_artifact.sha256.empty() ? "unavailable" : config.primary_artifact.sha256);
         span.attribute("recode.analysis.decoder_identity", legacy_context.decoder_identity());
+
+        std::unique_ptr<LegacyInputStaging> staged_inputs;
+        if (config.promote_legacy_analysis) {
+            // Bind the primary PE and loaded decoder, then add each explicitly consumed external file to the same
+            // complete read set before the analyzer manager receives its private copy.
+            auto artifact_read = recode::runtime::analysis::capture_artifact_content_read(
+                snapshot, "primary", config.primary_artifact.id.value());
+            if (!artifact_read) {
+                span.fail(artifact_read.error(), "legacy_artifact_read_capture");
+                return std::unexpected(artifact_read.error());
+            }
+            auto decoder_read = recode::runtime::analysis::capture_decoder_configuration_read(snapshot);
+            if (!decoder_read) {
+                span.fail(decoder_read.error(), "legacy_decoder_read_capture");
+                return std::unexpected(decoder_read.error());
+            }
+            input_read_set.partitions.push_back(std::move(*artifact_read));
+            input_read_set.partitions.push_back(std::move(*decoder_read));
+
+            const auto configured_external_paths = [&]() {
+                std::vector<std::tuple<std::string, std::string, std::filesystem::path, std::string>> paths;
+                if ((legacy_context.options().pdb_universal || legacy_context.options().pdb_msdia) &&
+                    !legacy_context.options().pdb_path.empty())
+                    paths.emplace_back("pdb", config.primary_artifact.id.value() + ":pdb",
+                                       legacy_context.options().pdb_path, "PDB.v1");
+                if (legacy_context.options().apply_data_archives)
+                    for (std::size_t index{}; index < legacy_context.options().data_archive_paths.size(); ++index) {
+                        const auto& path = legacy_context.options().data_archive_paths[index];
+                        if (!path.empty())
+                            paths.emplace_back("data_archive",
+                                               config.primary_artifact.id.value() + ":data-archive:" +
+                                                   std::to_string(index),
+                                               path, "GDT.v1");
+                    }
+                return paths;
+            }();
+            if (!configured_external_paths.empty()) {
+                auto staging = LegacyInputStaging::create(correlation);
+                if (!staging) {
+                    span.fail(staging.error(), "legacy_external_input_staging");
+                    return std::unexpected(staging.error());
+                }
+                staged_inputs = std::move(*staging);
+                std::vector<std::filesystem::path> staged_archives;
+                for (const auto& [kind, logical_id, path, format] : configured_external_paths) {
+                    const auto resource = std::ranges::find_if(snapshot.resources.resources, [&](const auto& candidate) {
+                        return candidate.kind == kind && candidate.logical_id == logical_id;
+                    });
+                    if (resource == snapshot.resources.resources.end() ||
+                        resource->format_version != format || !resource->managed_location ||
+                        std::filesystem::path{*resource->managed_location} != path) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "Configured legacy analyzer file was not present in the pinned resource snapshot",
+                            "Restart analysis so every configured external input is captured before analyzer dispatch.");
+                        span.fail(error, "legacy_external_input_snapshot");
+                        return std::unexpected(error);
+                    }
+                    auto external_read = recode::runtime::analysis::capture_artifact_content_read(
+                        snapshot, kind, logical_id);
+                    if (!external_read) {
+                        span.fail(external_read.error(), "legacy_external_input_read_capture");
+                        return std::unexpected(external_read.error());
+                    }
+                    input_read_set.partitions.push_back(std::move(*external_read));
+                    auto staged_path = staged_inputs->stage(*resource);
+                    if (!staged_path) {
+                        span.fail(staged_path.error(), "legacy_external_input_staging");
+                        return std::unexpected(staged_path.error());
+                    }
+                    if (kind == "pdb")
+                        legacy_context.options().pdb_path = std::move(*staged_path);
+                    else if (kind == "data_archive")
+                        staged_archives.push_back(std::move(*staged_path));
+                }
+                if (legacy_context.options().apply_data_archives)
+                    legacy_context.options().data_archive_paths = std::move(staged_archives);
+            }
+        }
         legacy::AutoAnalysisManager legacy_manager(legacy_context);
         legacy_manager.register_builtin_analyzers();
         const auto legacy_result = legacy_manager.analyze();
@@ -184,8 +383,9 @@ public:
         std::string analyzer_set_material{"legacy-analyzer-set.v1\n"};
         for (const auto& analyzer_name : unique_legacy_analyzers)
             analyzer_set_material += std::to_string(analyzer_name.size()) + ":" + analyzer_name + "\n";
-        span.attribute("recode.analysis.legacy_analyzer_set_digest",
-                       "legacy-analyzer-set-sha256-v1:" + core::hypothesis_digest_hex(analyzer_set_material));
+        const auto analyzer_set_fingerprint =
+            "legacy-analyzer-set-sha256-v1:" + core::hypothesis_digest_hex(analyzer_set_material);
+        span.attribute("recode.analysis.legacy_analyzer_set_digest", analyzer_set_fingerprint);
         // The registry schedules all 34 built-ins for memory events; optional analyzers still count when disabled
         // because their analyze methods run as no-ops. Enabling PDB Universal therefore does not change this count.
         constexpr std::size_t expected_complete_profile_analyzers = 34U;
@@ -307,21 +507,43 @@ public:
             const auto proposals = candidate_proposals(legacy_context);
             if (complete_profile) {
                 // A complete profile can retire omitted prior candidates; selected profiles cannot make that claim.
-                std::string read_set_material = artifact_key_for(config) + "\n" + legacy_context.decoder_identity() +
-                                                "\nlegacy-complete-profile.v2";
-                for (const auto& analyzer_id : unique_legacy_analyzers)
-                    read_set_material += "\n" + analyzer_id;
-                const auto read_set_fingerprint =
-                    "legacy-analysis-readset-sha256-v1:" + core::hypothesis_digest_hex(read_set_material);
+                const auto read_set_fingerprint = core::contracts::analyzer_read_set_fingerprint(input_read_set);
+                if (!read_set_fingerprint) {
+                    span.fail(read_set_fingerprint.error(), "legacy_read_set_encoding");
+                    return std::unexpected(read_set_fingerprint.error());
+                }
+                // Producer semantics include the effective profile, completed analyzer registry, and the exact
+                // loaded decoder. The durable read-set separately binds project artifact and decoder partitions.
+                std::string producer_material{"legacy-candidate-profile-semantics.v2"};
+                for (const auto component : {std::string_view{option_identity.digest},
+                                             std::string_view{analyzer_set_fingerprint},
+                                             std::string_view{legacy_context.decoder_identity()}}) {
+                    producer_material += std::to_string(component.size());
+                    producer_material.push_back(':');
+                    producer_material.append(component);
+                }
                 const auto producer_version =
-                    "legacy-candidate-profile.v1:" + core::hypothesis_digest_hex(legacy_context.decoder_identity());
+                    "legacy-candidate-profile.v2:" + core::hypothesis_digest_hex(producer_material);
                 auto candidate_publication = make_complete_candidate_publication(
-                    config, proposals, hypothesis_view, correlation, producer_version, read_set_fingerprint);
+                    config, proposals, hypothesis_view, correlation, producer_version, *read_set_fingerprint);
                 if (!candidate_publication) {
                     span.fail("Completed legacy candidate publication could not be encoded");
                     return std::unexpected(candidate_publication.error());
                 }
                 hypothesis_events = std::move(*candidate_publication);
+                auto reference_publication = make_complete_reference_publication(
+                    config, legacy_context.references(), option_identity.digest, analyzer_set_fingerprint,
+                    legacy_context.decoder_identity(), *read_set_fingerprint, correlation);
+                if (!reference_publication) {
+                    span.fail("Completed legacy reference output could not be encoded");
+                    return std::unexpected(reference_publication.error());
+                }
+                promoted_mutations.push_back(std::move(*reference_publication));
+                const auto analyzer_reference_count = static_cast<std::size_t>(std::ranges::count_if(
+                    legacy_context.references(), [](const auto& reference) { return reference.analysis_source; }));
+                span.attribute("recode.analysis.analyzer_reference_count",
+                               static_cast<std::int64_t>(analyzer_reference_count));
+                span.attribute("recode.analysis.reference_set_event_count", static_cast<std::int64_t>(1));
                 const auto publication = std::ranges::find_if(hypothesis_events, [](const auto& event) {
                     return std::holds_alternative<core::events::HypothesisProducerPublicationSet>(event);
                 });
@@ -344,8 +566,120 @@ public:
             }
             span.attribute("recode.analysis.function_candidate_count", static_cast<std::int64_t>(proposals.size()));
         }
-        return LegacyAnalysisOutput{legacy_result.executed_analyzers, std::move(promoted_mutations),
-                                    std::move(hypothesis_events), unique_legacy_analyzers.size()};
+        return LegacyAnalysisOutput{legacy_result.executed_analyzers, std::move(input_read_set),
+                                    std::move(promoted_mutations), std::move(hypothesis_events),
+                                    unique_legacy_analyzers.size()};
+    }
+
+    /// Converts a complete successful legacy profile's analyzer-owned references into one durable replacement set.
+    /// @param config Project and stable primary-artifact identity captured before compatibility analysis.
+    /// @param legacy_references Full temporary context rows; only rows explicitly marked analyzer-owned are published.
+    /// @param option_digest Canonical identity of the effective complete analyzer profile.
+    /// @param analyzer_set_fingerprint Stable identity of the exact successfully completed analyzer registry.
+    /// @param decoder_identity Identity of the compiled Sleigh bytes used to produce the references.
+    /// @param read_set_fingerprint Fingerprint of the immutable primary artifact and decoder input partitions.
+    /// @param correlation Operation identity shared with the containing analysis event batch.
+    /// @return One bounded complete-set event, including an empty set when the successful profile found no rows.
+    [[nodiscard]] static core::Result<core::events::EventDraft> make_complete_reference_publication(
+        const ProjectConfig& config, std::span<const legacy::Reference> legacy_references,
+        std::string_view option_digest, std::string_view analyzer_set_fingerprint,
+        std::string_view decoder_identity, std::string_view read_set_fingerprint,
+        const core::CorrelationId& correlation) {
+        constexpr std::string_view producer_id{"legacy.data-scalar-reference-profile"};
+        const auto scope = artifact_key_for(config);
+        const auto provenance = core::events::analyzer_reference_provenance(scope, producer_id);
+        std::vector<core::Reference> references;
+        references.reserve(legacy_references.size());
+        for (const auto& legacy_reference : legacy_references) {
+            if (!legacy_reference.analysis_source)
+                continue;
+
+            core::Reference reference;
+            reference.source = core::Address{core::AddressSpaceId{"ram"}, legacy_reference.source};
+            reference.target = core::Address{core::AddressSpaceId{"ram"}, legacy_reference.target};
+            reference.kind = convert_reference_kind(legacy_reference.kind);
+            if (legacy_reference.operand_index) {
+                if (*legacy_reference.operand_index > std::numeric_limits<std::uint32_t>::max())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Legacy analyzer reference operand index exceeds the project reference schema"));
+                reference.operand_index = static_cast<std::uint32_t>(*legacy_reference.operand_index);
+            }
+            // Legacy reference rows do not expose a primary-target choice; avoid inventing ordering precedence.
+            reference.primary = false;
+            reference.source_reference = legacy_reference.source == legacy_reference.target;
+            if (legacy_reference.flow_override == legacy::FlowOverride::call_return)
+                reference.flow_override = core::FlowOverride{reference.source, "call_return", std::nullopt};
+            reference.stack_offset = legacy_reference.stack_offset;
+            reference.external = legacy_reference.kind == legacy::ReferenceKind::external;
+            // Entry-point evidence is not retained in the legacy Reference value, so it stays explicitly unknown.
+            reference.entry_point = false;
+            reference.provenance = provenance;
+            reference.access = convert_reference_access(legacy_reference.access);
+            reference.id = core::events::analyzer_reference_row_id(scope, producer_id, reference);
+            references.push_back(std::move(reference));
+        }
+        std::ranges::sort(references, {}, [](const auto& reference) { return reference.id.value(); });
+
+        std::string producer_material{"legacy-reference-profile-semantics.v1"};
+        for (const auto component : {option_digest, analyzer_set_fingerprint, decoder_identity}) {
+            producer_material += std::to_string(component.size());
+            producer_material.push_back(':');
+            producer_material.append(component);
+        }
+        const auto producer_version =
+            "legacy-reference-profile.v1:" + core::hypothesis_digest_hex(producer_material);
+        return core::events::analyzer_reference_set_state_changed(
+            config.id, scope, std::string{producer_id}, producer_version, std::string{read_set_fingerprint},
+            references, correlation);
+    }
+
+    /// Maps a legacy reference kind into the stable core query vocabulary.
+    /// @param kind Legacy relation category recorded by an analyzer.
+    /// @return Semantically corresponding project reference category.
+    [[nodiscard]] static core::ReferenceKind convert_reference_kind(legacy::ReferenceKind kind) noexcept {
+        switch (kind) {
+            case legacy::ReferenceKind::fallthrough:
+                return core::ReferenceKind::fallthrough;
+            case legacy::ReferenceKind::conditional_jump:
+                return core::ReferenceKind::conditional_jump;
+            case legacy::ReferenceKind::unconditional_jump:
+                return core::ReferenceKind::unconditional_jump;
+            case legacy::ReferenceKind::conditional_call:
+                return core::ReferenceKind::conditional_call;
+            case legacy::ReferenceKind::unconditional_call:
+                return core::ReferenceKind::unconditional_call;
+            case legacy::ReferenceKind::computed_jump:
+                return core::ReferenceKind::computed_jump;
+            case legacy::ReferenceKind::computed_call:
+                return core::ReferenceKind::computed_call;
+            case legacy::ReferenceKind::data:
+                return core::ReferenceKind::data;
+            case legacy::ReferenceKind::scalar:
+                return core::ReferenceKind::scalar;
+            case legacy::ReferenceKind::stack:
+                return core::ReferenceKind::stack;
+            case legacy::ReferenceKind::external:
+                return core::ReferenceKind::external;
+        }
+        return core::ReferenceKind::data;
+    }
+
+    /// Maps a legacy memory-access direction into the query-visible project value.
+    /// @param access Access direction retained by Ghidra-compatible reference analysis.
+    /// @return Corresponding stable project reference access.
+    [[nodiscard]] static core::ReferenceAccess convert_reference_access(legacy::ReferenceAccess access) noexcept {
+        switch (access) {
+            case legacy::ReferenceAccess::unspecified:
+                return core::ReferenceAccess::unspecified;
+            case legacy::ReferenceAccess::read:
+                return core::ReferenceAccess::read;
+            case legacy::ReferenceAccess::write:
+                return core::ReferenceAccess::write;
+            case legacy::ReferenceAccess::read_write:
+                return core::ReferenceAccess::read_write;
+        }
+        return core::ReferenceAccess::unspecified;
     }
 
     /// Builds a typed completed candidate set while retaining activation IDs for outputs still owned by its producer.

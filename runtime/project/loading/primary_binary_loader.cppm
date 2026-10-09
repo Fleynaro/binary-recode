@@ -57,12 +57,8 @@ public:
          const std::shared_ptr<project_projections::SoftwareModelProjection>& projection, telemetry::Span& span,
          Commit&& commit, DecodeEntry&& decode_entry) {
         span.attribute("recode.pe.input.artifact_id", config.primary_artifact.id.value());
-        span.attribute("recode.pe.input.artifact_digest",
-                       config.primary_artifact.sha256.empty() ? "unavailable" : config.primary_artifact.sha256);
         span.attribute("recode.pe.input.format",
                        config.primary_artifact.format.empty() ? "unknown" : config.primary_artifact.format);
-        span.attribute("recode.pe.input.byte_size_bytes",
-                       static_cast<std::int64_t>(config.primary_artifact.byte_size));
         if (state.status == ProjectStatus::closed) {
             span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
@@ -81,6 +77,24 @@ public:
             span.fail(image.error(), "pe_image_open");
             return std::unexpected(image.error());
         }
+        // PE facts and the long-lived memory provider open the path separately; bind them only when both parses saw
+        // the same bytes, otherwise initial symbols and the later decoder image could describe different binaries.
+        const auto& provider_bytes = (*image)->parsed_image().file_bytes();
+        const auto provider_digest = core::hypothesis_digest_hex(std::span<const std::uint8_t>{provider_bytes});
+        if (provider_digest != loaded->artifact.sha256 ||
+            static_cast<std::uint64_t>(provider_bytes.size()) != loaded->artifact.byte_size) {
+            state.status = ProjectStatus::failed;
+            const auto error = core::Error::make(
+                core::DiagnosticCode::conflict,
+                "The primary PE changed while its project image was being loaded",
+                "Restore the pinned primary artifact bytes and retry opening the project.");
+            span.fail(error, "source_identity_changed_during_load");
+            return std::unexpected(error);
+        }
+        config.primary_artifact = loaded->artifact;
+        span.attribute("recode.pe.input.artifact_digest", config.primary_artifact.sha256);
+        span.attribute("recode.pe.input.byte_size_bytes",
+                       static_cast<std::int64_t>(config.primary_artifact.byte_size));
         image_output = std::move(*image);
         architecture = std::make_shared<core::ArchitectureDescription>(loaded->architecture);
         span.attribute("recode.pe.processor.language_id", architecture->language_id);

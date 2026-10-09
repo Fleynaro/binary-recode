@@ -161,6 +161,23 @@ public:
         return session_->struct_aggregate_currentness(aggregate_id);
     }
 
+    /// Converts one supported aggregate into a durable canonical type/header snapshot after explicit user layout input.
+    /// @param aggregate_id Exact immutable aggregate candidate selected by the caller.
+    /// @param type_name Simple C++ identifier for the generated structure.
+    /// @param size User-asserted complete object extent in bytes.
+    /// @param alignment User-asserted power-of-two object alignment.
+    /// @param preserve_unbound_fields_as_bytes Explicitly retain fields without selected canonical types as raw arrays.
+    /// @param field_type_choices Exact field-to-project-type mappings selected by the user.
+    /// @param expected Expected project revision for support/currentness validation and atomic descriptor commit.
+    /// @return Materialized type ID, generated header, preserved-byte count, union count, and revision.
+    [[nodiscard]] core::Result<project::StructAggregateMaterializationPublication> materialize_struct_aggregate(
+        const core::HypothesisId& aggregate_id, std::string_view type_name, std::uint32_t size,
+        std::uint32_t alignment, bool preserve_unbound_fields_as_bytes,
+        std::span<const project::StructAggregateFieldTypeChoice> field_type_choices, core::Revision expected) {
+        return session_->materialize_struct_aggregate(aggregate_id, type_name, size, alignment,
+                                                      preserve_unbound_fields_as_bytes, field_type_choices, expected);
+    }
+
     /// Records a user's stable type name, exact SameType declaration, and every eligible field lift atomically.
     /// @param source_field_id Currently supported field selected by the user as the source interpretation.
     /// @param type_name Explicit display name that determines the durable user type subject.

@@ -1,4 +1,4 @@
-# Hypothesis System Backend Test Plan
+﻿# Hypothesis System Backend Test Plan
 
 **Status:** Implementation in progress. Executable coverage and remaining planned cases are tracked in the [Hypothesis Test Ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md); a passing implemented slice does not imply completion of the pending cases in this plan.
 
@@ -231,6 +231,8 @@ I(0x1300, {
 Expected MemoryExpr `p+0x20+i*4`; a 4-byte element access. No unconditional scalar field at every sampled index, no known array length and no claim p/q are equal types because both appear in the address. Permitted candidates include array-member/array/pointer-arithmetic interpretations with explicit evidence and unknown extent.
 
 Variants: displacement zero; index zero supplied as actual constant versus unknown input; scale zero/one/negative; `p+i*16+j*4+0x40` using R8 for j; same index twice (combine coefficients only under equal-width valid arithmetic); out-of-bounds unknown; vector element width 16 with stride 4; pointer-width mismatch. Report why each interpretation is proposed or withheld.
+
+Implementation checkpoint (2026-10-09): the endpoint query already preserves `p+0x20+i*4` as exact graph-scoped affine address evidence and leaves `fixedFieldOffsetBytes` unset. The Hypothesis List inspector now shows bounded endpoint-rooted LOAD/STORE observations, labels extra affine terms as possible indexing or pointer arithmetic, and opens the exact DFG operation. It explicitly leaves array extent and element type unknown. The unresolved-address count is graph-wide because those observations cannot be tied to this endpoint, and result-budget exhaustion is exposed separately so an all-or-nothing empty page is not shown as a successful empty scan. `AbiCallEndpointFieldAccess.MatchesExactEntryValueAndKeepsAddressUncertaintyExplicit` now includes the exact scaled-index chain. Durable `ArrayHypothesis`/`ArrayFieldHypothesis` propositions, multiple-index interpretation, extent inference, branch/path qualifiers, and function-entry-only array candidates remain pending; this closes the evidence visibility and scalar-suppression slice, not the complete F03 contract.
 
 ### F04 — Diamond produces real MULTIEQUAL and route-dependent fields
 
@@ -1263,11 +1265,11 @@ The implementation checkpoint below records the delivered portion of the mandato
 |---|---|---|
 | Cross-subject field aggregation | `HypothesisStore.StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScopeOrCallerContext` seeds independently supported field claims on one subject and a supported scoped SameType link to another, then queries the original type occurrence. | Passed. The API returns both subjects with route provenance and exact active recipes. The equality/field propositions are seeded to isolate aggregation and support lifecycle; this does not claim automatic SameType inference across native functions. |
 | Independent support removal | The same registry test creates two source recipes for one field, withdraws only function A's activation, checks the old page remains unchanged, and verifies function B and other fields remain live. The native F10 test withdraws one of three exact memory-operation recipes. | Passed; native F10 now proves two LOADs plus one STORE can independently support one field proposition and durable replay preserves the split. |
-| Scope, guards, and callers | Registry test queries foreign scope, incompatible guards in one path context, and two caller-specific contexts; native F10 uses repeated calls into one callee and queries through one endpoint and the shared callee NodeRef. | Passed for exact context isolation and separate field rows. Actual CFG path-to-guard derivation and branch/MULTIEQUAL splitting remain pending. |
+| Scope, guards, and callers | Registry test queries foreign scope, incompatible guards in one path context, and two caller-specific contexts; native F10 uses repeated calls into one callee and queries through one endpoint and the shared callee NodeRef. Native F04 now derives two guarded fields from the exact routes of one two-input MULTIEQUAL. | Passed for exact context isolation and the bounded native F04 diamond. Multi-block joins, nested phis, loops, and general path-to-guard composition remain pending. |
 | Common `type/fields` query | `IHypothesisQuery::struct_fields(TypeOccurrenceRef|HypothesisId|NodeRef, options)` returns typed supported fields, derivation premises, active activations, guard/context payload, and SameType routes. Pages and traversals are bounded and sorted. | Passed for core/runtime, project endpoint, and native exact NodeRef lookup. No RPC/frontend transport or layout selection was added in this checkpoint. |
 | Decompilation lifecycle | `ProjectRuntimeTest.RealExecutableCompletesNativePipeline` exercises ordinary `decompile(FunctionKey)`; F10 covers candidate decompilation. | Passed. A unique exact body candidate, or one selected preference among exact-range matches, routes to the candidate completion hook so CFG/DFG hypotheses use the same native result. Revision races rebase only graph-hypothesis construction and never rerun decompilation. Unresolved ambiguity/no exact candidate retains the legacy compatibility path. |
 | Writes | `ProjectRuntimeTest.NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheFieldObservation` source fixture performs a STORE beside two LOADs at the same offset. | Passed for a fixed-width STORE. Writes are evidence recipes; no write-specific source type or layout is inferred. |
-| Arrays/scaled indexes, nested pointer versus embedded members, bitfields, and path-dependent MULTIEQUAL fields | No completing producer/test yet. Current raw memory observations retain affine terms, while ordinary field inference stays conservative when it cannot prove one fixed unscaled base. | Pending by design; do not treat raw indexed/phi observations as completed `StructFieldHypothesis` results. Add producer rules plus positive, ambiguity, and negative mutation fixtures before closing these requirements. |
+| Arrays/scaled indexes, nested pointer versus embedded members, bitfields, and path-dependent MULTIEQUAL fields | Array producers now cover endpoint-scoped and uncalled function-entry access, including exact bounded CBRANCH path guards (INC-41–45). INC-46 adds one-level F04 pointer-phi field splitting with exact predecessor mapping, guarded durable rows, and an incomplete-polarity negative. | The bounded producers are active and covered end to end. Nested members, bitfields, general phi/path reasoning, loops, joins, type/extent inference, and the remaining F00–F28 variants are still pending; do not flatten unsupported observations into unconditional fields. |
 
 Reviewed goldens: [`runtime/tests/reports/cross-function-scoped-fields.md`](../../runtime/tests/reports/cross-function-scoped-fields.md) and [`runtime/project/tests/reports/f10-struct-field-hypothesis.md`](../../runtime/project/tests/reports/f10-struct-field-hypothesis.md). Focused checks executed: `build.bat runtime --test --gtest_filter=HypothesisStore.StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScopeOrCallerContext`, `build.bat project --test --gtest_filter=ProjectRuntimeTest.NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheFieldObservation`, and `build.bat project --test --gtest_filter=ProjectRuntimeTest.RealExecutableCompletesNativePipeline`. No final `build.bat all --test` run is claimed.
 
@@ -1717,3 +1719,611 @@ the user has asked to pause before the next integration-plan item. Exact test
 names and evidence are in the [checkpoint execution report](../../tasks/2026-10-07_15-15-09_range-read-currentness.md). Focused reruns of the one
 core failure and eight RPC failures reproduced all nine; the RPC filter took
 941 seconds. No full test suite was rerun after the user's instruction.
+
+## Native input-currentness integration checkpoints (2026-10-09)
+
+### INC-24: Artifact and decoder input partitions
+
+Bind artifact-content currentness to the exact source-byte SHA-256 and bounded
+loader/mapping metadata. Bind decoder configuration to language/compiler
+selection, exact compiled SLA bytes, and a versioned adapter identity. These
+providers must fail closed when their content identity cannot be established.
+The service obtains its token from the loaded runtime, whose shared-cache key
+includes the exact SLA digest. A same-size rewrite with a restored timestamp
+must not reuse prior decoder tables.
+
+Coverage:
+
+- `RuntimeExternalInputCurrentnessTest.ArtifactAndDecoderChangesInvalidateAnalyzerOutput` verifies content and rule changes invalidate output.
+- `RuntimeExternalInputCurrentnessTest.CaptureRequiresVerifiedResourceAndRejectsMalformedScope` verifies missing digest and malformed key rejection.
+- `PeLoaderServiceMemoryIdentity.FingerprintsSourceBytesAndMappingDeterministically` checks deterministic artifact identity.
+- `SleighServiceConfiguration.FingerprintTracksCompiledLanguageBytesWithoutUsingPath` distinguishes x86-64 and ARM compiled specifications.
+- `SleighServiceConfiguration.RuntimeCacheRejectsChangedBytesWithRestoredTimestamp` verifies the native runtime cache cannot alias changed SLA bytes by path/size/timestamp metadata.
+
+Focused validation passed with `build.bat core --test
+--gtest_filter=HypothesisIdentity.Sha256DigestMatchesKnownVectors`,
+`build.bat pe --test --gtest_filter=PeLoaderServiceMemoryIdentity.*`,
+`build.bat sleigh --test --gtest_filter=SleighServiceConfiguration.*`, and
+`build.bat runtime --test
+--gtest_filter=RuntimeExternalInputCurrentnessTest.*`. No full suite was run for
+this checkpoint.
+
+### INC-25: Owning AnalyzerInput and reusable WorkKey
+
+Materialize each descriptor's complete declared partition before invoking its
+analyzer. Whole project-model collections are provided as validated owned pages
+within the shared row/byte caps. WorkKey binds analyzer identity and semantic
+version, exact project/entity/range scope, project identity, and complete input
+fingerprints. It excludes trigger payloads and global revision because those
+select scheduling but are not semantic inputs for opted-in reusable analyzers.
+Only complete, output-free, diagnostic-free results with no dynamic or
+unkeyed dependencies enter the 256-entry in-memory cache. Mutation commands,
+typed hypothesis proposals, and partial results are never reused.
+
+`AnalysisSchedulerInputContract.MaterializesAndReusesExactReadOnlyWorkKeys`
+checks owned function/instruction pages, cache reuse across a changed trigger,
+and a cache miss after the declared function collection changes. The focused
+`build.bat runtime --test
+--gtest_filter=AnalysisSchedulerInputContract.*` passed.
+
+### INC-26: Unlocked scheduler execution and stale-input retry
+
+The project commit lane is released only while native scheduler work runs.
+After reacquisition, the coordinator validates complete output read sets
+against a fresh pinned query and retries the full native scheduler pass at most
+twice with refreshed event history when a declared partition changed. The
+project integration case
+`AnalysisCoordinatorRetry.RefreshesNativeInputsAndRestartsFullProfileAfterUnlockedProjectChanges`
+injects a committed function addition in the unlocked callback, verifies the
+first attempt sees zero functions, and verifies the retry sees the new row
+before publication. The focused `build.bat project --test
+--gtest_filter=AnalysisCoordinatorRetry.*` passed.
+
+Current limitations: stale retry reruns the complete native scheduler pass,
+not only the affected work item; the compatibility legacy profile still runs
+under the commit lane; durable result caching and general output-bearing
+WorkKey coalescing are not implemented. A subsequent INC-27 checkpoint adds
+bounded in-flight coalescing only for explicitly reusable read-only work. The
+end-of-slice `build.bat all --test` passed 59/59 targets before that subsequent
+change; the overall task still reserves another full pass until its remaining
+implementation work is complete.
+
+### INC-27: In-flight coalescing for reusable read-only work
+
+Concurrent scheduler invocations that materialize the same versioned WorkKey
+may share one active execution only when the descriptor explicitly opts into
+the complete pure read-only contract. A follower reuses the result only after
+the leader returns a complete result with the exact declared read set and no
+outputs or diagnostics. Cancellation belongs to each caller: cancelling a
+follower abandons its wait without cancelling the leader. If the leader fails,
+is cancelled, or returns an ineligible result, its slot is removed and a
+follower retries independently. The active-key table has a fixed 256-key cap;
+existing bounded worker submission remains responsible for queue backpressure.
+Output-producing analyzers are not coalesced.
+
+`AnalysisSchedulerInputContract.CoalescesConcurrentIdenticalReadOnlyWork`
+holds one result pending while a second scheduler runs, then verifies one
+underlying analyzer invocation, one coalesced report, and no completed-cache
+hit. `RetriesAfterFailedInFlightReadOnlyWork` verifies a failed leader does
+not become a cache entry and a follower runs again. The cancellation case
+verifies that a follower exits its wait while the independent leader remains
+active. `cmd /c build.bat runtime --test
+--gtest_filter=AnalysisSchedulerInputContract.*` passed all four selected
+GoogleTests in the runtime CTest target. Diagnostics/output rejection and
+leader-side cancellation still lack a focused regression.
+
+### INC-28: Listing-derived reference materialization
+
+The projection must populate direct call/jump and fallthrough references from committed listing events, replace only the generated control-flow rows for an edited source, and reconstruct the same query result and content token during replay. Analyzer-discovered data/scalar references remain a separate producer contract.
+
+Coverage:
+
+- SoftwareModelReferenceProjection.ListingFlowReferencesUpdateAndReplayDeterministically checks conditional and unconditional branch/call mappings, fallthrough address calculation, source-local replacement, unaffected references from another source, duplicate event replay, changed populated references_from currentness, and an identical fingerprint after rebuild.
+- cmd /c build.bat project --clean --test --gtest_filter=SoftwareModelReferenceProjection.* passed the new case after the project-test target graph changed. The incremental rerun after adding reference-fingerprint assertions also passed.
+
+This checkpoint closes listing-derived control-flow references only. Data/scalar operand references still have no committed producer path; generated-reference coverage is therefore partial.
+### INC-29: Unlocked legacy compatibility analysis
+
+Legacy compatibility analysis must run outside the ProjectSession commit lane while retaining the immutable hypothesis view selected for that run. Since legacy producers do not yet declare typed read sets, the coordinator must capture the input revision and reject combined results if any project commit changes the global revision before legacy analysis returns. It must also discard results after project close or operation cancellation, contain adapter exceptions, and leave the project retryable. Concurrent analyze calls through ProjectSession must not overlap.
+
+Coverage:
+
+- AnalysisCoordinatorRetry.RefreshesNativeInputsAndRestartsFullProfileAfterUnlockedProjectChanges verifies native stale-input retry, a commit in the compatibility unlocked window, exact-revision rejection, and that the stale second run does not call the publication callback.
+- cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.* passed; CTest reported 1/1 target and 8.99 seconds total test time.
+
+This is a conservative global-revision fence. It does not yet allow unrelated commits through typed partition currentness or retry only the stale legacy analyzer. The ProjectSession overlapping-analyze guard is not yet covered by a session-level concurrency test.
+
+### INC-30: Native scheduler producer-set publication through the coordinator
+
+A native analyzer may emit completed producer output only after it finishes a complete scope. Its result must carry the canonical fingerprint of its complete typed read set. Scheduler validation binds that output to the descriptor's producer namespace/version, the coordinator rechecks the partitions after the commit lane is reacquired, and only then may the typed records and producer set enter the mixed durable publication. The completed set itself activates its output tags; the batch must not separately activate a new producer-owned tag.
+
+Coverage:
+
+- `AnalysisCoordinatorRetry.RefreshesNativeInputsAndRestartsFullProfileAfterUnlockedProjectChanges` emits a record, recipe, and producer set from a descriptor-aware native analyzer. A concurrent native-window function change forces retry; only the retried set publishes. A second result becomes stale during legacy work and is discarded. A later current run replaces the same producer/scope, then replay reconstructs one active output.
+- `cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.*` passed; one project CTest target completed in 8.54 seconds.
+
+This closes a tested scheduler-to-coordinator typed publication path. It does not make any production native analyzer produce semantic hypothesis sets, schedule work after arbitrary post-commit deltas, or resolve the session-level overlapping-analyze test gap.
+
+### INC-31: Selected aggregate materialization into canonical types
+
+An explicitly grouped aggregate candidate must materialize through the existing canonical type and generated-source services. The caller supplies object size/alignment and an explicit strategy for unknown meanings. Immediately before publication the service rechecks every selected member against current producer support; complete candidates additionally retain known-field enumeration freshness. Materialization uses the latest pinned project revision after successful revalidation, and a stale selected member rejects the request.
+
+Coverage:
+
+- `TypeAggregateMaterializer.*` covers explicit layouts, byte-storage fallback, union construction, invalid extents/alignment, ungrouped overlap, and unsupported or ambiguous type selection.
+- `ProjectRuntimeTest.SelectedAggregateMaterializesAtomicCanonicalTypesAndReplays` covers safe materialization after an unrelated intervening type commit, currentness loss after selected support withdrawal, conflict on stale retry, and reconstruction of the canonical type graph after event replay.
+- `BackendServiceHypothesisListIntegrationTest.FunctionScopeIncludesUnownedFieldAndSupportsUserNomination` carries a real same-offset native union candidate across currentness and materialization RPCs. It verifies canonical struct/union reads, the generated C++ header and size assertion, byte storage for unbound meanings, and an idempotent retry.
+- `HypothesisListViewer` exposes the user size/alignment, type-choice/byte-fallback, and explicit union-group selections. The viewer obtains fresh aggregate currentness inside the same operation immediately before the write RPC.
+- Focused validation passed: `cmd /c build.bat core --test --gtest_filter=TypeAggregateMaterializer.*`; `cmd /c build.bat project --test --gtest_filter=ProjectRuntimeTest.SelectedAggregateMaterializesAtomicCanonicalTypesAndReplays`; the RPC filter above; contract/webview/extension typechecks and focused client/viewer tests.
+
+The first RPC rerun with generated-header assertions failed because the test kept its `ifstream` open while the idempotent retry attempted to replace a read-only header on Windows. The test now closes the stream before retrying; the same focused RPC command then passed. No source publication change was needed.
+
+This makes explicit aggregate materialization usable end to end, but still does not derive trustworthy extent/alignment or infer vector-span semantics. Current project-wide field revalidation is bounded and can report unavailable when its 4,096-candidate cap is exceeded. Production semantic analyzer output, post-commit scheduling, remaining F00-F28 acceptance, broad replay/frontend/scale validation, and the final full suite remain open.
+
+### INC-32: Typed input currentness for promoted legacy profiles
+
+Promoted compatibility work must identify the exact PE and compiled SLA bytes it used, express those dependencies with the canonical analyzer read-set fingerprint, and validate them against a fresh project query plus the immutable session providers before any legacy output is merged for publication. Candidate producer semantics must change when the effective analyzer options, completed analyzer registry, or loaded decoder semantics change. Replacing the on-disk PE after the session has loaded it must fail closed without publishing a candidate set.
+
+Coverage:
+
+- `AnalysisContextDecoderIdentity.UsesLoadedSpecificationFingerprint` verifies the context provenance equals the exact compiled-byte fingerprint retained by its loaded Sleigh runtime.
+- `ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField` checks the durable completed set uses `analyzer-readset-sha256-v1` and `legacy-candidate-profile.v2` after successful complete analysis.
+- `ProjectRuntimeTest.LegacyCandidatePromotionRejectsReplacedPrimaryArtifact` replaces the path contents after project load and expects a conflict with no producer activation.
+- `cmd /c build.bat analyzer --test --gtest_filter=AnalysisContextDecoderIdentity.*` passed; CTest reported 31/31 analyzer targets under the GoogleTest filter, with the focused case selected.
+- `cmd /c build.bat project --test --gtest_filter=ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField` passed after temporarily normalizing only its CRLF golden to LF; the original golden bytes were restored and verified exactly afterward. `cmd /c build.bat project --test --gtest_filter=ProjectRuntimeTest.LegacyCandidatePromotionRejectsReplacedPrimaryArtifact` passed without golden handling.
+
+The adapter currently declares primary PE and Sleigh decoder partitions for a whole promoted profile. Optional PDB/data-archive contents are not separate typed partitions, analyzers do not yet declare individual read sets, and the whole-revision fence remains. Therefore this does not close complete external-input closure or selective legacy retry. Record the narrower scope in the integration plan and progress report; do not describe it as per-analyzer currentness.
+
+### INC-33: Post-commit native delta scheduling
+
+**Contract.** After project recovery and compatibility migration, the session subscribes to project events through a stable trigger index built from registered analyzer descriptors. Matching committed envelopes enter a bounded mailbox and schedule at most one native-only drain. Unrelated events and automatic run-state events do not start analysis. Deltas are coalesced in causal order, retried by the coordinator when declared inputs become stale, and drained through at most eight waves per worker task. Queue pressure must not block the project commit lane; the worker pool accepts one bounded deferred lane and promotes accepted work as main-queue capacity opens. Failed wave causes remain queued for an external trigger/manual retry, and a failed wave is not spun again unless a newer matching trigger arrived during execution.
+
+**Coverage.** `ProjectRuntimeTest.CommittedTriggerEventsScheduleNativeDeltaAnalysisOnly` verifies unrelated-event filtering, automatic launch after PE load, paired run-state events, and no self-trigger loop. `RuntimeInfrastructureTest.WorkerPoolPromotesDeferredSubmissionWhenQueueCapacityOpens` verifies deferred submission under a saturated primary queue. `RuntimeInfrastructureTest.EventLogTailReadReturnsOnlyTheRequestedProjectSuffix` verifies sequence-indexed tail reads still project-filter interleaved global history. `AnalysisCoordinatorRetry.*` preserves the manual full-history legacy path and native stale-input retry behavior.
+
+**Limits.** The current production descriptor is read-only entry materialization; semantic graph/field producers still run through the explicit native graph-publisher hook, and legacy compatibility output is excluded from automatic deltas. If both bounded worker lanes are saturated, matching work remains retained in session memory and retries on a later matching commit or successful manual full run. This checkpoint does not satisfy production native producer-set migration or the broader F00-F28 acceptance catalogue.
+
+### INC-34: Durable analyzer-reference set publication
+
+A successful complete promoted legacy profile publishes one bounded event
+containing the complete analyzer-owned reference output for one resource and
+producer. The payload preserves stable row IDs/provenance, kind, access
+direction, operand/stack/flow metadata, semantic profile version, and the
+fingerprint of exact PE/Sleigh input bytes. A complete empty set replaces only
+that scope with zero rows. Failed, incomplete, or caller-selected profiles
+must not claim a complete replacement.
+
+**Coverage.**
+
+- `SoftwareModelReferenceProjection.AnalyzerReferenceSetsReplaceReplayAndFingerprintExactRows` verifies two resource scopes, data/scalar facts, access direction, preservation of listing rows, exact owner replacement, empty-set withdrawal, currentness change, replay stability, duplicate application, and malformed-payload fail-closed behavior.
+- `RuntimeInfrastructureTest.AnalyzerReferenceSetsMigrateAndMaterializeInSqlite` creates the legacy four-column table, checks additive migration, bounded history presentation, materialized rows, atomic replacement, and empty-scope deletion.
+- `ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField` verifies that a real complete no-PDB PE profile emits query-visible data/scalar references with typed input identity and that a selected partial profile leaves that completed set unchanged.
+
+The focused `runtime` and two `project` filters passed. Native scheduler-owned
+reference producers, PDB/data-archive input partitions, per-analyzer legacy
+read sets, and selective stale retries remain separate work.
+
+### INC-35: Optional external-file currentness for legacy profiles
+
+An external file explicitly consumed by promoted compatibility analysis must
+enter its typed read set using a stable artifact-relative identity, exact byte
+count, and full SHA-256. The default profile captures an adjacent PDB when it
+enables PDB Universal; selected profiles capture their configured PDB and
+explicit data archives only when the consuming analyzer is enabled. The
+machine-specific path is runtime-only. The adapter must run against a private
+copy matching the captured hash, and publication-time currentness must reject
+when the source file disappears or changes while work is in flight.
+
+Coverage:
+
+- `RuntimeExternalInputCurrentnessTest.ExternalFileCurrentnessTracksExactBytesAndAvailability` verifies the captured resource is current, that a same-size byte rewrite conflicts, and that a missing file conflicts.
+- `ProjectRuntimeTest.OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupStaging` runs one complete profile without a PDB, adds a valid fixture PDB beside a copied PE, runs the profile again, checks the durable reference-set read fingerprint changes, and verifies the copied input was not altered and the temporary staged copy was removed.
+- `ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField` remains a no-PDB regression proving the ordinary complete profile and later selected subset still publish/preserve candidate and reference sets.
+- Focused checks passed: `cmd /c build.bat runtime --test --gtest_filter=RuntimeExternalInputCurrentnessTest.*`, `cmd /c build.bat project --test --gtest_filter=ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField`, and `cmd /c build.bat project --test --gtest_filter=ProjectRuntimeTest.OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupStaging`.
+
+This closes content binding for enabled adjacent/configured PDB inputs and
+caller-configured data-archive files. It does not establish that PDB CodeView
+GUID/signature/age matches the PE, track installed/default FID databases,
+pattern/model/no-return files, or source-language archive discovery, split the
+combined legacy run into per-analyzer read sets, selectively retry stale
+legacy work, or schedule legacy refreshes automatically. Those remain explicit
+limitations rather than equivalent coverage.
+
+### INC-36: Bounded full-profile restart after stale compatibility inputs
+
+If compatibility analysis returns after the project revision changes, or its
+typed artifact/decoder read set no longer matches current inputs, mark the
+incomplete run `superseded` and restart native plus compatibility analysis
+from a fresh full-history snapshot. Do not combine native output from an older
+trigger epoch with refreshed legacy output. Adapter-reported conflicts use the
+same path. Permit at most two restarts; after that return a conflict and leave
+the stale run explicitly superseded. Cancellation, closure, and malformed
+read-set errors continue to fail without retry.
+
+**Coverage.** `AnalysisCoordinatorRetry.RefreshesNativeInputsAndRestartsFullProfileAfterUnlockedProjectChanges`
+injects a function commit in the native window to prove typed native stale
+retry, then injects another function during unlocked compatibility analysis.
+The second case now restarts the whole profile, reruns the native analyzer
+with both functions, publishes once from the fresh run, and replays the final
+producer set. A third call injects a new function during every legacy attempt,
+checks that exactly two full retries occur, and verifies the third stale output
+is rejected without changing the completed publication count. The final
+`cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.*`
+passed (one project CTest target, 8.31 seconds).
+
+This checkpoint implements a bounded complete-profile retry, not selective
+per-analyzer compatibility scheduling. It may repeat the full profile up to
+two times when inputs churn; installed/default analyzer resource tracking and
+the wider F00-F28, API, replay, frontend, and scale acceptance remain open.
+
+### INC-37: Bind PDB application to the loaded PE CodeView identity
+
+Before applying PDB names, functions, data, or bookmarks, require the selected
+PDB to match a valid CodeView identity from the exact loaded PE. PDB Universal
+compares RSDS GUID and age or NB10 timestamp signature and age against parsed
+PDB identity. PDB MSDIA passes that PE identity to DIA's validated-load API and
+must not create a session or enumerate symbols when validation fails. Missing,
+malformed, unsupported, or mismatched identities fail closed because the
+native flow has no interactive mismatch override.
+
+Coverage:
+
+- `PdbUniversal.RequiresExactRsdsGuidAndAgeMatch`, `PdbUniversal.RequiresExactNb10SignatureAndAgeMatch`, `PdbUniversal.RejectsMalformedAndUnsupportedCodeViewIdentity`, and `PdbUniversal.RejectsMismatchedPeCodeViewIdentityBeforeApplyingRecords` cover exact identity tuples, malformed/unsupported evidence, rejection, and no pre-validation mutation using the portable provider.
+- `PdbMsdia.OpensThroughDiaProvider` checks a matching Windows PE/PDB fixture; `PdbMsdia.RejectsPdbForDifferentPeIdentity` checks rejection before enumeration. Each reports a skip only when the DIA COM class is not registered.
+- Focused Universal validation passed all 10 selected GoogleTests. Focused MSDIA validation passed the platform-boundary case and skipped the matching/mismatch provider cases because this host returned `0x80040154` (DIA COM class not registered): `cmd /c services\analyzers\pdb_universal\build.bat --test --gtest_filter=PdbUniversal.*` and `cmd /c services\analyzers\pdb_msdia\build.bat --test --gtest_filter=PdbMsdia.*`.
+
+The native mismatch behavior is intentionally stricter than Ghidra's legacy
+interactive prompt. The raw PDB reader still does not apply general type,
+signature, parameter, line, or local-variable records. This checkpoint also
+does not track installed analyzer databases or split the compatibility run
+into per-analyzer resources. Remaining F00-F28 behavior and broad replay,
+RPC, frontend, and scale acceptance remain open.
+
+### INC-38: Close durable analysis runs on post-start exits
+
+Once `AnalysisRunStateChanged(started)` commits, every subsequent coordinator
+exit must leave a terminal lifecycle event. `completed` and `superseded` are
+written by normal paths; an RAII guard writes `failed` for other failures and
+`cancelled` for cooperative cancellation or project closure. A fallback commit
+failure is logged without replacing the original run error.
+
+Coverage: `AnalysisCoordinatorRetry.FailedCompletionMarkerClosesStartedRun`
+injects a conflict on the normal `completed` commit, then verifies the same
+run's durable sequence is `started` then `failed`, the coordinator preserves
+the injected conflict, and the project returns to `ready`.
+`AnalysisCoordinatorRetry.ClosingProjectClosesStartedRunAsCancelled` requests
+cancellation while the commit lane is unlocked and verifies the same run ends
+in `cancelled` while the session retains its `closing` state. `ProjectSession::close`
+now waits for the active coordinator before closing the journal and allows only
+the cancelled terminal marker through its closing commit gate.
+`cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.FailedCompletionMarkerClosesStartedRun`
+passed during the first implementation pass. The final focused
+`cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.*`
+passed all selected cases; direct execution of the two new cases passed 2/2.
+
+The test targets the completion-commit failure branch; a terminal-event store
+failure is only logged because no durable fallback can be guaranteed when all
+commits fail. A threaded session-close race test and the final all-mode suite
+remain open.
+
+### INC-39: Bind project analysis to exact primary PE bytes
+
+Public project descriptors provide a PE path and may omit a source digest. The
+PE loader must derive SHA-256 and byte size from the exact parser-owned bytes,
+reject caller-supplied identity that disagrees, and return those facts in
+`PeLoadResult.artifact`. Project loading must verify the second image-provider
+open has the same identity before committing PE facts, then carry that identity
+into the project input event and compatibility analysis.
+
+Coverage: `PeLoaderServiceIdentity.DerivesMissingSourceIdentityFromExactPeBytes`
+checks digest/size completion; `PeLoaderServiceIdentity.RejectsMismatchedCallerSuppliedSourceIdentity`
+checks fail-closed caller metadata; and
+`ProjectRuntimeTest.MissingPrimaryArtifactDigestIsBoundBeforeLegacyPromotion`
+checks a path-only input reaches a successful complete profile and emits
+candidate outputs under the content-addressed resource. The focused PE loader
+identity filter and project test passed. A post-fix
+`dev:extension:real:ready` run reached `analysisStatus=ready`; RPC confirmed the
+project open and complete, and Tempo showed the initialize operation complete
+before the project was closed. The selected operation's Loki query returned no
+matching log rows.
+
+This closes primary-file byte identity for normal path-only project opening. It
+does not implement the remaining F00-F28 semantics, production native producer
+migration, branch/history policy, or the final broad validation suite.
+
+### INC-40: Resolve bounded constant indirect call targets end to end
+
+For an exact same-site raw/High `CALLIND`, a bounded evaluator may resolve one
+unique constant from supported High SSA expressions. The graph row keeps this
+as `highConstantValue` evidence with no storage pieces and a decimal-safe
+`resolvedConstantValue`; the frontend requires that value for this evidence
+kind. A separate `CallTargetHypothesis.v1` relation is eligible only when the
+raw call, validated graph summary, exact constant, and an already known
+same-resource body candidate all agree. Unsupported or dynamic expressions,
+ambiguity, graph mutation, and missing body candidates remain unresolved.
+
+Coverage: `CallTargetHypothesis.ResolvesAndPersistsExactIndirectConstantTarget`
+checks expression evaluation, DFG summary revalidation, codec round trip,
+indirect payload validation, and conflicting-phi rejection.
+`ProjectRuntimeTest.LateCalleeGraphPublicationCreatesTheExactAbiEndpoint`
+exercises an indirect constant target through body publication, argument and
+return endpoints, and replay eligibility. The RPC serializer case
+`RuntimeRpcHighPcode.AbiHighCallTargetSerializerPreservesTargetOperandIdentity`
+checks the decimal string and disjoint evidence/payload shapes. The production
+graph-page integration
+`BackendServiceIntegrationTest.FunctionAndDecompilerQueriesExposeNativeFacts`
+also passed after the shared broad-profile fixture excluded optional
+`pdb-msdia`, whose DIA COM registration is covered by dedicated provider tests.
+The integration test pins follow-up reads to the returned snapshot because a
+post-publication project delta may advance the live revision without changing
+graph identity. The frontend client contract test passed 36/36, its TypeScript
+typecheck passed, and the focused late-callee project test passed. Core focused
+tests passed. Full suites remain deferred to the final integration gate.
+
+### INC-41: Durable endpoint-scoped array-member candidates
+
+For a complete, exact ABI argument endpoint and a callee LOAD/STORE address
+with an unscaled endpoint base plus one or more value-index terms, publish a
+durable `ArrayFieldHypothesis.v1` on the stable pointee subject. Preserve the
+exact endpoint context, pointer and access widths, nonnegative base byte
+displacement, canonical signed strides, and unknown extents. Every access is
+an independent support recipe. Candidate and recipe payloads must be
+re-derived from the exact endpoint and retained DFG before append, store
+insertion, and replay. Invalid offsets and missing SameType premises must not
+advance the project revision; withdrawing one support must retain eligibility
+while another remains, and reopen must restore support state.
+
+Coverage: `ArrayFieldHypothesis.*` exercises the codec, signed and
+multi-dimensional normalization, unknown extents, record identity and forged
+subject rejection, plus graph-based candidate/recipe validation. The focused
+project regression `ProjectRuntimeTest.LateCalleeGraphPublicationCreatesTheExactAbiEndpoint`
+now uses two LOADs at `p + 0x20 + i * 4`, verifies one candidate with two
+independent recipes, rejects a forged byte offset and missing SameType premise
+before append, withdraws each support independently, confirms another caller
+gets a distinct call context, and reopens the project to verify replay.
+`cmd /c build.bat core --test
+--gtest_filter=ArrayFieldHypothesis.*:AbiCallEndpointArrayField.*` and
+`cmd /c build.bat project --test
+--gtest_filter=ProjectRuntimeTest.LateCalleeGraphPublicationCreatesTheExactAbiEndpoint`
+passed after two stale-count assertion corrections.
+
+The durable rows are queryable by the existing generic candidate API, but the
+Hypothesis List has not yet loaded or rendered those rows. Function-entry-only
+array producers, scale-one and pointer-width mismatch cases, path-sensitive
+index evidence, guarded branches, and independently justified extents remain
+open. This checkpoint adds endpoint-scoped durability; it does not treat an
+unknown extent as an inferred array bound or materialize an aggregate layout.
+
+### INC-42: Query and display durable endpoint array candidates
+
+Once an endpoint candidate and its support recipes are durably published,
+`hypothesis/endpoint/array-fields` must rederive only candidates matching the
+requested endpoint and DFG, return them on a bounded pinned page, and preserve
+full-width signed offsets/strides through decimal strings. The Hypothesis List
+must load those pages from the same snapshot as access evidence, show eligible
+and inactive candidates with dimensions and unknown extents, and navigate to
+the exact support operations. A truncated page/scan must not be presented as a
+complete list or as a complete empty result.
+
+Coverage added: the route rejects malformed endpoint IDs and out-of-range page
+arguments in `BackendServiceIntegrationTest.FunctionAndDecompilerQueriesExposeNativeFacts`. The production
+`BackendServiceHypothesisListIntegrationTest.FunctionScopeIncludesUnownedFieldAndSupportsUserNomination` fixture
+also returns its persisted array row from the positive RPC route and verifies
+two exact endpoint-rooted LOAD/STORE sites, residual SSA index terms with an
+exact coefficient of four, pointer/access widths, unknown extent, and two
+independent support recipes. The core/project tests cover forged-record
+rejection and replay. Frontend `hypothesisListNavigation`, `hypothesisListViewer`,
+and `rpcClient` focused tests passed 47/47; contracts build and webview
+typecheck passed.
+
+### INC-43: Preserve exact strides through opaque widened SSA indexes
+
+An affine address may contain a `residual` SSA atom when High P-Code has a
+width-changing cast or another unsupported index producer. If the address
+normalizer still proves the outer modular coefficient, retain that coefficient
+as a possible byte stride while keeping the atom meaning and any displacement
+inside it unknown. Continue to require one exact unscaled endpoint base,
+complete endpoint/access evidence, matching pointer width, and the pointee
+SameType premise. Do not recover a byte offset from a constant folded into an
+opaque term or infer an extent or element type.
+
+`AbiCallEndpointArrayField.DerivesSingleAndMultipleIndexCandidates` constructs
+an `INT_SEXT`-defined index that remains residual under the current address
+normalizer, then verifies a stride-four candidate and graph-rederived recipe.
+The focused real RPC fixture produces the same residual shape from the native
+compiler, persists the candidate, and returns it through
+`hypothesis/endpoint/array-fields`. The safe displacement remains zero because
+the source-level `+8` is inside the opaque index expression. Focused core and
+RPC filters passed. Function-entry-only array publication, branch guards,
+independently justified extents, and broader F00-F28 acceptance remain open.
+
+### INC-44: Durable function-entry array candidates
+
+For an uncalled function, a complete pointer-width ABI entry slot may be the
+unscaled base of an indexed LOAD/STORE only when the exact access belongs to
+the function-entry CFG block and the instruction lies in the retained body.
+Persist the type-unknown candidate with exact body/DFG context, byte offset,
+pointer/access widths, signed strides, and unknown extents. Give every access
+an independent body+DFG recipe. Repeated raw-use rows for the same logical
+profile/ordinal/value-class/storage slot must not erase a candidate; distinct
+ABI profiles remain distinct alternatives. An unresolved rooted access,
+incomplete evidence, forged subject or owner, or non-entry CFG operation must
+not yield an unconditional partial candidate.
+
+`FunctionEntryArrayField.DerivesAndRevalidatesAnExactEntrySlotCandidate`
+checks the core rule, including exact entry-block restriction and alternate
+ABI-profile interpretations. `ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField`
+decompiles an uncalled source-built F04 function, verifies durable publication,
+independent LOAD/STORE support, and close/reopen replay. The production RPC
+case `BackendServiceHypothesisListIntegrationTest.FunctionScopeIncludesUnownedFieldAndSupportsUserNomination`
+checks that the function-scoped Hypothesis List returns the persisted row.
+Focused frontend navigation, presentation, and viewer tests verify that the UI
+shows the candidate's offset, widths, strides, unknown extent/type, eligibility,
+and exact supporting operations; webview typecheck also passes.
+
+Focused core, project, RPC, frontend, and typecheck runs passed. The first
+project attempts produced no candidate because repeated raw-use observations
+for one logical ABI slot were treated as distinct roots; grouping by the full
+logical slot fixed it while retaining profile alternatives. The first frontend
+test and typecheck runs exposed a summary variable placed inside an unrelated
+effect; moving it into the component body fixed both. Branch/path guards beyond
+the entry block, independently justified extents and element types, broader
+F00-F28 acceptance, and the final full suite remain open.
+
+### INC-45: Retain exact branch-path guards for function-entry arrays
+
+An uncalled function's complete pointer-width ABI entry slot may support an
+indexed LOAD/STORE outside the exact entry block when every relevant entry-to-
+access route is fully enumerated and bounded, acyclic, and guarded only by
+complete exact CBRANCH edges. Preserve each edge's normalized Boolean polarity
+and combine edge conditions as AND along a route and OR across complete routes.
+Store the canonical guard in version-2 `ArrayFieldHypothesis.v1` payloads;
+keep the version-1 bytes and identity recipe unchanged for unguarded
+entry-block rows. Each access still needs its own body+DFG recipe, and the
+guard is an exact applicability condition rather than an inferred extent or
+element type.
+
+The producer fails closed for relevant unconditional/unknown edges, missing
+or widened branch conditions, unsupported switch/goto/loop-exit edges,
+reachable cycles/backedges, unreachable access blocks, or CFG/path/guard
+resource limits; a partial inventory is never published. This deliberately
+does not yet support path reasoning through unconditional transfers, joins
+whose routes cannot be enumerated within the bound, loops, switches, or
+independently justified extents/types.
+
+`FunctionEntryArrayField.DerivesAndRevalidatesAnExactEntrySlotCandidate`
+checks exact positive and inverse CBRANCH guards, recipe revalidation, and
+unknown-polarity rejection. The source-built uncalled F04 project fixture now
+performs indexed accesses under `index != 0U`; its focused project test checks
+the persisted guarded payload and replay. The positive function-scoped RPC
+case returns the candidate, while focused frontend presentation/viewer tests
+disclose the exact captured-path applicability and retain operation
+navigation. Core, project, RPC, frontend, and webview typecheck filters passed.
+
+### INC-46: Exact native phi-origin struct fields
+
+For one bounded function-entry diamond, derive a type-unknown fixed-width
+`StructFieldHypothesis.v1` for each complete ABI pointer input to a native
+two-input `MULTIEQUAL`. Keep the ordered phi operands, exact High-CFG
+predecessor slots, ABI subjects, and exact CBRANCH guard paired; publish each
+field only under its exact DFG-scoped condition context. The common field query
+must return a guarded row only when that context is supplied, while the default
+query excludes it. Publication, recipe validation, and replay must rederive the
+same evidence. The RPC function list and Hypothesis List must retain and render
+the guard and condition-context identities.
+
+`AbiCallEndpointStructField.PreservesExactPhiOriginGuardsForEntryPointers`
+checks real native-style `MULTIEQUAL` evidence, distinct subjects/inverse
+guards, recipe revalidation, and a paired-graph mutation with missing branch
+polarity that must produce no fields. The no-PDB F04 source-built project case
+asserts the native DFG access is the exact phi output, records CFG/DFG route
+correspondence in
+[`runtime/project/tests/reports/f04-native-phi-field-origins.md`](../../runtime/project/tests/reports/f04-native-phi-field-origins.md),
+queries with/without context, and verifies durable replay. The production RPC
+list must return both guarded field rows with separate stable ABI subjects; the
+viewer discloses exact applicability, guard ID, and context ID.
+
+Focused validation passed: the core phi filter (1 CTest target, 0.19 seconds),
+project publisher/replay filter (1 target, 16.93 seconds), RPC function-list
+integration (3 selected CTest entries, 27.62 seconds total), 23 focused Webview
+tests, and Webview typecheck. Full CFG/DFG integration outside this one-level
+two-input phi shape remains open: nested phis, multi-block ambiguous routes,
+loops, aliases, source type inference, and aggregate layout are not implied.
+
+### INC-47: Public pinned common struct-field query
+
+Expose the shared `IHypothesisQuery::struct_fields` path as a read-only
+`hypothesis/struct-fields` RPC for stable type occurrences, supported ABI
+endpoints, and exact DFG-local values. Preserve exact scope/context filters,
+explicit context composition, bounded SameType traversal and result paging,
+the snapshot lease, both independent completeness states/fingerprints, active
+support recipes, and every ordered proof route with per-edge contexts and
+guards. Keep full-width member offsets as decimal text and cap encoded pages at
+1 MiB. The Hypothesis List may initiate and page this query from a selected
+field's exact subject while retaining its guard and DFG context.
+
+The native F04 integration must show a snapshot-sharing contextual RPC query
+returns each guarded phi-origin field with its active recipe and route, and a
+context-free query excludes those identities. Frontend extension/Webview DTO
+validators must reject misaligned route contexts; the viewer must display the
+query's fields and applicability facts. Existing core/runtime coverage remains
+the source of bounded traversal, target validation, scope/context isolation,
+route composition, read-set/enumeration fingerprint, and pagination semantics.
+
+Focused validation passed. The production F04 RPC test queries both guarded
+phi-origin rows by exact type occurrence on the function-list snapshot, checks
+revision, snapshot ID, independent completeness flags/fingerprints, exact field
+identity/guard/context, active support premises, and route, then verifies the
+context-free query excludes each row. It also queries by the exact ABI endpoint
+and by matching DFG nodes, and rejects a DFG target without `valueId` and a
+page size above the public bound. The method metadata test confirms direct
+dispatch registration and that the method remains read-only. The Webview
+pagination test requests 33 rows in two pages and verifies snapshot continuity;
+its RPC DTO test rejects misaligned route contexts. Focused results were 3/3
+selected CTest entries (32.94 seconds CTest time), 43/43 Webview tests,
+37/37 extension backend-client tests, contracts build, and both frontend
+typechecks.
+
+`BackendServiceHypothesisListIntegrationTest.FunctionScopeIncludesUnownedFieldAndSupportsUserNomination`
+also decompiles the production F05 root/middle/leaf call chain. Strict RPC
+querying excludes the leaf field across its second callsite; setting
+`allowContextComposition=true` returns it on the same snapshot, with all four
+relation IDs and their two ordered call contexts. The F05 body discovery uses
+exact published endpoint evidence because workspace display names are missing
+for two PE exports in this fixture.
+
+The same production F05 RPC test also fetches its persisted field candidates
+one per page across all offsets, requiring a stable snapshot ID and identical
+page-independent read-set and enumeration fingerprints. This focused rerun
+passed all three selected CTest entries (27.96 seconds total; the RPC
+integration entry took 27.72 seconds; the wrapper took about 83.8 seconds).
+`RuntimeRpcHypothesis.StructFieldPageRejectsEncodedResponseAboveOneMiB` seeds
+256 supported persisted field rows sharing a valid 4096-byte type subject and
+calls the production RPC service. The encoded response crosses the 1 MiB cap;
+the handler must reject it with `-32002` and the byte-limit diagnostic. The
+focused RPC build/test passed: the RPC CTest entry ran one GoogleTest case in
+6.86 seconds; the three selected CTest entries took 7.27 seconds total, with
+the two adjacent targets correctly running zero cases under the filter. The
+wrapper took about 72.4 seconds including incremental build and setup. Broader
+F00-F28 producer/UI integration remains outside this checkpoint.
+
+### INC-48: Factor SameType routes before aggregate publication
+
+The partial/complete aggregate publisher must preserve exact root/member
+SameType proofs without multiplying one aggregate recipe by every combination
+of per-member paths. A canonical unconditional pointee SameType certificate
+represents each missing root/member proposition. Every independently
+supported exact path is a separate sufficient derivation for that relation;
+the aggregate recipe cites the relation once. Reuse already-supported direct
+root/member propositions as bases to prevent cyclic certificates from the
+symmetric SameType relation. Store and project publication preflight must
+rederive the route certificate from its immutable premises and reject
+disconnected endpoints, extra disconnected components, self edges,
+duplicate edges, context guards, level mismatches, and scope mismatches.
+
+Focused coverage passed:
+
+- `ProjectRuntimeTest.ThreeFunctionAggregateRequiresSameTypeRouteAndReplays`
+  retains two `root→Y` routes, rejects an aggregate recipe without route
+  support, rejects a disconnected forged route without revision advance, and
+  verifies idempotent publication plus replay. It withdraws one exact route
+  activation and checks that the other keeps the aggregate eligible, while an
+  older pinned view retains the activation it captured. After reopen it
+  withdraws the final route, verifies the relation and aggregate become
+  ineligible in current state, and checks the pinned reopened view remains
+  eligible.
+- `ProjectRuntimeTest.AggregateRouteProofsScaleWithoutRouteProductEnumeration`
+  gives each of nine members two independent paths (512 possible combinations)
+  and verifies two route derivations per relation but one aggregate recipe.
+- `ProjectRuntimeTest.PartialAggregatePublisherCollectsAllFieldPages` verifies
+  all 257 fields across the 256-row page boundary.
+- `ProjectRuntimeTest.CompleteAggregateBecomesStaleWhenNewFieldAppears` and
+  `ProjectRuntimeTest.CompleteAggregateWithdrawsAfterTransitiveOwnerLoss`
+  preserve enumeration freshness and final-support withdrawal behavior under
+  the factored proof graph.
+
+The combined focused command
+`cmd /c build.bat project --test --gtest_filter=ProjectRuntimeTest.ThreeFunctionAggregateRequiresSameTypeRouteAndReplays:ProjectRuntimeTest.AggregateRouteProofsScaleWithoutRouteProductEnumeration:ProjectRuntimeTest.CompleteAggregateWithdrawsAfterTransitiveOwnerLoss:ProjectRuntimeTest.CompleteAggregateBecomesStaleWhenNewFieldAppears:ProjectRuntimeTest.PartialAggregatePublisherCollectsAllFieldPages`
+passed all five selected GoogleTests in one CTest target. F05 still needs a
+native multi-caller aggregate fixture, incremental arrival/refresh coverage,
+and explicit large-component bounds; this checkpoint does not close F05 as a
+whole or claim full plan completion.

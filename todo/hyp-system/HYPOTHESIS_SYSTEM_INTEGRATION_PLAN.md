@@ -1,4 +1,4 @@
-# Hypothesis System Integration Plan
+﻿# Hypothesis System Integration Plan
 
 **Status:** Implementation in progress. Initial identity, support/resolution, durable projection, candidate API, native graph persistence, and report/fault-test slices are tracked in the [Hypothesis Test Ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md); the remaining design contracts are not complete.
 **Original investigation:** The previous author reported reviewing the backend snapshot of 2026-10-02 and the frontend checkout at C:\RE
@@ -489,7 +489,7 @@ Implementation update (2026-10-05): the real project publisher now resolves a co
 
 Implementation update (2026-10-05): the DFG now derives versioned `abiHighValueCandidates` from exact same-instruction intersections between mapped slot bytes and ordered High SSA input values. Entry-use rows require an undefined High value; call-argument rows require CALL/CALLIND and skip operand zero, which is the target. All distinct value/use alternatives survive with their exact slot index, operation ID, input ordinal, and matched byte pieces. A bounded all-or-nothing pass reports unmatched source slots and budget exhaustion; no match or an empty page is explicitly inconclusive. The DFG validator recomputes every source, operation, operand, site rule, and storage intersection during encode/decode. CandidateGet publishes the pass summary, and RPC/frontend types expose the typed page. Core mutation/round-trip/budget/legacy tests, RPC serializer/integration coverage, and frontend shape validation now cover the page contract. These rows connect storage candidates to High SSA uses only; they do not bind a call target to a callee, infer a parameter, or prove SameType.
 
-Implementation update (2026-10-05): raw CALL/CALLIND target storage now has a separate versioned `abiHighCallTargets` overlay. It retains every same-instruction High operation with the same direct/indirect kind whose operand-zero value has an exact byte intersection with the raw target storage. The DFG validator verifies raw operation index, instruction address, operation kind and opcode number, target-use identity, and complete intersection. A hard-bounded all-or-nothing pass reports unmatched calls or budget uncertainty without resolving candidate values to function identities. The summary and typed page are carried through CandidateGet, telemetry, RPC, and frontend contracts. Core direct/indirect, ambiguity, mutation, no-match, both budget caps, round-trip, and legacy tests pass, as do RPC serializer/real PE and frontend contract checks. Caller/callee endpoint binding and F10 SameType inference remain pending.
+Implementation update (2026-10-05; extended 2026-10-09): raw CALL/CALLIND target evidence has a separate versioned `abiHighCallTargets` overlay. It retains same-instruction High operations with the same direct/indirect kind and exact target storage intersection, explicit native function-spec associations, and (for one unique supported indirect expression) a `highConstantValue` summary. The DFG validator rederives candidate identity and constant summaries under record/root bounds. RPC and frontend contracts preserve the evidence kind and serialize resolved addresses as decimal strings. This remains a may-association: it does not itself resolve a function identity. A separate `CallTargetHypothesis.v1` now promotes a bounded high-constant indirect target only when its raw call and High graph row validate and an exact same-resource body candidate already exists. Missing bodies, ambiguous expressions, unsupported operations, and incomplete call evidence remain unresolved. See the [2026-10-09 indirect-target checkpoint](#bounded-indirect-call-target-resolution-checkpoint-2026-10-09-utc) and INC-40. Core mutation/round-trip/budget, RPC serializer/integration, and frontend contract coverage protect this boundary. Caller/callee endpoint binding and F10 SameType inference remain separately scoped.
 
 A DFG produced with prototype P0 records P0 as an input assumption. PrototypeInferenceAnalyzer can derive P1 from machine endpoints and DFG0; a later DFG1 may consume P1. This versioned progression is acyclic. Unchanged fingerprints stop the loop; inference cannot cite a DFG's own assumed prototype as its sole evidence.
 
@@ -1488,7 +1488,7 @@ flowchart TD
 
 ## Implementation progress addendum — 2026-10-05
 
-The native publisher adds typed `CallTargetHypothesis.v1` relations for a direct call only when raw CALL and High target operand zero corroborate one complete constant in the caller's code space and exact body candidates already exist at that same-resource entry. The proposition requires the caller body, caller DFG, and one target body; runtime registration and replay revalidate the callsite, graph row, constant bytes, candidate subject, scope, and target entry. Same-entry alternatives remain separate and target graphs stay lazy. CandidateGet reports the relation count and ordinary hypothesis ownership/get APIs expose each immutable record. Computed/indirect targets and direct calls without a currently known body remain unresolved. A later 2026-10-05 follow-up adds bounded relinking when a target-body graph is published: the publisher pages previously supported call-target dependents, combines each with the exact newly published target DFG, and emits endpoint hypotheses in the same graph/support batch when the ABI evidence is complete. This does not trigger a callee decompilation. ABI return endpoints, matched contexts, type-preservation/SameType inference, and the F10 field query remain pending.
+The native publisher adds typed `CallTargetHypothesis.v1` relations for a direct call only when raw CALL and High target operand zero corroborate one complete constant in the caller's code space and exact body candidates already exist at that same-resource entry. The proposition requires the caller body, caller DFG, and one target body; runtime registration and replay revalidate the callsite, graph row, constant bytes, candidate subject, scope, and target entry. Same-entry alternatives remain separate and target graphs stay lazy. CandidateGet reports the relation count and ordinary hypothesis ownership/get APIs expose each immutable record. **At this 2026-10-05 checkpoint**, computed/indirect targets and direct calls without a currently known body remained unresolved. The later bounded indirect-constant slice is recorded in INC-40 and the 2026-10-09 checkpoint below. A later 2026-10-05 follow-up adds bounded relinking when a target-body graph is published: the publisher pages previously supported call-target dependents, combines each with the exact newly published target DFG, and emits endpoint hypotheses in the same graph/support batch when the ABI evidence is complete. This does not trigger a callee decompilation. ABI return endpoints, matched contexts, type-preservation/SameType inference, and the F10 field query remain pending.
 
 Partial F10 update (2026-10-05): [`core/domain/abi_call_endpoints.cppm`](../../core/domain/abi_call_endpoints.cppm) derives bounded ABI-only may-bindings from a supported direct-call target, caller call-argument High-use candidates, and callee entry High-use candidates. Both sides must retain a complete, equal convention profile and the same logical ordinal, value class, exact register slot, and intersecting byte evidence. It preserves surviving SSA-use alternatives, marks legacy or budget-limited graphs incomplete, and suppresses partial rows when comparison work exceeds its cap. Canonical `AbiCallEndpointBindingHypothesis.v1` records preserve the exact call-target, caller/callee body, and caller/callee DFG IDs. Publication derives them when the target DFG is in the pinned project view; when a target-body DFG is newly published, a bounded dependent scan re-evaluates earlier supported direct-call targets against that exact graph. Store and pre-append validation rederive every row against both exact graph payloads, and generic DFG dependency/get APIs plus CandidateGet expose the records. Project coverage verifies both later-graph branches: a missing ABI profile remains explicitly incomplete and produces no endpoint, while a real loaded Windows x64 profile derives an exact RCX-to-entry endpoint, publishes it with the callee graph, and preserves its eligibility and payload after replay. This remains ABI may-binding only: it makes no SameType, source-parameter, return, or same-object claim. Return/context modeling, type-preservation evidence, and F10 field queries remain open.
 
@@ -1848,3 +1848,617 @@ No artifact-memory, decoder, stale-retry, WorkKey, or lock-release work was
 started in this checkpoint. See [INC-23](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-23-range-scoped-project-model-currentness),
 [checkpoint 56](HYPOTHESIS_SYSTEM_INTEGRATION_PLAN.md#whole-project-model-collection-currentness-checkpoint-2026-10-07-utc),
 and [task report 57](../../tasks/2026-10-07_15-15-09_range-read-currentness.md).
+
+## Native hypothesis-input integration checkpoint — 2026-10-09 UTC
+
+The native analyzer input path now has working artifact and decoder
+currentness. Artifact partition tokens bind the stable resource key, exact
+source-byte SHA-256, and bounded loader/mapping metadata. The Sleigh provider
+tokens the exact compiled SLA bytes, selected language/compiler identity, and
+versioned adapter semantics. Providers without a trustworthy identity fail
+closed. The focused providers live in [`services/pe_loader`](../../services/pe_loader/README.md),
+[`services/sleigh`](../../services/sleigh/README.md), and
+[`runtime/analysis/read_set_currentness.cppm`](../../runtime/analysis/read_set_currentness.cppm).
+
+`AnalyzerInput` now owns each scheduled analyzer's snapshot, shared trigger
+batch, scope, fingerprinted declared partitions, and bounded project-model
+collection pages. WorkKey uses analyzer identity/semantic version, stable
+scope, project identity, and the complete declared read-set fingerprint. It
+does not use global revision or trigger-event payloads: those determine when
+work is scheduled, while opt-in reusable analyzers promise that their result
+depends only on the declared inputs. A bounded 256-entry process-local cache
+stores markers only for successful, complete, output-free and diagnostic-free
+read-only results whose returned read set exactly matches the declared input.
+Registry validation requires explicit opt-in, semantic version, exact scope,
+no prerequisites, and complete read declarations. Output-producing analysis
+is never reused.
+
+The project session releases its commit lane while the dependency-aware native
+scheduler runs. After reacquiring it, the coordinator pins the latest query and
+revalidates every output read set, including artifact and decoder providers.
+If a declared partition changed, it refreshes full event history and reruns
+the native scheduler, with at most two retries. The focused project test
+injects a function addition in the unlocked callback and confirms the first
+input has zero functions, the retried input has one, and only the current
+result proceeds.
+
+Focused validation passed for core SHA vectors, PE source/mapping identity,
+Sleigh compiled-configuration identity, runtime external currentness, runtime
+AnalyzerInput/WorkKey reuse and invalidation, and project stale-retry behavior.
+The user requested the full suite only at the end; it remains reserved for
+final validation.
+
+A final identity review found that the native Sleigh runtime cache previously
+used normalized path, file size, and modification time. Those attributes can
+remain unchanged after a same-size replacement with a restored timestamp, so a
+new SLA fingerprint could describe different bytes than the cached translator.
+The cache now uses the exact content digest, the loaded runtime exposes that
+digest to the service, and initialization rejects a file that changed during
+loading. `SleighServiceConfiguration.RuntimeCacheRejectsChangedBytesWithRestoredTimestamp`
+covers the same-path replacement case.
+
+This checkpoint does not finish the full incremental-scheduling design in §14.
+The current retry reruns the complete native scheduler rather than only stale
+work; concurrent in-flight duplicate coalescing, durable result caching,
+post-commit delta scheduling, and generated reference producer state remain
+open. The legacy compatibility profile still runs in the coordinator's
+lock-held section. No claim is made that all F00–F28 semantic acceptance cases
+or the complete integration plan are finished. See [INC-24 through INC-26](HYPOTHESIS_SYSTEM_TEST_PLAN.md#native-input-currentness-integration-checkpoints-2026-10-09)
+and [`runtime/tests/HYPOTHESIS_TEST_LEDGER.md`](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md).
+
+## In-flight read-only WorkKey coalescing checkpoint (2026-10-09 UTC)
+
+`AnalysisScheduler` now coalesces simultaneous executions only when a descriptor explicitly opts into `reusable_read_only` and supplies a complete versioned WorkKey. One leader owns each active key; a bounded 256-key table retains only shared completion signals, never analysis payloads. Followers wait outside the worker pool. Their cancellation ends only their own wait and does not signal the leader. A leader publishes a reusable marker only after the scheduler validates a complete, output-free, diagnostic-free result whose read set exactly matches the declared partitions. Error, cancellation, partial completion, extra reads, diagnostics, or outputs resolves the flight as unsafe, removes the key, and lets a follower retry with its own analyzer invocation. The capacity-bypass path preserves execution when the active-key table is full; worker-pool submission retains its independent bounded queue/backpressure contract.
+
+Structured analyzer spans/logs expose cache-hit and in-flight-coalesced outcomes and the scheduler aggregates both counts. No output-bearing analyzer is coalesced, because the current contract does not prove that sharing its proposal batch across independent command runs is safe. Durable cache markers, per-work-item stale retries, and post-commit delta scheduling remain open.
+
+`AnalysisSchedulerInputContract.CoalescesConcurrentIdenticalReadOnlyWork` holds the leader task pending and verifies that a second scheduler invocation produces one coalesced report while the analyzer runs once. `RetriesAfterFailedInFlightReadOnlyWork` verifies a failed leader is not cached and the follower starts fresh work. `CancellingCoalescedFollowerDoesNotCancelLeader` verifies the follower exits before the leader completes and the leader still succeeds. The focused `build.bat runtime --test --gtest_filter=AnalysisSchedulerInputContract.*` passed all four selected GoogleTests. The first rebuild failed at MSVC C1128 in the consolidated runtime test module; adding `/bigobj` to the existing runtime test target resolved the compiler section limit.
+
+The previous end-of-slice full run passed 59/59 targets before this checkpoint. The remaining full test plan still has to run after all implementation slices are complete. This closes only read-only in-flight coalescing; output-bearing scheduling, durable cache, selective retry, generated reference producers, legacy lock release, and the remaining F00–F28/RPC/frontend/scale gates remain open. See [INC-27](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-27-in-flight-coalescing-for-reusable-read-only-work), the [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md), and [execution report](../../tasks/2026-10-09_01-21-52_hypothesis-system-integration.md).
+## Listing-derived reference materialization checkpoint (2026-10-09 UTC)
+
+SoftwareModelProjection now derives direct control-flow references from committed ListingStateChanged rows. Direct conditional/unconditional jumps, direct conditional/unconditional calls, and representable fallthroughs receive stable source/target identities and provenance from the listing event. An instruction update replaces only generated flow references for that source and preserves rows owned by other producers. Replay recomputes these rows from the same event, so query output and reference-partition fingerprints do not depend on running analysis during reconstruction. Fallthrough arithmetic omits an edge if its address would overflow.
+
+SoftwareModelReferenceProjection.ListingFlowReferencesUpdateAndReplayDeterministically checks call/jump/fallthrough categories, source-local replacement, preservation of another source's edges, duplicate event idempotency, a changed populated references_from fingerprint, and an identical fingerprint after replay. The command cmd /c build.bat project --clean --test --gtest_filter=SoftwareModelReferenceProjection.* passed its one selected GoogleTest. The clean build was used because the new test module changed the project test target graph.
+
+This closes only listing-derived direct control-flow reference currentness. References produced from data/scalar operands, analyzer publication of those rows, and post-commit delta scheduling remain open. The all-mode suite remains reserved for the final implementation state. See INC-28 in the test plan, the test ledger, runtime/projections/README.md, and the execution report.
+## Unlocked compatibility-analysis checkpoint (2026-10-09 UTC)
+
+The coordinator now releases the ProjectSession commit lane around LegacyAnalysisAdapter::run, in addition to native scheduler execution. The adapter consumes a pinned hypothesis query and still lacks declared semantic read partitions, so the coordinator captures the global input revision before unlocking and rejects all combined analyzer output if any project event commits before the adapter returns. This conservative fence prevents stale compatibility facts from being published while allowing user/project commits to proceed. The coordinator also rejects a closed project, discards output after cancellation, contains adapter exceptions, and restores a retryable ready lifecycle state after stale legacy output is rejected. ProjectSession rejects a second analyze call while the first run owns the analyzing lifecycle state.
+
+AnalysisCoordinatorRetry.RefreshesNativeInputsAndRestartsFullProfileAfterUnlockedProjectChanges injects one function change during native scheduling, verifies scheduler retry against the refreshed collection, then injects a second function while compatibility analysis is unlocked and verifies no second publication occurs. cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.* passed the project CTest target; the selected test completed in 8.84 seconds.
+
+This closes lock release and a conservative revision fence for legacy compatibility work, not typed per-analyzer currentness for those results. Any unrelated project revision change discards the whole combined batch and requires the caller to retry. Publication-set semantics for native analyzers, output-bearing coalescing, post-commit delta scheduling, and the remaining F00-F28/RPC/frontend/scale gates remain open. See INC-29, the project test README, and the execution report.
+
+## Native producer-set publication through the coordinator checkpoint (2026-10-09 UTC)
+
+The production scheduler/coordinator path now has an integration regression for a descriptor-aware native analyzer that returns an immutable hypothesis, derivation, and completed producer/scope set. Its `AnalyzerReadSet` fingerprint is computed from the exact complete function-enumeration partition and matched against the registered producer namespace/version. A concurrent membership update in the unlocked native window forces a fresh scheduler attempt; the coordinator then revalidates the successful output against a current pinned query before it invokes the durable publication callback. A later project update while legacy compatibility analysis is unlocked discards the whole combined result. A follow-up current run replaces the same producer/scope using its stable activation identity and a fresh partition fingerprint. Rebuilding the software projection from the append-only log restores the active output.
+
+`AnalysisCoordinatorRetry.RefreshesNativeInputsAndRestartsFullProfileAfterUnlockedProjectChanges` passed via `cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.*`; CTest reported one target and 8.54 seconds. The first integration attempt revealed that `HypothesisProducerPublicationSet` installs its listed activation tags; emitting an additional `HypothesisSupportActivation` for a new producer tag caused a preflight conflict. The fixture now follows the production legacy-adapter convention and publishes the record, derivation, then the completed set only.
+
+This verifies typed native output passage, but no production native semantic analyzer has migrated to this descriptor contract. It does not add automatic post-commit delta scheduling, safe output-bearing coalescing, per-work-item stale retries, or producer lookup persistence. See INC-30, the project test README, the test ledger, and the current execution report.
+
+## Selected-layout materialization through RPC and generated C++ checkpoint (2026-10-09 UTC)
+
+An explicit aggregate candidate is now consumable through `hypothesis/aggregate/materialize`. The endpoint rechecks the candidate against the latest pinned query, then lowers selected field assertions into the existing canonical `DataTypeDescriptor` graph and binds the root type to the existing generated-header service. The caller must provide object size and alignment; unknown selected meanings require an explicit byte-array fallback; overlapping assertions require an explicit union group. This preserves existing type mutation, revision, generated-source, and decompiler type-provider paths instead of introducing a parallel type store.
+
+The candidate freshness fence permits an older displayed candidate revision only after every selected member is revalidated against current producer support. Complete candidates also require their known-field enumeration fingerprint to remain current. The resulting type batch commits at the latest pinned project revision. A project test interleaves an unrelated type update after candidate construction, proves materialization revalidates and succeeds, then withdraws a selected field producer and proves currentness becomes stale and a retry conflicts.
+
+The RPC integration exercises a real same-offset native union candidate, obtains currentness immediately before materialization, supplies an explicit 0x60-byte extent and eight-byte alignment, verifies the canonical struct/union type and generated header, and retries the request idempotently. Focused core, project, RPC, and frontend checks passed. The first RPC attempt after reading the generated header failed because the test itself kept an `ifstream` open while asking Windows to replace the read-only file; closing the test handle before the idempotent retry resolved the fixture issue.
+
+This connects explicit aggregate evidence to a durable canonical C++ type and generated source. It does not infer object extent/alignment, reinterpret overlapping fields without user union grouping, attach vector/span semantics, or infer unknown field types. Production semantic analyzers, arbitrary post-commit scheduling, the remaining F00-F28 scenarios, and broader replay/frontend/scale acceptance remain open. See INC-31 in the test plan, checkpoint 63 in the progress report, and the task execution report.
+
+## Typed legacy-profile read-set checkpoint (2026-10-09 UTC)
+
+Promoted compatibility output now carries the standard `AnalyzerReadSet` contract for its primary artifact and loaded decoder. The project coordinator captures source SHA-256/byte size from its immutable PE provider; the adapter independently reloads the PE, requires exact identity with the session image and configuration, and checks the SLA bytes it loaded against the exact compiled-byte fingerprint retained by the project decoder. Both typed partitions are validated against a fresh project query and the original immutable providers before compatibility mutations or producer output are merged. Completed legacy candidate sets now store the canonical `analyzer-readset-sha256-v1` fingerprint, and their semantic version includes the effective option digest, completed analyzer set, and loaded decoder identity.
+
+`ProjectRuntimeTest.UncalledFunctionEntryPointerWriteProducesStructField` verifies the durable completed set uses the common read-set schema. `ProjectRuntimeTest.LegacyCandidatePromotionRejectsReplacedPrimaryArtifact` appends a parseable PE overlay after project load and verifies compatibility analysis returns a conflict without publishing producer activations. `AnalysisContextDecoderIdentity.UsesLoadedSpecificationFingerprint` proves legacy provenance comes from the translator's loaded bytes. The coordinator's prior global revision fence remains in place as an additional conservative guard.
+
+This checkpoint covers the profile's primary PE and Sleigh decoder inputs. It does not yet declare per-analyzer reads, selectively rerun stale legacy work, or represent optional PDB/data-archive file contents as typed input partitions. Automatic post-commit scheduling, production native semantic producer sets, remaining F00-F28 acceptance, broad replay/RPC/frontend/scale validation, and the final full suite remain open. See INC-32 in the test plan, checkpoint 64 in the progress report, the test ledger, and the execution report.
+
+## Post-commit native delta scheduling checkpoint (2026-10-09 UTC)
+
+Each ProjectSession now installs a weak-capture event subscription only after durable recovery and legacy migration. A stable TriggerIndex is built from descriptors captured by AnalyzerRegistry. Matching committed events are deduplicated by the global sequence and copied into a mailbox bounded to 4,096 envelopes and 32 MiB of payload. Overflow switches to a full native refresh instead of losing trigger coverage. One background task drains causal delta batches for at most eight waves, invokes AnalysisCoordinator with the exact committed trigger events, and exits when no matching work remains. Automatic waves exclude LegacyAnalysisAdapter, preserving its explicit compatibility semantics. The current registered production descriptor checks entry materialization; semantic graph and field publication is still initiated through the explicit native decompilation completion hook.
+
+The project commit lane is never blocked waiting for analysis or worker capacity. WorkerPool adds a second bounded deferred-submission lane, also capped at the configured queue capacity. Deferred jobs are promoted by priority and sequence as the primary queue opens. A newer trigger arriving during a failed wave causes one follow-up attempt, but a repeated failure without new cause is retained rather than busy-looped. Residual work after eight waves is submitted as a new worker job. If both bounded lanes are saturated, the retained mailbox is retried on the next matching commit or successful manual full analysis.
+
+The delta coordinator path avoids loading complete event history on an ordinary wave. It uses the immutable trigger batch directly and, on a stale read-set retry, reads only from the first sequence after the batch watermark. AppendOnlyLog performs a lower_bound over its globally ordered recovered record index before filtering to the requested project. After the WorkerPool deferral change, focused project delta/retry and runtime queue/tail-read tests passed. The integration regression confirms unrelated type updates do not trigger work, PE load does, run-state events do not recurse, and each observed run has paired start/completion events.
+
+This closes session-level automatic scheduling for the current native registry, not the broader producer migration. No production native semantic analyzer currently emits completed output sets from AnalyzerInput, and the 34-analyzer legacy profile is not scheduled automatically. Both bounded worker lanes may still reject when saturated; causes remain retained in memory until the next retry signal. Production semantic output migration, per-analyzer legacy currentness, data/scalar reference producers, remaining F00-F28 cases, and broad replay/RPC/frontend/scale gates remain open. See INC-33 in the [test plan](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-33-post-commit-native-delta-scheduling), [progress checkpoint 65](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#65-automatic-post-commit-native-delta-scheduling-2026-10-09), the [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md), and the [execution report](../../tasks/2026-10-09_01-21-52_hypothesis-system-integration.md).
+
+## Durable analyzer-reference publication checkpoint (2026-10-09 UTC)
+
+Successful complete promoted legacy profiles now publish one bounded
+`AnalyzerReferenceSetStateChanged` event alongside ordinary analysis and
+candidate publication events. Its stable producer/resource key scopes
+replacement, its producer semantic version binds the complete effective
+profile, and its typed read-set fingerprint identifies the immutable loaded PE
+and compiled Sleigh inputs. Data, scalar, stack, external, access direction,
+operand, stack displacement, and flow override facts are preserved in the
+versioned payload. An empty successful set clears only that owner's old rows;
+an incomplete or selected profile cannot claim absence.
+
+`SoftwareModelProjection` reduces the event as an exact producer/resource
+replacement and preserves listing-derived control-flow references and other
+owners' rows. The existing range/source fingerprint includes access direction.
+SQLite's `references_projection` now has an additive migration for older
+four-column layouts and materializes each complete replacement in one
+transaction. Event history presents a bounded count and sample without adding
+row IDs to search text.
+
+Focused coverage passes for reducer replacement/replay/fingerprint behavior,
+SQLite migration and empty-scope deletion, and a real no-PDB PE complete legacy
+profile followed by a selected partial run. This is durable reference output
+for the promoted legacy profile only. It does not make native scheduler
+analyzers publish their own reference sets, nor does it close optional
+PDB/data-archive currentness, per-analyzer legacy inputs, or the full F00-F28
+acceptance matrix. See INC-34 in the test plan and checkpoint 66 in the progress
+report.
+
+## Optional legacy artifact currentness checkpoint (2026-10-09 UTC)
+
+Promoted compatibility profiles now capture explicitly consumed external file
+inputs as content-addressed resources before analysis. The default profile adds
+an adjacent PDB only when it enables PDB Universal; selected profiles add their
+configured PDB when a PDB analyzer is enabled. Selected data-archive paths are
+also captured when Apply Data Archives is enabled. Resource keys use stable
+artifact-relative IDs, while managed paths remain runtime-only and do not enter
+the durable fingerprint.
+
+The runtime streams SHA-256 and byte count in bounded chunks. Artifact read
+validation rechecks a managed file against the pinned identity immediately
+before publication, so disappearance or any content change rejects the whole
+compatibility output. The adapter copies captured files to a per-operation
+temporary directory, verifies the copies against the pinned hashes, and points
+legacy analyzers at those immutable copies. The temporary directory is removed
+through RAII on successful, failed, or exceptional exits. PDB and explicit
+archive resources join the existing primary-PE and compiled-Sleigh partitions
+in the same analyzer read set.
+
+`RuntimeExternalInputCurrentnessTest.ExternalFileCurrentnessTracksExactBytesAndAvailability`
+checks same-size replacement and disappearance. The real project test
+`ProjectRuntimeTest.OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupStaging`
+runs the complete profile with no sidecar, adds the fixture PDB beside a copied
+PE, and verifies that the durable read-set changes and temporary staging is
+removed. The focused runtime, no-PDB project, and PDB project checks passed.
+
+This closes explicit PDB and configured data-archive file currentness for a
+promoted profile; it does not split the combined legacy execution into
+per-analyzer read sets or selectively retry stale work. Installed/default FID
+databases, analyzer model/pattern files, source-language archive discovery,
+automatic legacy refresh, production native semantic producer sets, and the
+remaining F00-F28 and broad replay/RPC/frontend/scale gates remain open. The
+existing PDB analyzer still does not establish CodeView identity match; this
+checkpoint proves byte provenance, not that the configured symbols belong to
+the PE. See INC-35 in the test plan and checkpoint 67 in the progress report.
+
+## Bounded complete-profile stale-input retry checkpoint (2026-10-09 UTC)
+
+When compatibility analysis finishes after the project revision or one of its
+typed external inputs changes, the coordinator now marks that run
+`superseded` durably and restarts the complete native-plus-compatibility
+profile from fresh project history and resource identities. Restarting the
+whole profile prevents native outputs from an earlier snapshot from being
+combined with refreshed legacy output, and catches trigger events committed
+while the compatibility lane was unlocked. Retries are bounded at two; a
+continued change returns a conflict while leaving the completed attempts
+explicitly superseded. Adapter conflicts and stale typed legacy read sets use
+the same restart path. Closed-project and cancellation outcomes remain
+fail-closed.
+
+`AnalysisCoordinatorRetry.RefreshesNativeInputsAndRestartsFullProfileAfterUnlockedProjectChanges`
+continues to exercise one native stale-input retry, then appends a second
+function while the compatibility profile is unlocked. The coordinator now
+re-runs native analysis against both functions before publishing, and replay
+restores the final completed producer set. The focused project test passed in
+`cmd /c build.bat project --test --gtest_filter=AnalysisCoordinatorRetry.*`
+(one CTest target, 7.94 seconds).
+
+The test also mutates the function collection during each retry attempt and
+confirms exactly two full-profile restarts occur before the next stale attempt
+returns a conflict without publishing. The strengthened focused test passed
+in 8.31 seconds of CTest time.
+
+This is bounded whole-profile retry, not per-analyzer selective legacy retry.
+Repeated external-input churn can consume two full retries before returning a
+conflict; the final full integration suite and broader F00-F28/API/replay
+acceptance remain open. See INC-36 in the test plan, checkpoint 68 in the
+progress report, the test ledger, and the execution report.
+
+## PE/PDB identity validation checkpoint (2026-10-09 UTC)
+
+Both production PDB paths now bind symbol application to the exact loaded PE's
+CodeView identity. PDB Universal compares RSDS GUID bytes plus age or NB10
+timestamp signature plus age using the parsed PDB identity before any name,
+function, data, or bookmark mutation. Its missing, malformed, unsupported, and
+mismatched cases fail closed. PDB MSDIA converts the same supported PE records
+to DIA identity tuples and calls `IDiaDataSource::loadAndValidateDataFromPdb`
+before opening a session or enumerating symbols. No configured, adjacent, or
+staged PDB can silently contribute symbols for an unrelated image.
+
+Ghidra's universal reader checks PDB identity in the legacy signature
+verification path; its interactive path can offer a continue-on-mismatch
+choice, while headless use rejects it. The native analyzer has no equivalent
+interactive decision point, so strict rejection is intentional. The DIA
+provider uses its SDK validation API. Portable universal-provider tests cover
+RSDS and NB10 matching, mismatch, missing evidence, and rejection before
+mutation. Windows MSDIA tests check a matching fixture and a mismatched PDB;
+both provider-dependent cases are explicitly skipped on machines without the
+registered DIA COM class. On this host, `0x80040154` confirmed that the COM
+class is not registered, so those two provider tests skipped; the portable
+Universal provider's matching and mismatch paths executed successfully.
+
+Focused validation passed: `cmd /c services\analyzers\pdb_universal\build.bat
+--test --gtest_filter=PdbUniversal.*` and `cmd /c
+services\analyzers\pdb_msdia\build.bat --test --gtest_filter=PdbMsdia.*`.
+The first MSDIA compile exposed DIA's non-const `GUID*` API signature; passing
+a call-local GUID copy fixed compilation without making the parsed PE identity
+mutable. This closes PDB-to-PE identity for the two registered native PDB
+providers. Other PDB capabilities, per-analyzer currentness, analyzer model
+resources, production semantic producer migration, remaining F00-F28 cases,
+and the broader acceptance suite remain open. See INC-37 in the test plan,
+checkpoint 69 in the progress report, the test ledger, and the execution
+report.
+
+## Durable terminal analysis-run checkpoint (2026-10-09 UTC)
+
+After the coordinator commits `started`, a scope guard now persists `failed` or
+`cancelled` when a later return exits without an already committed terminal
+state. Successful `completed` and stale-work `superseded` markers disarm the
+fallback. During `ProjectSession::close`, the session requests cancellation and
+waits for the active coordinator before closing the event log. While closing,
+the commit lane accepts only a single cancelled run marker. The guard restores
+project state to `ready` unless the project is closing or closed, and logs a
+sanitized error if it cannot persist the fallback marker.
+
+`AnalysisCoordinatorRetry.FailedCompletionMarkerClosesStartedRun` injects a
+single conflict when the normal `completed` marker is committed. It verifies
+that the call still returns the original conflict, the durable event stream
+contains `started` followed by `failed` for the same run, and project state
+returns to `ready`. Focused project build/test and direct one-case execution
+passed. `AnalysisCoordinatorRetry.ClosingProjectClosesStartedRunAsCancelled`
+emulates shutdown during the unlocked analyzer window and verifies the same run
+ends in `cancelled`, with the closing status retained for the session.
+
+The fallback is best effort when the event store itself rejects all commits;
+that condition is logged and the original analysis error is preserved. Broader
+thread-level `ProjectSession::close` race coverage and the final full suite
+remain open.
+
+## F03 endpoint affine-address evidence checkpoint (2026-10-09 UTC)
+
+The existing endpoint query retains the exact affine expression and leaves
+`fixedFieldOffsetBytes` empty whenever the address has additional terms. The
+Hypothesis List inspector now reads the first bounded page of endpoint-rooted
+LOAD/STORE observations, renders value names from the same pinned DFG snapshot,
+and navigates to each exact operation. An address such as
+`p + 0x20 + index * 4` is described as possible indexing or pointer arithmetic;
+the UI explicitly leaves scalar field identity, element type, and array extent
+unknown. Incomplete scans and unresolved address operations remain visible.
+
+Focused validation passed the core `AbiCallEndpointFieldAccess.*` case, the
+frontend navigation and viewer tests (22/22), and the webview TypeScript
+typecheck. The current regression verifies that the scaled index remains an
+additional graph term with no fixed field offset. The UI labels the unresolved
+address count as graph-wide because those accesses cannot be tied to this
+endpoint; a separate budget-exceeded state prevents a discarded all-or-nothing
+scan from looking like a successful empty result. This checkpoint makes the
+evidence inspectable and protects scalar-field suppression; it does not add a
+durable `ArrayHypothesis`/`ArrayFieldHypothesis`, infer array extents, interpret
+multiple indexes, or cover endpoint-free function-entry array candidates.
+Those F03 semantics and the final full suite remain open.
+
+## Primary PE identity binding checkpoint (2026-10-09 UTC)
+
+The public project descriptor carries the primary binary path but not a SHA-256.
+The RPC-created `BinaryArtifact` therefore previously reached promoted legacy
+analysis with an empty digest. Grafana Loki/Tempo showed that real-ready startup
+rejected the unchanged fixture as `source_identity_mismatch`, then exhausted the
+bounded profile retry. The loader had not copied its parser's source identity
+back to project configuration before emitting `ProjectInputsChanged` and
+starting the compatibility profile.
+
+`PeLoaderService::load` now derives raw source SHA-256 and byte size from its
+owned parsed image. Non-empty caller assertions are checked and rejected when
+they differ. `PrimaryBinaryLoader` confirms its separately opened long-lived PE
+memory image contains those same bytes, then stores the verified artifact
+identity before committing initial facts. This keeps symbol metadata, memory
+decoding, typed read sets, and promoted hypotheses attached to one exact binary
+revision.
+
+Focused PE identity tests and the path-only complete-profile project regression
+pass. A post-fix real-ready profile subsequently reached `analysisStatus=ready`;
+RPC reported the project open and complete before the project was closed. Tempo
+contained the completed initialize operation. The selected operation's Loki
+query returned no matching log rows, so that check did not establish log
+coverage. This addresses one production integration failure; the broader
+F00-F28 semantics, analyzer producer migration, and final full suite remain
+open. See INC-39 in the [test plan](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-39-bind-project-analysis-to-exact-primary-pe-bytes),
+the [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md), and the
+[execution report](../../tasks/2026-10-09_01-21-52_hypothesis-system-integration.md).
+
+## Public common struct-field RPC checkpoint (2026-10-09 UTC)
+
+The common pinned `struct_fields` query now has a read-only RPC route for its
+three typed roots and carries its query bounds, exact scope/context inputs,
+snapshot lease, support records, SameType route provenance, and completeness
+fingerprints. The frontend DTO maps and validators are being added with an
+explicit inspector action to browse fields for a selected proposal's stable
+type subject. The native F04 route will verify both context inclusion and
+context-free exclusion through the public endpoint. Focused validation and
+additional endpoint/node, multi-page, composition, and response-bound checks
+are still pending at this checkpoint.
+
+## F04 exact native phi-origin field checkpoint (2026-10-09 UTC)
+
+The bounded function-entry field producer now handles a native High-SSA
+two-input `MULTIEQUAL` when the merged pointer feeds a fixed-width memory
+access. It accepts only the exact same-block phi residual; each ordered input
+must trace through at most eight width-preserving COPY definitions on its
+captured predecessor to one complete function-entry ABI pointer slot. The
+producer maps each operand to its exact High-CFG predecessor edge and an exact
+one of the paired entry CBRANCH routes. Each route receives its own exact guard
+and DFG-scoped `StructFieldHypothesis.v1` context, preserving separate stable
+ABI subjects and field IDs. It does not assert pointer equality, field type,
+or a complete aggregate layout. Missing guard polarity, ambiguous route/slot,
+unsupported transfer, nested phi, or incomplete graph evidence fails closed.
+
+The core mutation case removes one entry-edge polarity from a freshly
+re-exported matching CFG/DFG pair and verifies no phi fields are emitted. The
+no-PDB F04 project fixture demonstrates the actual optimized graph: two
+distinct pointer inputs, a native two-input `MULTIEQUAL`, and one `+0x20`
+four-byte LOAD. The project query returns each row only under its exact
+condition context; project close/reopen preserves candidate IDs and proof
+eligibility. Its report
+[`runtime/project/tests/reports/f04-native-phi-field-origins.md`](../../runtime/project/tests/reports/f04-native-phi-field-origins.md)
+shows the operand-to-CFG-edge-to-ABI-slot route correspondence and both guard
+IDs. The production function list carries both rows through RPC, and the
+Hypothesis List displays the exact branch applicability, guard ID, and DFG
+condition context.
+
+Focused core, project, RPC, Webview, and typecheck validation passed, including
+the incomplete-polarity rejection. Wider CFG path enumeration, nested/multi-
+block phis, loops, general aliases, source type inference, and conditional
+layout composition remain separate planned work; the full suite remains
+reserved for the final integration gate. See [INC-46 in the test
+plan](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-46-exact-native-phi-origin-struct-fields),
+the [progress report](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#78-exact-native-phi-origin-fields-2026-10-09),
+the [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md), and the
+[execution report](../../tasks/2026-10-09_01-21-52_hypothesis-system-integration.md).
+
+## Bounded indirect call-target resolution checkpoint (2026-10-09 UTC)
+
+The DFG association pass now resolves a unique bounded High SSA constant for
+an exact same-site raw/High `CALLIND`. Candidate validation recomputes this
+summary from the retained expression graph and checks both opcode number and
+opcode spelling. Unsupported, dynamic, cyclic, or ambiguous expressions stay
+unresolved. The RPC row uses `highConstantValue`, an empty storage-piece list,
+and a decimal `resolvedConstantValue`, preserving full-width addresses across
+JavaScript. The extension contract accepts the new evidence kind and rejects
+missing or malformed decimal values while remaining compatible with older
+rows of the two existing evidence kinds.
+
+The separate `CallTargetHypothesis.v1` relation revalidates the raw call,
+High-target row, constant, and already-known exact body candidate at the same
+resource/entry. It therefore enables indirect target ownership, ABI argument
+and return endpoints, and durable replay without resolving unsupported
+expressions or forcing callee decompilation.
+
+Focused core tests passed for the constant evaluator, graph-summary mutation,
+opcode spelling mismatch, codec, and indirect target rule. The focused project
+test passed its late-callee graph publication path with indirect argument and
+return endpoints and replay. The RPC serializer-only wrapper passed and emits
+`8192` as the decimal string for the synthetic address; frontend contract
+validation passed 36/36 plus extension typecheck. An attempt to include the
+production RPC page integration test stopped before its page assertions:
+`BackendServiceIntegrationTest.FunctionAndDecompilerQueriesExposeNativeFacts`
+passes through the real graph page after the shared broad-profile fixture
+excludes optional `pdb-msdia`, whose machine-specific DIA COM registration is
+covered by dedicated provider tests. The test checks the `v3` graph overlay
+and pins follow-up reads to the returned snapshot so a post-publication
+revision increment does not make stable graph identities appear stale. The
+RPC serializer and frontend contract checks also pass. See INC-40, progress
+checkpoint 73, the test ledger, and the task report.
+
+## F03 durable endpoint array-candidate checkpoint (2026-10-09 UTC)
+
+The endpoint affine scan now has a durable `ArrayFieldHypothesis.v1` output.
+Candidates retain a stable pointee subject, exact call context, pointer width,
+access width, byte displacement, canonical signed index strides, and unknown
+extents. A complete exact ABI endpoint and callee DFG are required. Every
+matching access contributes an independent recipe. The publisher accounts
+for these rows in the shared bounded transaction, re-derives them before
+append, and the hypothesis store repeats validation on replay. Insertion of a
+forged offset or a candidate without its exact SameType premise fails before
+the project revision changes. Independent withdrawal and reopen preserve the
+expected eligible/inactive states; the same type subject can retain distinct
+candidate contexts for different callers.
+
+Focused core and project regression commands passed. The fixture was adjusted
+to select the intended ABI slot and exact endpoint context after an extra
+register input introduced additional legitimate endpoint alternatives; the
+first two stale count assertions failed, and the corrected focused project
+run passed. The existing Hypothesis List still renders affine observations
+without exposing these durable rows, and no function-entry-only array
+publisher exists. Scale-one and pointer-width mismatch coverage, path guards,
+extent inference, broad migration acceptance, and the final full suite remain
+open. See INC-41, checkpoint 74, and the execution report.
+
+## F03 durable array-candidate RPC and Hypothesis List checkpoint (2026-10-09 UTC)
+
+`hypothesis/endpoint/array-fields` now reads one pinned ABI endpoint and its
+callee DFG, re-derives conservative indexed-member proposals, and returns only
+rows already present in the durable hypothesis registry. The bounded page
+includes eligibility, byte offsets, signed strides, unknown extents, exact
+supporting operation IDs, total count, and explicit scan completeness. Invalid
+endpoint identity and page bounds are covered by the real-backend service
+integration; the method is declared read-only and emits bounded telemetry.
+
+The Hypothesis List requests this page from the same snapshot as endpoint
+accesses, verifies snapshot identity and contiguous offsets, and displays each
+persisted candidate's displacement, pointer/access widths, signed strides,
+unknown extents, support count, eligibility, and exact graph links. Incomplete
+scans and frontend page truncation are disclosed; they are not presented as a
+complete empty result. Focused navigation, viewer, and RPC-client tests passed
+47/47, contracts built, and the webview typecheck passed after it was rerun
+sequentially behind the contracts build.
+
+The focused core derivation filter passed with scale-one, negative-stride,
+zero/folded-constant, multidimensional, and pointer-width-forgery coverage. A
+positive production RPC fixture now also publishes and reads an actual
+persisted array row, exercising the end-to-end backend serialization path.
+Function-entry-only array candidates, path/branch guards, evidence-based
+extents, and broader migration/scale gates remain open.
+
+## F03 residual-index candidate checkpoint (2026-10-09 UTC)
+
+Real native endpoint access data exposed a gap between address inspection and
+durable array inference: the normalizer kept a width-changing index producer
+as a `residual` atom, with the exact outer scale in its term coefficient, and
+the array producer rejected every residual term. The producer now preserves
+such terms as possible dimensions when the coefficient and complete endpoint
+evidence are exact. The opaque index semantics and any constant hidden inside
+it remain unknown; the candidate keeps an unknown extent and no inferred
+element type. It also leaves the trusted base displacement at zero when the
+constant cannot be separated from the residual index.
+
+Core coverage creates an unsupported width-changing `INT_SEXT` value, verifies
+the stride-four candidate, and rederives its support recipe. The real no-PDB
+RPC fixture independently generates two accesses whose residual SSA terms
+have coefficient four, proves that the durable candidate is visible through
+`hypothesis/endpoint/array-fields`, and validates its support count, access
+width, pointer width, unknown extent, and conservative zero displacement.
+`cmd /c build.bat core --test
+--gtest_filter=ArrayFieldHypothesis.*:AbiCallEndpointArrayField.*` and the
+focused RPC filter for
+`BackendServiceHypothesisListIntegrationTest.FunctionScopeIncludesUnownedFieldAndSupportsUserNomination`
+passed. See INC-43 and the current progress report. Function-entry-only array
+publication, path-sensitive guards, extent evidence, and full F00-F28
+acceptance remain open.
+
+## F03 durable function-entry array-candidate checkpoint (2026-10-09 UTC)
+
+The array producer now accepts an uncalled function's complete pointer-width
+entry ABI slot as the unscaled affine root when each LOAD/STORE is in the exact
+body-entry CFG block. The immutable `ArrayFieldHypothesis.v1` remains keyed by
+the exact ABI profile/ordinal type subject and retains byte offset, access and
+pointer widths, canonical strides, unknown extents, and a body/DFG-framed
+context. Every memory operation contributes its own body+DFG recipe. Repeated
+raw-use observations for one logical profile/ordinal/class/storage slot are
+deduplicated for subject selection; distinct ABI profile interpretations stay
+separate hypotheses. Unresolved rooted accesses discard partial support, and
+accesses outside the exact entry block are not asserted unconditional.
+
+Project publication, pre-append validation, registry insertion, and replay
+rederive this path. The uncalled F04 source export produces one candidate from
+its indexed LOAD/STORE pair; project close/reopen retains both independent
+recipes and current eligibility. The production function-scoped hypothesis
+list also returns the persisted row. The Hypothesis List summarizes offset,
+widths, strides, unknown extents/type, eligibility, and links to the exact
+support operations from the pinned body/DFG recipes.
+
+Focused core, project, RPC, and frontend checks passed, including alternate ABI
+profile preservation, entry-block rejection, uncalled native publication,
+replay, function-list visibility, and exact UI graph navigation. This closes
+the direct entry-slot producer/publication/query slice of F03. Branch/path
+guards for accesses beyond the entry block, independently justified extents,
+automatic element-type inference, broader F00-F28 migration coverage, scale
+gates, and the final complete test suite remain open. See [INC-44 in the test
+plan](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-44-durable-function-entry-array-candidates),
+the [progress report](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#76-durable-function-entry-array-candidates-2026-10-09),
+the [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md), and the
+[execution report](../../tasks/2026-10-09_01-21-52_hypothesis-system-integration.md).
+
+## F03 exact function-entry array path guards (2026-10-09 UTC)
+
+The entry-array producer now admits a non-entry indexed access only when it
+enumerates all relevant entry-to-access paths within fixed resource bounds,
+the relevant CFG is acyclic, and every edge on those routes has a complete,
+exact CBRANCH condition. Edge polarity is normalized against the exact
+condition DAG; a route is the conjunction of its edge guards, and the access
+guard is the disjunction of all complete routes. The canonical path formula is
+stored in the version-2 ArrayField payload while the v1 schema and stable
+identity recipe for unguarded entry-block arrays remain unchanged.
+
+This support is intentionally narrow. Relevant unconditional or unknown
+edges, absent/widened conditions, unsupported switch/goto/loop-exit cases,
+cycles/backedges, unreachable blocks, or exhausted CFG/path/guard limits make
+the derivation fail closed and discard partial rows. It does not infer array
+extent or element type, and does not yet propagate conditions through
+unconditional transfers or support loops and general joins.
+
+The core filter checks exact and inverse branch polarity, recipe revalidation,
+and missing-polarity rejection. The uncalled source-built F04 fixture performs
+indexed accesses under `index != 0U`; project publication and replay preserve
+the guard, the production function-scoped RPC still exposes the row, and the
+Hypothesis List communicates its captured-path applicability alongside exact
+operation navigation. Focused core, project, RPC, frontend, and typecheck runs
+passed. See [INC-45 in the test plan](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-45-retain-exact-branch-path-guards-for-function-entry-arrays),
+the [progress report](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#77-exact-branch-path-guards-for-function-entry-arrays-2026-10-09),
+the [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md), and the
+[execution report](../../tasks/2026-10-09_01-21-52_hypothesis-system-integration.md).
+
+## Public pinned common struct-field RPC checkpoint (2026-10-09 UTC)
+
+The shared `IHypothesisQuery::struct_fields` path is now exposed as the
+read-only `hypothesis/struct-fields` RPC for tagged type-occurrence,
+supported ABI-endpoint, and exact DFG-node targets. The handler preserves
+scope and condition filters, opt-in context composition, bounded traversal and
+candidate paging, snapshot leases, independent completeness/fingerprint
+fields, active support recipes, ordered SameType routes with per-edge contexts
+and guards, full-width decimal offsets, and the 1 MiB response cap. It records
+bounded target and result telemetry at the RPC boundary.
+
+The native F04 integration queries both exact guarded phi-origin fields under
+their matching DFG context on the function-list snapshot, checks identity,
+guard, support, route, revision, and fingerprints, and confirms that omitting
+the context excludes each row. It reaches the same evidence through the ABI
+endpoint and matching DFG nodes and rejects a missing node value ID and an
+oversized page. Method metadata verifies direct dispatcher registration and
+read-only classification. The Hypothesis List issues this query only after an
+explicit user action and continues bounded pages with the same snapshot;
+frontend tests verify the two-page flow and malformed nested route rejection.
+
+Focused validation passed: three selected CTest entries in 32.94 seconds,
+43/43 Webview tests, 37/37 extension backend DTO tests, contracts build, and
+both frontend typechecks. A later production F05 RPC case verifies explicit
+cross-call context composition: strict mode excludes the leaf field, opt-in
+mode returns it with the ordered four-edge route and both static-call contexts
+on the same snapshot. The same F05 production query enumerates persisted field
+candidates with `pageSize=1` across distinct offsets and verifies that snapshot
+identity plus the read-set and enumeration fingerprints stay fixed. A focused
+synthetic service-boundary test also proves 256 long-subject rows trigger the
+1 MiB response guard with RPC code `-32002`. The query/RPC/UI vertical slice is implemented;
+broader producer/UI and F00-F28 acceptance, scale checks, and final full-suite
+validation remain open. See [INC-47](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-47-public-pinned-common-struct-field-query),
+[progress checkpoint 79](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#79-public-pinned-common-struct-field-query-2026-10-09),
+and the [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md).
+
+## Factored F05 SameType route checkpoint (2026-10-09 UTC)
+
+Aggregate publication stores exact root/member SameType route certificates
+instead of expanding a Cartesian product of route choices across all fields.
+Each missing root/member relation gets one canonical proposition with
+independently activated supported route recipes; the aggregate recipe consumes
+that proposition once. Existing supported direct relations are reused as base
+evidence to avoid circular certificates through SameType symmetry. Store and
+project preflight independently rederive certificates and reject disconnected,
+conditional, wrong-scope, or otherwise incomplete route premises.
+
+Focused coverage includes a three-function chain with two `root→Y` proofs,
+pre-append rejection of a forged disconnected route, close/reopen replay,
+nine subjects with two routes each (512 possible products), 257-row field
+pagination, complete membership staleness, and transitive support withdrawal.
+The combined focused project command passed five selected GoogleTests inside
+one CTest target. A follow-up withdrawal case confirms one route activation
+can be retired while the alternate keeps the proposition and aggregate
+eligible; the pinned snapshot and reopened project retain their respective
+captured/current support states. Withdrawing the final route after reopen
+makes the proposition and aggregate ineligible only in the new snapshot. See
+[INC-48](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-48-factor-same-type-routes-before-aggregate-publication),
+[progress checkpoint 80](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#80-factor-same-type-route-proofs-before-aggregate-publication-2026-10-09),
+and [LAYOUT-01/02 in the test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md).
+
+Open F05 work still includes deriving the aggregate from native multi-caller
+call evidence, incremental membership refresh, and bounded large-component
+behavior. Other layout selection and broader producer/UI gates also remain.

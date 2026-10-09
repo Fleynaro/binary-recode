@@ -34,9 +34,10 @@ their sources.
   runtime report data. The `.run` trace is paired only with the universal image.
 - [`hypothesis_f10_fixture.cpp`](hypothesis_f10_fixture.cpp) and
   [`build_hypothesis_f10_fixture.bat`](build_hypothesis_f10_fixture.bat) define
-  a separate no-PDB, no-CRT caller/callee PE fixture. The caller forwards a
-  pointer to a `noinline` callee, the callee reads its 32-bit field at `+0x20`,
-  and the result returns through the normal x64 integer ABI. A volatile
+  a separate no-PDB, no-CRT hypothesis PE fixture with F01/F03/F04/F05/F10
+  exports. The caller forwards a pointer to a `noinline` callee, the callee
+  reads its 32-bit field at `+0x20`, and the result returns through the normal
+  x64 integer ABI. A volatile
   module-local result witness keeps the optimized caller as a native CALL
   instead of allowing tail-call conversion. The independent binary prevents
   changes to this file from perturbing the broad analyzer integration image
@@ -50,6 +51,14 @@ that performs volatile four-byte and eight-byte reads at the shared
 propositions to verify that an explicitly selected partial aggregate can record
 one caller-declared union slot through the production endpoint while an
 ungrouped request remains rejected.
+
+The uncalled F04 `hypothesis_f04_phi_entry_field` export chooses between two
+pointer parameters, then reads the same four-byte field at `+0x20` after their
+native High-SSA `MULTIEQUAL`. A volatile pointer witness makes the first ABI
+input visible to raw Low-Pcode evidence without changing the selected-pointer
+semantics. The project and RPC tests verify that the merge remains two
+independent, exact branch-guarded fields on distinct ABI-slot subjects; the
+fixture does not assert that the two pointers alias or share a source type.
 
 The fixture has no graphics, network, randomness, templates, or third-party
 dependencies. Its snapshot scenarios execute `GetTickCount`, so that API's

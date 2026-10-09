@@ -1,10 +1,18 @@
+// Module purpose: This module adapts the legacy Sleigh implementation into the public decoder API while keeping
+// mutable parser state serialized and binding each shared runtime cache entry to the exact compiled SLA bytes loaded.
 module sleigh_runtime;
 
 import std;
+import recode.core;
 import :internal;
 
 namespace sleigh_runtime {
 namespace {
+
+/// Reads and hashes one bounded compiled SLA file using its exact binary bytes.
+/// @param path Compiled specification path selected for runtime loading.
+/// @return Versioned SHA-256 identity independent of path, size, and file timestamp.
+std::string specification_content_fingerprint(const std::filesystem::path& path);
 
 /// Converts a legacy Ghidra varnode into the owning public representation.
 [[nodiscard]] Varnode materialize_varnode(const sleigh_runtime::ghidra::VarnodeData& varnode) {
@@ -761,11 +769,18 @@ constexpr std::array<std::string_view, 75> opcode_names{"",
 /// Owns one immutable parsed SLA runtime and serializes its mutable decode state.
 class SharedSleighRuntime final {
 public:
-    /// Loads the SLA tables once and retains bootstrap state for the shared translator lifetime.
-    explicit SharedSleighRuntime(const std::filesystem::path& path)
+    /// Loads the SLA tables and retains the content identity selected for this immutable runtime.
+    /// @param path Compiled specification path whose bytes are being loaded.
+    /// @param specification_fingerprint Exact versioned SHA-256 identity used to select this runtime cache entry.
+    explicit SharedSleighRuntime(const std::filesystem::path& path, std::string specification_fingerprint)
         : bootstrap_image_(), bootstrap_context_(std::make_unique<sleigh_runtime::ghidra::ContextInternal>()),
-          translator_(std::make_unique<sleigh_runtime::ghidra::Sleigh>(&bootstrap_image_, bootstrap_context_.get())) {
+          translator_(std::make_unique<sleigh_runtime::ghidra::Sleigh>(&bootstrap_image_, bootstrap_context_.get())),
+          specification_fingerprint_(std::move(specification_fingerprint)) {
         translator_->initialize(path.string());
+        // The file can be replaced after its cache key was calculated; refuse to label newly loaded tables with the
+        // earlier digest if the path no longer contains the selected bytes.
+        if (specification_content_fingerprint(path) != specification_fingerprint_)
+            throw std::runtime_error("SLA specification changed while its runtime was being loaded");
     }
 
     /// Releases the shared parsed runtime and its bootstrap objects.
@@ -783,10 +798,38 @@ public:
         bootstrap_context_; ///< Keeps initial registered context storage alive.
     std::unique_ptr<sleigh_runtime::ghidra::Sleigh>
         translator_; ///< Owns immutable SLA tables and mutable parser state.
+    std::string specification_fingerprint_; ///< Exact content identity used for cache selection and decoder reporting.
 };
 
-/// Forms a cache key that changes when the normalized SLA file changes on disk.
-std::string specification_cache_key(const std::filesystem::path& path) {
+/// Reads and hashes one bounded compiled SLA file using its exact binary bytes.
+/// @param path Compiled specification path selected for runtime loading.
+/// @return Versioned SHA-256 identity independent of path, size, and file timestamp.
+std::string specification_content_fingerprint(const std::filesystem::path& path) {
+    constexpr std::uintmax_t maximum_specification_bytes{256U * 1024U * 1024U};
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error)
+        throw std::runtime_error("Unable to inspect SLA file: " + path.string());
+    if (size > maximum_specification_bytes)
+        throw std::runtime_error("SLA file exceeds the 256 MiB runtime identity limit");
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Unable to open SLA file for content identity: " + path.string());
+    std::string bytes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    if (input.bad() || bytes.size() != size)
+        throw std::runtime_error("SLA file changed while its content identity was being computed");
+    try {
+        return "sleigh-spec-sha256-v1-" + recode::core::hypothesis_digest_hex(bytes);
+    } catch (const std::exception& exception) {
+        throw std::runtime_error(std::string{"Unable to calculate SLA content identity: "} + exception.what());
+    }
+}
+
+/// Forms a runtime cache key from the normalized resource path and exact content identity.
+/// @param path Compiled specification path whose loaded translator may be shared.
+/// @param specification_fingerprint Output receiving the exact content identity embedded in the cache key.
+/// @return Stable cache key; same-size rewrites with restored timestamps do not alias an old translator.
+std::string specification_cache_key(const std::filesystem::path& path, std::string& specification_fingerprint) {
     std::error_code error;
     std::filesystem::path normalized = std::filesystem::weakly_canonical(path, error);
     if (error)
@@ -794,25 +837,20 @@ std::string specification_cache_key(const std::filesystem::path& path) {
     if (error)
         throw std::runtime_error("Unable to normalize SLA path: " + path.string());
 
-    const auto size = std::filesystem::file_size(normalized, error);
-    if (error)
-        throw std::runtime_error("Unable to inspect SLA file: " + normalized.string());
-    const auto modified = std::filesystem::last_write_time(normalized, error);
-    if (error)
-        throw std::runtime_error("Unable to inspect SLA timestamp: " + normalized.string());
-    return normalized.generic_string() + '|' + std::to_string(size) + '|' +
-           std::to_string(modified.time_since_epoch().count());
+    specification_fingerprint = specification_content_fingerprint(normalized);
+    return normalized.generic_string() + '|' + specification_fingerprint;
 }
 
 /// Returns the process-wide immutable SLA runtime for one unchanged specification file.
 std::shared_ptr<SharedSleighRuntime> shared_sleigh_runtime(const std::filesystem::path& path) {
     static std::mutex cache_mutex;
     static std::unordered_map<std::string, std::shared_ptr<SharedSleighRuntime>> cache;
-    const std::string key = specification_cache_key(path);
+    std::string specification_fingerprint;
+    const std::string key = specification_cache_key(path, specification_fingerprint);
     std::scoped_lock lock(cache_mutex);
     if (const auto found = cache.find(key); found != cache.end())
         return found->second;
-    auto runtime = std::make_shared<SharedSleighRuntime>(path);
+    auto runtime = std::make_shared<SharedSleighRuntime>(path, std::move(specification_fingerprint));
     cache.emplace(key, runtime);
     return runtime;
 }
@@ -936,6 +974,12 @@ public:
         }
     }
 
+    /// Returns the exact SLA-byte identity selected for this decoder's shared immutable runtime.
+    /// @return Versioned content SHA-256, or an empty value only if the implementation has no runtime.
+    [[nodiscard]] std::string specification_fingerprint() const {
+        return runtime_ ? runtime_->specification_fingerprint_ : std::string{};
+    }
+
 private:
     std::filesystem::path sla_path_;
     ByteLoadImage image_;
@@ -955,6 +999,12 @@ Decoder::Decoder(Decoder&&) noexcept = default;
 
 /// Transfers ownership of a decoder implementation by assignment.
 Decoder& Decoder::operator=(Decoder&&) noexcept = default;
+
+/// Returns the exact compiled SLA identity selected for this decoder's loaded runtime.
+/// @return Versioned SHA-256 identity, or an empty value when the decoder was moved from.
+std::string Decoder::specification_fingerprint() const {
+    return implementation_ ? implementation_->specification_fingerprint() : std::string{};
+}
 
 /// Decodes bytes into assembly, operands, flow, and concrete p-code.
 std::expected<Instruction, DecodeError> Decoder::decode(std::uint64_t address, std::span<const std::uint8_t> bytes,

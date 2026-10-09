@@ -1,5 +1,5 @@
 // Module purpose: This module owns bounded worker threads and deterministic priority scheduling, applying queue
-// backpressure and propagating operation and trace context with each work item.
+// backpressure with a bounded deferred-submission lane and propagating operation and trace context with each work item.
 export module recode.runtime.workers.pool;
 
 import std;
@@ -49,21 +49,23 @@ public:
     WorkerPool&
     operator=(const WorkerPool& /* Source pool whose worker-thread ownership cannot be reassigned. */) = delete;
 
-    /// Queues a callable with cancellation and captured context; optional capacity waiting is for bounded batches.
+    /// Queues a callable with cancellation and captured context; bounded deferral is for non-blocking lifecycle work.
     ///
     /// `project` and `priority` label and schedule the operation; `context` propagates telemetry. When
-    /// `wait_for_capacity` is true, only the submitting caller waits for queue space.
-    /// It returns a task or a diagnostic if the pool is stopping or a non-blocking queue is full.
+    /// `wait_for_capacity` is true, only the submitting caller waits for queue space. When `defer_if_full` is true,
+    /// a full main queue may accept the task into a second bounded lane of at most `queue_capacity()` items.
+    /// It returns a task or a diagnostic if the pool is stopping or both bounded lanes are full.
     /// Waiting callers are notified when a worker removes an item and do not occupy worker threads.
     /// @param project Project identity that scopes this operation.
     /// @param priority Scheduling priority assigned to the work.
     /// @param callable Work function executed by the selected worker-pool task.
     /// @param context Captured telemetry context to attach for the duration of this scope.
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
+    /// @param defer_if_full Whether a saturated main queue may retain the task in the bounded deferred lane.
     template <class Callable>
     [[nodiscard]] auto submit(core::ProjectId project, WorkPriority priority, Callable&& callable,
                               telemetry::ContextSnapshot context = telemetry::capture_context(),
-                              bool wait_for_capacity = false)
+                              bool wait_for_capacity = false, bool defer_if_full = false)
         -> core::Result<contracts::Task<std::invoke_result_t<Callable, contracts::CancellationToken>>> {
         using ResultType = std::invoke_result_t<Callable, contracts::CancellationToken>;
         auto control = std::make_shared<contracts::OperationControl>();
@@ -185,7 +187,8 @@ public:
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::project_closed, "Worker pool is shutting down"));
             }
-            if (queue_.size() >= capacity_) {
+            const bool use_deferred_lane = queue_.size() >= capacity_;
+            if (use_deferred_lane && (!defer_if_full || deferred_.size() >= capacity_)) {
                 telemetry::Span span{"worker.submit", context.operation_id(), telemetry::SpanKind::internal,
                                      "worker_pool"};
                 const auto capacity_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -193,34 +196,44 @@ public:
                 span.attribute("recode.worker.capacity_wait_ms", static_cast<std::int64_t>(capacity_wait.count()));
                 span.result("rejected");
                 span.attribute("recode.worker.queue_depth", static_cast<std::int64_t>(queue_.size()));
+                span.attribute("recode.worker.deferred_depth", static_cast<std::int64_t>(deferred_.size()));
                 span.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
                 span.attribute("recode.worker.capacity_waited", wait_for_capacity);
                 span.attribute("recode.result.reason", "queue_full");
                 telemetry::log(telemetry::Severity::warning, "worker_pool", "Worker queue rejected work",
                                std::array{telemetry::Field{"recode.worker.queue_depth",
                                                            static_cast<std::int64_t>(queue_.size())},
+                                          telemetry::Field{"recode.worker.deferred_depth",
+                                                           static_cast<std::int64_t>(deferred_.size())},
                                           telemetry::Field{"recode.worker.queue_capacity",
                                                            static_cast<std::int64_t>(capacity_)},
                                           telemetry::Field{"recode.worker.capacity_wait_ms",
                                                            static_cast<std::int64_t>(capacity_wait.count())}});
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::queue_full, "Worker pool queue is full",
-                                      "Wait for an active task or increase the runtime queue capacity."));
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::queue_full, "Worker pool has no available queue or deferred capacity",
+                    "Wait for accepted work to drain or increase the runtime queue capacity."));
             }
             telemetry::Span span{"worker.submit", context.operation_id(), telemetry::SpanKind::internal, "worker_pool"};
             const auto capacity_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - capacity_wait_started_at);
             *enqueued_at = std::chrono::steady_clock::now();
-            queue_sequence->store(sequence_, std::memory_order_relaxed);
             span.attribute("recode.project.id", project.value());
             span.attribute("recode.worker.capacity_wait_ms", static_cast<std::int64_t>(capacity_wait.count()));
             span.attribute("recode.worker.capacity_waited", wait_for_capacity);
             span.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
             span.attribute("recode.worker.queue_depth", static_cast<std::int64_t>(queue_.size()));
+            span.attribute("recode.worker.deferred_depth", static_cast<std::int64_t>(deferred_.size()));
             span.attribute("recode.worker.priority", static_cast<std::int64_t>(priority));
-            span.result("queued");
-            queue_.push_back(
-                WorkItem{project, priority, sequence_++, std::move(work), control, std::move(context), *enqueued_at});
+            *queue_sequence = sequence_++;
+            if (use_deferred_lane) {
+                span.result("deferred");
+                deferred_.push_back(WorkItem{project, priority, *queue_sequence, std::move(work), control,
+                                              std::move(context), *enqueued_at});
+            } else {
+                span.result("queued");
+                queue_.push_back(WorkItem{project, priority, *queue_sequence, std::move(work), control,
+                                          std::move(context), *enqueued_at});
+            }
         }
         condition_.notify_one();
         return contracts::Task<ResultType>{std::move(future), std::move(control)};
@@ -252,9 +265,16 @@ public:
         return capacity_waiters_;
     }
 
+    /// Returns the number of accepted tasks waiting in the bounded deferred-submission lane.
+    [[nodiscard]] std::size_t deferred() const noexcept {
+        std::scoped_lock lock(mutex_);
+        return deferred_.size();
+    }
+
     /// Stops accepting work and joins workers exactly once.
     void shutdown() noexcept {
         std::size_t queued_at_shutdown{};
+        std::size_t deferred_at_shutdown{};
         std::size_t waiting_at_shutdown{};
         {
             std::scoped_lock lock(mutex_);
@@ -262,6 +282,7 @@ public:
                 return;
             stopping_ = true;
             queued_at_shutdown = queue_.size();
+            deferred_at_shutdown = deferred_.size();
             waiting_at_shutdown = capacity_waiters_;
         }
         telemetry::Span span{"worker_pool.shutdown", telemetry::current_operation_id(),
@@ -269,6 +290,8 @@ public:
         span.attribute("recode.worker.worker_count", static_cast<std::int64_t>(worker_count_));
         span.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
         span.attribute("recode.worker.queue_depth_at_shutdown", static_cast<std::int64_t>(queued_at_shutdown));
+        span.attribute("recode.worker.deferred_depth_at_shutdown",
+                        static_cast<std::int64_t>(deferred_at_shutdown));
         span.attribute("recode.worker.capacity_waiters_at_shutdown", static_cast<std::int64_t>(waiting_at_shutdown));
         telemetry::log(telemetry::Severity::info, "worker_pool", "Worker pool is draining accepted work",
                        std::array{telemetry::Field{"recode.worker.worker_count",
@@ -277,6 +300,8 @@ public:
                                                    static_cast<std::int64_t>(capacity_)},
                                   telemetry::Field{"recode.worker.queue_depth_at_shutdown",
                                                    static_cast<std::int64_t>(queued_at_shutdown)},
+                                  telemetry::Field{"recode.worker.deferred_depth_at_shutdown",
+                                                   static_cast<std::int64_t>(deferred_at_shutdown)},
                                   telemetry::Field{"recode.worker.capacity_waiters_at_shutdown",
                                                    static_cast<std::int64_t>(waiting_at_shutdown)}});
         condition_.notify_all();
@@ -289,6 +314,26 @@ public:
     }
 
 private:
+    /// Promotes the highest-priority deferred item when a main-queue slot becomes available.
+    /// @return True when at least one accepted deferred task moved into the main queue.
+    [[nodiscard]] bool promote_deferred_locked() {
+        bool promoted{};
+        while (!deferred_.empty() && queue_.size() < capacity_) {
+            auto selected = deferred_.begin();
+            for (auto candidate = std::next(selected); candidate != deferred_.end(); ++candidate) {
+                const bool higher_priority = static_cast<std::int32_t>(candidate->priority) <
+                                             static_cast<std::int32_t>(selected->priority);
+                const bool same_priority = candidate->priority == selected->priority;
+                if (higher_priority || (same_priority && candidate->sequence < selected->sequence))
+                    selected = candidate;
+            }
+            queue_.push_back(std::move(*selected));
+            deferred_.erase(selected);
+            promoted = true;
+        }
+        return promoted;
+    }
+
     /// Represents one queued operation and its deterministic scheduling keys.
     struct WorkItem {
         /// Project identity that scopes this value or operation.
@@ -316,6 +361,7 @@ private:
         lifecycle.attribute("recode.worker.queue_capacity", static_cast<std::int64_t>(capacity_));
         for (;;) {
             WorkItem item;
+            bool deferred_promoted{};
             {
                 std::unique_lock lock(mutex_);
                 condition_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
@@ -336,8 +382,11 @@ private:
                 }
                 item = std::move(*iterator);
                 queue_.erase(iterator);
+                deferred_promoted = promote_deferred_locked();
             }
             capacity_condition_.notify_one();
+            if (deferred_promoted)
+                condition_.notify_one();
             item.function(worker_index);
         }
     }
@@ -358,6 +407,8 @@ private:
     std::vector<std::thread> workers_;
     /// Pending work items waiting for an available worker thread.
     std::vector<WorkItem> queue_;
+    /// Accepted overflow tasks held separately so event callbacks can return without blocking or dropping lifecycle work.
+    std::vector<WorkItem> deferred_;
     /// Monotonic sequence number in the event or replay stream.
     std::uint64_t sequence_{};
     /// Whether the pool rejects new tasks and is joining its workers.

@@ -869,15 +869,22 @@ protected:
         return *service_;
     }
 
-    /// Runs native analysis only once while allowing query tests to be independent of declaration order.
+    /// Runs the shared native-facts profile once without coupling general RPC queries to DIA COM registration.
+    /// @return True when the available integration analyzers complete without an error; failures are cached.
     [[nodiscard]] static bool ensure_analyzed() {
         if (analyzed_)
             return analysis_error_.empty();
         try {
             const auto catalog = service().handle("analysis/catalog", object({}));
             JsonValue::Array analyzer_ids;
-            for (const auto& analyzer : catalog.array())
-                analyzer_ids.emplace_back(analyzer.at("id").string());
+            for (const auto& analyzer : catalog.array()) {
+                const auto& analyzer_id = analyzer.at("id").string();
+                // DIA depends on a machine-registered COM server and has dedicated provider tests; other graph queries
+                // must still run on Windows hosts where that optional integration is unavailable.
+                if (analyzer_id == "pdb-msdia")
+                    continue;
+                analyzer_ids.emplace_back(analyzer_id);
+            }
             analysis_result_ =
                 service().handle("analysis/start", object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}}));
             analyzed_ = true;
@@ -1173,7 +1180,7 @@ protected:
     inline static std::uint32_t reopen_count_{};
 };
 
-/// Verifies native field evidence stays discoverable, converges across DFGs, and admits only explicit union layouts.
+/// Verifies native field evidence, guarded phi-origin rows, cross-DFG convergence, and explicit union layouts through RPC.
 TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFieldAndSupportsUserNomination) {
     const std::filesystem::path fixture{RECODE_RUNTIME_RPC_HYPOTHESIS_FIXTURE_PATH};
     ASSERT_TRUE(std::filesystem::is_regular_file(fixture)) << "The no-PDB hypothesis F01 fixture was not built";
@@ -1194,8 +1201,12 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
 
     const auto catalog = field_service.handle("analysis/catalog", object({}));
     JsonValue::Array analyzer_ids;
-    for (const auto& analyzer : catalog.array())
+    for (const auto& analyzer : catalog.array()) {
+        // This no-PDB fixture cannot satisfy the optional COM-backed provider; its boundary has dedicated tests.
+        if (analyzer.at("id").string() == "pdb-msdia")
+            continue;
         analyzer_ids.emplace_back(analyzer.at("id").string());
+    }
     ASSERT_FALSE(analyzer_ids.empty());
     const auto analysis = field_service.handle("analysis/start", object({{"analyzerIds", JsonValue{analyzer_ids}}}));
     EXPECT_EQ(analysis.at("status").string(), "completed");
@@ -1204,6 +1215,10 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
     std::optional<std::string> field_function_id;
     std::optional<std::string> callee_function_id;
     std::optional<std::string> union_function_id;
+    std::optional<std::string> array_callee_function_id;
+    std::optional<std::string> entry_array_function_id;
+    std::optional<std::string> phi_entry_field_function_id;
+    std::optional<std::string> f05_leaf_function_id;
     for (const auto& function : workspace.at("functions").array()) {
         const auto detail = field_service.handle("function/get", object({{"functionId", function.at("id").string()}}));
         if (detail.at("name").string() == "hypothesis_f01_entry_field") {
@@ -1213,10 +1228,38 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
             callee_function_id = function.at("id").string();
         if (detail.at("name").string() == "hypothesis_f10_union_fields")
             union_function_id = function.at("id").string();
+        if (detail.at("name").string() == "hypothesis_f03_array_callee")
+            array_callee_function_id = function.at("id").string();
+        if (detail.at("name").string() == "hypothesis_f04_entry_array")
+            entry_array_function_id = function.at("id").string();
+        if (detail.at("name").string() == "hypothesis_f04_phi_entry_field")
+            phi_entry_field_function_id = function.at("id").string();
+        if (detail.at("name").string() == "hypothesis_f05_leaf")
+            f05_leaf_function_id = function.at("id").string();
     }
     ASSERT_TRUE(field_function_id) << "The exported F01 entry-pointer function was not discovered";
     ASSERT_TRUE(callee_function_id) << "The independent F10 callee entry-field function was not discovered";
     ASSERT_TRUE(union_function_id) << "The exported same-offset union-observation function was not discovered";
+    ASSERT_TRUE(array_callee_function_id)
+        << "The exported F03 indexed-access callee was not discovered: " << workspace.stringify();
+    ASSERT_TRUE(entry_array_function_id)
+        << "The uncalled F04 entry-array export was not discovered: " << workspace.stringify();
+    ASSERT_TRUE(phi_entry_field_function_id)
+        << "The uncalled F04 phi-field export was not discovered: " << workspace.stringify();
+    ASSERT_TRUE(f05_leaf_function_id) << "The F05 leaf export was not discovered: " << workspace.stringify();
+
+    // Publish the indexed callee before F01 so the caller graph can persist its exact endpoint-derived candidate.
+    const auto array_callee_candidates =
+        field_service.handle("function/candidates", object({{"functionId", *array_callee_function_id}}));
+    const auto selected_array_callee_candidate =
+        std::ranges::find_if(array_callee_candidates.at("candidates").array(),
+                             [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_array_callee_candidate, array_callee_candidates.at("candidates").array().end());
+    const auto array_callee_decompiled = field_service.handle(
+        "decompiler/candidateGet", object({{"candidateId", selected_array_callee_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(array_callee_decompiled.at("status").string(), "complete");
+    const auto array_callee_dfg_id = array_callee_decompiled.at("graphHypotheses").at("dataFlowId").string();
+
     const auto candidates = field_service.handle("function/candidates", object({{"functionId", *field_function_id}}));
     // The field fixture is explicitly uncalled; choose its independently discovered eligible body candidate.
     const auto selected_candidate = std::ranges::find_if(
@@ -1251,6 +1294,539 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
     ASSERT_EQ(union_decompiled.at("status").string(), "complete");
     ASSERT_TRUE(union_decompiled.at("graphHypotheses").is_object());
     const auto union_dfg_id = union_decompiled.at("graphHypotheses").at("dataFlowId").string();
+
+    // Find the call by its graph identities because the analysis may not retain source export names for every function.
+    std::optional<std::string> array_endpoint_id;
+    for (const auto& caller_function : workspace.at("functions").array()) {
+        const auto caller_candidates =
+            field_service.handle("function/candidates", object({{"functionId", caller_function.at("id").string()}}));
+        const auto caller_candidate = std::ranges::find_if(
+            caller_candidates.at("candidates").array(), [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+        if (caller_candidate == caller_candidates.at("candidates").array().end())
+            continue;
+
+        const auto caller_decompiled = field_service.handle(
+            "decompiler/candidateGet", object({{"candidateId", caller_candidate->at("candidateId").string()}}));
+        if (caller_decompiled.at("status").string() != "complete")
+            continue;
+        const auto& caller_graph_hypotheses = caller_decompiled.at("graphHypotheses");
+        if (caller_graph_hypotheses.at("abiCallEndpointHypothesisCount").integer() == 0)
+            continue;
+        const auto caller_dfg_id = caller_graph_hypotheses.at("dataFlowId").string();
+
+        // Page the caller's immutable evidence at a fixed bound and stop only after a match or exhaustion.
+        JsonValue::Object request{{"scope", object({{"type", "function"},
+                                                     {"functionHypothesisId", caller_candidate->at("candidateId").string()}})},
+                                  {"pageSize", std::int64_t{48}}};
+        auto endpoint_page = field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+        for (;;) {
+            for (const auto& row : endpoint_page.at("items").array()) {
+                if (row.at("kind").string() != core::abi_call_endpoint_hypothesis_kind)
+                    continue;
+                const auto payload = core::decode_abi_call_endpoint_hypothesis_payload(
+                    decode_base64_page(row.at("payloadPreviewBase64").string()));
+                if (payload && payload->caller_data_flow_id.value() == caller_dfg_id &&
+                    payload->callee_data_flow_id.value() == array_callee_dfg_id && payload->candidate.ordinal == 0U &&
+                    payload->candidate.value_class == core::AbiValueClass::integer_or_pointer) {
+                    array_endpoint_id = row.at("hypothesisId").string();
+                    break;
+                }
+            }
+            if (array_endpoint_id || endpoint_page.at("nextCursor").is_null())
+                break;
+            endpoint_page = field_service.handle(
+                "hypothesis/list", object({{"scope", object({{"type", "function"},
+                                                               {"functionHypothesisId", caller_candidate->at("candidateId").string()}})},
+                                            {"pageSize", std::int64_t{48}},
+                                            {"cursor", endpoint_page.at("nextCursor").string()}}));
+        }
+        if (array_endpoint_id)
+            break;
+    }
+    ASSERT_TRUE(array_endpoint_id)
+        << "No caller graph published a pointer ABI endpoint to the exact indexed callee DFG";
+
+    const auto array_candidate_page = field_service.handle(
+        "hypothesis/endpoint/array-fields", object({{"endpointId", *array_endpoint_id}, {"pageSize", std::int64_t{64}}}));
+    const auto array_access_page = field_service.handle(
+        "hypothesis/endpoint/field-accesses", object({{"endpointId", *array_endpoint_id}, {"pageSize", std::int64_t{64}}}));
+    ASSERT_TRUE(array_candidate_page.at("evidenceComplete").boolean());
+    EXPECT_FALSE(array_candidate_page.at("budgetExceeded").boolean());
+    EXPECT_EQ(array_access_page.at("totalItems").integer(), 2) << array_access_page.stringify();
+    ASSERT_EQ(array_access_page.at("items").array().size(), 2U) << array_access_page.stringify();
+    // The native 32-bit index extension remains opaque, while each exact address retains its outer stride of four.
+    for (const auto& access : array_access_page.at("items").array()) {
+        const auto& terms = access.at("addressExpression").at("terms").array();
+        ASSERT_EQ(terms.size(), 2U) << access.stringify();
+        EXPECT_TRUE(std::ranges::any_of(terms, [](const auto& term) {
+            return term.at("atomKind").string() == "residual" && term.at("coefficient").string() == "4";
+        })) << access.stringify();
+    }
+    EXPECT_EQ(array_candidate_page.at("totalItems").integer(), 1) << array_candidate_page.stringify();
+    ASSERT_EQ(array_candidate_page.at("items").array().size(), 1U)
+        << "Durable indexed candidate missing; exact affine observations: " << array_access_page.stringify();
+    const auto& array_candidate_row = array_candidate_page.at("items").array().front();
+    EXPECT_TRUE(array_candidate_row.at("eligible").boolean());
+    EXPECT_EQ(array_candidate_row.at("dataFlowId").string(), array_callee_dfg_id);
+    // The opaque extension contains the source-level +8 term, so the safe retained base displacement is zero.
+    EXPECT_EQ(array_candidate_row.at("byteOffset").string(), "0");
+    EXPECT_EQ(array_candidate_row.at("pointerWidthBytes").integer(), 8);
+    EXPECT_EQ(array_candidate_row.at("accessWidthBytes").integer(), 4);
+    ASSERT_EQ(array_candidate_row.at("dimensions").array().size(), 1U);
+    EXPECT_EQ(array_candidate_row.at("dimensions").array().front().at("strideBytes").string(), "4");
+    EXPECT_TRUE(array_candidate_row.at("dimensions").array().front().at("extent").is_null());
+    EXPECT_EQ(array_candidate_row.at("supportRecipeCount").integer(), 2);
+    EXPECT_EQ(array_candidate_row.at("supportingOperationIds").array().size(), 2U);
+
+    // The common query also accepts its exact supported ABI endpoint as a typed target.
+    const auto endpoint_field_query = field_service.handle(
+        "hypothesis/struct-fields",
+        object({{"target", object({{"type", "abiEndpoint"}, {"hypothesisId", *array_endpoint_id}})},
+                {"pageSize", std::int64_t{16}}}));
+    EXPECT_EQ(endpoint_field_query.at("target").at("type").string(), "abiEndpoint");
+    EXPECT_EQ(endpoint_field_query.at("target").at("hypothesisId").string(), *array_endpoint_id);
+    EXPECT_TRUE(endpoint_field_query.at("fields").is_array());
+    EXPECT_TRUE(endpoint_field_query.at("complete").is_boolean());
+
+    // The uncalled F04 export must publish the same durable array kind using body/DFG evidence without a caller.
+    const auto entry_array_candidates =
+        field_service.handle("function/candidates", object({{"functionId", *entry_array_function_id}}));
+    const auto selected_entry_array_candidate = std::ranges::find_if(
+        entry_array_candidates.at("candidates").array(),
+        [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_entry_array_candidate, entry_array_candidates.at("candidates").array().end());
+    const auto entry_array_decompiled = field_service.handle(
+        "decompiler/candidateGet",
+        object({{"candidateId", selected_entry_array_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(entry_array_decompiled.at("status").string(), "complete");
+    const auto entry_array_dfg_id = entry_array_decompiled.at("graphHypotheses").at("dataFlowId").string();
+    const auto request_entry_array_list_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{{"scope", object({{"type", "function"},
+                                                     {"functionHypothesisId",
+                                                      selected_entry_array_candidate->at("candidateId").string()}})},
+                                  {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    auto entry_array_list_page = request_entry_array_list_page(std::nullopt);
+    std::optional<JsonValue> entry_array_row;
+    for (;;) {
+        for (const auto& row : entry_array_list_page.at("items").array()) {
+            if (row.at("kind").string() != core::array_field_hypothesis_kind)
+                continue;
+            const auto payload = core::decode_array_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (!payload)
+                continue;
+            const auto owners = core::decode_function_entry_array_field_context(payload->condition_context);
+            if (owners && owners->first.value() == selected_entry_array_candidate->at("candidateId").string() &&
+                owners->second.value() == entry_array_dfg_id) {
+                entry_array_row = row;
+                break;
+            }
+        }
+        if (entry_array_row || entry_array_list_page.at("nextCursor").is_null())
+            break;
+        entry_array_list_page =
+            request_entry_array_list_page(entry_array_list_page.at("nextCursor").string());
+    }
+    ASSERT_TRUE(entry_array_row)
+        << "Function-scoped hypotheses omitted the exact uncalled entry-array candidate";
+    const auto entry_array_payload = core::decode_array_field_hypothesis_payload(
+        decode_base64_page(entry_array_row->at("payloadPreviewBase64").string()));
+    ASSERT_TRUE(entry_array_payload) << (entry_array_payload ? "" : entry_array_payload.error().message);
+    EXPECT_TRUE(entry_array_row->at("eligible").boolean());
+    EXPECT_TRUE(entry_array_row->at("ownerReferences").array().empty());
+    EXPECT_EQ(entry_array_row->at("supportRecipeCount").integer(), 2);
+    EXPECT_EQ(entry_array_payload->byte_offset, 0U);
+    EXPECT_EQ(entry_array_payload->access_width_bytes, 4U);
+    ASSERT_EQ(entry_array_payload->dimensions.size(), 1U);
+    EXPECT_EQ(entry_array_payload->dimensions.front().stride_bytes, 4);
+    EXPECT_FALSE(entry_array_payload->dimensions.front().extent);
+
+    // The guarded F04 rows must cross the RPC list boundary with their exact DFG context and independent ABI subjects.
+    const auto phi_function_candidates = field_service.handle(
+        "function/candidates", object({{"functionId", *phi_entry_field_function_id}}));
+    const auto selected_phi_function_candidate = std::ranges::find_if(
+        phi_function_candidates.at("candidates").array(),
+        [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_phi_function_candidate, phi_function_candidates.at("candidates").array().end());
+    const auto phi_decompiled = field_service.handle(
+        "decompiler/candidateGet",
+        object({{"candidateId", selected_phi_function_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(phi_decompiled.at("status").string(), "complete");
+    const auto phi_dfg_id = phi_decompiled.at("graphHypotheses").at("dataFlowId").string();
+    const std::string phi_condition_context =
+        std::string{core::function_entry_phi_struct_field_context_prefix} + phi_dfg_id;
+    /// Retrieves one bounded page from the pinned F04 function inventory.
+    /// @param cursor Optional continuation returned by the preceding page.
+    /// @return A function-scoped page containing canonical row payload previews.
+    const auto request_phi_list_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{{"scope", object({{"type", "function"},
+                                                    {"functionHypothesisId",
+                                                     selected_phi_function_candidate->at("candidateId").string()}})},
+                                  {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    auto phi_list_page = request_phi_list_page(std::nullopt);
+    std::vector<core::StructFieldHypothesisPayload> phi_rpc_fields;
+    std::vector<std::string> phi_rpc_field_ids;
+    std::string phi_rpc_scope;
+    for (;;) {
+        for (const auto& row : phi_list_page.at("items").array()) {
+            if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
+                continue;
+            const auto payload = core::decode_struct_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (!payload || payload->condition_context.value() != phi_condition_context)
+                continue;
+            EXPECT_TRUE(row.at("eligible").boolean());
+            EXPECT_TRUE(row.at("ownerReferences").array().empty());
+            EXPECT_EQ(row.at("supportRecipeCount").integer(), 1);
+            EXPECT_EQ(row.at("scopeRelation").string(), "evidence");
+            EXPECT_EQ(payload->byte_offset, 0x20U);
+            EXPECT_EQ(payload->storage_width_bytes, 4U);
+            EXPECT_FALSE(payload->field_type);
+            EXPECT_EQ(payload->guard_precision, core::GuardPrecision::exact);
+            ASSERT_TRUE(payload->guard_expression);
+            phi_rpc_fields.push_back(*payload);
+            phi_rpc_field_ids.push_back(row.at("hypothesisId").string());
+            phi_rpc_scope = row.at("scope").string();
+        }
+        if (phi_list_page.at("nextCursor").is_null())
+            break;
+        phi_list_page = request_phi_list_page(phi_list_page.at("nextCursor").string());
+    }
+    ASSERT_EQ(phi_rpc_fields.size(), 2U)
+        << "The function-scoped RPC list must carry both independently guarded phi origins";
+    std::set<std::string> phi_rpc_subjects;
+    std::set<core::ConditionExpressionId> phi_rpc_guards;
+    for (const auto& payload : phi_rpc_fields) {
+        EXPECT_EQ(payload.condition_context.value(), phi_condition_context);
+        phi_rpc_subjects.insert(payload.type_subject.value());
+        phi_rpc_guards.insert(*payload.guard_expression);
+    }
+    EXPECT_EQ(phi_rpc_subjects.size(), 2U);
+    EXPECT_EQ(phi_rpc_guards.size(), 2U);
+    const auto high_value_candidates = field_service.handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", phi_dfg_id},
+                {"section", "abiHighValueCandidates"},
+                {"snapshot", phi_list_page.at("snapshotId").string()},
+                {"pageSize", std::int64_t{256}}}));
+
+    // The common query must preserve exact branch context and guards when reached through its public RPC boundary.
+    for (std::size_t index = 0; index < phi_rpc_fields.size(); ++index) {
+        const auto& expected_field = phi_rpc_fields[index];
+        const auto& expected_id = phi_rpc_field_ids[index];
+        const auto query_target = object({{"type", "typeOccurrence"},
+                                          {"subject", expected_field.type_subject.value()},
+                                          {"level", "pointee"}});
+        const auto contextual = field_service.handle(
+            "hypothesis/struct-fields",
+            object({{"target", query_target},
+                    {"scope", phi_rpc_scope},
+                    {"conditionContext", expected_field.condition_context.value()},
+                    {"snapshot", phi_list_page.at("snapshotId").string()},
+                    {"pageSize", std::int64_t{8}}}));
+        EXPECT_EQ(contextual.at("revision").integer(), phi_list_page.at("revision").integer());
+        EXPECT_EQ(contextual.at("snapshotId").string(), phi_list_page.at("snapshotId").string());
+        EXPECT_TRUE(contextual.at("complete").boolean());
+        EXPECT_TRUE(contextual.at("enumerationComplete").boolean());
+        EXPECT_FALSE(contextual.at("readSetFingerprint").is_null());
+        EXPECT_FALSE(contextual.at("enumerationFingerprint").is_null());
+        ASSERT_EQ(contextual.at("fields").array().size(), 1U) << contextual.stringify();
+        const auto& returned_field = contextual.at("fields").array().front();
+        EXPECT_EQ(returned_field.at("hypothesisId").string(), expected_id);
+        EXPECT_EQ(returned_field.at("typeSubject").string(), expected_field.type_subject.value());
+        EXPECT_EQ(returned_field.at("guardExpression").string(), expected_field.guard_expression->value());
+        EXPECT_EQ(returned_field.at("conditionContext").string(), expected_field.condition_context.value());
+        ASSERT_EQ(returned_field.at("activeSupports").array().size(), 1U);
+        EXPECT_EQ(returned_field.at("activeSupports").array().front().at("premises").array().size(), 2U);
+        ASSERT_EQ(returned_field.at("typeRoutes").array().size(), 1U);
+
+        // ABI-mapped exact High values must lead through the same pinned query when addressed as DFG nodes.
+        bool node_target_returned_field{};
+        for (const auto& high_value : high_value_candidates.at("items").array()) {
+            const auto node_page = field_service.handle(
+                "hypothesis/struct-fields",
+                object({{"target", object({{"type", "dfgNode"},
+                                            {"dataFlowHypothesisId", phi_dfg_id},
+                                            {"valueId", high_value.at("highValueId").integer()}})},
+                        {"scope", phi_rpc_scope},
+                        {"conditionContext", expected_field.condition_context.value()},
+                        {"snapshot", phi_list_page.at("snapshotId").string()},
+                        {"pageSize", std::int64_t{8}}}));
+            if (std::ranges::any_of(node_page.at("fields").array(), [&](const auto& candidate) {
+                    return candidate.at("hypothesisId").string() == expected_id;
+                })) {
+                node_target_returned_field = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(node_target_returned_field)
+            << "No exact entry-backed DFG node led to its guarded field: " << expected_id;
+
+        const auto context_free = field_service.handle(
+            "hypothesis/struct-fields",
+            object({{"target", query_target},
+                    {"scope", phi_rpc_scope},
+                    {"snapshot", phi_list_page.at("snapshotId").string()},
+                    {"pageSize", std::int64_t{8}}}));
+        EXPECT_FALSE(std::ranges::any_of(context_free.at("fields").array(), [&](const auto& candidate) {
+            return candidate.at("hypothesisId").string() == expected_id;
+        })) << context_free.stringify();
+    }
+
+    /// Selects one eligible F05 body candidate for the production RPC composition scenario.
+    /// @param function_id Export-backed function identity discovered from the loaded no-PDB fixture.
+    /// @return The first eligible candidate snapshot, or no value when the function has no usable body.
+    const auto eligible_f05_candidate = [&](std::string_view function_id) -> std::optional<JsonValue> {
+        const auto response = field_service.handle("function/candidates", object({{"functionId", std::string{function_id}}}));
+        const auto& available = response.at("candidates").array();
+        const auto selected = std::ranges::find_if(available, [](const auto& candidate) {
+            return candidate.at("eligible").boolean();
+        });
+        return selected == available.end() ? std::nullopt : std::optional<JsonValue>{*selected};
+    };
+    /// Resolves the selected F05 body into its graph so the endpoint query can be tied to exact native evidence.
+    /// @param candidate Eligible function-body snapshot containing the stable candidate ID.
+    /// @return Completed native decompilation with graph-hypothesis identities.
+    const auto decompile_f05_candidate = [&](const JsonValue& candidate) {
+        return field_service.handle("decompiler/candidateGet",
+                                    object({{"candidateId", candidate.at("candidateId").string()}}));
+    };
+    const auto f05_leaf_candidate = eligible_f05_candidate(*f05_leaf_function_id);
+    ASSERT_TRUE(f05_leaf_candidate);
+    const auto f05_leaf_decompiled = decompile_f05_candidate(*f05_leaf_candidate);
+    ASSERT_EQ(f05_leaf_decompiled.at("status").string(), "complete");
+    const auto f05_leaf_dfg = f05_leaf_decompiled.at("graphHypotheses").at("dataFlowId").string();
+
+    /// Finds an exact ABI call endpoint across all pages of one caller's durable hypothesis list.
+    /// @param caller_candidate Eligible caller body whose list owns the endpoint evidence.
+    /// @param caller_dfg Exact caller graph identity expected in the endpoint payload.
+    /// @param callee_body Exact callee body candidate identity expected in the endpoint payload.
+    /// @param callee_dfg Exact callee graph identity expected in the endpoint payload.
+    /// @return The matching list row, or no value when no exact pointer endpoint was published.
+    const auto find_f05_endpoint = [&](const JsonValue& caller_candidate, std::string_view caller_dfg,
+                                       std::string_view callee_body,
+                                       std::string_view callee_dfg) -> std::optional<JsonValue> {
+        JsonValue::Object request{{"scope", object({{"type", "function"},
+                                                    {"functionHypothesisId",
+                                                     caller_candidate.at("candidateId").string()}})},
+                                  {"pageSize", std::int64_t{48}}};
+        auto page = field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+        for (;;) {
+            for (const auto& row : page.at("items").array()) {
+                if (row.at("kind").string() != core::abi_call_endpoint_hypothesis_kind)
+                    continue;
+                const auto endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
+                    decode_base64_page(row.at("payloadPreviewBase64").string()));
+                if (endpoint && endpoint->caller_data_flow_id.value() == caller_dfg &&
+                    endpoint->callee_body_id.value() == callee_body &&
+                    endpoint->callee_data_flow_id.value() == callee_dfg && endpoint->candidate.ordinal == 0U &&
+                    endpoint->candidate.value_class == core::AbiValueClass::integer_or_pointer)
+                    return row;
+            }
+            if (page.at("nextCursor").is_null())
+                return std::nullopt;
+            page = field_service.handle(
+                "hypothesis/list",
+                object({{"scope", object({{"type", "function"},
+                                          {"functionHypothesisId", caller_candidate.at("candidateId").string()}})},
+                        {"pageSize", std::int64_t{48}},
+                        {"cursor", page.at("nextCursor").string()}}));
+        }
+    };
+    // Export aliases for the source's root/middle functions may be absent from workspace names, so identify these bodies by exact native call-edge evidence instead.
+    std::optional<JsonValue> f05_middle_candidate;
+    std::optional<JsonValue> f05_middle_decompiled;
+    std::optional<JsonValue> f05_middle_leaf_row;
+    for (const auto& function : workspace.at("functions").array()) {
+        if (!function.at("name").string().starts_with("FUN_"))
+            continue;
+        const auto candidate = eligible_f05_candidate(function.at("id").string());
+        if (!candidate)
+            continue;
+        const auto decompiled_candidate = decompile_f05_candidate(*candidate);
+        if (decompiled_candidate.at("status").string() != "complete")
+            continue;
+        const auto graph_id = decompiled_candidate.at("graphHypotheses").at("dataFlowId").string();
+        const auto endpoint = find_f05_endpoint(*candidate, graph_id,
+                                                f05_leaf_candidate->at("candidateId").string(), f05_leaf_dfg);
+        if (endpoint) {
+            f05_middle_candidate = *candidate;
+            f05_middle_decompiled = decompiled_candidate;
+            f05_middle_leaf_row = *endpoint;
+            break;
+        }
+    }
+    ASSERT_TRUE(f05_middle_candidate)
+        << "No unnamed exported body contained the exact native middle-to-leaf endpoint";
+    ASSERT_TRUE(f05_middle_decompiled);
+    ASSERT_TRUE(f05_middle_leaf_row);
+    const auto f05_middle_dfg = f05_middle_decompiled->at("graphHypotheses").at("dataFlowId").string();
+
+    std::optional<JsonValue> f05_root_candidate;
+    std::optional<JsonValue> f05_root_middle_row;
+    for (const auto& function : workspace.at("functions").array()) {
+        if (!function.at("name").string().starts_with("FUN_"))
+            continue;
+        const auto candidate = eligible_f05_candidate(function.at("id").string());
+        if (!candidate || candidate->at("candidateId").string() == f05_middle_candidate->at("candidateId").string())
+            continue;
+        const auto decompiled_candidate = decompile_f05_candidate(*candidate);
+        if (decompiled_candidate.at("status").string() != "complete")
+            continue;
+        const auto graph_id = decompiled_candidate.at("graphHypotheses").at("dataFlowId").string();
+        const auto endpoint = find_f05_endpoint(*candidate, graph_id,
+                                                f05_middle_candidate->at("candidateId").string(), f05_middle_dfg);
+        if (endpoint) {
+            f05_root_candidate = *candidate;
+            f05_root_middle_row = *endpoint;
+            break;
+        }
+    }
+    ASSERT_TRUE(f05_root_candidate) << "No native caller-to-middle endpoint was found in the F05 fixture";
+    ASSERT_TRUE(f05_root_middle_row) << "The exact root-to-middle endpoint row is missing";
+    const auto f05_root_middle_endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
+        decode_base64_page(f05_root_middle_row->at("payloadPreviewBase64").string()));
+    const auto f05_middle_leaf_endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
+        decode_base64_page(f05_middle_leaf_row->at("payloadPreviewBase64").string()));
+    ASSERT_TRUE(f05_root_middle_endpoint);
+    ASSERT_TRUE(f05_middle_leaf_endpoint);
+    const std::string f05_root_context = std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} +
+                                        f05_root_middle_row->at("hypothesisId").string();
+    const std::string f05_leaf_context = std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} +
+                                        f05_middle_leaf_row->at("hypothesisId").string();
+    EXPECT_NE(f05_root_context, f05_leaf_context)
+        << "The composed route must cross two different static-call evidence contexts";
+
+    std::optional<std::string> f05_leaf_field_id;
+    std::optional<core::StructFieldHypothesisPayload> f05_leaf_field_payload;
+    JsonValue::Object f05_leaf_list_request{{"scope", object({{"type", "function"},
+                                                               {"functionHypothesisId",
+                                                                f05_leaf_candidate->at("candidateId").string()}})},
+                                           {"pageSize", std::int64_t{48}}};
+    auto f05_leaf_list_page = field_service.handle("hypothesis/list", JsonValue{std::move(f05_leaf_list_request)});
+    for (;;) {
+        for (const auto& row : f05_leaf_list_page.at("items").array()) {
+            if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
+                continue;
+            const auto payload = core::decode_struct_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (payload && payload->byte_offset == 0x40U && payload->storage_width_bytes == 4U &&
+                payload->condition_context.value() == f05_leaf_context) {
+                f05_leaf_field_id = row.at("hypothesisId").string();
+                f05_leaf_field_payload = *payload;
+                break;
+            }
+        }
+        if (f05_leaf_field_id || f05_leaf_list_page.at("nextCursor").is_null())
+            break;
+        f05_leaf_list_page = field_service.handle(
+            "hypothesis/list",
+            object({{"scope", object({{"type", "function"},
+                                      {"functionHypothesisId", f05_leaf_candidate->at("candidateId").string()}})},
+                    {"pageSize", std::int64_t{48}},
+                    {"cursor", f05_leaf_list_page.at("nextCursor").string()}}));
+    }
+    ASSERT_TRUE(f05_leaf_field_id) << "The native F05 leaf field was not returned in its own call context";
+    ASSERT_TRUE(f05_leaf_field_payload);
+    const auto f05_root_subject = core::function_entry_type_subject(
+        core::HypothesisId{f05_root_candidate->at("candidateId").string()},
+        f05_root_middle_endpoint->candidate.profile_id,
+        f05_root_middle_endpoint->candidate.ordinal,
+        f05_root_middle_endpoint->candidate.value_class);
+    const auto f05_root_target = object({{"type", "typeOccurrence"}, {"subject", f05_root_subject.value()},
+                                         {"level", "pointee"}});
+    const auto f05_scope = f05_root_middle_row->at("scope").string();
+    const auto strict_context_query = field_service.handle(
+        "hypothesis/struct-fields",
+        object({{"target", f05_root_target},
+                {"scope", f05_scope},
+                {"conditionContext", f05_root_context},
+                {"allowContextComposition", false},
+                {"pageSize", std::int64_t{16}}}));
+    const auto composed_context_query = field_service.handle(
+        "hypothesis/struct-fields",
+        object({{"target", f05_root_target},
+                {"scope", f05_scope},
+                {"conditionContext", f05_root_context},
+                {"allowContextComposition", true},
+                {"snapshot", strict_context_query.at("snapshotId").string()},
+                {"pageSize", std::int64_t{16}}}));
+    EXPECT_FALSE(std::ranges::any_of(strict_context_query.at("fields").array(), [&](const auto& field) {
+        return field.at("hypothesisId").string() == *f05_leaf_field_id;
+    })) << "Strict mode must not cross from the root callsite into the shared middle-to-leaf context";
+    const auto composed_leaf_field = std::ranges::find_if(
+        composed_context_query.at("fields").array(), [&](const auto& field) {
+            return field.at("hypothesisId").string() == *f05_leaf_field_id;
+        });
+    ASSERT_NE(composed_leaf_field, composed_context_query.at("fields").array().end())
+        << "The production RPC must retain an exact leaf field only when context composition is explicitly enabled";
+    ASSERT_EQ(composed_leaf_field->at("typeRoutes").array().size(), 1U);
+    const auto& f05_route_contexts = composed_leaf_field->at("typeRoutes").array().front().at("relationContexts").array();
+    ASSERT_EQ(f05_route_contexts.size(), 4U);
+    EXPECT_EQ(f05_route_contexts[0].string(), f05_root_context);
+    EXPECT_EQ(f05_route_contexts[1].string(), f05_root_context);
+    EXPECT_EQ(f05_route_contexts[2].string(), f05_leaf_context);
+    EXPECT_EQ(f05_route_contexts[3].string(), f05_leaf_context);
+    EXPECT_EQ(composed_leaf_field->at("conditionContext").string(), f05_leaf_context);
+
+    // Enumerate the persisted routed field candidates one at a time so every continuation is tied to the same snapshot and membership token.
+    ASSERT_TRUE(composed_context_query.at("complete").boolean());
+    ASSERT_TRUE(composed_context_query.at("enumerationComplete").boolean());
+    const auto f05_field_total = composed_context_query.at("totalItems").integer();
+    ASSERT_GT(f05_field_total, 1) << "The native F05 chain should expose multiple persisted field candidates";
+    const auto f05_read_set_fingerprint = composed_context_query.at("readSetFingerprint").string();
+    const auto f05_enumeration_fingerprint = composed_context_query.at("enumerationFingerprint").string();
+    std::vector<std::string> f05_paginated_field_ids;
+    f05_paginated_field_ids.reserve(static_cast<std::size_t>(f05_field_total));
+    for (std::int64_t offset = 0; offset < f05_field_total; ++offset) {
+        const auto page = field_service.handle(
+            "hypothesis/struct-fields",
+            object({{"target", f05_root_target},
+                    {"scope", f05_scope},
+                    {"conditionContext", f05_root_context},
+                    {"allowContextComposition", true},
+                    {"snapshot", composed_context_query.at("snapshotId").string()},
+                    {"offset", offset},
+                    {"pageSize", std::int64_t{1}}}));
+        EXPECT_EQ(page.at("revision").integer(), composed_context_query.at("revision").integer());
+        EXPECT_EQ(page.at("snapshotId").string(), composed_context_query.at("snapshotId").string());
+        EXPECT_EQ(page.at("readSetFingerprint").string(), f05_read_set_fingerprint);
+        EXPECT_EQ(page.at("enumerationFingerprint").string(), f05_enumeration_fingerprint);
+        ASSERT_EQ(page.at("totalItems").integer(), f05_field_total);
+        ASSERT_EQ(page.at("fields").array().size(), 1U) << "Each persisted F05 result page must contain one row";
+        f05_paginated_field_ids.push_back(page.at("fields").array().front().at("hypothesisId").string());
+    }
+    std::ranges::sort(f05_paginated_field_ids);
+    EXPECT_EQ(std::ranges::unique(f05_paginated_field_ids).begin(), f05_paginated_field_ids.end())
+        << "Persisted pagination must not duplicate field identities across offsets";
+    EXPECT_TRUE(std::ranges::contains(f05_paginated_field_ids, *f05_leaf_field_id));
+
+    // Invalid public target and page values are rejected before a query can return a truncated prefix.
+    expect_rpc_error(
+        [&] {
+            return field_service.handle("hypothesis/struct-fields",
+                                        object({{"target", object({{"type", "dfgNode"},
+                                                                    {"dataFlowHypothesisId", phi_dfg_id}})}}));
+        },
+        -32602, "valueId");
+    expect_rpc_error(
+        [&] {
+            return field_service.handle(
+                "hypothesis/struct-fields",
+                object({{"target", object({{"type", "typeOccurrence"},
+                                            {"subject", phi_rpc_fields.front().type_subject.value()},
+                                            {"level", "pointee"}})},
+                        {"pageSize", std::int64_t{257}}}));
+        },
+        -32602, "pageSize");
 
     // Fetch one bounded function-scope page, carrying only a validated continuation cursor when present.
     // @param cursor Optional cursor returned by the preceding hypothesis/list page.
@@ -1822,6 +2398,82 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
                     "neither proposal infers a union from overlap alone.\n";
     expect_hypothesis_rpc_report("explicit-union-rpc", union_report.str());
 
+    // The explicit partial candidate is now a real consumer input: user supplied extent/alignment are required,
+    // unknown meanings become byte arrays, and the existing type/source services expose the atomic C++ snapshot.
+    const auto current_materialization_state = field_service.handle(
+        "hypothesis/aggregate/currentness",
+        object({{"aggregateHypothesisId", grouped_union.at("aggregateHypothesisId").string()}}));
+    EXPECT_EQ(current_materialization_state.at("status").string(), "partial");
+    const auto materialized_layout = field_service.handle(
+        "hypothesis/aggregate/materialize",
+        object({{"aggregateHypothesisId", grouped_union.at("aggregateHypothesisId").string()},
+                {"typeName", "RpcUnionLayout"},
+                {"size", std::int64_t{0x60}},
+                {"alignment", std::int64_t{8}},
+                {"preserveUnboundFieldsAsBytes", true},
+                {"expectedRevision", current_materialization_state.at("revision").integer()}}));
+    ASSERT_NE(materialized_layout.find("aggregateHypothesisId"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("typeId"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("typeName"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("relativePath"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("fieldCount"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("byteStorageFieldCount"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("unionGroupCount"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("alreadyApplied"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("changedFiles"), nullptr) << materialized_layout.stringify();
+    ASSERT_NE(materialized_layout.find("revision"), nullptr) << materialized_layout.stringify();
+    EXPECT_EQ(materialized_layout.at("aggregateHypothesisId").string(),
+              grouped_union.at("aggregateHypothesisId").string());
+    EXPECT_EQ(materialized_layout.at("typeName").string(), "RpcUnionLayout");
+    EXPECT_EQ(materialized_layout.at("relativePath").string(), "types/hypothesis_layouts.h");
+    EXPECT_EQ(materialized_layout.at("fieldCount").integer(), 2);
+    EXPECT_EQ(materialized_layout.at("byteStorageFieldCount").integer(), 2);
+    EXPECT_EQ(materialized_layout.at("unionGroupCount").integer(), 1);
+    EXPECT_FALSE(materialized_layout.at("alreadyApplied").boolean());
+    EXPECT_TRUE(std::ranges::any_of(materialized_layout.at("changedFiles").array(), [](const auto& path) {
+        return path.string() == "types/hypothesis_layouts.h";
+    }));
+    const auto materialized_type_id = materialized_layout.at("typeId").string();
+    const auto type_detail = field_service.handle("type/get", object({{"typeId", materialized_type_id}}));
+    ASSERT_NE(type_detail.find("kind"), nullptr) << type_detail.stringify();
+    ASSERT_NE(type_detail.find("size"), nullptr) << type_detail.stringify();
+    ASSERT_NE(type_detail.find("fields"), nullptr) << type_detail.stringify();
+    ASSERT_NE(type_detail.find("fileBinding"), nullptr) << type_detail.stringify();
+    EXPECT_EQ(type_detail.at("kind").string(), "struct");
+    EXPECT_EQ(type_detail.at("size").integer(), 0x60);
+    ASSERT_EQ(type_detail.at("fields").array().size(), 1U);
+    const auto type_union_id = type_detail.at("fields").array().front().at("typeId").string();
+    const auto union_detail = field_service.handle("type/get", object({{"typeId", type_union_id}}));
+    ASSERT_NE(union_detail.find("kind"), nullptr) << union_detail.stringify();
+    ASSERT_NE(union_detail.find("fields"), nullptr) << union_detail.stringify();
+    EXPECT_EQ(union_detail.at("kind").string(), "union");
+    EXPECT_EQ(union_detail.at("fields").array().size(), 2U);
+    const auto generated_header_path = type_detail.at("fileBinding").at("absolutePath").string();
+    std::ifstream generated_header_file(generated_header_path, std::ios::binary);
+    ASSERT_TRUE(generated_header_file) << "The generated canonical header is missing: " << generated_header_path;
+    const std::string generated_header((std::istreambuf_iterator<char>(generated_header_file)),
+                                       std::istreambuf_iterator<char>());
+    // Release the Windows file handle before the idempotent retry republishes this read-only generated file.
+    generated_header_file.close();
+    EXPECT_NE(generated_header.find("struct alignas(8) RpcUnionLayout"), std::string::npos);
+    EXPECT_NE(generated_header.find("union alignas(1) RpcUnionLayout_union_0"), std::string::npos);
+    EXPECT_NE(generated_header.find("std::uint8_t"), std::string::npos)
+        << "Unbound value meaning must stay byte-backed in the generated source.";
+    EXPECT_NE(generated_header.find("static_assert(sizeof(RpcUnionLayout) == 96"), std::string::npos);
+
+    const auto materialization_retry = field_service.handle(
+        "hypothesis/aggregate/materialize",
+        object({{"aggregateHypothesisId", grouped_union.at("aggregateHypothesisId").string()},
+                {"typeName", "RpcUnionLayout"},
+                {"size", std::int64_t{0x60}},
+                {"alignment", std::int64_t{8}},
+                {"preserveUnboundFieldsAsBytes", true},
+                {"expectedRevision", materialized_layout.at("revision").integer()}}));
+    EXPECT_TRUE(materialization_retry.at("alreadyApplied").boolean());
+    EXPECT_EQ(materialization_retry.at("typeId").string(), materialized_layout.at("typeId").string());
+    EXPECT_GE(materialization_retry.at("revision").integer(), materialized_layout.at("revision").integer())
+        << "An idempotent retry can observe newer unrelated project writes without appending layout events.";
+
     EXPECT_EQ(field_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
@@ -2111,6 +2763,23 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
                                     object({{"endpointId", "missing-endpoint"}, {"pageSize", std::int64_t{257}}}));
         },
         -32602, "pageSize");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/endpoint/array-fields", object({{"endpointId", "missing-endpoint"}}));
+        },
+        -32602, "must identify an ABI argument endpoint hypothesis");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/endpoint/array-fields",
+                                    object({{"endpointId", "missing-endpoint"}, {"pageSize", std::int64_t{257}}}));
+        },
+        -32602, "pageSize");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/endpoint/array-fields",
+                                    object({{"endpointId", "missing-endpoint"}, {"offset", std::int64_t{-1}}}));
+        },
+        -32602, "offset");
 
     const auto function_id = first_function_id();
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
@@ -2205,7 +2874,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_GE(graph_hypotheses.at("abiHighValueCandidateCount").integer(), std::int64_t{0});
     EXPECT_GE(graph_hypotheses.at("abiHighValueUnmatchedSlotObservationCount").integer(), std::int64_t{0});
     EXPECT_TRUE(graph_hypotheses.at("abiHighValueBindingBudgetExceeded").is_boolean());
-    EXPECT_EQ(graph_hypotheses.at("abiHighCallTargetBindingVersion").string(), "abi-high-call-target-candidate.v2");
+    EXPECT_EQ(graph_hypotheses.at("abiHighCallTargetBindingVersion").string(), "abi-high-call-target-candidate.v3");
     EXPECT_GE(graph_hypotheses.at("abiHighCallTargetCandidateCount").integer(), std::int64_t{0});
     EXPECT_GE(graph_hypotheses.at("abiHighCallTargetUnmatchedRawCallCount").integer(), std::int64_t{0});
     EXPECT_TRUE(graph_hypotheses.at("abiHighCallTargetBindingBudgetExceeded").is_boolean());
@@ -2244,7 +2913,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     const auto repeated_exact_body_graphs = list_exact_body_graphs();
     EXPECT_EQ(count_kind(repeated_exact_body_graphs, core::high_control_flow_graph_hypothesis_kind), 1);
     EXPECT_EQ(count_kind(repeated_exact_body_graphs, core::function_data_flow_graph_hypothesis_kind), 1);
-    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("publishedRevision").integer(),
+    // A post-publication derived event may advance the project revision while preserving these exact graph identities.
+    EXPECT_GE(repeated_candidate_decompiler.at("graphHypotheses").at("publishedRevision").integer(),
               graph_hypotheses.at("publishedRevision").integer());
     EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("callTargetHypothesisCount").integer(),
               graph_hypotheses.at("callTargetHypothesisCount").integer());
@@ -2423,8 +3093,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     const auto candidate_subject = candidate_identity.at("subject").string();
     const auto first_candidate_page = service().handle(
         "hypothesis/candidates", object({{"subject", candidate_subject}, {"pageSize", std::int64_t{1}}}));
-    EXPECT_EQ(first_candidate_page.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+    EXPECT_GE(first_candidate_page.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
     const auto candidate_snapshot_id = first_candidate_page.at("snapshotId").string();
+    const auto candidate_snapshot_revision = first_candidate_page.at("revision").integer();
     EXPECT_TRUE(candidate_snapshot_id.starts_with("hsl1."));
     EXPECT_EQ(first_candidate_page.at("offset").integer(), std::int64_t{0});
     EXPECT_GE(first_candidate_page.at("totalItems").integer(), std::int64_t{2});
@@ -2597,10 +3268,12 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_TRUE(empty_candidate_page.at("candidates").array().empty());
 
     const auto first_graph_page =
-        service().handle("hypothesis/get", object({{"hypothesisId", graph_id}, {"maxBytes", std::int64_t{512}}}));
+        service().handle("hypothesis/get", object({{"hypothesisId", graph_id},
+                                                     {"snapshot", candidate_snapshot_id},
+                                                     {"maxBytes", std::int64_t{512}}}));
     EXPECT_EQ(first_graph_page.at("hypothesisId").string(), graph_id);
     EXPECT_EQ(first_graph_page.at("kind").string(), "FunctionDataFlowGraphHypothesis.v1");
-    EXPECT_EQ(first_graph_page.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+    EXPECT_EQ(first_graph_page.at("revision").integer(), candidate_snapshot_revision);
     EXPECT_EQ(first_graph_page.at("snapshotId").string(), candidate_snapshot_id);
     EXPECT_EQ(first_graph_page.at("payloadOffset").integer(), std::int64_t{0});
     EXPECT_EQ(first_graph_page.at("payloadEncoding").string(), "base64");
@@ -2643,11 +3316,14 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
               graph_hypotheses.at("exportFingerprint").string());
 
     // Direct explanations keep mandatory owner links separate from proof premises and expose live activation tags.
-    const auto explanation =
-        service().handle("hypothesis/explain", object({{"hypothesisId", graph_id}, {"maxRecipes", std::int64_t{1}}}));
+    const auto explanation = service().handle(
+        "hypothesis/explain",
+        object({{"hypothesisId", graph_id},
+                {"snapshot", candidate_snapshot_id},
+                {"maxRecipes", std::int64_t{1}}}));
     EXPECT_EQ(explanation.at("hypothesisId").string(), graph_id);
     EXPECT_EQ(explanation.at("kind").string(), "FunctionDataFlowGraphHypothesis.v1");
-    EXPECT_EQ(explanation.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+    EXPECT_EQ(explanation.at("revision").integer(), candidate_snapshot_revision);
     EXPECT_EQ(explanation.at("snapshotId").string(), candidate_snapshot_id);
     EXPECT_EQ(explanation.at("offset").integer(), std::int64_t{0});
     EXPECT_EQ(explanation.at("totalRecipes").integer(), std::int64_t{1});
@@ -2953,8 +3629,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     // section, and project revision.
     const auto first_values_page =
         service().handle("hypothesis/graph/page",
-                         object({{"hypothesisId", graph_id}, {"section", "values"}, {"pageSize", std::int64_t{1}}}));
-    EXPECT_EQ(first_values_page.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+                         object({{"hypothesisId", graph_id},
+                                 {"section", "values"},
+                                 {"snapshot", candidate_snapshot_id},
+                                 {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(first_values_page.at("revision").integer(), candidate_snapshot_revision);
     EXPECT_EQ(first_values_page.at("snapshotId").string(), candidate_snapshot_id);
     EXPECT_EQ(first_values_page.at("offset").integer(), std::int64_t{0});
     EXPECT_EQ(first_values_page.at("totalItems").integer(),
@@ -3189,7 +3868,10 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     }
     const auto abi_high_call_target_page = service().handle(
         "hypothesis/graph/page",
-        object({{"hypothesisId", graph_id}, {"section", "abiHighCallTargets"}, {"pageSize", std::int64_t{64}}}));
+        object({{"hypothesisId", graph_id},
+                {"section", "abiHighCallTargets"},
+                {"snapshot", candidate_snapshot_id},
+                {"pageSize", std::int64_t{64}}}));
     EXPECT_EQ(abi_high_call_target_page.at("totalItems").integer(),
               graph_hypotheses.at("abiHighCallTargetCandidateCount").integer());
     EXPECT_EQ(
@@ -3202,7 +3884,19 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
                   decoded_graph_payload.at("rawLowPcode").array().size());
         EXPECT_FALSE(item.at("highOperationId").string().empty());
         EXPECT_GE(item.at("highTargetValueId").integer(), 0);
-        EXPECT_FALSE(item.at("matchedStoragePieces").array().empty());
+        ASSERT_TRUE(item.at("matchedStoragePieces").is_array());
+        // Only storage-overlap evidence carries bytes; the other kinds carry either an fspec token or a constant.
+        if (item.at("evidenceKind").string() == "storageOverlap") {
+            EXPECT_FALSE(item.at("matchedStoragePieces").array().empty());
+            EXPECT_TRUE(item.at("resolvedConstantValue").is_null());
+        } else if (item.at("evidenceKind").string() == "nativeFunctionSpec") {
+            EXPECT_TRUE(item.at("matchedStoragePieces").array().empty());
+            EXPECT_TRUE(item.at("resolvedConstantValue").is_null());
+        } else {
+            ASSERT_EQ(item.at("evidenceKind").string(), "highConstantValue");
+            EXPECT_TRUE(item.at("matchedStoragePieces").array().empty());
+            EXPECT_FALSE(item.at("resolvedConstantValue").string().empty());
+        }
     }
     for (const auto& item : abi_register_page.at("items").array()) {
         ASSERT_EQ(item.at("recordType").string(), "abiRegisterInput");

@@ -462,6 +462,154 @@ make_later_direct_entry_field_fixture() {
     return std::tuple{std::move(body_record), std::move(body), std::move(*graph_records)};
 }
 
+/// Builds a native-like pointer diamond whose two exact CBRANCH predecessors feed one real MULTIEQUAL base.
+/// @param omit_first_branch_polarity Test-only request to build a matching graph pair with one incomplete CBRANCH edge.
+/// @return Paired body/CFG/DFG records with two entry ABI pointer origins and one guarded fixed-field access.
+Result<std::tuple<HypothesisRecord, FunctionBodyHypothesisPayload, FunctionGraphHypothesisRecords>>
+make_phi_origin_entry_field_fixture(bool omit_first_branch_polarity = false) {
+    constexpr std::uint64_t entry_address = 0x4000U;
+    const Address entry{AddressSpaceId{"ram"}, entry_address};
+    FunctionBodyHypothesisPayload body;
+    body.entry = entry;
+    body.body_ranges.push_back(FunctionBodyAddressRange{entry_address, entry_address + 0x32U});
+    for (const auto address : {entry_address, entry_address + 0x10U, entry_address + 0x20U,
+                               entry_address + 0x30U, entry_address + 0x31U}) {
+        body.instruction_starts.push_back(address);
+        body.instruction_evidence.push_back(FunctionInstructionEvidence{address, {0x90U}});
+    }
+    const auto encoded_body = encode_function_body_hypothesis_payload(body);
+    if (!encoded_body)
+        return std::unexpected(encoded_body.error());
+    auto body_record = HypothesisRecord::create(HypothesisIdentity{
+        "FunctionBodyHypothesis.v1", function_body_subject("phi-origin-field-fixture", entry), *encoded_body,
+        ScopeRef{"resource:phi-origin-field-fixture"}, {}});
+
+    Decompilation decompilation;
+    decompilation.function = FunctionKey{EntityId{"phi-origin-field-fixture"}, entry};
+    decompilation.body_hypothesis = body_record.id;
+    decompilation.status = DecompilationStatus::complete;
+    decompilation.high_control_flow_blocks = {{0U, "ram", entry_address},
+                                               {1U, "ram", entry_address + 0x10U},
+                                               {2U, "ram", entry_address + 0x20U},
+                                               {3U, "ram", entry_address + 0x30U}};
+    DecompilationHighControlFlowEdge true_edge{0U, 2U, 0U, 0U, false, false, false, false, false, false};
+    true_edge.condition_state = DecompilationHighControlFlowConditionState::cbranch;
+    true_edge.branch_condition_value = 3U;
+    true_edge.native_true_edge = true;
+    true_edge.condition_boolean_flip = false;
+    true_edge.fallthrough_when_true = false;
+    auto false_edge = true_edge;
+    false_edge.target_block = 1U;
+    false_edge.outgoing_ordinal = 1U;
+    false_edge.native_true_edge = false;
+    DecompilationHighControlFlowEdge left_to_merge{1U, 3U, 0U, 0U, false, false, false, false, false, false};
+    left_to_merge.condition_state = DecompilationHighControlFlowConditionState::no_condition;
+    DecompilationHighControlFlowEdge right_to_merge{2U, 3U, 0U, 1U, false, false, false, false, false, false};
+    right_to_merge.condition_state = DecompilationHighControlFlowConditionState::no_condition;
+    decompilation.high_control_flow_edges = {true_edge, false_edge, left_to_merge, right_to_merge};
+    // The negative fixture must be re-exported as a matching pair so only branch precision, not graph identity, differs.
+    if (omit_first_branch_polarity)
+        decompilation.high_control_flow_edges.front().native_true_edge.reset();
+
+    decompilation.varnode_provenance = {{0U, "register", 8U, 8U, std::nullopt, "left_pointer", {}},
+                                        {1U, "register", 16U, 8U, std::nullopt, "right_pointer", {}},
+                                        {2U, "register", 24U, 8U, std::nullopt, "selector", {}},
+                                        {3U, "unique", 0x10U, 1U, 10U, "branch_predicate", {}},
+                                        {4U, "const", entry_address + 0x20U, 8U, std::nullopt, {}, {}},
+                                        {5U, "unique", 0x20U, 8U, 20U, "left_copy", {}},
+                                        {6U, "unique", 0x28U, 8U, 22U, "right_copy", {}},
+                                        {7U, "unique", 0x30U, 8U, 23U, "selected_pointer", {}},
+                                        {8U, "const", 0x20U, 8U, std::nullopt, {}, {}},
+                                        {9U, "unique", 0x38U, 8U, 24U, "field_address", {}},
+                                        {10U, "const", 1U, 8U, std::nullopt, {}, {}},
+                                        {11U, "unique", 0x40U, 4U, 25U, "loaded_field", {}},
+                                        {12U, "const", entry_address + 0x30U, 8U, std::nullopt, {}, {}}};
+    DecompilationPcodeOperationProvenance equal{10U, "INT_EQUAL", std::to_underlying(PcodeOpcode::int_equal),
+                                                "ram", entry_address, 3U, {2U, 10U}, {}, 0U, {}, std::nullopt};
+    DecompilationPcodeOperationProvenance cbranch{11U, "CBRANCH", std::to_underlying(PcodeOpcode::cbranch),
+                                                  "ram", entry_address, std::nullopt, {4U, 3U}, {}, 0U, {},
+                                                  std::nullopt};
+    DecompilationPcodeOperationProvenance left_copy{20U, "COPY", std::to_underlying(PcodeOpcode::copy), "ram",
+                                                    entry_address + 0x10U, 5U, {0U}, {}, 1U, {}, std::nullopt};
+    DecompilationPcodeOperationProvenance left_branch{21U, "BRANCH", std::to_underlying(PcodeOpcode::branch),
+                                                      "ram", entry_address + 0x10U, std::nullopt, {12U}, {}, 1U, {},
+                                                      std::nullopt};
+    DecompilationPcodeOperationProvenance right_copy{22U, "COPY", std::to_underlying(PcodeOpcode::copy), "ram",
+                                                     entry_address + 0x20U, 6U, {1U}, {}, 2U, {}, std::nullopt};
+    DecompilationPcodeOperationProvenance phi{23U, "MULTIEQUAL", std::to_underlying(PcodeOpcode::multiequal),
+                                              "ram", entry_address + 0x30U, 7U, {5U, 6U}, {}, 3U, {},
+                                              std::nullopt};
+    phi.phi_inputs = {{0U, 1U, 0U, 0U}, {1U, 2U, 0U, 1U}};
+    DecompilationPcodeOperationProvenance add{24U, "INT_ADD", std::to_underlying(PcodeOpcode::int_add), "ram",
+                                              entry_address + 0x30U, 9U, {7U, 8U}, {}, 3U, {}, std::nullopt};
+    DecompilationPcodeOperationProvenance load{25U, "LOAD", std::to_underlying(PcodeOpcode::load), "ram",
+                                               entry_address + 0x31U, 11U, {10U, 9U}, {}, 3U, {}, "ram"};
+    decompilation.pcode_provenance = {equal, cbranch, left_copy, left_branch, right_copy, phi, add, load};
+    decompilation.instruction_provenance = {{"ram", entry_address, 1U, {10U, 11U}, {}},
+                                            {"ram", entry_address + 0x10U, 1U, {20U, 21U}, {}},
+                                            {"ram", entry_address + 0x20U, 1U, {22U}, {}},
+                                            {"ram", entry_address + 0x30U, 1U, {23U, 24U}, {}},
+                                            {"ram", entry_address + 0x31U, 1U, {25U}, {}}};
+
+    /// Creates one exact raw instruction while preserving the storage reads that establish both ABI entry slots.
+    /// @param offset Address of the provider instruction inside the candidate body.
+    /// @param operations Ordered raw Low-Pcode operations observed at that address.
+    /// @return Provider instruction consumed by the production graph builder.
+    const auto make_instruction = [](std::uint64_t offset, std::vector<PcodeOp> operations) {
+        Instruction instruction;
+        instruction.key = InstructionKey{EntityId{"phi-origin-field-instruction"}, Address{AddressSpaceId{"ram"}, offset}};
+        instruction.length = 1U;
+        instruction.pcode.instruction = instruction.key.address;
+        instruction.pcode.operations = std::move(operations);
+        return instruction;
+    };
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address,
+        {PcodeOp{PcodeOpcode::copy, StorageLocation{"unique", 0x100U, 8U},
+                 {StorageLocation{"register", 8U, 8U}}},
+         PcodeOp{PcodeOpcode::copy, StorageLocation{"unique", 0x108U, 8U},
+                 {StorageLocation{"register", 16U, 8U}}},
+         PcodeOp{PcodeOpcode::int_equal, StorageLocation{"unique", 0x110U, 1U},
+                 {StorageLocation{"register", 24U, 8U}, StorageLocation{"const", 1U, 8U}}},
+         PcodeOp{PcodeOpcode::cbranch, std::nullopt,
+                 {StorageLocation{"const", entry_address + 0x20U, 8U}, StorageLocation{"unique", 0x110U, 1U}}}}));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 0x10U,
+        {PcodeOp{PcodeOpcode::copy, StorageLocation{"unique", 0x120U, 8U},
+                 {StorageLocation{"register", 8U, 8U}}},
+         PcodeOp{PcodeOpcode::branch, std::nullopt, {StorageLocation{"const", entry_address + 0x30U, 8U}}}}));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 0x20U,
+        {PcodeOp{PcodeOpcode::copy, StorageLocation{"unique", 0x128U, 8U},
+                 {StorageLocation{"register", 16U, 8U}}}}));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 0x30U,
+        {PcodeOp{PcodeOpcode::int_add, StorageLocation{"unique", 0x138U, 8U},
+                 {StorageLocation{"unique", 0x120U, 8U}, StorageLocation{"const", 0x20U, 8U}}}}));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 0x31U,
+        {PcodeOp{PcodeOpcode::load, StorageLocation{"unique", 0x140U, 4U},
+                 {StorageLocation{"const", 1U, 4U}, StorageLocation{"unique", 0x138U, 8U}},
+                 AddressSpaceId{"ram"}}}));
+
+    const std::array register_spaces{make_abi_test_space("register", 1U, AddressSpaceKind::reg)};
+    AbiCallingConventionProfile profile;
+    profile.id = "phi-origin-field-fixture.v1";
+    profile.compiler_spec_id = "phi-origin-field-fixture";
+    profile.argument_register_slots = {
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, StorageLocation{"register", 8U, 8U}},
+        AbiRegisterSlot{1U, AbiValueClass::integer_or_pointer, StorageLocation{"register", 16U, 8U}},
+        AbiRegisterSlot{2U, AbiValueClass::integer_or_pointer, StorageLocation{"register", 24U, 8U}}};
+    profile.stack_argument_alignment = 8U;
+    const std::array profiles{profile};
+    auto graph_records = create_function_graph_hypothesis_records(body_record, decompilation,
+                                                                  "phi-origin-entry-field-producer-v1",
+                                                                  register_spaces, profiles);
+    if (!graph_records)
+        return std::unexpected(graph_records.error());
+    return std::tuple{std::move(body_record), std::move(body), std::move(*graph_records)};
+}
+
 /// Names one deliberately damaged CFG/DFG pair for the graph-invariant mutation matrix.
 struct GraphInvariantMutation final {
     /// Stable report label describing the single invariant intentionally changed.
@@ -2334,7 +2482,7 @@ TEST(AbiCallEndpointBinding, PreservesExactArgumentAndEntryUseAlternativesWithou
     EXPECT_EQ(bindings->candidates[0U].value_class, AbiValueClass::integer_or_pointer);
 }
 
-/// Verifies endpoint-rooted accesses preserve fixed offsets, extra terms, unresolved sites, and all-or-nothing limits.
+/// Verifies endpoint-rooted accesses preserve fixed offsets, scaled index terms, unresolved sites, and all-or-nothing limits.
 TEST(AbiCallEndpointFieldAccess, MatchesExactEntryValueAndKeepsAddressUncertaintyExplicit) {
     const auto fixture = make_abi_call_endpoint_fixture();
     ASSERT_TRUE(fixture) << (fixture ? "" : fixture.error().message);
@@ -2369,6 +2517,13 @@ TEST(AbiCallEndpointFieldAccess, MatchesExactEntryValueAndKeepsAddressUncertaint
     graph.values.push_back(HighPcodeValue{73U, "unique", 0xa0U, 4U, 61U, {}});
     graph.values.push_back(HighPcodeValue{74U, "unique", 0xb0U, base_width, 62U, {}});
     graph.values.push_back(HighPcodeValue{75U, "unique", 0xc0U, 4U, 64U, {}});
+    // This exact chain spells p + 0x20 + index * 4; only p is the endpoint base, while the index remains evidence.
+    graph.values.push_back(HighPcodeValue{76U, "register", 0x20U, base_width, std::nullopt, "index"});
+    graph.values.push_back(HighPcodeValue{77U, "const", 4U, base_width, std::nullopt, {}});
+    graph.values.push_back(HighPcodeValue{78U, "unique", 0xd0U, base_width, 65U, {}});
+    graph.values.push_back(HighPcodeValue{79U, "unique", 0xe0U, base_width, 66U, {}});
+    graph.values.push_back(HighPcodeValue{80U, "unique", 0xf0U, base_width, 67U, {}});
+    graph.values.push_back(HighPcodeValue{81U, "unique", 0x100U, 4U, 68U, {}});
     graph.operations.push_back(HighPcodeOperation{60U,
                                                   "INT_ADD",
                                                   std::to_underlying(PcodeOpcode::int_add),
@@ -2424,10 +2579,54 @@ TEST(AbiCallEndpointFieldAccess, MatchesExactEntryValueAndKeepsAddressUncertaint
                                                   {},
                                                   {},
                                                   AddressSpaceId{"ram"}});
+    graph.operations.push_back(HighPcodeOperation{65U,
+                                                  "INT_MULT",
+                                                  std::to_underlying(PcodeOpcode::int_mult),
+                                                  "ram",
+                                                  0x2015U,
+                                                  78U,
+                                                  {76U, 77U},
+                                                  std::nullopt,
+                                                  {},
+                                                  {},
+                                                  std::nullopt});
+    graph.operations.push_back(HighPcodeOperation{66U,
+                                                  "INT_ADD",
+                                                  std::to_underlying(PcodeOpcode::int_add),
+                                                  "ram",
+                                                  0x2016U,
+                                                  79U,
+                                                  {endpoint.candidate.callee_value_id, 70U},
+                                                  std::nullopt,
+                                                  {},
+                                                  {},
+                                                  std::nullopt});
+    graph.operations.push_back(HighPcodeOperation{67U,
+                                                  "INT_ADD",
+                                                  std::to_underlying(PcodeOpcode::int_add),
+                                                  "ram",
+                                                  0x2017U,
+                                                  80U,
+                                                  {79U, 78U},
+                                                  std::nullopt,
+                                                  {},
+                                                  {},
+                                                  std::nullopt});
+    graph.operations.push_back(HighPcodeOperation{68U,
+                                                  "LOAD",
+                                                  std::to_underlying(PcodeOpcode::load),
+                                                  "ram",
+                                                  0x2018U,
+                                                  81U,
+                                                  {0U, 80U},
+                                                  std::nullopt,
+                                                  {},
+                                                  {},
+                                                  AddressSpaceId{"ram"}});
 
     const auto observations = derive_abi_call_endpoint_field_accesses(endpoint_record->id, endpoint, graph, 8U);
     ASSERT_TRUE(observations) << (observations ? "" : observations.error().message);
-    ASSERT_EQ(observations->candidates.size(), 2U);
+    ASSERT_EQ(observations->candidates.size(), 3U);
     EXPECT_EQ(observations->candidates[0U].access_operation_id, 61U);
     EXPECT_EQ(observations->candidates[0U].direction, MemoryAccessDirection::read);
     EXPECT_EQ(observations->candidates[0U].fixed_field_offset_bytes, std::optional<std::int64_t>{0x20});
@@ -2437,6 +2636,22 @@ TEST(AbiCallEndpointFieldAccess, MatchesExactEntryValueAndKeepsAddressUncertaint
     EXPECT_FALSE(observations->candidates[1U].fixed_field_offset_bytes)
         << "An independent affine term means this write has no fixed endpoint-relative byte offset";
     EXPECT_EQ(observations->candidates[1U].address_expression.terms.size(), 2U);
+    const auto& indexed_read = observations->candidates[2U];
+    EXPECT_EQ(indexed_read.access_operation_id, 68U);
+    EXPECT_EQ(indexed_read.access_width_bytes, std::optional<std::uint32_t>{4U});
+    EXPECT_FALSE(indexed_read.fixed_field_offset_bytes)
+        << "A dynamic address term cannot be promoted to an unconditional scalar offset";
+    ASSERT_EQ(indexed_read.address_expression.displacement_bits, 0x20U);
+    ASSERT_EQ(indexed_read.address_expression.terms.size(), 2U);
+    const auto base_term = std::ranges::find(indexed_read.address_expression.terms,
+                                             endpoint.candidate.callee_value_id, &MemoryExpressionTerm::value_id);
+    ASSERT_NE(base_term, indexed_read.address_expression.terms.end());
+    EXPECT_EQ(base_term->coefficient, 1U);
+    const auto index_term = std::ranges::find(indexed_read.address_expression.terms, 76U,
+                                              &MemoryExpressionTerm::value_id);
+    ASSERT_NE(index_term, indexed_read.address_expression.terms.end());
+    EXPECT_EQ(index_term->coefficient, 4U);
+    EXPECT_EQ(index_term->atom_kind, MemoryExpressionAtomKind::value);
     EXPECT_EQ(observations->unresolved_address_access_count, 1U);
     EXPECT_FALSE(observations->evidence_complete);
     EXPECT_FALSE(observations->budget_exceeded);
@@ -2867,6 +3082,133 @@ TEST(CallTargetHypothesis, DirectConstantTargetRequiresExactGraphBytesAndRoundTr
     EXPECT_FALSE(encode_call_target_hypothesis_payload(wrong_bytes));
 }
 
+/// Verifies a same-site indirect target becomes a durable candidate only when its exact High SSA expression is constant.
+TEST(CallTargetHypothesis, ResolvesAndPersistsExactIndirectConstantTarget) {
+    const auto graph_records = make_abi_high_value_candidate_graph();
+    ASSERT_TRUE(graph_records) << (graph_records ? "" : graph_records.error().message);
+    auto graph = decode_function_data_flow_graph_payload(graph_records->data_flow.identity.payload_key);
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().message);
+
+    const StorageLocation raw_target{"register", 8U, 8U};
+    graph->raw_low_pcode[1U].operation.opcode = PcodeOpcode::call_ind;
+    graph->raw_low_pcode[1U].operation.inputs.front() = raw_target;
+    auto call_operation = std::ranges::find(graph->operations, std::uint64_t{41U}, &HighPcodeOperation::id);
+    ASSERT_NE(call_operation, graph->operations.end());
+    call_operation->opcode = "CALLIND";
+    call_operation->opcode_value = std::to_underlying(PcodeOpcode::call_ind);
+    call_operation->input_values.front() = 6U;
+    graph->values.push_back(HighPcodeValue{4U, "const", 0x1ff0U, 8U, std::nullopt, {}, std::nullopt});
+    graph->values.push_back(HighPcodeValue{5U, "const", 0x10U, 8U, std::nullopt, {}, std::nullopt});
+    graph->values.push_back(HighPcodeValue{6U, "unique", 0x90U, 8U, 42U, "computedTarget", std::nullopt});
+    graph->operations.push_back(HighPcodeOperation{42U,
+                                                   "INT_ADD",
+                                                   std::to_underlying(PcodeOpcode::int_add),
+                                                   "ram",
+                                                   0x1000U,
+                                                   6U,
+                                                   {4U, 5U},
+                                                   std::nullopt,
+                                                   {},
+                                                   {},
+                                                   std::nullopt});
+    graph->instruction_provenance.front().pcode_operations.push_back(42U);
+
+    // The raw CALLIND consumes an entry-backed register, while its same-site High operand is a pure computed value.
+    graph->abi_register_inputs.observations.push_back(AbiRegisterInputObservation{
+        Address{AddressSpaceId{"ram"}, 0x1000U}, 1U, 0U, raw_target, {raw_target}, false});
+    auto target_slot = graph->abi_register_inputs.register_slot_observations.front();
+    target_slot.operation_ordinal = 1U;
+    target_slot.input_ordinal = 0U;
+    target_slot.input_storage = raw_target;
+    const auto first_callsite_slot = std::ranges::find_if(
+        graph->abi_register_inputs.register_slot_observations,
+        [](const auto& slot) { return slot.site == AbiRegisterSlotObservationSite::call_argument; });
+    ASSERT_NE(first_callsite_slot, graph->abi_register_inputs.register_slot_observations.end());
+    graph->abi_register_inputs.register_slot_observations.insert(first_callsite_slot, target_slot);
+
+    ASSERT_TRUE(derive_abi_high_value_candidates(*graph));
+    ASSERT_TRUE(derive_abi_high_call_target_candidates(*graph));
+    ASSERT_EQ(graph->abi_high_call_target_candidates.size(), 1U);
+    const auto& target_row = graph->abi_high_call_target_candidates.front();
+    EXPECT_EQ(target_row.evidence_kind, AbiHighCallTargetEvidenceKind::high_constant_value);
+    EXPECT_TRUE(target_row.matched_storage_pieces.empty());
+    EXPECT_EQ(target_row.resolved_constant_value, 0x2000U);
+
+    const auto encoded_graph = encode_function_data_flow_graph_payload(*graph);
+    ASSERT_TRUE(encoded_graph) << (encoded_graph ? "" : encoded_graph.error().message);
+    const auto decoded_graph = decode_function_data_flow_graph_payload(*encoded_graph);
+    ASSERT_TRUE(decoded_graph) << (decoded_graph ? "" : decoded_graph.error().message);
+    EXPECT_EQ(decoded_graph->abi_high_call_target_candidates.front(), target_row);
+    auto altered_summary = *graph;
+    altered_summary.abi_high_call_target_candidates.front().resolved_constant_value = 0x3000U;
+    EXPECT_FALSE(encode_function_data_flow_graph_payload(altered_summary))
+        << "A persisted constant summary must be rederived from its exact High SSA expression";
+    const auto updated_graph_record = HypothesisRecord::create(HypothesisIdentity{
+        std::string{function_data_flow_graph_hypothesis_kind}, graph_records->data_flow.identity.subject, *encoded_graph,
+        graph_records->data_flow.identity.scope, graph_records->data_flow.identity.required_references});
+    const auto entry = resolved_call_target_entry(*decoded_graph, target_row);
+    ASSERT_TRUE(entry) << (entry ? "" : entry.error().message);
+    ASSERT_TRUE(*entry);
+    EXPECT_EQ(**entry, (Address{AddressSpaceId{"ram"}, 0x2000U}));
+
+    const auto body_id = graph_records->high_cfg.identity.required_references.front();
+    const auto caller_body = make_abi_candidate_body(0x1000U, 0x30U);
+    const CallTargetHypothesisPayload payload{body_id,
+                                              updated_graph_record.id,
+                                              Address{AddressSpaceId{"ram"}, 0x1000U},
+                                              target_row.raw_call_observation_index,
+                                              target_row.high_operation_id,
+                                              target_row.high_target_value_id,
+                                              CallTargetKind::indirect,
+                                              **entry,
+                                              HypothesisId{"indirect-target-body"},
+                                              {},
+                                              std::string{indirect_call_target_constant_rule_version}};
+    const auto record = create_call_target_hypothesis_record(payload, ScopeRef{"resource:fixture-resource"});
+    ASSERT_TRUE(record) << (record ? "" : record.error().message);
+    const auto decoded_payload = decode_call_target_hypothesis_payload(record->identity.payload_key);
+    ASSERT_TRUE(decoded_payload) << (decoded_payload ? "" : decoded_payload.error().message);
+    EXPECT_EQ(*decoded_payload, payload);
+    ASSERT_TRUE(validate_call_target_hypothesis_against_graph(payload, body_id, caller_body, *decoded_graph));
+
+    // One conflicting phi alternative invalidates the constant conclusion instead of selecting a convenient path.
+    auto conflicting = *graph;
+    conflicting.values.push_back(HighPcodeValue{7U, "const", 0x3000U, 8U, std::nullopt, {}, std::nullopt});
+    conflicting.values.push_back(HighPcodeValue{8U, "unique", 0xa0U, 8U, 43U, "ambiguousTarget", std::nullopt});
+    conflicting.operations.push_back(HighPcodeOperation{43U,
+                                                        "MULTIEQUAL",
+                                                        std::to_underlying(PcodeOpcode::multiequal),
+                                                        "ram",
+                                                        0x1000U,
+                                                        8U,
+                                                        {4U, 7U},
+                                                        std::nullopt,
+                                                        {},
+                                                        {},
+                                                        std::nullopt});
+    const std::array ambiguous_values{8U};
+    const auto ambiguous = derive_high_pcode_constant_values(conflicting, ambiguous_values);
+    ASSERT_TRUE(ambiguous) << (ambiguous ? "" : ambiguous.error().message);
+    ASSERT_EQ(ambiguous->size(), 1U);
+    EXPECT_FALSE(ambiguous->front());
+
+    // A matching numeric opcode cannot authorize folding when the stored mnemonic says a different operation.
+    auto mismatched_opcode = *graph;
+    const auto target_value =
+        std::ranges::find(mismatched_opcode.values, target_row.high_target_value_id, &HighPcodeValue::id);
+    ASSERT_NE(target_value, mismatched_opcode.values.end());
+    ASSERT_TRUE(target_value->defining_operation);
+    const auto defining_operation = std::ranges::find(mismatched_opcode.operations, *target_value->defining_operation,
+                                                       &HighPcodeOperation::id);
+    ASSERT_NE(defining_operation, mismatched_opcode.operations.end());
+    defining_operation->opcode = "INT_MULT";
+    const std::array mismatched_value_id{target_row.high_target_value_id};
+    const auto mismatched = derive_high_pcode_constant_values(mismatched_opcode, mismatched_value_id);
+    ASSERT_TRUE(mismatched) << (mismatched ? "" : mismatched.error().message);
+    ASSERT_EQ(mismatched->size(), 1U);
+    EXPECT_FALSE(mismatched->front());
+}
+
 /// Verifies raw register reads retain entry-backed bytes, including split ranges after a partial write.
 TEST(AbiRegisterEvidence, TracksRawUsesAndPartialRegisterWritesWithoutInventingParameters) {
     const auto body = make_abi_candidate_body(0x9000U, 3U);
@@ -3202,6 +3544,82 @@ TEST(AbiCallEndpointStructField, RecoversDirectEntryFieldAfterEarlierSlotObserva
     EXPECT_TRUE(validate_function_entry_struct_field_derivation_against_graph(
         field->hypothesis, field->derivations.front(), body_record.id, body, graph_records.data_flow.id, *cfg, *dfg,
         body_record.identity.scope));
+}
+
+/// Verifies one phi access remains split into exact branch-guarded fields on its two complete ABI input subjects.
+TEST(AbiCallEndpointStructField, PreservesExactPhiOriginGuardsForEntryPointers) {
+    const auto fixture = make_phi_origin_entry_field_fixture();
+    ASSERT_TRUE(fixture) << (fixture ? "" : fixture.error().message);
+    const auto& [body_record, body, graph_records] = *fixture;
+    const auto cfg = decode_high_control_flow_graph_payload(graph_records.high_cfg.identity.payload_key);
+    const auto dfg = decode_function_data_flow_graph_payload(graph_records.data_flow.identity.payload_key);
+    ASSERT_TRUE(cfg) << (cfg ? "" : cfg.error().message);
+    ASSERT_TRUE(dfg) << (dfg ? "" : dfg.error().message);
+
+    const auto inference = derive_function_entry_struct_fields(
+        body_record.id, body, graph_records.data_flow.id, *cfg, *dfg, body_record.identity.scope, 100U);
+    ASSERT_TRUE(inference) << (inference ? "" : inference.error().message);
+    ASSERT_TRUE(inference->evidence_complete);
+    ASSERT_FALSE(inference->budget_exceeded);
+    const auto context = ConditionContextRef{
+        std::string{function_entry_phi_struct_field_context_prefix} + graph_records.data_flow.id.value()};
+    const auto condition = extract_condition_expression(graph_records.data_flow.id, *dfg, 3U, context);
+    ASSERT_TRUE(condition);
+    ASSERT_EQ(cfg->edges.size(), 4U);
+    const auto true_guard = derive_condition_edge_guard(cfg->edges[0], &*condition, context);
+    const auto false_guard = derive_condition_edge_guard(cfg->edges[1], &*condition, context);
+    ASSERT_TRUE(true_guard);
+    ASSERT_TRUE(false_guard);
+    ASSERT_EQ(true_guard->summary.precision, GuardPrecision::exact);
+    ASSERT_EQ(false_guard->summary.precision, GuardPrecision::exact);
+    ASSERT_NE(true_guard->summary.expression, false_guard->summary.expression);
+
+    ASSERT_EQ(inference->candidates.size(), 2U);
+
+    std::set<std::string> observed_subjects;
+    std::set<ConditionExpressionId> observed_guards;
+    for (const auto& candidate : inference->candidates) {
+        const auto payload = decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
+        ASSERT_TRUE(payload) << (payload ? "" : payload.error().message);
+        EXPECT_EQ(payload->byte_offset, 0x20U);
+        EXPECT_EQ(payload->storage_width_bytes, 4U);
+        EXPECT_FALSE(payload->field_type);
+        EXPECT_EQ(payload->guard_precision, GuardPrecision::exact);
+        EXPECT_EQ(payload->condition_context, context);
+        ASSERT_TRUE(payload->guard_expression);
+        EXPECT_EQ(candidate.access_operation_ids, (std::vector<std::uint64_t>{25U}));
+        ASSERT_EQ(candidate.derivations.size(), 1U);
+        EXPECT_TRUE(candidate.derivations.front().recipe_key.starts_with(
+            function_entry_phi_struct_field_rule_version));
+        auto expected_premises = std::vector<HypothesisId>{body_record.id, graph_records.data_flow.id};
+        std::ranges::sort(expected_premises);
+        EXPECT_EQ(candidate.derivations.front().premises, expected_premises);
+        EXPECT_TRUE(validate_function_entry_struct_field_derivation_against_graph(
+            candidate.hypothesis, candidate.derivations.front(), body_record.id, body, graph_records.data_flow.id, *cfg,
+            *dfg, body_record.identity.scope));
+        observed_subjects.insert(payload->type_subject.value());
+        observed_guards.insert(*payload->guard_expression);
+    }
+    EXPECT_EQ(observed_subjects.size(), 2U)
+        << "The two ABI inputs keep separate stable pointee subjects after the merge";
+    EXPECT_EQ(observed_guards,
+              (std::set<ConditionExpressionId>{*true_guard->summary.expression, *false_guard->summary.expression}));
+
+    // A phi input is not attributable to one ABI origin once its paired graph omits exact entry-edge polarity.
+    const auto incomplete_fixture = make_phi_origin_entry_field_fixture(true);
+    ASSERT_TRUE(incomplete_fixture) << (incomplete_fixture ? "" : incomplete_fixture.error().message);
+    const auto& [incomplete_body_record, incomplete_body, incomplete_records] = *incomplete_fixture;
+    const auto incomplete_cfg = decode_high_control_flow_graph_payload(incomplete_records.high_cfg.identity.payload_key);
+    const auto incomplete_dfg =
+        decode_function_data_flow_graph_payload(incomplete_records.data_flow.identity.payload_key);
+    ASSERT_TRUE(incomplete_cfg) << (incomplete_cfg ? "" : incomplete_cfg.error().message);
+    ASSERT_TRUE(incomplete_dfg) << (incomplete_dfg ? "" : incomplete_dfg.error().message);
+    const auto rejected = derive_function_entry_struct_fields(
+        incomplete_body_record.id, incomplete_body, incomplete_records.data_flow.id, *incomplete_cfg, *incomplete_dfg,
+        incomplete_body_record.identity.scope, 100U);
+    ASSERT_TRUE(rejected) << (rejected ? "" : rejected.error().message);
+    EXPECT_TRUE(rejected->candidates.empty())
+        << "Incomplete branch polarity must withhold both path-dependent member candidates";
 }
 
 } // namespace

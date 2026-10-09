@@ -17,6 +17,7 @@ import recode.core.events.type;
 import recode.core.function_candidates;
 import recode.core.struct_field;
 import recode.runtime.storage.projection;
+import recode.runtime.storage.sqlite_connection;
 
 namespace recode::runtime::tests {
 namespace {
@@ -372,6 +373,102 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsLegacyMigrationMa
     ASSERT_TRUE(*detail);
     EXPECT_EQ((*detail)->payload_encoding, "recode-fields-v1");
     EXPECT_EQ((*detail)->details_availability, "available");
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies old SQLite schemas migrate and complete scoped reference sets materialize atomically and observably.
+TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqlite) {
+    const auto directory = temporary_event_history_path("reference-set");
+    const auto database_path = directory / "projection.sqlite";
+    {
+        const auto old_database = storage::SqliteConnection::open(database_path);
+        ASSERT_TRUE(old_database) << (old_database ? "" : old_database.error().message);
+        ASSERT_TRUE((*old_database)->execute(
+            "CREATE TABLE references_projection(entity_id TEXT PRIMARY KEY, source_address INTEGER NOT NULL, "
+            "target_address INTEGER NOT NULL, kind TEXT NOT NULL);"));
+    }
+
+    const core::ProjectId project{"reference-set-sqlite-project"};
+    const core::CorrelationId correlation{"reference-set-sqlite-correlation"};
+    storage::SqliteProjectionStore projection_store{database_path};
+    ASSERT_TRUE(projection_store.open(project));
+    constexpr std::string_view producer{"legacy.data-scalar-reference-profile"};
+    const auto make_reference = [&](std::string_view scope, std::uint64_t target) {
+        core::Reference reference;
+        reference.source = core::Address{core::AddressSpaceId{"ram"}, 0x1200U};
+        reference.target = core::Address{core::AddressSpaceId{"ram"}, target};
+        reference.kind = core::ReferenceKind::data;
+        reference.access = core::ReferenceAccess::read_write;
+        reference.operand_index = 1U;
+        reference.provenance = core::events::analyzer_reference_provenance(scope, producer);
+        reference.id = core::events::analyzer_reference_row_id(scope, producer, reference);
+        return reference;
+    };
+    const std::vector<core::Reference> first_scope{make_reference("resource-a", 0x4000U)};
+    const std::vector<core::Reference> second_scope{make_reference("resource-b", 0x5000U)};
+    const auto first_draft = core::events::analyzer_reference_set_state_changed(
+        project, "resource-a", std::string{producer}, "legacy-reference-profile.v1:test", "readset-a", first_scope,
+        correlation);
+    ASSERT_TRUE(first_draft) << (first_draft ? "" : first_draft.error().message);
+    const auto first_event = make_event_history_envelope(std::move(*first_draft), 1U, "reference-set-sqlite-a");
+    ASSERT_TRUE(projection_store.persist(first_event));
+    const auto second_draft = core::events::analyzer_reference_set_state_changed(
+        project, "resource-b", std::string{producer}, "legacy-reference-profile.v1:test", "readset-b", second_scope,
+        correlation);
+    ASSERT_TRUE(second_draft) << (second_draft ? "" : second_draft.error().message);
+    ASSERT_TRUE(projection_store.persist(
+        make_event_history_envelope(std::move(*second_draft), 2U, "reference-set-sqlite-b")));
+
+    const auto connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
+    const auto rows = (*connection)->query_text_rows(
+        "SELECT producer_id,resource_scope,producer_version,read_set_fingerprint,source_space,source_address,"
+        "target_space,target_address,operand_index,kind,access,provenance FROM references_projection "
+        "ORDER BY resource_scope;");
+    ASSERT_TRUE(rows) << (rows ? "" : rows.error().message);
+    ASSERT_EQ(rows->size(), 2U);
+    ASSERT_EQ(rows->front().size(), 12U);
+    EXPECT_EQ(rows->front()[0], producer);
+    EXPECT_EQ(rows->front()[1], "resource-a");
+    EXPECT_EQ(rows->front()[2], "legacy-reference-profile.v1:test");
+    EXPECT_EQ(rows->front()[3], "readset-a");
+    EXPECT_EQ(rows->front()[4], "ram");
+    EXPECT_EQ(rows->front()[5], "4608");
+    EXPECT_EQ(rows->front()[6], "ram");
+    EXPECT_EQ(rows->front()[7], "16384");
+    EXPECT_EQ(rows->front()[8], "1");
+    EXPECT_EQ(rows->front()[10], std::to_string(std::to_underlying(core::ReferenceAccess::read_write)));
+
+    auto history_page = projection_store.event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{core::events::analyzer_reference_set_state_changed_event_type}, .page_size = 10U});
+    ASSERT_TRUE(history_page);
+    ASSERT_EQ(history_page->items.size(), 2U);
+    EXPECT_EQ(history_page->items.back().title, "Update analyzer references");
+    EXPECT_NE(history_page->items.back().description.find("1 analyzer reference"), std::string::npos);
+    const auto detail = projection_store.event_history_detail(first_event.event_id.value(), 2U);
+    ASSERT_TRUE(detail);
+    ASSERT_TRUE(*detail);
+    EXPECT_EQ((*detail)->payload_encoding, "recode-fields-v1");
+    EXPECT_LT((*detail)->fields.size(), 64U)
+        << "The history inspector decodes only a bounded summary and sample from the complete output set";
+    EXPECT_TRUE(std::ranges::any_of((*detail)->fields, [](const auto& field) {
+        return field.key == "reference 1 access" && field.value == "read_write";
+    }));
+
+    const std::vector<core::Reference> empty_set;
+    const auto empty_draft = core::events::analyzer_reference_set_state_changed(
+        project, "resource-a", std::string{producer}, "legacy-reference-profile.v1:empty", "readset-empty",
+        empty_set, correlation);
+    ASSERT_TRUE(empty_draft) << (empty_draft ? "" : empty_draft.error().message);
+    ASSERT_TRUE(projection_store.persist(
+        make_event_history_envelope(std::move(*empty_draft), 3U, "reference-set-sqlite-empty")));
+    const auto retained_rows = (*connection)->query_text_rows(
+        "SELECT resource_scope FROM references_projection ORDER BY resource_scope;");
+    ASSERT_TRUE(retained_rows) << (retained_rows ? "" : retained_rows.error().message);
+    ASSERT_EQ(retained_rows->size(), 1U);
+    EXPECT_EQ(retained_rows->front().front(), "resource-b");
 
     std::error_code error;
     std::filesystem::remove_all(directory, error);

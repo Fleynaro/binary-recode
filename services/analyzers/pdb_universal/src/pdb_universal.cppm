@@ -1,9 +1,11 @@
 // Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies only supported function and global
-// names to the legacy analyzer model. The raw parser exposes bounded procedure and C++ member-function ABI evidence
-// for consumers such as TTD snapshots, while general PDB type application remains outside this analyzer's contract.
+// names to the legacy analyzer model after proving the PDB identity matches a PE CodeView record. The raw parser exposes
+// bounded procedure and C++ member-function ABI evidence for consumers such as TTD snapshots, while general PDB type
+// application remains outside this analyzer's contract.
 export module analyzer_pdb_universal;
 
 import analyzer;
+import pe_loader;
 import recode.runtime.telemetry;
 import std;
 
@@ -27,6 +29,13 @@ struct PdbIdentity {
     /// Formats the CodeView GUID using the Windows textual byte ordering.
     [[nodiscard]] std::string guid_string() const;
 };
+
+/// Requires a parsed PDB identity to exactly match one supported CodeView reference owned by the loaded PE image.
+/// @param identity PDB information-stream identity containing its age and GUID or signature.
+/// @param debug_entries Immutable debug-directory rows parsed from the same PE image used by the analyzer.
+/// @return Success when any valid RSDS GUID/age or NB10 signature/age pair matches; otherwise a bounded diagnostic.
+[[nodiscard]] std::expected<void, PdbError>
+validate_pe_code_view_identity(const PdbIdentity& identity, std::span<const pe::DebugDirectoryEntry> debug_entries);
 
 /// Represents one supported CodeView symbol record after MSF translation.
 struct PdbSymbol {
@@ -143,8 +152,13 @@ public:
     /// Returns the PDB Universal priority and whole-image trigger contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Parses the configured raw PDB and applies its supported records to context.
-    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+    /// Parses the configured raw PDB and applies only identity-matched supported records to context.
+    /// @param context Mutable PE analysis state carrying the loaded image's CodeView identity and output model.
+    /// @param events Trigger events; PDB symbol application inspects the current image rather than one event subset.
+    /// @param cancellation Cooperative stop request checked before parsing and while applying symbols.
+    /// @return None; successful matching records update context, while parse, identity, and apply failures are reported.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override;
 };
 
 } // namespace recode::analyzer
@@ -1142,6 +1156,52 @@ std::string PdbIdentity::guid_string() const {
     return stream.str();
 }
 
+/// Rejects a PDB whose identity cannot be proven to belong to any CodeView record in the loaded PE.
+/// @param identity PDB information-stream identity containing its age and GUID or signature.
+/// @param debug_entries Immutable debug-directory rows parsed from the same PE image used by the analyzer.
+/// @return Success for an exact supported identity match; otherwise a diagnostic suitable for analyzer logs.
+std::expected<void, PdbError>
+validate_pe_code_view_identity(const PdbIdentity& identity, std::span<const pe::DebugDirectoryEntry> debug_entries) {
+    bool has_code_view_record{};
+    bool has_supported_identity{};
+    for (const auto& entry : debug_entries) {
+        if (entry.type != pe::DebugType::code_view || !entry.code_view)
+            continue;
+        has_code_view_record = true;
+        const auto& code_view = *entry.code_view;
+        if (!code_view.valid)
+            continue;
+
+        if (code_view.signature == "RSDS" && code_view.identifier.size() == identity.guid.size()) {
+            has_supported_identity = true;
+            if (code_view.age == identity.age && std::ranges::equal(code_view.identifier, identity.guid))
+                return {};
+            continue;
+        }
+        if (code_view.signature != "NB10" || code_view.identifier.size() != 8U)
+            continue;
+
+        has_supported_identity = true;
+        // NB10 stores the PDB timestamp and age as two little-endian 32-bit fields after its signature.
+        const auto decode_u32 = [](std::span<const std::uint8_t> bytes, std::size_t offset) {
+            return static_cast<std::uint32_t>(bytes[offset]) |
+                   (static_cast<std::uint32_t>(bytes[offset + 1U]) << 8U) |
+                   (static_cast<std::uint32_t>(bytes[offset + 2U]) << 16U) |
+                   (static_cast<std::uint32_t>(bytes[offset + 3U]) << 24U);
+        };
+        const auto timestamp = decode_u32(code_view.identifier, 0U);
+        const auto embedded_age = decode_u32(code_view.identifier, 4U);
+        if (timestamp == identity.signature && embedded_age == identity.age && code_view.age == identity.age)
+            return {};
+    }
+
+    if (!has_code_view_record)
+        return std::unexpected(PdbError{"Loaded PE does not contain a CodeView PDB reference"});
+    if (!has_supported_identity)
+        return std::unexpected(PdbError{"Loaded PE does not contain a supported valid CodeView PDB identity"});
+    return std::unexpected(PdbError{"Configured PDB identity does not match the loaded PE CodeView reference"});
+}
+
 /// Returns a primitive or named type spelling for a type index when available.
 std::string PdbFile::type_name(std::uint32_t type_index) const {
     if (const auto primitive = primitive_type_name(type_index); !primitive.empty())
@@ -1293,14 +1353,15 @@ AnalyzerDescriptor PdbUniversalAnalyzer::descriptor() const {
 /// @param events Memory events that triggered this analyzer; the PDB pass operates on the full current image.
 /// @param cancellation Cooperative signal used to avoid continuing after cancellation.
 /// @return None; successful names are applied to context and telemetry reports actual parse/apply outcomes.
-void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                    CancellationToken& cancellation) {
+    // This analyzer is image scoped, so trigger filtering cannot safely omit current CodeView or PDB state.
+    static_cast<void>(events);
     telemetry::Span span{"analyzer.pdb_universal", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                          "analyzer"};
     const auto& options = context.options();
     span.attribute("recode.analysis.pdb_universal.enabled", options.pdb_universal);
     span.attribute("recode.analysis.pdb_universal.path_configured", !options.pdb_path.empty());
-    // The analyzer intentionally records the current contract rather than implying that parse success proves identity.
     span.attribute("recode.analysis.pdb_universal.identity_match", "not_checked");
     const auto code_view = std::find_if(context.image().debug_entries().begin(), context.image().debug_entries().end(),
                                         [](const auto& entry) { return entry.code_view && entry.code_view->valid; });
@@ -1336,6 +1397,21 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                                   telemetry::Field{"recode.error.message", parsed.error().message}});
         throw std::runtime_error(parsed.error().message);
     }
+    const auto identity_match =
+        recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, context.image().debug_entries());
+    if (!identity_match) {
+        parse_span.attribute("recode.analysis.pdb_universal.identity_match", "mismatch_or_unavailable");
+        parse_span.fail(identity_match.error().message);
+        span.attribute("recode.analysis.pdb_universal.identity_match", "rejected");
+        span.fail("Configured PDB does not match the loaded PE CodeView identity");
+        telemetry::log(
+            telemetry::Severity::error, "analyzer", "Configured PDB identity did not match the loaded PE",
+            std::array{telemetry::Field{"recode.analysis.pdb_universal.identity_match", "rejected"},
+                       telemetry::Field{"recode.analysis.failure_stage", "identity_validation"},
+                       telemetry::Field{"recode.error.message", identity_match.error().message}});
+        throw std::runtime_error(identity_match.error().message);
+    }
+    parse_span.attribute("recode.analysis.pdb_universal.identity_match", "matched");
     parse_span.attribute("recode.analysis.pdb.guid", parsed->identity.guid_string());
     parse_span.attribute("recode.analysis.pdb.age", static_cast<std::int64_t>(parsed->identity.age));
     parse_span.attribute("recode.analysis.pdb.symbol_count", static_cast<std::int64_t>(parsed->symbols.size()));
@@ -1347,7 +1423,7 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                                                                  [](const auto& symbol) {
                                                                      return !symbol.function && symbol.kind == "data";
                                                                  })));
-    parse_span.result("parsed_identity_unverified");
+    parse_span.result("parsed_identity_verified");
 
     telemetry::Span apply_span{"analyzer.pdb.apply", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                "analyzer"};
@@ -1374,7 +1450,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                    static_cast<std::int64_t>(summary.function_names_promoted));
     span.attribute("recode.analysis.pdb.global_name_promoted_count",
                    static_cast<std::int64_t>(summary.global_names_promoted));
-    span.result(summary.cancelled ? "cancelled_during_apply" : "applied_identity_unverified");
+    span.attribute("recode.analysis.pdb_universal.identity_match", "matched");
+    span.result(summary.cancelled ? "cancelled_during_apply" : "applied");
 }
 
 } // namespace recode::analyzer

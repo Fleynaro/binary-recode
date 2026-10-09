@@ -1,7 +1,7 @@
 // Module purpose: This module defines portable, bounded payloads for native High CFG and SSA P-Code graphs. Its graph
 // identities keep function-local node IDs scoped to an exact function candidate, while its codec preserves operand
 // order, phi predecessor routes, source mappings, raw ABI input and pre-clobber call evidence, candidate-only links
-// from ABI slots to High SSA uses, and the matching CFG digest across event replay.
+// from ABI slots to High SSA uses, bounded constant-expression results, and the matching CFG digest across replay.
 module;
 
 #include <nlohmann/json.hpp>
@@ -31,16 +31,23 @@ export namespace recode::core {
 inline constexpr std::string_view high_control_flow_graph_hypothesis_kind{"HighControlFlowGraphHypothesis.v1"};
 /// Stable hypothesis kind for one native SSA P-Code interpretation.
 inline constexpr std::string_view function_data_flow_graph_hypothesis_kind{"FunctionDataFlowGraphHypothesis.v1"};
+/// Hard collection bound accepted by graph-backed High P-Code constant evaluation.
+inline constexpr std::size_t maximum_high_pcode_constant_evaluation_records{1'000'000U};
+/// Hard number of constant-expression roots evaluated in one request.
+inline constexpr std::size_t maximum_high_pcode_constant_evaluation_roots{100'000U};
 /// Identifies the conservative, versioned mapping from ABI slot observations to High SSA uses.
 inline constexpr std::string_view abi_high_value_candidate_rule_version{"abi-high-value-candidate.v1"};
-/// Identifies the exact-storage and explicit no-prototype function-spec links from raw calls to High targets.
-inline constexpr std::string_view abi_high_call_target_candidate_rule_version{"abi-high-call-target-candidate.v2"};
-/// Identifies the previously persisted overlay that allowed only direct storage intersections.
-inline constexpr std::string_view abi_high_call_target_candidate_legacy_rule_version{
-    "abi-high-call-target-candidate.v1"};
+/// Identifies raw-to-High target links, including exact constant expressions for indirect calls.
+inline constexpr std::string_view abi_high_call_target_candidate_rule_version{"abi-high-call-target-candidate.v3"};
+/// Identifies the persisted overlay that added explicit no-prototype function-spec links.
+inline constexpr std::string_view abi_high_call_target_candidate_previous_rule_version{
+    "abi-high-call-target-candidate.v2"};
+/// Identifies the earliest persisted overlay that allowed only direct storage intersections.
+inline constexpr std::string_view abi_high_call_target_candidate_legacy_rule_version{"abi-high-call-target-candidate.v1"};
 /// Reports whether one persisted raw-to-High target overlay uses a supported historical or current rule.
 [[nodiscard]] inline constexpr bool is_supported_abi_high_call_target_rule_version(std::string_view rule) noexcept {
     return rule == abi_high_call_target_candidate_rule_version ||
+           rule == abi_high_call_target_candidate_previous_rule_version ||
            rule == abi_high_call_target_candidate_legacy_rule_version;
 }
 
@@ -71,12 +78,14 @@ struct AbiHighValueCandidate final {
     friend bool operator==(const AbiHighValueCandidate&, const AbiHighValueCandidate&) = default;
 };
 
-/// Describes which conservative evidence connects a raw direct target with High operand zero.
+/// Describes which conservative evidence connects a raw call target with High operand zero.
 enum class AbiHighCallTargetEvidenceKind : std::uint8_t {
     /// Raw target storage and High operand-zero storage overlap byte-for-byte.
     storage_overlap,
     /// An explicit no-prototype query makes High use a native function-spec token instead of target address bytes.
     native_function_spec,
+    /// A unique same-site CALLIND maps to one High target value whose immutable SSA expression is constant.
+    high_constant_value,
 };
 
 /// Relates one exact raw Low-Pcode call target to target value operand zero of a High CALL/CALLIND.
@@ -87,10 +96,12 @@ struct AbiHighCallTargetCandidate final {
     std::uint64_t high_operation_id{};
     /// DFG-local identity of the value consumed specifically at High call target operand zero.
     std::uint32_t high_target_value_id{};
-    /// Distinguishes address-byte corroboration from the native no-prototype function-spec representation.
+    /// Distinguishes storage overlap, a native function-spec token, and a uniquely resolved High constant.
     AbiHighCallTargetEvidenceKind evidence_kind{AbiHighCallTargetEvidenceKind::storage_overlap};
     /// Exact intersections for storage-overlap rows; empty for a validated native function-spec row.
     std::vector<StorageLocation> matched_storage_pieces;
+    /// Optional address bits proven by the retained High expression for a resolved indirect call target.
+    std::optional<std::uint64_t> resolved_constant_value;
 
     /// Compares raw/High identities, evidence mode, and any exact target-byte overlap.
     friend bool operator==(const AbiHighCallTargetCandidate&, const AbiHighCallTargetCandidate&) = default;
@@ -210,6 +221,16 @@ struct FunctionDataFlowGraphPayload final {
     /// Compares complete graph semantics and its exact CFG dependency.
     friend bool operator==(const FunctionDataFlowGraphPayload&, const FunctionDataFlowGraphPayload&) = default;
 };
+
+/// Evaluates bounded, side-effect-free High P-Code integer expressions from exact captured SSA inputs.
+/// @param payload DFG whose values and operations own every requested identity.
+/// @param value_ids Ordered graph-local SSA values whose constant outcomes are requested.
+/// @return One optional modular bit-vector value per request; unsupported, cyclic, or path-ambiguous expressions
+///         return empty without guessing.
+/// @errors Returns a resource or identity diagnostic when the requested list exceeds its bound or names absent values.
+[[nodiscard]] Result<std::vector<std::optional<std::uint64_t>>>
+derive_high_pcode_constant_values(const FunctionDataFlowGraphPayload& payload,
+                                  std::span<const std::uint32_t> value_ids);
 
 /// Groups the immutable High CFG and DFG records produced from one function candidate.
 struct FunctionGraphHypothesisRecords final {
@@ -843,13 +864,19 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
     nlohmann::json pieces = nlohmann::json::array();
     for (const auto& piece : candidate.matched_storage_pieces)
         pieces.push_back(encode_storage(piece));
-    return nlohmann::json{{"rawCallObservationIndex", candidate.raw_call_observation_index},
+    nlohmann::json result{{"rawCallObservationIndex", candidate.raw_call_observation_index},
                           {"highOperationId", candidate.high_operation_id},
                           {"highTargetValueId", candidate.high_target_value_id},
-                          {"evidenceKind", candidate.evidence_kind == AbiHighCallTargetEvidenceKind::storage_overlap
-                                               ? "storageOverlap"
-                                               : "nativeFunctionSpec"},
+                          {"evidenceKind",
+                           candidate.evidence_kind == AbiHighCallTargetEvidenceKind::storage_overlap
+                               ? "storageOverlap"
+                               : candidate.evidence_kind == AbiHighCallTargetEvidenceKind::native_function_spec
+                                   ? "nativeFunctionSpec"
+                                   : "highConstantValue"},
                           {"matchedStoragePieces", std::move(pieces)}};
+    if (candidate.resolved_constant_value)
+        result["resolvedConstantValue"] = *candidate.resolved_constant_value;
+    return result;
 }
 
 /// Decodes one raw-to-High call-target candidate from its versioned DFG overlay.
@@ -871,9 +898,13 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
             result.evidence_kind = AbiHighCallTargetEvidenceKind::storage_overlap;
         else if (name == "nativeFunctionSpec")
             result.evidence_kind = AbiHighCallTargetEvidenceKind::native_function_spec;
+        else if (name == "highConstantValue")
+            result.evidence_kind = AbiHighCallTargetEvidenceKind::high_constant_value;
         else
             throw std::invalid_argument("An ABI High-call-target candidate has an unknown evidence kind");
     }
+    if (value.contains("resolvedConstantValue"))
+        result.resolved_constant_value = value.at("resolvedConstantValue").get<std::uint64_t>();
     for (const auto& piece : value.at("matchedStoragePieces"))
         result.matched_storage_pieces.push_back(decode_storage(piece));
     return result;
@@ -1565,9 +1596,12 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
     } else {
         const bool legacy_target_rule =
             payload.abi_high_call_target_binding_rule_version == abi_high_call_target_candidate_legacy_rule_version;
+        const bool previous_target_rule = payload.abi_high_call_target_binding_rule_version ==
+                                          abi_high_call_target_candidate_previous_rule_version;
         const bool current_target_rule =
             payload.abi_high_call_target_binding_rule_version == abi_high_call_target_candidate_rule_version;
-        if ((!legacy_target_rule && !current_target_rule) || payload.abi_high_call_target_candidates.size() > 100'000U)
+        if ((!legacy_target_rule && !previous_target_rule && !current_target_rule) ||
+            payload.abi_high_call_target_candidates.size() > 100'000U)
             return std::unexpected(
                 Error::make(DiagnosticCode::resource_unavailable,
                             "ABI High-call-target bindings have an unknown rule or exceed their row bound"));
@@ -1581,11 +1615,31 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
             std::optional<CallTargetSortKey> previous_call_target_key;
             std::vector<bool> raw_call_has_candidates(payload.raw_low_pcode.size());
             std::size_t raw_call_count{};
+            using CallSiteKey = std::pair<std::string, std::uint64_t>;
+            std::map<CallSiteKey, std::size_t> raw_indirect_call_counts;
+            std::map<CallSiteKey, std::size_t> high_indirect_call_counts;
             for (const auto& raw : payload.raw_low_pcode)
-                if (raw.operation.opcode == PcodeOpcode::call || raw.operation.opcode == PcodeOpcode::call_ind)
+                if (raw.operation.opcode == PcodeOpcode::call || raw.operation.opcode == PcodeOpcode::call_ind) {
                     ++raw_call_count;
+                    if (raw.operation.opcode == PcodeOpcode::call_ind)
+                        ++raw_indirect_call_counts[{std::string{raw.instruction_address.space.name()},
+                                                    raw.instruction_address.offset}];
+                }
+            for (const auto& operation : payload.operations)
+                if (operation.opcode == "CALLIND" || operation.opcode == "callind")
+                    ++high_indirect_call_counts[{operation.address_space, operation.address}];
 
-            for (const auto& candidate : payload.abi_high_call_target_candidates) {
+            std::vector<std::uint32_t> requested_constant_values;
+            requested_constant_values.reserve(payload.abi_high_call_target_candidates.size());
+            for (const auto& candidate : payload.abi_high_call_target_candidates)
+                requested_constant_values.push_back(candidate.high_target_value_id);
+            const auto resolved_constants = derive_high_pcode_constant_values(payload, requested_constant_values);
+            if (!resolved_constants)
+                return std::unexpected(resolved_constants.error());
+
+            for (std::size_t candidate_index = 0U;
+                 candidate_index < payload.abi_high_call_target_candidates.size(); ++candidate_index) {
+                const auto& candidate = payload.abi_high_call_target_candidates[candidate_index];
                 const CallTargetSortKey candidate_key{candidate.raw_call_observation_index, candidate.high_operation_id,
                                                       candidate.high_target_value_id};
                 if ((previous_call_target_key && !(*previous_call_target_key < candidate_key)) ||
@@ -1622,6 +1676,13 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
                     target_value->width_bytes > std::numeric_limits<std::uint64_t>::max() - target_value->offset)
                     return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
                                                        "A High call target has an invalid storage interval"));
+                const auto resolved_constant = (*resolved_constants)[candidate_index];
+                if (candidate.resolved_constant_value &&
+                    (!raw_indirect || !resolved_constant || *candidate.resolved_constant_value != *resolved_constant ||
+                     target_value->width_bytes != raw_target.size))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::resource_mismatch,
+                        "An indirect call-target constant does not match its exact High SSA expression and width"));
                 if (candidate.evidence_kind == AbiHighCallTargetEvidenceKind::storage_overlap) {
                     const auto raw_target_end = storage_end(raw_target);
                     if (target_value->address_space != raw_target.space.name() || !raw_target_end)
@@ -1643,12 +1704,26 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
                     const Address target_address{raw_target.space, raw_target.offset};
                     if (legacy_target_rule || raw_indirect || raw_target.space != raw.instruction_address.space ||
                         raw_target.size != target_value->width_bytes || target_value->address_space != "fspec" ||
-                        target_value->defining_operation || !candidate.matched_storage_pieces.empty() ||
+                        target_value->defining_operation || candidate.resolved_constant_value ||
+                        !candidate.matched_storage_pieces.empty() ||
                         !has_explicit_no_prototype_assumption(payload, target_address))
                         return std::unexpected(Error::make(
                             DiagnosticCode::resource_mismatch,
                             "A native function-spec target requires an exact direct site and explicit no-prototype "
                             "query"));
+                } else if (candidate.evidence_kind == AbiHighCallTargetEvidenceKind::high_constant_value) {
+                    const CallSiteKey call_site_key{std::string{raw.instruction_address.space.name()},
+                                                    raw.instruction_address.offset};
+                    const auto raw_site_call_count = raw_indirect_call_counts[call_site_key];
+                    const auto high_site_call_count = high_indirect_call_counts[call_site_key];
+                    if (!current_target_rule || !raw_indirect || !resolved_constant ||
+                        !candidate.resolved_constant_value ||
+                        *candidate.resolved_constant_value != *resolved_constant ||
+                        target_value->width_bytes != raw_target.size || !candidate.matched_storage_pieces.empty() ||
+                        raw_site_call_count != 1U || high_site_call_count != 1U)
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::resource_mismatch,
+                            "A High-constant indirect target requires one exact same-site call and a rederived value"));
                 } else {
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "A call-target candidate has an unknown evidence kind"));
@@ -1884,6 +1959,205 @@ template <typename T> [[nodiscard]] std::optional<T> optional_number(const nlohm
 
 } // namespace high_pcode_graph_detail
 
+Result<std::vector<std::optional<std::uint64_t>>>
+derive_high_pcode_constant_values(const FunctionDataFlowGraphPayload& payload,
+                                  std::span<const std::uint32_t> value_ids) {
+    struct ConstantValue final {
+        std::uint32_t width_bytes{};
+        std::uint64_t bits{};
+    };
+    if (payload.values.size() > maximum_high_pcode_constant_evaluation_records ||
+        payload.operations.size() > maximum_high_pcode_constant_evaluation_records ||
+        value_ids.size() > maximum_high_pcode_constant_evaluation_roots)
+        return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                           "High P-Code constant evaluation exceeds the graph-record bound"));
+
+    std::unordered_map<std::uint32_t, const HighPcodeValue*> values_by_id;
+    std::unordered_map<std::uint64_t, const HighPcodeOperation*> operations_by_id;
+    std::unordered_map<std::uint32_t, const HighPcodeOperation*> definitions_by_value;
+    values_by_id.reserve(payload.values.size());
+    operations_by_id.reserve(payload.operations.size());
+    definitions_by_value.reserve(payload.operations.size());
+    for (const auto& value : payload.values)
+        if (!values_by_id.emplace(value.id, &value).second)
+            return std::unexpected(
+                Error::make(DiagnosticCode::conflict, "High P-Code constant evaluation found duplicate value IDs"));
+    for (const auto& operation : payload.operations) {
+        if (!operations_by_id.emplace(operation.id, &operation).second)
+            return std::unexpected(Error::make(DiagnosticCode::conflict,
+                                               "High P-Code constant evaluation found duplicate operation IDs"));
+        if (operation.output_value && !definitions_by_value.emplace(*operation.output_value, &operation).second)
+            return std::unexpected(Error::make(DiagnosticCode::conflict,
+                                               "High P-Code constant evaluation found multiple value definitions"));
+    }
+    for (const auto value_id : value_ids)
+        if (!values_by_id.contains(value_id))
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_mismatch, "A requested High P-Code constant value is absent from its DFG"));
+
+    const auto width_mask = [](std::uint32_t width_bytes) -> std::optional<std::uint64_t> {
+        if (width_bytes == 0U || width_bytes > sizeof(std::uint64_t))
+            return std::nullopt;
+        const auto bit_width = width_bytes * 8U;
+        return bit_width == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                : (std::uint64_t{1U} << bit_width) - 1U;
+    };
+    std::unordered_map<std::uint32_t, std::optional<ConstantValue>> cache;
+    std::unordered_set<std::uint32_t> active_values;
+    cache.reserve(value_ids.size());
+    active_values.reserve(64U);
+    std::function<std::optional<ConstantValue>(std::uint32_t, std::size_t)> evaluate;
+    evaluate = [&](std::uint32_t value_id, std::size_t depth) -> std::optional<ConstantValue> {
+        if (const auto found = cache.find(value_id); found != cache.end())
+            return found->second;
+        const auto value_found = values_by_id.find(value_id);
+        if (value_found == values_by_id.end())
+            return std::nullopt;
+        const auto& value = *value_found->second;
+        const auto mask = width_mask(value.width_bytes);
+        if (!mask)
+            return std::nullopt;
+        if (value.address_space == "const" && !value.defining_operation) {
+            const ConstantValue constant{value.width_bytes, value.offset & *mask};
+            cache.emplace(value_id, constant);
+            return constant;
+        }
+        // A bounded recursion guard makes malformed cycles inconclusive without poisoning other requested values.
+        if (depth >= 128U || !active_values.insert(value_id).second)
+            return std::nullopt;
+        const auto finish = [&](std::optional<ConstantValue> result) {
+            active_values.erase(value_id);
+            cache.insert_or_assign(value_id, result);
+            return result;
+        };
+        if (!value.defining_operation)
+            return finish(std::nullopt);
+        const auto operation_found = operations_by_id.find(*value.defining_operation);
+        if (operation_found == operations_by_id.end())
+            return finish(std::nullopt);
+        const auto& operation = *operation_found->second;
+        if (operation.output_value != value_id)
+            return finish(std::nullopt);
+        const auto operand = [&](std::size_t ordinal) -> std::optional<ConstantValue> {
+            if (ordinal >= operation.input_values.size())
+                return std::nullopt;
+            return evaluate(operation.input_values[ordinal], depth + 1U);
+        };
+        /// Both opcode fields are durable evidence; accepting only case differences avoids trusting contradictory rows.
+        const auto exact_opcode = [&](PcodeOpcode expected) {
+            const auto canonical_name = pcode_opcode_name(expected);
+            const auto fold_ascii = [](char value) {
+                return value >= 'a' && value <= 'z' ? static_cast<char>(value - ('a' - 'A')) : value;
+            };
+            return operation.opcode_value == std::to_underlying(expected) &&
+                   std::ranges::equal(operation.opcode, canonical_name, [&](char actual, char canonical) {
+                       return fold_ascii(actual) == canonical;
+                   });
+        };
+        const auto binary = [&]() -> std::optional<std::pair<ConstantValue, ConstantValue>> {
+            if (operation.input_values.size() != 2U)
+                return std::nullopt;
+            const auto left = operand(0U);
+            const auto right = operand(1U);
+            if (!left || !right || left->width_bytes != value.width_bytes ||
+                right->width_bytes != value.width_bytes)
+                return std::nullopt;
+            return std::pair{*left, *right};
+        };
+        if (exact_opcode(PcodeOpcode::copy) || exact_opcode(PcodeOpcode::cast)) {
+            if (operation.input_values.size() != 1U)
+                return finish(std::nullopt);
+            const auto source = operand(0U);
+            if (source && source->width_bytes == value.width_bytes)
+                return finish(ConstantValue{value.width_bytes, source->bits & *mask});
+            return finish(std::nullopt);
+        }
+        if (exact_opcode(PcodeOpcode::int_zext) || exact_opcode(PcodeOpcode::int_sext)) {
+            if (operation.input_values.size() != 1U)
+                return finish(std::nullopt);
+            const auto source = operand(0U);
+            if (!source || source->width_bytes >= value.width_bytes)
+                return finish(std::nullopt);
+            const auto source_mask = width_mask(source->width_bytes);
+            if (!source_mask)
+                return finish(std::nullopt);
+            auto bits = source->bits & *source_mask;
+            if (exact_opcode(PcodeOpcode::int_sext)) {
+                const auto sign_bit = std::uint64_t{1U} << (source->width_bytes * 8U - 1U);
+                if ((bits & sign_bit) != 0U)
+                    bits |= *mask ^ *source_mask;
+            }
+            return finish(ConstantValue{value.width_bytes, bits & *mask});
+        }
+        if (exact_opcode(PcodeOpcode::multiequal)) {
+            if (operation.input_values.empty())
+                return finish(std::nullopt);
+            const auto first = operand(0U);
+            if (!first || first->width_bytes != value.width_bytes)
+                return finish(std::nullopt);
+            for (std::size_t index = 1U; index < operation.input_values.size(); ++index) {
+                const auto alternative = operand(index);
+                if (!alternative || alternative->width_bytes != first->width_bytes || alternative->bits != first->bits)
+                    return finish(std::nullopt);
+            }
+            return finish(first);
+        }
+        if (exact_opcode(PcodeOpcode::ptradd)) {
+            if (operation.input_values.size() != 3U)
+                return finish(std::nullopt);
+            const auto base = operand(0U);
+            const auto index = operand(1U);
+            const auto scale = operand(2U);
+            if (!base || !index || !scale || base->width_bytes != value.width_bytes)
+                return finish(std::nullopt);
+            return finish(ConstantValue{value.width_bytes,
+                                        (base->bits + index->bits * scale->bits) & *mask});
+        }
+        if (exact_opcode(PcodeOpcode::ptrsub)) {
+            if (operation.input_values.size() != 2U)
+                return finish(std::nullopt);
+            const auto base = operand(0U);
+            const auto offset = operand(1U);
+            if (!base || !offset || base->width_bytes != value.width_bytes)
+                return finish(std::nullopt);
+            return finish(ConstantValue{value.width_bytes, (base->bits - offset->bits) & *mask});
+        }
+        const auto values = binary();
+        if (!values)
+            return finish(std::nullopt);
+        const auto [left, right] = *values;
+        if (exact_opcode(PcodeOpcode::int_add))
+            return finish(ConstantValue{value.width_bytes, (left.bits + right.bits) & *mask});
+        if (exact_opcode(PcodeOpcode::int_sub))
+            return finish(ConstantValue{value.width_bytes, (left.bits - right.bits) & *mask});
+        if (exact_opcode(PcodeOpcode::int_mult))
+            return finish(ConstantValue{value.width_bytes, (left.bits * right.bits) & *mask});
+        if (exact_opcode(PcodeOpcode::int_and))
+            return finish(ConstantValue{value.width_bytes, left.bits & right.bits & *mask});
+        if (exact_opcode(PcodeOpcode::int_or))
+            return finish(ConstantValue{value.width_bytes, (left.bits | right.bits) & *mask});
+        if (exact_opcode(PcodeOpcode::int_xor))
+            return finish(ConstantValue{value.width_bytes, (left.bits ^ right.bits) & *mask});
+        if (exact_opcode(PcodeOpcode::int_left) || exact_opcode(PcodeOpcode::int_right)) {
+            const auto shift = right.bits;
+            const auto bit_width = value.width_bytes * 8U;
+            const auto shifted = shift >= bit_width
+                                     ? 0U
+                                     : (exact_opcode(PcodeOpcode::int_left) ? left.bits << shift : left.bits >> shift);
+            return finish(ConstantValue{value.width_bytes, shifted & *mask});
+        }
+        return finish(std::nullopt);
+    };
+
+    std::vector<std::optional<std::uint64_t>> result;
+    result.reserve(value_ids.size());
+    for (const auto value_id : value_ids) {
+        const auto value = evaluate(value_id, 0U);
+        result.push_back(value ? std::optional<std::uint64_t>{value->bits} : std::nullopt);
+    }
+    return result;
+}
+
 /// Derives slot-to-High-use may-associations under hard comparison and output-row ceilings.
 /// @param payload DFG with populated slots, values, and operations; prior binding output is replaced atomically.
 /// @param limits Caller-selected caps that may reduce, but never exceed, the implementation ceilings.
@@ -2029,6 +2303,8 @@ Result<void> derive_abi_high_call_target_candidates(FunctionDataFlowGraphPayload
     std::map<InstructionKey, std::vector<const HighPcodeOperation*>> operations_by_instruction;
     std::map<std::uint64_t, const HighPcodeOperation*> operations_by_id;
     std::map<std::uint32_t, const HighPcodeValue*> values_by_id;
+    std::map<InstructionKey, std::size_t> raw_indirect_call_counts;
+    std::map<InstructionKey, std::size_t> high_indirect_call_counts;
     for (const auto& operation : payload.operations) {
         if (operation.address_space.empty())
             continue;
@@ -2041,6 +2317,29 @@ Result<void> derive_abi_high_call_target_candidates(FunctionDataFlowGraphPayload
         if (!values_by_id.emplace(value.id, &value).second)
             return std::unexpected(
                 Error::make(DiagnosticCode::conflict, "ABI call-target derivation received duplicate High value IDs"));
+
+    std::vector<std::uint32_t> requested_target_values;
+    requested_target_values.reserve(payload.operations.size());
+    for (const auto& operation : payload.operations) {
+        const bool high_call = operation.opcode == "CALL" || operation.opcode == "call" ||
+                               operation.opcode == "CALLIND" || operation.opcode == "callind";
+        if (!high_call || operation.input_values.empty())
+            continue;
+        requested_target_values.push_back(operation.input_values.front());
+        if (operation.opcode == "CALLIND" || operation.opcode == "callind")
+            ++high_indirect_call_counts[{operation.address_space, operation.address}];
+    }
+    const auto resolved_target_values = derive_high_pcode_constant_values(payload, requested_target_values);
+    if (!resolved_target_values)
+        return std::unexpected(resolved_target_values.error());
+    std::unordered_map<std::uint32_t, std::optional<std::uint64_t>> constant_by_target_value;
+    constant_by_target_value.reserve(requested_target_values.size());
+    for (std::size_t index = 0U; index < requested_target_values.size(); ++index)
+        constant_by_target_value.insert_or_assign(requested_target_values[index], (*resolved_target_values)[index]);
+    for (const auto& raw : payload.raw_low_pcode)
+        if (raw.operation.opcode == PcodeOpcode::call_ind)
+            ++raw_indirect_call_counts[{std::string{raw.instruction_address.space.name()},
+                                        raw.instruction_address.offset}];
 
     std::size_t comparisons{};
     std::size_t unmatched_call_count{};
@@ -2086,33 +2385,52 @@ Result<void> derive_abi_high_call_target_candidates(FunctionDataFlowGraphPayload
                     continue;
                 AbiHighCallTargetEvidenceKind evidence_kind{AbiHighCallTargetEvidenceKind::storage_overlap};
                 std::vector<StorageLocation> matched_storage_pieces;
+                bool has_storage_overlap{};
                 if (target_value.address_space == raw_target.space.name()) {
                     const std::uint64_t raw_target_end = raw_target.offset + raw_target.size;
                     const std::uint64_t target_value_end = target_value.offset + target_value.width_bytes;
                     const std::uint64_t overlap_begin = std::max(raw_target.offset, target_value.offset);
                     const std::uint64_t overlap_end = std::min(raw_target_end, target_value_end);
-                    if (overlap_begin >= overlap_end)
-                        continue;
-                    matched_storage_pieces.push_back(StorageLocation{
-                        raw_target.space, overlap_begin, static_cast<std::uint32_t>(overlap_end - overlap_begin)});
-                } else if (!raw_indirect && raw_target.space == raw.instruction_address.space &&
-                           target_value.address_space == "fspec" && !target_value.defining_operation &&
-                           raw_target.size == target_value.width_bytes &&
-                           high_pcode_graph_detail::has_explicit_no_prototype_assumption(
-                               payload, Address{raw_target.space, raw_target.offset})) {
+                    if (overlap_begin < overlap_end) {
+                        matched_storage_pieces.push_back(StorageLocation{
+                            raw_target.space, overlap_begin, static_cast<std::uint32_t>(overlap_end - overlap_begin)});
+                        has_storage_overlap = true;
+                    }
+                }
+                if (!has_storage_overlap && !raw_indirect && raw_target.space == raw.instruction_address.space &&
+                    target_value.address_space == "fspec" && !target_value.defining_operation &&
+                    raw_target.size == target_value.width_bytes &&
+                    high_pcode_graph_detail::has_explicit_no_prototype_assumption(
+                        payload, Address{raw_target.space, raw_target.offset})) {
                     // A native fspec token is not the target address; the exact raw direct target and same-site High
                     // CALL remain a may-link only when the provider explicitly reported no prototype for that target.
                     evidence_kind = AbiHighCallTargetEvidenceKind::native_function_spec;
-                } else {
+                } else if (!has_storage_overlap && raw_indirect) {
+                    const InstructionKey call_site_key{std::string{raw.instruction_address.space.name()},
+                                                       raw.instruction_address.offset};
+                    const auto constant = constant_by_target_value.find(target_value.id);
+                    if (constant == constant_by_target_value.end() || !constant->second ||
+                        target_value.width_bytes != raw_target.size || raw_indirect_call_counts[call_site_key] != 1U ||
+                        high_indirect_call_counts[call_site_key] != 1U)
+                        continue;
+                    evidence_kind = AbiHighCallTargetEvidenceKind::high_constant_value;
+                } else if (!has_storage_overlap && evidence_kind != AbiHighCallTargetEvidenceKind::native_function_spec) {
                     continue;
                 }
                 if (candidates.size() == maximum_candidate_rows) {
                     budget_exceeded = true;
                     break;
                 }
+                std::optional<std::uint64_t> resolved_constant_value;
+                if (raw_indirect && target_value.width_bytes == raw_target.size) {
+                    const auto constant = constant_by_target_value.find(target_value.id);
+                    if (constant != constant_by_target_value.end())
+                        resolved_constant_value = constant->second;
+                }
                 candidates.push_back(AbiHighCallTargetCandidate{static_cast<std::uint32_t>(raw_index), operation->id,
                                                                 target_value.id, evidence_kind,
-                                                                std::move(matched_storage_pieces)});
+                                                                std::move(matched_storage_pieces),
+                                                                resolved_constant_value});
                 matched_raw_call = true;
             }
         }

@@ -1,6 +1,6 @@
 // Module purpose: This module owns one project's event history, commit lane, projections, lock, and analysis lifecycle
 // so mutations remain serialized. It also routes user body writes through candidate hypotheses after the per-resource
-// function-body authority cut while retaining name and prototype compatibility metadata in body-free events.
+// function-body authority cut and schedules bounded native analysis waves from newly committed trigger events.
 export module recode.runtime.project.session;
 
 import std;
@@ -10,6 +10,7 @@ import analyzer;
 import recode.runtime.event_bus;
 import recode.runtime.analysis.registry;
 import recode.runtime.analysis.scheduler;
+import recode.runtime.analysis.trigger_index;
 import recode.runtime.event_store.log;
 import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
@@ -47,6 +48,12 @@ inline constexpr std::size_t maximum_stale_aggregate_activation_withdrawals{4096
 inline constexpr std::size_t maximum_new_type_edges_for_aggregate_membership{4096U};
 /// Caps the dependency closure inspected when upstream support loss may stale complete layouts.
 inline constexpr std::size_t maximum_aggregate_support_loss_dependency_items{8192U};
+/// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
+inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
+/// Bounds retained payload bytes so a burst of large analysis events cannot exhaust session memory.
+inline constexpr std::size_t maximum_automatic_analysis_pending_payload_bytes{32U * 1024U * 1024U};
+/// Stops one automatic drain from looping forever if a producer feedback cycle does not reach quiescence.
+inline constexpr std::size_t maximum_automatic_analysis_waves{8U};
 
 /// Identifies the two immutable graph records durably published for one candidate export.
 struct FunctionGraphPublication final {
@@ -132,19 +139,19 @@ struct StructAggregatePublication final {
     core::Revision revision;
 };
 
-/// Describes whether an aggregate candidate still matches the current eligible field enumeration.
+/// Describes whether a complete enumeration or the selected members of a partial aggregate remain supported.
 enum class StructAggregateCurrentnessStatus : std::uint8_t {
-    /// The aggregate records only observed fields and makes no completeness claim.
+    /// Every selected member of an observed subset remains eligible; no completeness claim is made.
     partial,
-    /// A complete aggregate's stored membership fingerprint matches the current query.
+    /// The aggregate's stored membership claim matches the current query.
     current,
-    /// A complete aggregate's stored membership fingerprint no longer matches the current query.
+    /// A selected partial member lost support, or a complete aggregate's membership fingerprint changed.
     stale,
-    /// The query could not produce a bounded, complete membership fingerprint.
+    /// A required support or bounded membership query could not be established.
     unavailable
 };
 
-/// Returns a pinned assessment of aggregate completeness without mutating durable hypothesis history.
+/// Returns a pinned assessment of selected member support or complete membership without writing project history.
 struct StructAggregateCurrentness final {
     /// Immutable aggregate candidate whose membership is being assessed.
     core::HypothesisId aggregate_id;
@@ -158,8 +165,38 @@ struct StructAggregateCurrentness final {
     std::optional<std::string> current_enumeration_fingerprint;
     /// Revision whose field query was used for the currentness decision.
     core::Revision revision;
-    /// Bounded explanation when the query cannot establish currentness.
+    /// Bounded explanation when a selected member is absent or the query cannot establish currentness.
     std::optional<std::string> unavailable_reason;
+};
+
+/// Names a canonical project type that the user explicitly selected for one aggregate member.
+struct StructAggregateFieldTypeChoice final {
+    /// Exact field proposition receiving a concrete canonical source type.
+    core::HypothesisId field_hypothesis_id;
+    /// Existing project type identity; its descriptor and generated-header binding are verified before commit.
+    std::string type_id;
+};
+
+/// Describes one durable aggregate-to-type snapshot materialization and its user-supplied layout constraints.
+struct StructAggregateMaterializationPublication final {
+    /// Immutable aggregate identity that supplied the observed member candidates.
+    core::HypothesisId aggregate_id;
+    /// Canonical data-type identity derived from the aggregate ID.
+    std::string type_id;
+    /// User-selected source identifier emitted in generated C++ declarations.
+    std::string type_name;
+    /// Project-relative generated header containing the selected snapshot and nested descriptors.
+    std::string relative_path;
+    /// Number of exact aggregate members represented in the selected canonical descriptor.
+    std::size_t field_count{};
+    /// Number of members preserved as uninterpreted byte arrays.
+    std::size_t byte_storage_field_count{};
+    /// Number of explicit alternative groups represented by nested unions.
+    std::size_t union_group_count{};
+    /// Whether an identical snapshot already existed and no project events were appended.
+    bool already_applied{};
+    /// Project revision containing the selected canonical type graph and file binding.
+    core::Revision revision;
 };
 
 /// Owns one project's lifecycle, services, authoritative history, and current projection.
@@ -250,6 +287,8 @@ public:
             return fail_open("legacy_import", migrated.error());
         }
         migration_span.result("complete");
+        if (const auto subscribed = session->subscribe_to_automatic_analysis(); !subscribed)
+            return fail_open("analysis_trigger_subscription", subscribed.error());
         open_span.attribute("recode.project.open.created", created);
         open_span.attribute("recode.project.open.revision", static_cast<std::int64_t>(session->state_.revision.value));
         open_span.result(created ? "created" : "reopened");
@@ -267,13 +306,27 @@ public:
         telemetry::Span span{"project.close", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "project"};
         span.attribute("recode.project.id", config_.id.value());
-        std::scoped_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed) {
             span.result("already_closed");
             return;
         }
         const auto previous_status = state_.status;
         state_.status = ProjectStatus::closing;
+        // Keep the journal writable until an in-flight coordinator can persist its cancelled terminal marker.
+        if (active_analysis_operation_)
+            active_analysis_operation_->request_cancel();
+        {
+            // A copied in-flight callback may outlive unsubscribe, so stop its mailbox before removing the observer.
+            std::scoped_lock trigger_lock(automatic_analysis_mutex_);
+            automatic_analysis_stopping_ = true;
+        }
+        if (automatic_analysis_subscription_) {
+            bus_->unsubscribe(*automatic_analysis_subscription_);
+            automatic_analysis_subscription_.reset();
+        }
+        if (analysis_running_)
+            analysis_finished_.wait(lock, [this] { return !analysis_running_; });
         if (log_)
             log_->close();
         state_.status = ProjectStatus::closed;
@@ -284,6 +337,12 @@ public:
                        std::array{telemetry::Field{"recode.project.id", config_.id.value()},
                                   telemetry::Field{"recode.project.close.revision",
                                                    static_cast<std::int64_t>(state_.revision.value)}});
+    }
+
+    /// Removes the weak event-bus observer if the owner releases this session without calling close.
+    ~ProjectSession() {
+        if (automatic_analysis_subscription_)
+            bus_->unsubscribe(*automatic_analysis_subscription_);
     }
 
     /// Returns the stable project identity.
@@ -462,9 +521,10 @@ private:
                              telemetry::SpanKind::internal, "project"};
         span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));
         span.attribute("recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size()));
-        if (state_.status == ProjectStatus::closed) {
+        if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing) {
             span.fail("Project is closed");
-            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                     "Project is closed or closing"));
         }
         // Empty commits have no event-store meaning and would make a caller's successful result ambiguous.
         if (ordinary_drafts.empty() && input_events.empty()) {
@@ -1320,7 +1380,9 @@ private:
                 } else if (derivation->recipe_key.starts_with(core::type_aggregate_observed_fields_rule_version) ||
                            derivation->recipe_key.starts_with(core::type_aggregate_same_type_fields_rule_version) ||
                            derivation->recipe_key.starts_with(core::type_aggregate_complete_enumeration_rule_version) ||
-                           derivation->recipe_key.starts_with(core::type_aggregate_complete_same_type_rule_version)) {
+                           derivation->recipe_key.starts_with(core::type_aggregate_complete_same_type_rule_version) ||
+                           (derivation->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version) &&
+                            conclusion_record->identity.kind != core::same_type_hypothesis_kind)) {
                     span.fail("TypeAggregate support recipe concluded a different hypothesis kind");
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
@@ -1332,6 +1394,35 @@ private:
                     if (!relation) {
                         span.fail("SameType proof recipe conclusion failed typed validation before event append");
                         return std::unexpected(relation.error());
+                    }
+                    if (derivation->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version)) {
+                        std::vector<core::HypothesisRecord> route_records;
+                        route_records.reserve(derivation->premises.size());
+                        for (const auto& premise : derivation->premises) {
+                            std::optional<core::HypothesisRecord> record;
+                            if (const auto found = prior_batch_hypotheses.find(premise);
+                                found != prior_batch_hypotheses.end())
+                                record = found->second;
+                            else
+                                record = existing_hypothesis_view->hypothesis(premise);
+                            if (!record) {
+                                span.fail("Transitive SameType recipe has a missing route premise");
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::resource_mismatch,
+                                    "Every SameType route edge must be registered before its transitive recipe"));
+                            }
+                            route_records.push_back(*record);
+                        }
+                        const auto expected = core::create_type_aggregate_same_type_route_derivation(
+                            core::TypeAggregateSameTypeRouteInput{*conclusion_record, route_records});
+                        if (!expected || *expected != *derivation) {
+                            span.fail("Transitive SameType recipe failed exact route re-derivation before append");
+                            return std::unexpected(expected
+                                                       ? core::Error::make(
+                                                             core::DiagnosticCode::resource_mismatch,
+                                                             "A transitive SameType recipe differs from its exact route")
+                                                       : expected.error());
+                        }
                     }
                     const auto context = relation->payload.condition_context.value();
                     if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
@@ -1478,12 +1569,20 @@ private:
                             span.fail("StructField recipe differs from exact endpoint access evidence");
                             return std::unexpected(reproduced.error());
                         }
-                    } else if (derivation->recipe_key.starts_with(core::function_entry_struct_field_rule_version)) {
-                        if (!context.empty() || derivation->premises.size() != 2U) {
-                            span.fail("Function-entry StructField recipe lacks its unconditional body/DFG proof");
+                    } else if (derivation->recipe_key.starts_with(core::function_entry_struct_field_rule_version) ||
+                               derivation->recipe_key.starts_with(
+                                   core::function_entry_phi_struct_field_rule_version)) {
+                        const bool guarded_phi_recipe = derivation->recipe_key.starts_with(
+                            core::function_entry_phi_struct_field_rule_version);
+                        if ((!guarded_phi_recipe && !context.empty()) ||
+                            (guarded_phi_recipe &&
+                             (!context.starts_with(core::function_entry_phi_struct_field_context_prefix) ||
+                              !payload->guard_expression || payload->guard_precision != core::GuardPrecision::exact)) ||
+                            derivation->premises.size() != 2U) {
+                            span.fail("Function-entry StructField recipe lacks its exact path guard or body/DFG proof");
                             return std::unexpected(core::Error::make(
                                 core::DiagnosticCode::resource_mismatch,
-                                "A function-entry field recipe requires an unconditional subject and exact body/DFG "
+                                "A function-entry field recipe requires matching guard context and exact body/DFG "
                                 "evidence"));
                         }
                         /// Resolves exact body and graph owners before an entry-field recipe is durably appended.
@@ -1622,6 +1721,151 @@ private:
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
                         "A SameType field-lift recipe can only support a typed structure-field proposition"));
+                }
+                if (conclusion_record && conclusion_record->identity.kind == core::array_field_hypothesis_kind) {
+                    const auto payload =
+                        core::decode_array_field_hypothesis_payload(conclusion_record->identity.payload_key);
+                    const auto typed_record = core::validate_array_field_hypothesis_record(*conclusion_record);
+                    if (!payload || !typed_record) {
+                        span.fail("ArrayField proof recipe conclusion failed typed validation before event append");
+                        return std::unexpected(!payload ? payload.error() : typed_record.error());
+                    }
+                    const auto context = payload->condition_context.value();
+                    const bool endpoint_array_recipe =
+                        derivation->recipe_key.starts_with(core::abi_call_endpoint_array_field_rule_version);
+                    const bool entry_array_recipe =
+                        derivation->recipe_key.starts_with(core::function_entry_array_field_rule_version) ||
+                        derivation->recipe_key.starts_with(core::function_entry_array_path_guard_rule_version);
+                    if (!endpoint_array_recipe && !entry_array_recipe) {
+                        span.fail("ArrayField proof recipe uses an unregistered producer rule");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "An array-field recipe must use a registered endpoint or function-entry rule"));
+                    }
+                    /// Resolves exact array-inference owners from this batch prefix or the pinned project revision.
+                    /// @param id Stable body, DFG, or endpoint identity named by the candidate's context.
+                    /// @return Owner record only when it is already available before the recipe is appended.
+                    const auto resolve_array_owner = [&](const core::HypothesisId& id)
+                        -> std::optional<core::HypothesisRecord> {
+                        if (const auto found = prior_batch_hypotheses.find(id); found != prior_batch_hypotheses.end())
+                            return found->second;
+                        return existing_hypothesis_view->hypothesis(id);
+                    };
+                    if (endpoint_array_recipe) {
+                        if (!context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
+                            span.fail("ArrayField endpoint recipe lacks its endpoint context");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "An ABI array recipe requires its exact endpoint-scoped context"));
+                        }
+                        const core::HypothesisId endpoint_id{
+                            context.substr(core::abi_call_endpoint_pointee_same_type_context_prefix.size())};
+                        const auto endpoint_record = resolve_array_owner(endpoint_id);
+                        if (endpoint_id.empty() || !endpoint_record ||
+                            endpoint_record->identity.kind != core::abi_call_endpoint_hypothesis_kind ||
+                            endpoint_record->identity.scope != conclusion_record->identity.scope) {
+                            span.fail("ArrayField recipe lacks its exact scoped ABI endpoint");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "An ABI-derived array recipe must use its exact scoped call endpoint"));
+                        }
+                        const auto endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
+                            endpoint_record->identity.payload_key);
+                        const auto graph_record =
+                            endpoint ? resolve_array_owner(endpoint->callee_data_flow_id) : std::nullopt;
+                        if (!endpoint || !graph_record ||
+                            graph_record->identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                            graph_record->identity.scope != conclusion_record->identity.scope) {
+                            span.fail("ArrayField recipe lacks its exact scoped callee DFG");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "An ABI-derived array recipe must use the endpoint's exact callee DFG"));
+                        }
+                        const auto graph =
+                            core::decode_function_data_flow_graph_payload(graph_record->identity.payload_key);
+                        if (!graph) {
+                            span.fail("ArrayField recipe callee graph failed typed decoding");
+                            return std::unexpected(graph.error());
+                        }
+                        if (const auto reproduced =
+                                core::validate_abi_call_endpoint_array_field_derivation_against_graph(
+                                    *conclusion_record, *derivation, endpoint_id, *endpoint, *graph,
+                                    conclusion_record->identity.scope);
+                            !reproduced) {
+                            span.fail("ArrayField recipe differs from exact endpoint access evidence");
+                            return std::unexpected(reproduced.error());
+                        }
+                    } else {
+                        if (!context.starts_with(core::function_entry_array_field_context_prefix)) {
+                            span.fail("Function-entry ArrayField recipe lacks its body/DFG context");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "A function-entry array recipe requires its exact body and DFG context"));
+                        }
+                        const auto owners = core::decode_function_entry_array_field_context(payload->condition_context);
+                        if (!owners) {
+                            span.fail("Function-entry ArrayField recipe context failed typed decoding");
+                            return std::unexpected(owners.error());
+                        }
+                        const auto body_record = resolve_array_owner(owners->first);
+                        const auto graph_record = resolve_array_owner(owners->second);
+                        if (!body_record || !graph_record ||
+                            body_record->identity.kind != "FunctionBodyHypothesis.v1" ||
+                            graph_record->identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                            body_record->identity.scope != conclusion_record->identity.scope ||
+                            graph_record->identity.scope != conclusion_record->identity.scope ||
+                            graph_record->identity.subject != body_record->identity.subject ||
+                            !std::ranges::contains(graph_record->identity.required_references, body_record->id)) {
+                            span.fail("Function-entry ArrayField recipe lacks its exact scoped body and DFG owners");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "A function-entry array recipe requires its exact same-scope body and DFG"));
+                        }
+                        const auto cfg_owner = std::ranges::find_if(graph_record->identity.required_references,
+                                                                    [&](const auto& reference) {
+                            const auto owner = resolve_array_owner(reference);
+                            return owner && owner->identity.kind == core::high_control_flow_graph_hypothesis_kind;
+                        });
+                        const auto cfg_record = cfg_owner == graph_record->identity.required_references.end()
+                                                    ? std::nullopt
+                                                    : resolve_array_owner(*cfg_owner);
+                        const auto body = core::decode_function_body_hypothesis_payload(
+                            body_record->identity.payload_key);
+                        const auto graph = core::decode_function_data_flow_graph_payload(
+                            graph_record->identity.payload_key);
+                        const auto cfg = cfg_record
+                                             ? core::decode_high_control_flow_graph_payload(
+                                                   cfg_record->identity.payload_key)
+                                             : core::Result<core::HighControlFlowGraphPayload>{std::unexpected(
+                                                   core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                                     "The entry-array DFG has no exact CFG owner"))};
+                        if (!body || !graph || !cfg || !cfg_record ||
+                            cfg_record->identity.scope != conclusion_record->identity.scope ||
+                            cfg_record->identity.subject != body_record->identity.subject) {
+                            span.fail("Function-entry ArrayField recipe owner payload or CFG failed validation");
+                            return std::unexpected(
+                                !body    ? body.error()
+                                : !graph ? graph.error()
+                                : !cfg   ? cfg.error()
+                                         : core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                             "The entry-array CFG is not its body's exact same-scope owner"));
+                        }
+                        if (const auto reproduced =
+                                core::validate_function_entry_array_field_derivation_against_graph(
+                                    *conclusion_record, *derivation, body_record->id, *body, graph_record->id, *cfg,
+                                    *graph, conclusion_record->identity.scope);
+                            !reproduced) {
+                            span.fail("Function-entry ArrayField recipe differs from exact access evidence");
+                            return std::unexpected(reproduced.error());
+                        }
+                    }
+                } else if (derivation->recipe_key.starts_with(core::abi_call_endpoint_array_field_rule_version) ||
+                           derivation->recipe_key.starts_with(core::function_entry_array_field_rule_version) ||
+                           derivation->recipe_key.starts_with(core::function_entry_array_path_guard_rule_version)) {
+                    span.fail("ArrayField producer concluded a proposition of another kind");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An array-field producer can only support a typed ArrayField proposition"));
                 }
                 continue;
             }
@@ -2073,6 +2317,170 @@ private:
                     }
                 }
             }
+            if (record->identity.kind == core::array_field_hypothesis_kind) {
+                const auto canonical = core::HypothesisRecord::create(record->identity);
+                const auto payload = core::decode_array_field_hypothesis_payload(record->identity.payload_key);
+                const auto typed_record = core::validate_array_field_hypothesis_record(*record);
+                if (canonical.id != record->id || canonical.canonical_key != record->canonical_key || !payload ||
+                    !typed_record) {
+                    span.fail("ArrayField proposition failed canonical or typed validation before event append");
+                    return std::unexpected(
+                        !payload        ? payload.error()
+                        : !typed_record ? typed_record.error()
+                                        : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                            "An ArrayField record ID or canonical key is invalid"));
+                }
+                const auto context = payload->condition_context.value();
+                /// Resolves an exact array-inference owner from this batch prefix or the pinned project revision.
+                /// @param id Stable body, DFG, or endpoint identity named by the candidate context.
+                /// @return Owner record only when it is available before the candidate is appended.
+                const auto resolve_array_owner = [&](const core::HypothesisId& id)
+                    -> std::optional<core::HypothesisRecord> {
+                    if (const auto found = prior_batch_hypotheses.find(id); found != prior_batch_hypotheses.end())
+                        return found->second;
+                    return existing_hypothesis_view->hypothesis(id);
+                };
+                std::optional<core::FunctionEntryArrayFieldInference> inferred;
+                if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
+                    const core::HypothesisId endpoint_id{
+                        context.substr(core::abi_call_endpoint_pointee_same_type_context_prefix.size())};
+                    const auto endpoint_record = resolve_array_owner(endpoint_id);
+                    if (endpoint_id.empty() || !endpoint_record ||
+                        endpoint_record->identity.kind != core::abi_call_endpoint_hypothesis_kind ||
+                        endpoint_record->identity.scope != record->identity.scope) {
+                        span.fail("ArrayField proposition has no exact scoped endpoint before append");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "An ABI-derived array proposition must follow its exact scoped call endpoint"));
+                    }
+                    const auto endpoint =
+                        core::decode_abi_call_endpoint_hypothesis_payload(endpoint_record->identity.payload_key);
+                    const auto graph_record = endpoint ? resolve_array_owner(endpoint->callee_data_flow_id) : std::nullopt;
+                    if (!endpoint || !graph_record ||
+                        graph_record->identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                        graph_record->identity.scope != record->identity.scope) {
+                        span.fail("ArrayField proposition is missing its exact scoped callee DFG");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "An ABI-derived array proposition must use the endpoint's exact callee graph"));
+                    }
+                    const auto graph =
+                        core::decode_function_data_flow_graph_payload(graph_record->identity.payload_key);
+                    if (!graph) {
+                        span.fail("ArrayField callee DFG failed typed decoding");
+                        return std::unexpected(graph.error());
+                    }
+                    if (const auto reproduced = core::validate_abi_call_endpoint_array_field_hypothesis_against_graph(
+                            *record, endpoint_id, *endpoint, *graph, record->identity.scope);
+                        !reproduced) {
+                        span.fail("ArrayField proposition differs from exact endpoint access evidence");
+                        return std::unexpected(reproduced.error());
+                    }
+                    const auto endpoint_inference = core::derive_abi_call_endpoint_array_fields(
+                        endpoint_id, *endpoint, *graph, record->identity.scope, 100'000U);
+                    if (!endpoint_inference) {
+                        span.fail("ArrayField endpoint evidence could not be rederived before append");
+                        return std::unexpected(endpoint_inference.error());
+                    }
+                    inferred.emplace(std::move(*endpoint_inference));
+                } else if (context.starts_with(core::function_entry_array_field_context_prefix)) {
+                    const auto owners = core::decode_function_entry_array_field_context(payload->condition_context);
+                    if (!owners) {
+                        span.fail("Function-entry ArrayField context failed typed owner decoding");
+                        return std::unexpected(owners.error());
+                    }
+                    const auto body_record = resolve_array_owner(owners->first);
+                    const auto graph_record = resolve_array_owner(owners->second);
+                    if (!body_record || !graph_record || body_record->identity.kind != "FunctionBodyHypothesis.v1" ||
+                        graph_record->identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                        body_record->identity.scope != record->identity.scope ||
+                        graph_record->identity.scope != record->identity.scope ||
+                        graph_record->identity.subject != body_record->identity.subject ||
+                        !std::ranges::contains(graph_record->identity.required_references, body_record->id)) {
+                        span.fail("Function-entry ArrayField is missing its exact scoped body or DFG");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "A function-entry array proposition requires its exact same-scope body and DFG"));
+                    }
+                    const auto cfg_owner = std::ranges::find_if(graph_record->identity.required_references,
+                                                                 [&](const auto& reference) {
+                        const auto owner = resolve_array_owner(reference);
+                        return owner && owner->identity.kind == core::high_control_flow_graph_hypothesis_kind;
+                    });
+                    const auto cfg_record = cfg_owner == graph_record->identity.required_references.end()
+                                                ? std::nullopt
+                                                : resolve_array_owner(*cfg_owner);
+                    if (!cfg_record || cfg_record->identity.scope != record->identity.scope ||
+                        cfg_record->identity.subject != body_record->identity.subject) {
+                        span.fail("Function-entry ArrayField is missing its exact same-scope CFG");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "A function-entry array proposition requires its body's exact CFG"));
+                    }
+                    const auto body =
+                        core::decode_function_body_hypothesis_payload(body_record->identity.payload_key);
+                    const auto graph =
+                        core::decode_function_data_flow_graph_payload(graph_record->identity.payload_key);
+                    const auto cfg = core::decode_high_control_flow_graph_payload(cfg_record->identity.payload_key);
+                    if (!body || !graph || !cfg) {
+                        span.fail("Function-entry ArrayField owner payload failed typed decoding");
+                        return std::unexpected(!body ? body.error() : !graph ? graph.error() : cfg.error());
+                    }
+                    if (const auto reproduced = core::validate_function_entry_array_field_hypothesis_against_graph(
+                            *record, body_record->id, *body, graph_record->id, *cfg, *graph,
+                            record->identity.scope);
+                        !reproduced) {
+                        span.fail("Function-entry ArrayField differs from exact ABI slot access evidence");
+                        return std::unexpected(reproduced.error());
+                    }
+                    const auto entry_inference = core::derive_function_entry_array_fields(
+                        body_record->id, *body, graph_record->id, *cfg, *graph, record->identity.scope, 100'000U);
+                    if (!entry_inference) {
+                        span.fail("Function-entry ArrayField evidence could not be rederived before append");
+                        return std::unexpected(entry_inference.error());
+                    }
+                    inferred.emplace(std::move(*entry_inference));
+                } else {
+                    span.fail("ArrayField proposition is outside a registered producer context");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An array-field proposition requires an exact endpoint or function-entry context"));
+                }
+                if (!inferred->evidence_complete || inferred->budget_exceeded) {
+                    span.fail("ArrayField proposition has incomplete graph evidence");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "Incomplete graph evidence cannot support a durable array proposition"));
+                }
+                const auto expected_candidate =
+                    std::ranges::find(inferred->candidates, record->id,
+                                      [](const auto& item) { return item.hypothesis.id; });
+                if (expected_candidate == inferred->candidates.end()) {
+                    span.fail("ArrayField proposition is absent from its exact access derivation");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "An array-field proposition must match an exact endpoint affine memory access"));
+                }
+                for (const auto& expected_recipe : expected_candidate->derivations) {
+                    const auto existing_recipe = existing_hypothesis_view->derivation(expected_recipe.id);
+                    /// Finds one exact array access recipe emitted earlier in this atomic publication batch.
+                    /// @param candidate_event Event whose derivation identity and full value are compared.
+                    /// @return Iterator to the expected staged recipe, or the end iterator when it is absent.
+                    const auto batch_recipe = std::ranges::find_if(events, [&](const auto& candidate_event) {
+                        const auto* derivation = std::get_if<core::DerivationRecord>(&candidate_event);
+                        return derivation != nullptr && derivation->id == expected_recipe.id;
+                    });
+                    if ((existing_recipe && *existing_recipe != expected_recipe) ||
+                        (!existing_recipe && batch_recipe == events.end()) ||
+                        (batch_recipe != events.end() &&
+                         *std::get_if<core::DerivationRecord>(&*batch_recipe) != expected_recipe)) {
+                        span.fail("ArrayField proposition lacks its exact recomputable access recipe");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "An array proposition must be committed with every exact access-site recipe"));
+                    }
+                }
+            }
             if (record->identity.kind == core::type_aggregate_hypothesis_kind) {
                 const auto canonical = core::HypothesisRecord::create(record->identity);
                 const auto payload = core::decode_type_aggregate_hypothesis_payload(record->identity.payload_key);
@@ -2380,7 +2788,7 @@ public:
                                                    expected, {}, explicit_union_member_groups);
     }
 
-    /// Recomputes the membership token used by a complete aggregate without mutating project history.
+    /// Rechecks selected-member support or the complete membership token without mutating project history.
     /// @param aggregate_id Immutable TypeAggregateHypothesis.v1 identity to assess.
     /// @return A revision-pinned partial/current/stale/unavailable status and bounded token evidence.
     /// @errors Returns a typed error when the requested identity is absent, malformed, or not an aggregate.
@@ -2409,8 +2817,62 @@ public:
                                           view->revision(),
                                           std::nullopt};
         if (payload->completeness == core::TypeAggregateCompleteness::partial) {
-            span.attribute("recode.hypothesis.aggregate.currentness", "partial");
-            span.result("partial");
+            // Partial layouts make no completeness claim, but every explicitly selected member must still be eligible.
+            std::set<std::string> remaining_fields;
+            for (const auto& field_id : payload->field_hypothesis_ids)
+                remaining_fields.insert(field_id.value());
+            std::size_t offset{};
+            std::optional<std::size_t> expected_total;
+            bool enumeration_finished{};
+            constexpr std::size_t maximum_partial_currentness_candidates{4096U};
+            constexpr std::size_t partial_currentness_page_size{64U};
+            for (;;) {
+                const auto page = view->hypothesis_candidates(
+                    record->identity.subject, std::string{core::struct_field_hypothesis_kind}, record->identity.scope,
+                    offset, partial_currentness_page_size);
+                if (!page) {
+                    result.status = StructAggregateCurrentnessStatus::unavailable;
+                    result.unavailable_reason = "the selected-member support query failed";
+                    break;
+                }
+                if (page->subject != record->identity.subject || page->offset != offset ||
+                    page->total_items > maximum_partial_currentness_candidates ||
+                    page->candidates.size() > partial_currentness_page_size || offset > page->total_items ||
+                    page->candidates.size() > page->total_items - offset ||
+                    (expected_total && *expected_total != page->total_items)) {
+                    result.status = StructAggregateCurrentnessStatus::unavailable;
+                    result.unavailable_reason = "the selected-member support page is incomplete or inconsistent";
+                    break;
+                }
+                expected_total = page->total_items;
+                for (const auto& candidate : page->candidates)
+                    if (candidate.kind == core::struct_field_hypothesis_kind &&
+                        candidate.scope == record->identity.scope && candidate.eligible)
+                        remaining_fields.erase(candidate.id.value());
+                if (offset + page->candidates.size() >= page->total_items) {
+                    enumeration_finished = true;
+                    break;
+                }
+                if (page->candidates.empty()) {
+                    result.status = StructAggregateCurrentnessStatus::unavailable;
+                    result.unavailable_reason = "the selected-member support query stopped before its end";
+                    break;
+                }
+                offset += page->candidates.size();
+            }
+            if (enumeration_finished && !remaining_fields.empty()) {
+                result.status = StructAggregateCurrentnessStatus::stale;
+                result.unavailable_reason = "one or more selected member fields are no longer eligible";
+            } else if (enumeration_finished) {
+                result.status = StructAggregateCurrentnessStatus::partial;
+            }
+            const auto status_name = result.status == StructAggregateCurrentnessStatus::partial       ? "partial"
+                                     : result.status == StructAggregateCurrentnessStatus::stale       ? "stale"
+                                     : result.status == StructAggregateCurrentnessStatus::unavailable ? "unavailable"
+                                                                                                      : "current";
+            span.attribute("recode.hypothesis.aggregate.currentness", status_name);
+            span.attribute("recode.hypothesis.aggregate.selected_fields_current", remaining_fields.empty());
+            span.result(status_name);
             return result;
         }
 
@@ -2488,7 +2950,248 @@ public:
         return result;
     }
 
-    /// Shares exact field enumeration, route combination, and atomic event publication for both aggregate claims.
+    /// Persists a user-selected aggregate snapshot as canonical types after pinned support and consumer checks.
+    /// @param aggregate_id Exact immutable layout candidate the user selected for materialization.
+    /// @param type_name Simple C++ identifier requested for the root structure.
+    /// @param size User-asserted complete object extent; candidate observations alone never infer this value.
+    /// @param alignment User-asserted power-of-two object alignment required by the selected C++ representation.
+    /// @param preserve_unbound_fields_as_bytes Explicit opt-in to retain members without canonical type choices as
+    /// byte arrays.
+    /// @param field_type_choices Exact user-selected canonical project types for chosen field hypotheses.
+    /// @param expected Expected project revision; support/currentness and the type graph commit share this fence.
+    /// @return Durable descriptor/file-binding publication, including unresolved-byte and union counts.
+    /// @errors Rejects unsupported/stale candidates, missing field/type bindings, invalid layout assertions, ID/name
+    /// collisions, and concurrent project revisions without appending a partial type graph.
+    [[nodiscard]] core::Result<StructAggregateMaterializationPublication> materialize_struct_aggregate(
+        const core::HypothesisId& aggregate_id, std::string_view type_name, std::uint32_t size,
+        std::uint32_t alignment, bool preserve_unbound_fields_as_bytes,
+        std::span<const StructAggregateFieldTypeChoice> field_type_choices, core::Revision expected) {
+        telemetry::Span span{"project.hypothesis.aggregate.materialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        const auto reject = [&span](core::Error error)
+            -> core::Result<StructAggregateMaterializationPublication> {
+            span.fail(error.message);
+            return std::unexpected(std::move(error));
+        };
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return reject(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+
+        const auto hypothesis_view = projection_->hypothesis_query();
+        const auto pinned_revision = hypothesis_view->revision();
+        span.attribute("recode.hypothesis.aggregate.expected_revision", static_cast<std::int64_t>(expected.value));
+        span.attribute("recode.hypothesis.aggregate.observed_revision", static_cast<std::int64_t>(pinned_revision.value));
+        if (expected.value > pinned_revision.value)
+            return reject(core::Error::make(core::DiagnosticCode::conflict,
+                                            std::format("The selected layout revision {} is newer than the current "
+                                                        "project revision {}; refresh and retry",
+                                                        expected.value, pinned_revision.value)));
+        // A stale list page is safe only after the exact aggregate, member support, and complete membership are
+        // revalidated below; the project commit still uses the current pinned revision as its lost-update fence.
+        span.attribute("recode.hypothesis.aggregate.request_revision_is_stale", expected != pinned_revision);
+
+        const auto aggregate = hypothesis_view->hypothesis(aggregate_id);
+        if (!aggregate || aggregate->identity.kind != core::type_aggregate_hypothesis_kind)
+            return reject(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                            "The requested identity is not a registered structure aggregate"));
+        const auto candidate_payload =
+            core::decode_type_aggregate_hypothesis_payload(aggregate->identity.payload_key);
+        if (!candidate_payload)
+            return reject(candidate_payload.error());
+
+        // A proposition may remain in history after its final support is withdrawn, so materialization checks the
+        // pinned eligible-candidate index instead of trusting mere identity lookup.
+        bool aggregate_is_eligible{};
+        std::size_t candidate_offset{};
+        for (;;) {
+            const auto candidates = hypothesis_view->hypothesis_candidates(
+                aggregate->identity.subject, std::string{core::type_aggregate_hypothesis_kind}, aggregate->identity.scope,
+                candidate_offset, 64U);
+            if (!candidates)
+                return reject(candidates.error());
+            if (candidates->offset != candidate_offset || candidates->total_items > 4096U ||
+                candidates->candidates.size() > 64U ||
+                candidate_offset > candidates->total_items ||
+                candidates->candidates.size() > candidates->total_items - candidate_offset)
+                return reject(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                "The aggregate candidate page is incomplete or inconsistent"));
+            if (const auto found = std::ranges::find(candidates->candidates, aggregate_id,
+                                                     &core::HypothesisCandidateSummary::id);
+                found != candidates->candidates.end()) {
+                aggregate_is_eligible = found->eligible;
+                break;
+            }
+            candidate_offset += candidates->candidates.size();
+            if (candidate_offset >= candidates->total_items)
+                break;
+            if (candidates->candidates.empty())
+                return reject(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                "The aggregate candidate page ended before all candidates were read"));
+        }
+        if (!aggregate_is_eligible)
+            return reject(core::Error::make(core::DiagnosticCode::conflict,
+                                            "The selected layout no longer has grounded active support"));
+
+        const auto currentness = struct_aggregate_currentness(aggregate_id);
+        if (!currentness)
+            return reject(currentness.error());
+        const bool partial_layout = candidate_payload->completeness == core::TypeAggregateCompleteness::partial;
+        const bool currentness_matches_layout =
+            partial_layout ? currentness->status == StructAggregateCurrentnessStatus::partial
+                           : currentness->status == StructAggregateCurrentnessStatus::current;
+        if (currentness->revision != pinned_revision || !currentness_matches_layout)
+            return reject(core::Error::make(core::DiagnosticCode::conflict,
+                                            "The selected layout or one of its members is stale or could not be "
+                                            "proven current"));
+        if (candidate_payload->field_hypothesis_ids.size() > core::maximum_type_aggregate_materialization_fields)
+            return reject(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                            "A selected layout may contain at most 1,024 fields"));
+
+        std::vector<core::HypothesisRecord> field_records;
+        field_records.reserve(candidate_payload->field_hypothesis_ids.size());
+        for (const auto& field_id : candidate_payload->field_hypothesis_ids) {
+            const auto field = hypothesis_view->hypothesis(field_id);
+            if (!field)
+                return reject(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                "A selected layout member is no longer available"));
+            field_records.push_back(*field);
+        }
+
+        std::vector<core::TypeAggregateFieldTypeBinding> type_bindings;
+        type_bindings.reserve(field_type_choices.size());
+        const auto all_types = projection_->data_types();
+        const auto all_files = projection_->data_type_files();
+        for (const auto& choice : field_type_choices) {
+            const auto selected_type = projection_->data_type(choice.type_id);
+            if (!selected_type)
+                return reject(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                "A selected field type is not present in this project"));
+            const auto file = std::ranges::find(all_files, selected_type->file_id, &core::DataTypeFileBinding::id);
+            if (selected_type->file_id.empty() || file == all_files.end() ||
+                std::ranges::find(file->type_ids, selected_type->id) == file->type_ids.end())
+                return reject(core::Error::make(core::DiagnosticCode::unsupported,
+                                                "A selected field type has no generated header binding"));
+            type_bindings.push_back(core::TypeAggregateFieldTypeBinding{choice.field_hypothesis_id, *selected_type});
+        }
+
+        const auto type_id = "type.hypothesis-layout." + aggregate_id.value();
+        const auto materialized = core::materialize_type_aggregate(core::TypeAggregateMaterializationInput{
+            *aggregate, field_records, type_id, std::string{type_name}, size, alignment, type_bindings,
+            preserve_unbound_fields_as_bytes, core::generated_cpp_type_header_capabilities});
+        if (!materialized)
+            return reject(materialized.error());
+
+        constexpr std::string_view default_relative_path{"types/hypothesis_layouts.h"};
+        constexpr std::string_view default_file_id{"type-file.hypothesis-layouts"};
+        const auto existing_path = std::ranges::find(all_files, default_relative_path,
+                                                     &core::DataTypeFileBinding::relative_path);
+        std::string file_id = existing_path == all_files.end() ? std::string{default_file_id} : existing_path->id;
+        if (existing_path == all_files.end()) {
+            const auto conflicting_id = std::ranges::find(all_files, default_file_id, &core::DataTypeFileBinding::id);
+            if (conflicting_id != all_files.end())
+                return reject(core::Error::make(core::DiagnosticCode::conflict,
+                                                "The hypothesis layout header identity is already bound to another path"));
+        }
+
+        const auto same_type = [](const core::DataTypeDescriptor& expected_type,
+                                  const core::DataTypeDescriptor& existing_type) {
+            if (expected_type.id != existing_type.id || expected_type.path != existing_type.path ||
+                expected_type.name != existing_type.name || expected_type.kind != existing_type.kind ||
+                expected_type.size != existing_type.size || expected_type.alignment != existing_type.alignment ||
+                expected_type.signed_value != existing_type.signed_value ||
+                expected_type.element_type != existing_type.element_type ||
+                expected_type.element_count != existing_type.element_count ||
+                expected_type.enum_values.size() != existing_type.enum_values.size() ||
+                expected_type.function_signature.has_value() != existing_type.function_signature.has_value() ||
+                expected_type.source_archive != existing_type.source_archive ||
+                expected_type.declaration != existing_type.declaration || expected_type.comment != existing_type.comment ||
+                expected_type.file_id != existing_type.file_id || expected_type.source_priority != existing_type.source_priority ||
+                expected_type.fields.size() != existing_type.fields.size())
+                return false;
+            for (std::size_t index = 0; index < expected_type.fields.size(); ++index) {
+                const auto& left = expected_type.fields[index];
+                const auto& right = existing_type.fields[index];
+                if (left.id != right.id || left.name != right.name || left.type_id != right.type_id ||
+                    left.offset != right.offset || left.length != right.length || left.bit_offset != right.bit_offset ||
+                    left.bit_size != right.bit_size || left.ordinal != right.ordinal || left.comment != right.comment)
+                    return false;
+            }
+            return true;
+        };
+
+        std::vector<core::DataTypeDescriptor> descriptors = materialized->types;
+        for (auto& descriptor : descriptors) {
+            descriptor.file_id = file_id;
+            if (std::ranges::any_of(all_types, [&](const auto& existing) {
+                    return existing.id != descriptor.id && existing.name == descriptor.name;
+                }))
+                return reject(core::Error::make(core::DiagnosticCode::conflict,
+                                                "A generated C++ type name already exists in this project"));
+        }
+        std::size_t existing_descriptor_count{};
+        bool descriptors_match = true;
+        for (const auto& descriptor : descriptors) {
+            const auto existing = projection_->data_type(descriptor.id);
+            if (!existing)
+                continue;
+            ++existing_descriptor_count;
+            descriptors_match = descriptors_match && same_type(descriptor, *existing);
+        }
+        if (existing_descriptor_count != 0U) {
+            const bool binding_matches = existing_path != all_files.end() && existing_path->id == file_id &&
+                                         std::ranges::all_of(descriptors, [&](const auto& descriptor) {
+                                             return std::ranges::find(existing_path->type_ids, descriptor.id) !=
+                                                    existing_path->type_ids.end();
+                                         });
+            if (existing_descriptor_count == descriptors.size() && descriptors_match && binding_matches) {
+                StructAggregateMaterializationPublication publication{
+                    aggregate_id, type_id, std::string{type_name}, std::string{default_relative_path},
+                    candidate_payload->field_hypothesis_ids.size(), materialized->byte_storage_field_count,
+                    materialized->union_group_count, true, pinned_revision};
+                span.attribute("recode.hypothesis.aggregate.field_count",
+                               static_cast<std::int64_t>(publication.field_count));
+                span.result("already_applied");
+                return publication;
+            }
+            return reject(core::Error::make(core::DiagnosticCode::conflict,
+                                            "This aggregate already has a different canonical layout snapshot"));
+        }
+
+        core::DataTypeFileBinding file = existing_path == all_files.end()
+                                             ? core::DataTypeFileBinding{file_id, std::string{default_relative_path}, {}, true}
+                                             : *existing_path;
+        for (const auto& descriptor : descriptors)
+            if (std::ranges::find(file.type_ids, descriptor.id) == file.type_ids.end())
+                file.type_ids.push_back(descriptor.id);
+
+        const auto correlation = core::CorrelationId{core::make_identifier("hypothesis-layout", next_operation_++)};
+        std::vector<core::events::EventDraft> events;
+        events.reserve(descriptors.size() + 1U);
+        for (std::size_t index = 0; index < descriptors.size(); ++index) {
+            descriptors[index].revision = state_.revision.value + index + 1U;
+            events.push_back(core::events::type_state_changed(config_.id, descriptors[index], correlation));
+        }
+        file.revision = state_.revision.value + descriptors.size() + 1U;
+        events.push_back(core::events::type_file_state_changed(config_.id, file, correlation));
+        const auto committed = commit(events, pinned_revision);
+        if (!committed)
+            return reject(committed.error());
+
+        StructAggregateMaterializationPublication publication{
+            aggregate_id, type_id, std::string{type_name}, std::string{default_relative_path},
+            candidate_payload->field_hypothesis_ids.size(), materialized->byte_storage_field_count,
+            materialized->union_group_count, false, committed->committed_revision};
+        span.attribute("recode.hypothesis.aggregate.field_count", static_cast<std::int64_t>(publication.field_count));
+        span.attribute("recode.hypothesis.aggregate.byte_storage_field_count",
+                       static_cast<std::int64_t>(publication.byte_storage_field_count));
+        span.attribute("recode.hypothesis.aggregate.union_group_count",
+                       static_cast<std::int64_t>(publication.union_group_count));
+        span.attribute("recode.hypothesis.aggregate.revision", static_cast<std::int64_t>(publication.revision.value));
+        span.result("materialized");
+        return publication;
+    }
+
+    /// Shares exact field enumeration, factored route support, and atomic event publication for both aggregate claims.
     /// @param root Stable nominated type subject used as the aggregate identity and field-query origin.
     /// @param scope Exact resource/history scope required for the aggregate and every included field.
     /// @param completeness Partial observation or complete membership claim requested by the caller.
@@ -2586,7 +3289,7 @@ public:
         const core::StructFieldQueryTarget target{
             core::TypeOccurrenceRef{root, core::TypeInterpretationLevel::pointee}};
         std::map<std::string, core::HypothesisRecord> fields_by_id;
-        std::vector<std::vector<std::vector<std::string>>> field_route_choices;
+        std::map<std::string, std::set<std::vector<std::string>>> route_proofs_by_subject;
         std::optional<std::size_t> expected_total;
         std::optional<std::string> read_set_fingerprint;
         std::optional<std::string> enumeration_fingerprint;
@@ -2658,10 +3361,7 @@ public:
                     continue;
                 }
 
-                std::vector<std::vector<std::string>> route_choices;
-                if (record.identity.subject == root) {
-                    route_choices.push_back({});
-                } else {
+                if (record.identity.subject != root) {
                     for (const auto& type_route : candidate.type_routes) {
                         const auto& proof = type_route.proof;
                         if (!type_route.condition_context.empty() || !proof.guard_expressions.empty() ||
@@ -2673,12 +3373,12 @@ public:
                             relation_ids.push_back(relation_id.value());
                         std::ranges::sort(relation_ids);
                         relation_ids.erase(std::unique(relation_ids.begin(), relation_ids.end()), relation_ids.end());
-                        route_choices.push_back(std::move(relation_ids));
+                        if (!relation_ids.empty())
+                            route_proofs_by_subject[record.identity.subject.value()].insert(std::move(relation_ids));
                     }
                 }
-                std::ranges::sort(route_choices);
-                route_choices.erase(std::unique(route_choices.begin(), route_choices.end()), route_choices.end());
-                if (route_choices.empty()) {
+                if (record.identity.subject != root &&
+                    !route_proofs_by_subject.contains(record.identity.subject.value())) {
                     if (claims_complete_membership) {
                         span.fail("Complete aggregate enumeration includes a field without an exact SameType route");
                         return std::unexpected(core::Error::make(
@@ -2699,8 +3399,6 @@ public:
                         core::DiagnosticCode::event_corrupt,
                         "The structure field query returned conflicting records for one field hypothesis"));
                 }
-                if (inserted)
-                    field_route_choices.push_back(std::move(route_choices));
             }
 
             if (offset + page->fields.size() >= page->total_items)
@@ -2736,30 +3434,117 @@ public:
                 "Inspect the field query and provide a supported exact SameType route or field observation."));
         }
 
-        // Enumerate distinct unions of one complete route per member; exceeding the cap rejects the whole proposal.
-        std::set<std::vector<std::string>> route_combinations{{}};
-        for (const auto& choices : field_route_choices) {
-            std::set<std::vector<std::string>> next_combinations;
-            for (const auto& prefix : route_combinations)
-                for (const auto& choice : choices) {
-                    auto combined = prefix;
-                    for (const auto& relation_id : choice) {
-                        const auto insertion = std::lower_bound(combined.begin(), combined.end(), relation_id);
-                        if (insertion == combined.end() || *insertion != relation_id)
-                            combined.insert(insertion, relation_id);
-                    }
-                    next_combinations.insert(std::move(combined));
-                    if (next_combinations.size() > core::maximum_type_aggregate_support_routes) {
-                        span.attribute("recode.hypothesis.aggregate.route_budget_exceeded", true);
-                        span.fail("Partial aggregate SameType route combinations exceeded their bounded budget");
+        // Factor the conjunction of field reachability from each subject's OR of exact SameType routes. Each
+        // root-to-subject proposition keeps its own route recipes, so aggregate proof count grows with subjects and
+        // routes instead of their Cartesian product.
+        std::map<std::string, core::HypothesisRecord> route_certificates_by_subject;
+        std::vector<core::DerivationRecord> route_derivations;
+        std::vector<core::events::HypothesisSupportActivation> route_activations;
+        for (const auto& [subject, routes] : route_proofs_by_subject) {
+            const core::SubjectRef member_subject{subject};
+            auto certificate = core::create_same_type_hypothesis_record(
+                core::SameTypeHypothesisPayload{
+                    core::TypeOccurrenceRef{root, core::TypeInterpretationLevel::pointee},
+                    core::TypeOccurrenceRef{member_subject, core::TypeInterpretationLevel::pointee}, std::nullopt,
+                    core::GuardPrecision::exact, {}},
+                scope);
+            if (!certificate) {
+                span.fail("A factored SameType route certificate could not be constructed");
+                return std::unexpected(certificate.error());
+            }
+            const auto existing_certificate = view->hypothesis(certificate->id);
+            if (existing_certificate &&
+                (existing_certificate->canonical_key != certificate->canonical_key ||
+                 existing_certificate->identity != certificate->identity)) {
+                span.fail("A transitive SameType route identity maps to conflicting immutable content");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A SameType route certificate ID resolves to different immutable relation content"));
+            }
+            route_certificates_by_subject.emplace(subject, *certificate);
+
+            // A supported direct root/member edge is already sufficient. Its other component routes can pass through
+            // another edge in this same set and create circular proof dependencies because SameType is symmetric.
+            const std::vector<std::string> direct_route{certificate->id.value()};
+            if (existing_certificate && routes.contains(direct_route))
+                continue;
+
+            for (const auto& route : routes) {
+                // Reusing the conclusion itself as its premise would create a self-supporting route recipe.
+                if (std::ranges::find(route, certificate->id.value()) != route.end())
+                    continue;
+                std::vector<core::HypothesisRecord> premise_records;
+                premise_records.reserve(route.size());
+                bool route_uses_factored_premise{};
+                for (const auto& relation_id : route) {
+                    const auto relation = view->hypothesis(core::HypothesisId{relation_id});
+                    if (!relation) {
+                        span.fail("A SameType route premise disappeared from the pinned hypothesis view");
                         return std::unexpected(core::Error::make(
                             core::DiagnosticCode::resource_unavailable,
-                            "Too many independent SameType proof combinations are available for one aggregate",
-                            "Reduce the route alternatives or publish the aggregate after narrowing the type "
-                            "component."));
+                            "A required SameType route is not available in the current hypothesis snapshot"));
                     }
+                    const auto supporting = view->supporting_derivations(relation->id, 0U, 64U);
+                    if (!supporting) {
+                        span.fail("A SameType route premise support index could not be read");
+                        return std::unexpected(supporting.error());
+                    }
+                    // Avoid depending on a route certificate whose own alternatives could point back into this batch.
+                    if (supporting->total_items > supporting->derivation_ids.size() ||
+                        std::ranges::any_of(supporting->derivation_ids, [&](const auto& derivation_id) {
+                            const auto derivation = view->derivation(derivation_id);
+                            return derivation && derivation->recipe_key.starts_with(
+                                                     core::type_aggregate_same_type_route_rule_version);
+                        })) {
+                        route_uses_factored_premise = true;
+                        break;
+                    }
+                    premise_records.push_back(*relation);
                 }
-            route_combinations = std::move(next_combinations);
+                if (route_uses_factored_premise)
+                    continue;
+                const auto derivation = core::create_type_aggregate_same_type_route_derivation(
+                    core::TypeAggregateSameTypeRouteInput{*certificate, premise_records});
+                if (!derivation) {
+                    span.fail("An exact SameType route failed typed route-certificate validation");
+                    return std::unexpected(derivation.error());
+                }
+                const auto existing_derivation = view->derivation(derivation->id);
+                if (existing_derivation && *existing_derivation != *derivation) {
+                    span.fail("A SameType route derivation ID maps to different immutable proof content");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "A SameType route derivation ID resolves to different immutable proof content"));
+                }
+                if (!existing_derivation)
+                    route_derivations.push_back(*derivation);
+                if (!existing_derivation || view->active_activations_of(derivation->id).empty()) {
+                    const auto activation_id = core::SupportActivationId{
+                        "type-aggregate-same-type-route:v1:" + derivation->id.value() + ":revision:" +
+                        std::to_string(pinned_revision.value)};
+                    route_activations.emplace_back(core::events::HypothesisSupportActivation{derivation->id,
+                                                                                              activation_id});
+                }
+            }
+        }
+
+        for (const auto& [field_id, field] : fields_by_id) {
+            static_cast<void>(field_id);
+            if (field.identity.subject == root)
+                continue;
+            if (!route_certificates_by_subject.contains(field.identity.subject.value())) {
+                span.fail("A selected field subject has no factored root-to-subject SameType route");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "A field's type subject has no complete exact route to the nominated aggregate subject"));
+            }
+        }
+
+        std::vector<core::HypothesisRecord> route_relation_records;
+        route_relation_records.reserve(route_certificates_by_subject.size());
+        for (const auto& [subject, certificate] : route_certificates_by_subject) {
+            static_cast<void>(subject);
+            route_relation_records.push_back(certificate);
         }
 
         std::vector<core::HypothesisRecord> field_records;
@@ -2784,30 +3569,24 @@ public:
         }
 
         std::vector<core::DerivationRecord> recipes;
-        recipes.reserve(route_combinations.size());
-        for (const auto& combination : route_combinations) {
-            std::vector<core::HypothesisRecord> relation_records;
-            relation_records.reserve(combination.size());
-            for (const auto& relation_id : combination) {
-                const auto relation = view->hypothesis(core::HypothesisId{relation_id});
-                if (!relation) {
-                    span.fail("A SameType route premise disappeared from the pinned hypothesis view");
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "A required SameType route is not available in the current hypothesis snapshot"));
-                }
-                relation_records.push_back(*relation);
-            }
-            const auto recipe = core::create_type_aggregate_support_derivation(
-                core::TypeAggregateSupportInput{*aggregate, field_records, relation_records});
-            if (!recipe) {
-                span.fail("A collected SameType route could not prove the exact aggregate field set");
-                return std::unexpected(recipe.error());
-            }
-            recipes.push_back(*recipe);
+        recipes.reserve(1U);
+        const auto aggregate_recipe = core::create_type_aggregate_support_derivation(
+            core::TypeAggregateSupportInput{*aggregate, field_records, route_relation_records});
+        if (!aggregate_recipe) {
+            span.fail("Factored SameType route certificates could not prove the exact aggregate field set");
+            return std::unexpected(aggregate_recipe.error());
         }
+        recipes.push_back(*aggregate_recipe);
 
         std::vector<core::events::HypothesisEvent> events;
+        for (const auto& certificate : route_relation_records)
+            if (!view->hypothesis(certificate.id))
+                events.emplace_back(certificate);
+        for (const auto& derivation : route_derivations)
+            events.emplace_back(derivation);
+        for (const auto& activation : route_activations)
+            events.emplace_back(activation);
+
         const auto existing_aggregate = view->hypothesis(aggregate->id);
         if (existing_aggregate &&
             (existing_aggregate->id != aggregate->id || existing_aggregate->canonical_key != aggregate->canonical_key ||
@@ -2852,6 +3631,8 @@ public:
         span.attribute("recode.hypothesis.aggregate.support_recipe_count", static_cast<std::int64_t>(recipes.size()));
         span.attribute("recode.hypothesis.aggregate.explicit_union_group_count",
                        static_cast<std::int64_t>(explicit_union_member_groups.size()));
+        span.attribute("recode.hypothesis.aggregate.route_certificate_count",
+                       static_cast<std::int64_t>(route_relation_records.size()));
         span.attribute("recode.hypothesis.aggregate.read_set_fingerprint_available", read_set_fingerprint.has_value());
         span.attribute("recode.hypothesis.aggregate.completeness",
                        claims_complete_membership ? "complete_enumeration" : "partial");
@@ -2870,6 +3651,8 @@ public:
                                         static_cast<std::int64_t>(explicit_union_member_groups.size())},
                        telemetry::Field{"recode.hypothesis.aggregate.support_recipe_count",
                                         static_cast<std::int64_t>(recipes.size())},
+                       telemetry::Field{"recode.hypothesis.aggregate.route_certificate_count",
+                                        static_cast<std::int64_t>(route_relation_records.size())},
                        telemetry::Field{"recode.hypothesis.aggregate.read_set_fingerprint_available",
                                         read_set_fingerprint.has_value()},
                        telemetry::Field{"recode.hypothesis.aggregate.already_applied", events.empty()}});
@@ -3419,10 +4202,25 @@ public:
             span.fail("Function-entry struct field inference rejected its captured DFG");
             return std::unexpected(function_entry_field_inference.error());
         }
+        const auto function_entry_array_inference =
+            core::derive_function_entry_array_fields(candidate_id, *current_body_payload, data_flow_id, *cfg_payload,
+                                                      *data_flow_payload, candidate->identity.scope, 4096U);
+        if (!function_entry_array_inference) {
+            span.fail("Function-entry array inference rejected its captured DFG");
+            return std::unexpected(function_entry_array_inference.error());
+        }
         span.attribute("recode.hypothesis.function_entry_struct_field_count",
                        static_cast<std::int64_t>(function_entry_field_inference->candidates.size()));
         span.attribute("recode.hypothesis.function_entry_struct_field_access_count",
                        static_cast<std::int64_t>(function_entry_field_inference->access_observation_count));
+        span.attribute("recode.hypothesis.function_entry_array_field_count",
+                       static_cast<std::int64_t>(function_entry_array_inference->candidates.size()));
+        span.attribute("recode.hypothesis.function_entry_array_field_access_count",
+                       static_cast<std::int64_t>(function_entry_array_inference->access_observation_count));
+        span.attribute("recode.hypothesis.function_entry_array_field_evidence_complete",
+                       function_entry_array_inference->evidence_complete);
+        span.attribute("recode.hypothesis.function_entry_array_field_budget_exceeded",
+                       function_entry_array_inference->budget_exceeded);
 
         // One condition record represents each distinct DFG value consumed by a captured native CBRANCH. Edge
         // polarity is deliberately retained in the CFG and is not guessed into this source-value expression.
@@ -3651,9 +4449,9 @@ public:
         std::set<core::HypothesisId> unique_call_target_ids;
         if (!data_flow_payload->abi_high_call_target_binding_budget_exceeded) {
             for (const auto& row : data_flow_payload->abi_high_call_target_candidates) {
-                const auto target_entry = core::direct_call_target_entry(*data_flow_payload, row);
+                const auto target_entry = core::resolved_call_target_entry(*data_flow_payload, row);
                 if (!target_entry) {
-                    span.fail("A validated raw-to-High call target failed direct-entry interpretation");
+                    span.fail("A validated raw-to-High call target failed exact-entry interpretation");
                     return std::unexpected(target_entry.error());
                 }
                 if (!*target_entry)
@@ -3668,8 +4466,8 @@ public:
                         core::decode_function_body_subject(target_body_record->identity.subject);
                     const auto target_body =
                         core::decode_function_body_hypothesis_payload(target_body_record->identity.payload_key);
-                    // Interval lookup can also return a body that merely covers the address; a direct call resolves
-                    // only to a candidate whose exact entry and resource match the constant target.
+                    // Interval lookup can also return a body that merely covers the address; target resolution joins
+                    // only an exact-entry candidate in the same artifact and semantic scope.
                     if (!target_subject || !target_body || target_subject->resource_identity != artifact_key ||
                         target_subject->entry != **target_entry || target_body->entry != **target_entry ||
                         target_body_record->identity.scope != candidate->identity.scope)
@@ -3678,6 +4476,7 @@ public:
                     const auto& raw = data_flow_payload->raw_low_pcode[row.raw_call_observation_index];
                     const bool native_fspec_target =
                         row.evidence_kind == core::AbiHighCallTargetEvidenceKind::native_function_spec;
+                    const bool indirect_call = raw.operation.opcode == core::PcodeOpcode::call_ind;
                     const auto target_storage_pieces =
                         native_fspec_target ? std::vector<core::StorageLocation>{raw.operation.inputs.front()}
                                             : row.matched_storage_pieces;
@@ -3688,26 +4487,31 @@ public:
                         row.raw_call_observation_index,
                         row.high_operation_id,
                         row.high_target_value_id,
-                        core::CallTargetKind::direct,
+                        indirect_call ? core::CallTargetKind::indirect : core::CallTargetKind::direct,
                         **target_entry,
                         target_body_id,
                         target_storage_pieces,
-                        std::string{native_fspec_target ? core::direct_call_target_native_fspec_rule_version
-                                                        : core::direct_call_target_rule_version}};
+                        std::string{indirect_call       ? core::indirect_call_target_constant_rule_version
+                                    : native_fspec_target ? core::direct_call_target_native_fspec_rule_version
+                                                          : core::direct_call_target_rule_version}};
                     const auto record = core::create_call_target_hypothesis_record(payload, candidate->identity.scope);
                     if (!record) {
-                        span.fail("A direct call-target candidate could not be encoded as a durable proposition");
+                        span.fail("A resolved call-target candidate could not be encoded as a durable proposition");
                         return std::unexpected(record.error());
                     }
                     if (!unique_call_target_ids.insert(record->id).second)
                         continue;
                     const std::string recipe_key =
-                        native_fspec_target
-                            ? "native-no-prototype-fspec-call-target.v1:" + graph_records->export_fingerprint + ":" +
+                        indirect_call
+                            ? "native-indirect-constant-call-target.v1:" + graph_records->export_fingerprint + ":" +
                                   std::to_string(row.high_operation_id) + ":" +
                                   std::to_string(row.high_target_value_id) + ":" + target_body_id.value()
-                            : "native-direct-call-target.v1:" + graph_records->export_fingerprint + ":" +
-                                  target_body_id.value();
+                            : native_fspec_target
+                                ? "native-no-prototype-fspec-call-target.v1:" + graph_records->export_fingerprint + ":" +
+                                      std::to_string(row.high_operation_id) + ":" +
+                                      std::to_string(row.high_target_value_id) + ":" + target_body_id.value()
+                                : "native-direct-call-target.v1:" + graph_records->export_fingerprint + ":" +
+                                      target_body_id.value();
                     const auto derivation = core::DerivationRecord::create(
                         record->id, recipe_key, {data_flow_id, target_body_id}, candidate->identity.scope);
                     const auto existing_record = view->hypothesis(record->id);
@@ -3782,6 +4586,19 @@ public:
         std::vector<CallEndpointStructFieldSupport> call_endpoint_struct_field_supports;
         std::set<core::HypothesisId> unique_call_endpoint_struct_field_ids;
         std::set<core::DerivationId> unique_call_endpoint_struct_field_recipe_ids;
+        struct CallEndpointArrayFieldSupport final {
+            /// Immutable indexed-member proposition derived from one exact endpoint access graph.
+            core::HypothesisRecord record;
+            /// Independent access-site proof; its premises retain the endpoint, DFG, and pointee SameType route.
+            core::DerivationRecord derivation;
+            /// Existing proposition when another graph export already published the same stable candidate.
+            std::optional<core::HypothesisRecord> existing_record;
+            /// Existing proof recipe when the exact access site was already supported in project history.
+            std::optional<core::DerivationRecord> existing_derivation;
+        };
+        std::vector<CallEndpointArrayFieldSupport> call_endpoint_array_field_supports;
+        std::set<core::HypothesisId> unique_call_endpoint_array_field_ids;
+        std::set<core::DerivationId> unique_call_endpoint_array_field_recipe_ids;
         constexpr std::size_t maximum_endpoint_targets{1024U};
         constexpr std::size_t maximum_endpoint_dependency_items_per_target{256U};
         constexpr std::size_t maximum_endpoint_graph_pairs{256U};
@@ -3790,6 +4607,7 @@ public:
         std::size_t endpoint_targets{};
         std::size_t endpoint_graph_pairs{};
         std::size_t incomplete_endpoint_graph_pair_count{};
+        std::size_t incomplete_array_graph_pair_count{};
         std::size_t incomplete_call_return_graph_pair_count{};
         bool endpoint_budget_exceeded{};
         constexpr core::AbiCallReturnEndpointBindingLimits call_return_endpoint_limits{250'000U, 10'000U};
@@ -3832,7 +4650,10 @@ public:
                 }
                 if (!unique_call_return_endpoint_ids.insert(record->id).second)
                     continue;
-                if (call_endpoint_supports.size() + call_return_endpoint_supports.size() >= maximum_endpoint_rows) {
+                if (call_endpoint_supports.size() + call_return_endpoint_supports.size() +
+                        call_endpoint_pointee_type_supports.size() + call_endpoint_struct_field_supports.size() +
+                        call_endpoint_array_field_supports.size() >=
+                    maximum_endpoint_rows) {
                     endpoint_budget_exceeded = true;
                     break;
                 }
@@ -3879,7 +4700,8 @@ public:
                 if (!unique_call_endpoint_pointee_type_ids.insert(type_support.hypothesis.id).second)
                     return {};
                 if (call_endpoint_supports.size() + call_return_endpoint_supports.size() +
-                        call_endpoint_pointee_type_supports.size() >=
+                        call_endpoint_pointee_type_supports.size() + call_endpoint_struct_field_supports.size() +
+                        call_endpoint_array_field_supports.size() >=
                     maximum_endpoint_rows) {
                     endpoint_budget_exceeded = true;
                     return {};
@@ -3956,7 +4778,8 @@ public:
                         continue;
                     const auto pending_support_count =
                         call_endpoint_supports.size() + call_return_endpoint_supports.size() +
-                        call_endpoint_pointee_type_supports.size() + call_endpoint_struct_field_supports.size();
+                        call_endpoint_pointee_type_supports.size() + call_endpoint_struct_field_supports.size() +
+                        call_endpoint_array_field_supports.size();
                     if (pending_support_count >= maximum_endpoint_rows) {
                         endpoint_budget_exceeded = true;
                         return {};
@@ -3973,6 +4796,57 @@ public:
                     unique_call_endpoint_struct_field_ids.insert(field.hypothesis.id);
                     call_endpoint_struct_field_supports.push_back(CallEndpointStructFieldSupport{
                         field.hypothesis, derivation, existing_record, existing_derivation});
+                }
+            }
+            return {};
+        };
+        /// Stages durable indexed-member candidates only when each access has an exact bounded proof recipe.
+        /// @param endpoint_record Newly validated ABI call boundary proposition.
+        /// @param endpoint_payload Exact caller/callee value identities used to derive the boundary.
+        /// @param callee_graph Retained callee DFG carrying endpoint-rooted affine memory accesses.
+        /// @return Success after staging all complete candidates, or an error that aborts the graph transaction.
+        const auto append_call_endpoint_array_field_supports =
+            [&](const core::HypothesisRecord& endpoint_record,
+                const core::AbiCallEndpointBindingHypothesisPayload& endpoint_payload,
+                const core::FunctionDataFlowGraphPayload& callee_graph) -> core::Result<void> {
+            const auto inferred = core::derive_abi_call_endpoint_array_fields(
+                endpoint_record.id, endpoint_payload, callee_graph, candidate->identity.scope, 4096U);
+            if (!inferred) {
+                span.fail("ABI endpoint array inference failed its bounded graph-evidence check");
+                return std::unexpected(inferred.error());
+            }
+            if (!inferred->evidence_complete) {
+                ++incomplete_array_graph_pair_count;
+                return {};
+            }
+            if (inferred->budget_exceeded) {
+                endpoint_budget_exceeded = true;
+                return {};
+            }
+            for (const auto& array_candidate : inferred->candidates) {
+                for (const auto& derivation : array_candidate.derivations) {
+                    if (!unique_call_endpoint_array_field_recipe_ids.insert(derivation.id).second)
+                        continue;
+                    const auto pending_support_count =
+                        call_endpoint_supports.size() + call_return_endpoint_supports.size() +
+                        call_endpoint_pointee_type_supports.size() + call_endpoint_struct_field_supports.size() +
+                        call_endpoint_array_field_supports.size();
+                    if (pending_support_count >= maximum_endpoint_rows) {
+                        endpoint_budget_exceeded = true;
+                        return {};
+                    }
+                    const auto existing_record = view->hypothesis(array_candidate.hypothesis.id);
+                    const auto existing_derivation = view->derivation(derivation.id);
+                    if ((existing_record && existing_record->canonical_key != array_candidate.hypothesis.canonical_key) ||
+                        (existing_derivation && *existing_derivation != derivation)) {
+                        span.fail("Stable ABI array candidate or access recipe collided with different evidence");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "An ABI-derived array candidate or recipe ID is attached to different graph content"));
+                    }
+                    unique_call_endpoint_array_field_ids.insert(array_candidate.hypothesis.id);
+                    call_endpoint_array_field_supports.push_back(CallEndpointArrayFieldSupport{
+                        array_candidate.hypothesis, derivation, existing_record, existing_derivation});
                 }
             }
             return {};
@@ -4077,7 +4951,9 @@ public:
                         }
                         if (!unique_call_endpoint_ids.insert(endpoint_record->id).second)
                             continue;
-                        if (call_endpoint_supports.size() + call_return_endpoint_supports.size() >=
+                        if (call_endpoint_supports.size() + call_return_endpoint_supports.size() +
+                                call_endpoint_pointee_type_supports.size() + call_endpoint_struct_field_supports.size() +
+                                call_endpoint_array_field_supports.size() >=
                             maximum_endpoint_rows) {
                             endpoint_budget_exceeded = true;
                             break;
@@ -4113,6 +4989,10 @@ public:
                                 *endpoint_record, endpoint_payload, *callee_graph_payload);
                             !inferred)
                             return std::unexpected(inferred.error());
+                        if (const auto inferred = append_call_endpoint_array_field_supports(
+                                *endpoint_record, endpoint_payload, *callee_graph_payload);
+                            !inferred)
+                            return std::unexpected(inferred.error());
                         if (endpoint_budget_exceeded)
                             break;
                     }
@@ -4141,6 +5021,9 @@ public:
                 call_endpoint_struct_field_supports.clear();
                 unique_call_endpoint_struct_field_ids.clear();
                 unique_call_endpoint_struct_field_recipe_ids.clear();
+                call_endpoint_array_field_supports.clear();
+                unique_call_endpoint_array_field_ids.clear();
+                unique_call_endpoint_array_field_recipe_ids.clear();
                 break;
             }
             if (!has_callee_graph) {
@@ -4253,7 +5136,9 @@ public:
                         }
                         if (!unique_call_endpoint_ids.insert(endpoint_record->id).second)
                             continue;
-                        if (call_endpoint_supports.size() + call_return_endpoint_supports.size() >=
+                        if (call_endpoint_supports.size() + call_return_endpoint_supports.size() +
+                                call_endpoint_pointee_type_supports.size() + call_endpoint_struct_field_supports.size() +
+                                call_endpoint_array_field_supports.size() >=
                             maximum_endpoint_rows) {
                             endpoint_budget_exceeded = true;
                             break;
@@ -4288,6 +5173,10 @@ public:
                                 *endpoint_record, endpoint_payload, *data_flow_payload);
                             !inferred)
                             return std::unexpected(inferred.error());
+                        if (const auto inferred = append_call_endpoint_array_field_supports(
+                                *endpoint_record, endpoint_payload, *data_flow_payload);
+                            !inferred)
+                            return std::unexpected(inferred.error());
                         if (endpoint_budget_exceeded)
                             break;
                     }
@@ -4310,6 +5199,9 @@ public:
                 call_endpoint_struct_field_supports.clear();
                 unique_call_endpoint_struct_field_ids.clear();
                 unique_call_endpoint_struct_field_recipe_ids.clear();
+                call_endpoint_array_field_supports.clear();
+                unique_call_endpoint_array_field_ids.clear();
+                unique_call_endpoint_array_field_recipe_ids.clear();
             }
         }
         span.attribute("recode.hypothesis.abi_call_endpoint_incomplete_graph_pair_count",
@@ -4325,6 +5217,12 @@ public:
                        static_cast<std::int64_t>(unique_call_endpoint_struct_field_ids.size()));
         span.attribute("recode.hypothesis.abi_call_endpoint_struct_field_recipe_count",
                        static_cast<std::int64_t>(call_endpoint_struct_field_supports.size()));
+        span.attribute("recode.hypothesis.abi_call_endpoint_array_field_hypothesis_count",
+                       static_cast<std::int64_t>(unique_call_endpoint_array_field_ids.size()));
+        span.attribute("recode.hypothesis.abi_call_endpoint_array_field_recipe_count",
+                       static_cast<std::int64_t>(call_endpoint_array_field_supports.size()));
+        span.attribute("recode.hypothesis.abi_call_endpoint_array_incomplete_graph_pair_count",
+                       static_cast<std::int64_t>(incomplete_array_graph_pair_count));
         span.attribute("recode.hypothesis.abi_call_return_endpoint_incomplete_graph_pair_count",
                        static_cast<std::int64_t>(incomplete_call_return_graph_pair_count));
         span.attribute("recode.hypothesis.abi_call_return_endpoint_hypothesis_count",
@@ -4335,7 +5233,9 @@ public:
                        call_target_supports.size() * 3U + call_endpoint_supports.size() * 3U +
                        call_return_endpoint_supports.size() * 3U + call_endpoint_pointee_type_supports.size() * 3U +
                        call_endpoint_struct_field_supports.size() * 3U +
-                       function_entry_field_inference->candidates.size() * 3U);
+                       call_endpoint_array_field_supports.size() * 3U +
+                       function_entry_field_inference->candidates.size() * 3U +
+                       function_entry_array_inference->candidates.size() * 3U);
         if (!existing_high_cfg)
             events.emplace_back(std::move(graph_records->high_cfg));
         if (!existing_high_cfg_derivation)
@@ -4379,6 +5279,35 @@ public:
                 if (view->active_activations_of(derivation.id).empty()) {
                     const core::SupportActivationId activation{
                         "native-function-entry-struct-field:" + derivation.id.value() + ":r" +
+                        std::to_string(view->revision().value)};
+                    events.emplace_back(core::events::HypothesisSupportActivation{derivation.id, activation});
+                }
+            }
+        }
+        // Entry-array propositions follow their exact graph owners and keep each affine access as independent proof.
+        for (const auto& candidate_array : function_entry_array_inference->candidates) {
+            const auto existing_array = view->hypothesis(candidate_array.hypothesis.id);
+            if (existing_array && existing_array->canonical_key != candidate_array.hypothesis.canonical_key) {
+                span.fail("Function-entry array identity collided with different member content");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "One function-entry array hypothesis ID is attached to different payloads"));
+            }
+            if (!existing_array)
+                events.emplace_back(candidate_array.hypothesis);
+            for (const auto& derivation : candidate_array.derivations) {
+                const auto existing_derivation = view->derivation(derivation.id);
+                if (existing_derivation && *existing_derivation != derivation) {
+                    span.fail("Function-entry array support recipe collided with different access evidence");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "One function-entry array derivation ID is attached to different evidence"));
+                }
+                if (!existing_derivation)
+                    events.emplace_back(derivation);
+                if (view->active_activations_of(derivation.id).empty()) {
+                    const core::SupportActivationId activation{
+                        "native-function-entry-array-field:" + derivation.id.value() + ":r" +
                         std::to_string(view->revision().value)};
                     events.emplace_back(core::events::HypothesisSupportActivation{derivation.id, activation});
                 }
@@ -4445,6 +5374,21 @@ public:
             if (view->active_activations_of(support.derivation.id).empty()) {
                 const core::SupportActivationId activation{
                     "native-abi-endpoint-pointee-same-type:" + support.derivation.id.value() + ":r" +
+                    std::to_string(view->revision().value)};
+                events.emplace_back(core::events::HypothesisSupportActivation{support.derivation.id, activation});
+            }
+        }
+        // Array candidates follow the endpoint, graph, and scoped SameType owners; their exact access recipe keeps
+        // pointer arithmetic and unknown extents as alternatives instead of turning a sample into a scalar field.
+        std::set<core::HypothesisId> emitted_array_field_hypotheses;
+        for (const auto& support : call_endpoint_array_field_supports) {
+            if (!support.existing_record && emitted_array_field_hypotheses.insert(support.record.id).second)
+                events.emplace_back(support.record);
+            if (!support.existing_derivation)
+                events.emplace_back(support.derivation);
+            if (view->active_activations_of(support.derivation.id).empty()) {
+                const core::SupportActivationId activation{
+                    "native-abi-endpoint-array-field:" + support.derivation.id.value() + ":r" +
                     std::to_string(view->revision().value)};
                 events.emplace_back(core::events::HypothesisSupportActivation{support.derivation.id, activation});
             }
@@ -4733,16 +5677,40 @@ public:
     }
 
     /// Runs the project analysis lifecycle and commits the selected analyzer results.
-    /// @param selected_options Optional analysis settings selected by the caller.
-    [[nodiscard]] core::Result<AnalysisSummary> analyze_impl(std::optional<legacy::AnalysisOptions> selected_options) {
+    /// @param selected_options Optional compatibility-profile settings selected by the caller.
+    /// @param trigger_batch Optional new-event batch for native-only incremental scheduling.
+    /// @param include_legacy_profile Whether this run also executes compatibility analyzers.
+    [[nodiscard]] core::Result<AnalysisSummary>
+    analyze_impl(std::optional<legacy::AnalysisOptions> selected_options,
+                 std::optional<core::events::EventBatch> trigger_batch = std::nullopt,
+                 bool include_legacy_profile = true) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.analysis", operation_id, telemetry::SpanKind::internal, "analysis"};
         span.attribute("recode.program.id", config_.id.value());
-        std::scoped_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
+        // The coordinator releases this mutex during native and legacy analysis, so one lifecycle status prevents a
+        // second run from racing publication against the first run's pinned inputs.
+        if (state_.status == ProjectStatus::analyzing) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::conflict, "Another project analysis run is still active",
+                "Wait for the current analysis run to finish before starting another run.");
+            span.fail(error, "analysis_already_active");
+            return std::unexpected(error);
+        }
+        if (state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "Project is closing or closed",
+                                                 "Open the project again before starting analysis.");
+            span.fail(error, "project_closing");
+            return std::unexpected(error);
+        }
         // The coordinator borrows this callback so every analysis mutation uses the session commit lane.
-        const auto commit_callback = [this](std::span<const core::events::EventDraft> drafts,
-                                            std::optional<core::Revision> expected) {
+        const auto commit_callback = [this, &lock](std::span<const core::events::EventDraft> drafts,
+                                                   std::optional<core::Revision> expected) {
+            // The terminal-state guard can run during exception unwinding after analyzer work released this lane.
+            if (!lock.owns_lock())
+                lock.lock();
             return commit(drafts, expected);
         };
         // Analysis results use the typed hypothesis preflight but append alongside compatibility facts only once.
@@ -4752,9 +5720,48 @@ public:
                                              const core::CorrelationId& correlation) {
             return publish_analysis_batch_locked(drafts, events, expected, correlation);
         };
-        return project_analysis::AnalysisCoordinator::run(
-            config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
-            std::move(selected_options), operation_id, span, commit_callback, publish_callback);
+        const auto unlock_commit_lane = [&lock] {
+            if (lock.owns_lock())
+                lock.unlock();
+        };
+        const auto relock_commit_lane = [&lock] {
+            if (!lock.owns_lock())
+                lock.lock();
+        };
+        auto operation = std::make_shared<core::contracts::OperationControl>();
+        active_analysis_operation_ = operation;
+        analysis_running_ = true;
+        core::Result<AnalysisSummary> result = std::unexpected(
+            core::Error::make(core::DiagnosticCode::unknown, "Analysis coordinator did not return a result"));
+        try {
+            result = project_analysis::AnalysisCoordinator::run(
+                config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
+                std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
+                commit_callback, publish_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation);
+        } catch (const std::exception& error) {
+            if (!lock.owns_lock())
+                lock.lock();
+            span.exception("std.exception", error.what());
+            result = std::unexpected(core::Error::make(
+                core::DiagnosticCode::unknown, "Analysis coordinator raised an exception",
+                std::string{error.what()}.substr(0U, 512U)));
+        } catch (...) {
+            if (!lock.owns_lock())
+                lock.lock();
+            span.exception("unknown", "Analysis coordinator raised a non-standard exception");
+            result = std::unexpected(
+                core::Error::make(core::DiagnosticCode::unknown, "Analysis coordinator raised a non-standard exception"));
+        }
+        analysis_running_ = false;
+        active_analysis_operation_.reset();
+        analysis_finished_.notify_all();
+        // A failed attempt is retryable once the coordinator has returned and this caller again owns the session lane.
+        if (!result && state_.status == ProjectStatus::analyzing)
+            state_.status = ProjectStatus::ready;
+        // A manual pass may have overlapped a queued delta and caused that worker to defer its retained trigger batch.
+        if (include_legacy_profile)
+            schedule_pending_automatic_analysis();
+        return result;
     }
     /// Queues native decompilation of one current function snapshot at the requested priority.
     ///
@@ -5273,6 +6280,229 @@ private:
           analyzer_registry_(std::make_shared<recode::runtime::analysis::AnalyzerRegistry>()),
           scheduler_(analyzer_registry_, workers_) {}
 
+    /// Builds the stable event trigger index and subscribes only after recovery and migration have completed.
+    /// @return Success after the project-scoped subscription is installed, or the registry validation error.
+    [[nodiscard]] core::Result<void> subscribe_to_automatic_analysis() {
+        const auto ordered = analyzer_registry_->ordered();
+        // A broken prerequisite graph must keep the session from opening with silent or partial automatic coverage.
+        if (!ordered)
+            return std::unexpected(ordered.error());
+        for (const auto& analyzer : *ordered)
+            automatic_analysis_trigger_index_.add(analyzer.descriptor);
+
+        // The event bus retains only a weak capture so a subscriber cannot keep a closed project alive.
+        const std::weak_ptr<ProjectSession> weak_session = weak_from_this();
+        automatic_analysis_subscription_ = bus_->subscribe(
+            config_.id, [weak_session](const core::events::EventEnvelope& event) {
+                if (const auto session = weak_session.lock())
+                    session->accept_automatic_analysis_event(event);
+            });
+        return {};
+    }
+
+    /// Coalesces a newly committed envelope into the bounded automatic-analysis mailbox.
+    /// @param event One committed event envelope delivered after durable append and projection application.
+    void accept_automatic_analysis_event(const core::events::EventEnvelope& event) {
+        bool trigger_overflow{};
+        {
+            std::scoped_lock lock(automatic_analysis_mutex_);
+            // Unsubscribe cannot retract callbacks already copied for delivery, so close wins at the mailbox boundary.
+            if (automatic_analysis_stopping_)
+                return;
+
+            // Project commits are serialized, so the global sequence is a compact at-least-once delivery cursor.
+            if (event.global_sequence > automatic_analysis_last_seen_sequence_) {
+                automatic_analysis_last_seen_sequence_ = event.global_sequence;
+                if (!automatic_analysis_trigger_index_.triggered(std::span{&event, 1U}).empty()) {
+                    automatic_analysis_last_trigger_sequence_ = event.global_sequence;
+                    const auto event_payload_size = event.payload.size();
+                    if (automatic_analysis_pending_events_.size() < maximum_automatic_analysis_pending_events &&
+                        event_payload_size <= maximum_automatic_analysis_pending_payload_bytes -
+                                                  automatic_analysis_pending_payload_bytes_) {
+                        automatic_analysis_pending_events_.push_back(event);
+                        automatic_analysis_pending_payload_bytes_ += event_payload_size;
+                    } else {
+                        // A full-history native refresh is safer than silently dropping a causative trigger.
+                        automatic_analysis_pending_events_.clear();
+                        automatic_analysis_pending_payload_bytes_ = 0U;
+                        automatic_analysis_full_refresh_required_ = true;
+                        trigger_overflow = true;
+                    }
+                }
+            }
+        }
+        if (trigger_overflow)
+            telemetry::log(telemetry::Severity::warning, "analysis",
+                           "Automatic analysis trigger mailbox overflowed; a full native refresh was retained",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                      telemetry::Field{"recode.analysis.pending_event_limit",
+                                                       static_cast<std::int64_t>(
+                                                           maximum_automatic_analysis_pending_events)}});
+        schedule_pending_automatic_analysis();
+    }
+
+    /// Submits at most one mailbox drain without blocking the project commit lane.
+    void schedule_pending_automatic_analysis() {
+        std::uint64_t submission_sequence{};
+        {
+            std::scoped_lock lock(automatic_analysis_mutex_);
+            // Only one job owns draining; arrivals during that job stay in the mailbox for its next wave.
+            if (automatic_analysis_stopping_ || automatic_analysis_worker_scheduled_ ||
+                (automatic_analysis_pending_events_.empty() && !automatic_analysis_full_refresh_required_))
+                return;
+            automatic_analysis_worker_scheduled_ = true;
+            submission_sequence = automatic_analysis_last_seen_sequence_;
+        }
+
+        // The bounded deferred lane absorbs ordinary queue saturation without blocking the event callback; if both
+        // lanes reject work, a later event or manual analysis completion retries the retained mailbox.
+        const std::weak_ptr<ProjectSession> weak_session = weak_from_this();
+        auto submitted = workers_->submit(
+            config_.id, core::contracts::WorkPriority::background,
+            [weak_session](core::contracts::CancellationToken cancellation) {
+                if (const auto session = weak_session.lock())
+                    session->run_automatic_analysis_waves(cancellation);
+            },
+            telemetry::capture_context(), false, true);
+        if (!submitted) {
+            bool retry_after_concurrent_delivery{};
+            {
+                std::scoped_lock lock(automatic_analysis_mutex_);
+                automatic_analysis_worker_scheduled_ = false;
+                retry_after_concurrent_delivery =
+                    !automatic_analysis_stopping_ &&
+                    automatic_analysis_last_seen_sequence_ > submission_sequence &&
+                    (!automatic_analysis_pending_events_.empty() || automatic_analysis_full_refresh_required_);
+            }
+            telemetry::log(telemetry::Severity::warning, "analysis",
+                           "Automatic analysis was deferred by worker queue backpressure",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                      telemetry::Field{"recode.error.code",
+                                                       static_cast<std::int64_t>(submitted.error().code)}});
+            // A new commit that arrived while the bounded queue rejected this submission is a fresh retry signal.
+            if (retry_after_concurrent_delivery)
+                schedule_pending_automatic_analysis();
+        }
+    }
+
+    /// Drains bounded delta waves until no registered analyzer matches a newly committed event.
+    /// @param cancellation Worker-pool cancellation token checked between complete analysis waves.
+    void run_automatic_analysis_waves(core::contracts::CancellationToken cancellation) {
+        const auto operation_id = telemetry::make_operation_id();
+        telemetry::Span span{"project.analysis.post_commit_delta", operation_id, telemetry::SpanKind::internal,
+                             "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        std::size_t completed_waves{};
+
+        while (completed_waves < maximum_automatic_analysis_waves) {
+            if (cancellation.stop_requested()) {
+                // Do not consume a pending delta after pool shutdown; close owns final cleanup of this session.
+                std::scoped_lock lock(automatic_analysis_mutex_);
+                automatic_analysis_worker_scheduled_ = false;
+                span.result("cancelled_between_waves");
+                return;
+            }
+
+            core::events::EventBatch batch;
+            bool full_refresh{};
+            std::uint64_t drained_through_trigger_sequence{};
+            {
+                std::scoped_lock lock(automatic_analysis_mutex_);
+                if (automatic_analysis_stopping_) {
+                    automatic_analysis_worker_scheduled_ = false;
+                    span.result("session_closing");
+                    return;
+                }
+                if (automatic_analysis_pending_events_.empty() && !automatic_analysis_full_refresh_required_) {
+                    automatic_analysis_worker_scheduled_ = false;
+                    span.attribute("recode.analysis.wave_count", static_cast<std::int64_t>(completed_waves));
+                    span.result("quiescent");
+                    return;
+                }
+                full_refresh = std::exchange(automatic_analysis_full_refresh_required_, false);
+                if (full_refresh) {
+                    // The full-history refresh subsumes every queued envelope and avoids an unbounded retained batch.
+                    automatic_analysis_pending_events_.clear();
+                    automatic_analysis_pending_payload_bytes_ = 0U;
+                } else {
+                    batch.events.swap(automatic_analysis_pending_events_);
+                    automatic_analysis_pending_payload_bytes_ = 0U;
+                }
+                drained_through_trigger_sequence = automatic_analysis_last_trigger_sequence_;
+            }
+
+            span.attribute("recode.analysis.wave.event_count", static_cast<std::int64_t>(batch.events.size()));
+            auto trigger_batch = full_refresh ? std::optional<core::events::EventBatch>{}
+                                              : std::optional<core::events::EventBatch>{batch};
+            auto result = analyze_impl(std::nullopt, std::move(trigger_batch), false);
+            if (!result) {
+                bool retry_after_newer_triggers{};
+                {
+                    std::scoped_lock lock(automatic_analysis_mutex_);
+                    if (full_refresh) {
+                        automatic_analysis_full_refresh_required_ = true;
+                        automatic_analysis_pending_events_.clear();
+                        automatic_analysis_pending_payload_bytes_ = 0U;
+                    } else {
+                        std::size_t restored_payload_bytes{};
+                        for (const auto& event : batch.events)
+                            restored_payload_bytes += event.payload.size();
+                        if (automatic_analysis_pending_events_.size() + batch.events.size() <=
+                                maximum_automatic_analysis_pending_events &&
+                            restored_payload_bytes <= maximum_automatic_analysis_pending_payload_bytes -
+                                                          automatic_analysis_pending_payload_bytes_) {
+                            // Put the failed earlier wave before newer arrivals to retain causal event order.
+                            automatic_analysis_pending_events_.insert(automatic_analysis_pending_events_.begin(),
+                                                                      std::make_move_iterator(batch.events.begin()),
+                                                                      std::make_move_iterator(batch.events.end()));
+                            automatic_analysis_pending_payload_bytes_ += restored_payload_bytes;
+                        } else {
+                            automatic_analysis_pending_events_.clear();
+                            automatic_analysis_pending_payload_bytes_ = 0U;
+                            automatic_analysis_full_refresh_required_ = true;
+                        }
+                    }
+                    // Retry once when a newer causative commit arrived during this failed wave; otherwise leave the
+                    // failed trigger retained for the next external/manual retry instead of spinning on one error.
+                    retry_after_newer_triggers =
+                        automatic_analysis_last_trigger_sequence_ > drained_through_trigger_sequence;
+                    automatic_analysis_worker_scheduled_ = false;
+                }
+                span.fail(result.error(), "delta_wave");
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Automatic analysis wave failed and its trigger batch was retained",
+                               std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                          telemetry::Field{"recode.error.code",
+                                                           static_cast<std::int64_t>(result.error().code)},
+                                          telemetry::Field{"recode.analysis.wave_index",
+                                                           static_cast<std::int64_t>(completed_waves)}});
+                if (retry_after_newer_triggers)
+                    schedule_pending_automatic_analysis();
+                return;
+            }
+            ++completed_waves;
+        }
+
+        bool pending_work{};
+        {
+            std::scoped_lock lock(automatic_analysis_mutex_);
+            automatic_analysis_worker_scheduled_ = false;
+            pending_work = !automatic_analysis_pending_events_.empty() || automatic_analysis_full_refresh_required_;
+        }
+        span.attribute("recode.analysis.wave_count", static_cast<std::int64_t>(completed_waves));
+        span.attribute("recode.analysis.pending_after_wave_limit", pending_work);
+        if (pending_work)
+            telemetry::log(telemetry::Severity::warning, "analysis",
+                           "Automatic analysis reached its bounded wave limit with triggers retained",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                      telemetry::Field{"recode.analysis.wave_limit",
+                                                       static_cast<std::int64_t>(maximum_automatic_analysis_waves)}});
+        span.result(pending_work ? "wave_limit" : "quiescent");
+        // Continue a finite causal chain in another worker task so one drain never monopolizes a worker indefinitely.
+        if (pending_work)
+            schedule_pending_automatic_analysis();
+    }
+
     /// Shadow-imports the latest replayed legacy function rows once, preserving deterministic IDs and exact mappings.
     /// @return Success when no current legacy rows need import or an atomic candidate/manifest batch commits.
     [[nodiscard]] core::Result<void> import_current_legacy_function_state() {
@@ -5456,6 +6686,18 @@ private:
         telemetry::Span span{"project.event_commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "event_bus"};
         span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
+        // Shutdown rejects user/project writes but keeps exactly one cancelled run marker writable until analysis exits.
+        const bool cancelled_run_terminal = drafts.size() == 1U &&
+                                            drafts.front().event_type == "AnalysisRunStateChanged" &&
+                                            drafts.front().idempotency_key.ends_with("-cancelled");
+        if (state_.status == ProjectStatus::closed ||
+            (state_.status == ProjectStatus::closing && !cancelled_run_terminal)) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "Project is closed or closing",
+                                                 "Retry the operation after opening the project again.");
+            span.fail(error, "project_shutdown");
+            return std::unexpected(error);
+        }
         auto committed = coordinator_.commit(config_.id, drafts, expected);
         if (committed) {
             state_.revision = committed->committed_revision;
@@ -6188,6 +7430,12 @@ private:
     ProjectConfig config_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Wakes close() after the active coordinator commits a terminal state and releases its shared operation handle.
+    std::condition_variable analysis_finished_;
+    /// True from coordinator entry until analyze_impl has reacquired the session lock after every exit.
+    bool analysis_running_{};
+    /// Cancellation handle shared with the coordinator so close() can stop unlocked analyzer work.
+    std::shared_ptr<core::contracts::OperationControl> active_analysis_operation_;
     /// Serializes graph bundle commits from concurrent decompilation completions without serializing decompilation.
     mutable std::recursive_mutex graph_hypothesis_publication_mutex_;
     /// Mutable project state updated as events are committed.
@@ -6196,6 +7444,26 @@ private:
     std::shared_ptr<workers::WorkerPool> workers_;
     /// Event bus used to publish committed project changes.
     std::shared_ptr<event_bus::EventBus> bus_;
+    /// Project-scoped observer identity removed when this session closes or is destroyed.
+    std::optional<core::contracts::SubscriptionId> automatic_analysis_subscription_;
+    /// Maps committed event types to registered native analyzers that should run after a commit.
+    recode::runtime::analysis::TriggerIndex automatic_analysis_trigger_index_;
+    /// Mutex that protects the bounded pending-trigger mailbox and its scheduling lifecycle.
+    mutable std::mutex automatic_analysis_mutex_;
+    /// Newly committed trigger envelopes waiting for one native analysis delta wave.
+    std::vector<core::events::EventEnvelope> automatic_analysis_pending_events_;
+    /// Sum of payload bytes retained by the pending automatic trigger mailbox.
+    std::size_t automatic_analysis_pending_payload_bytes_{};
+    /// Highest project event sequence already considered by the trigger observer for at-least-once deduplication.
+    std::uint64_t automatic_analysis_last_seen_sequence_{};
+    /// Latest matching trigger accepted by the mailbox, used to detect new work without retrying one failed wave forever.
+    std::uint64_t automatic_analysis_last_trigger_sequence_{};
+    /// Requests one full native refresh after the bounded pending mailbox cannot retain every causative event.
+    bool automatic_analysis_full_refresh_required_{};
+    /// Indicates that a worker currently owns or is queued to drain the trigger mailbox.
+    bool automatic_analysis_worker_scheduled_{};
+    /// Prevents new scheduling after close even when EventBus already copied a callback for delivery.
+    bool automatic_analysis_stopping_{};
     /// Append-only event log that persists committed project changes.
     std::shared_ptr<event_store::AppendOnlyLog> log_;
     /// SQLite store that persists the current project projections.

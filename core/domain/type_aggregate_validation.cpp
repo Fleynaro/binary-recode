@@ -509,4 +509,75 @@ Result<DerivationRecord> create_type_aggregate_support_derivation(const TypeAggr
                                     aggregate.identity.scope);
 }
 
+/// Validates one path and keeps it as a separate sufficient recipe on the transitive relation proposition.
+/// @param input Root-to-member SameType conclusion plus the exact route edges returned by one pinned query.
+/// @return A deterministic OR-alternative recipe, or a diagnostic when any edge is conditional, approximate, or
+/// disconnected.
+Result<DerivationRecord> create_type_aggregate_same_type_route_derivation(
+    const TypeAggregateSameTypeRouteInput& input) {
+    const auto& conclusion_record = input.route_relation;
+    const auto conclusion = decode_same_type_hypothesis_record(conclusion_record, false);
+    if (!conclusion || conclusion_record.identity.kind != same_type_hypothesis_kind ||
+        conclusion_record.identity.scope.empty() || conclusion->payload.left.level != TypeInterpretationLevel::pointee ||
+        conclusion->payload.right.level != TypeInterpretationLevel::pointee || conclusion->payload.guard_expression ||
+        !conclusion->payload.condition_context.empty() ||
+        conclusion->payload.guard_precision != GuardPrecision::exact ||
+        conclusion->payload.left.subject == conclusion->payload.right.subject || input.relation_records.empty())
+        return std::unexpected(Error::make(
+            DiagnosticCode::resource_mismatch,
+            "A transitive aggregate route must conclude one exact scoped unconditional pointee SameType relation"));
+
+    std::map<SubjectRef, std::vector<SubjectRef>> adjacency;
+    std::vector<HypothesisId> relation_ids;
+    relation_ids.reserve(input.relation_records.size());
+    for (const auto& relation_record : input.relation_records) {
+        if (relation_record.id == conclusion_record.id || relation_record.identity.kind != same_type_hypothesis_kind ||
+            (!relation_record.identity.scope.empty() && relation_record.identity.scope != conclusion_record.identity.scope))
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_mismatch,
+                "A transitive SameType route cannot depend on itself or cross resource scopes"));
+        const auto relation = decode_same_type_hypothesis_record(relation_record, false);
+        if (!relation || relation->payload.left.level != TypeInterpretationLevel::pointee ||
+            relation->payload.right.level != TypeInterpretationLevel::pointee || relation->payload.guard_expression ||
+            !relation->payload.condition_context.empty() || relation->payload.guard_precision != GuardPrecision::exact)
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_mismatch,
+                "Every transitive SameType route premise must be exact, unconditional, and pointee-scoped"));
+        relation_ids.push_back(relation_record.id);
+        adjacency[relation->payload.left.subject].push_back(relation->payload.right.subject);
+        adjacency[relation->payload.right.subject].push_back(relation->payload.left.subject);
+    }
+    std::ranges::sort(relation_ids);
+    if (std::adjacent_find(relation_ids.begin(), relation_ids.end()) != relation_ids.end())
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument, "A transitive SameType route repeats one relation premise"));
+
+    // Connectivity is the route invariant; edge order and duplicate query traversal do not affect its recipe ID.
+    std::set<SubjectRef> reachable{conclusion->payload.left.subject};
+    std::vector<SubjectRef> pending{conclusion->payload.left.subject};
+    for (std::size_t next = 0U; next < pending.size(); ++next) {
+        const auto adjacent = adjacency.find(pending[next]);
+        if (adjacent == adjacency.end())
+            continue;
+        for (const auto& neighbor : adjacent->second) {
+            if (reachable.insert(neighbor).second)
+                pending.push_back(neighbor);
+        }
+    }
+    if (!reachable.contains(conclusion->payload.right.subject))
+        return std::unexpected(Error::make(
+            DiagnosticCode::resource_mismatch,
+            "SameType route premises do not connect the transitive relation's exact endpoints"));
+    for (const auto& [subject, neighbors] : adjacency) {
+        static_cast<void>(neighbors);
+        if (!reachable.contains(subject))
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_mismatch,
+                "A transitive SameType route contains a disconnected relation component"));
+    }
+
+    return DerivationRecord::create(conclusion_record.id, std::string{type_aggregate_same_type_route_rule_version},
+                                    std::move(relation_ids), conclusion_record.identity.scope);
+}
+
 } // namespace recode::core

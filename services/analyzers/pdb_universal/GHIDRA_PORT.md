@@ -23,6 +23,7 @@ Snapshot ABI boundary coverage is in
 
 - **Complete:** MSF 7.0 superblock and stream-directory validation.
 - **Complete:** PDB identity (version, signature, age, GUID) parsing.
+- **Complete:** Before mutation, the native PDB Universal path requires one exact loaded-PE CodeView match: RSDS compares raw GUID bytes and age; NB10 compares its timestamp signature and age. Missing, malformed, unsupported, and mismatched identity cases fail closed. The RSDS fixture pair, mismatched executable/PDB pair, and synthetic NB10 values have focused tests.
 - **Complete:** TPI structures, unions, enums, field lists, pointers, arrays, procedures, and argument lists used by the fixture.
 - **Partial:** `LF_PROCEDURE` return/explicit parameter spellings, source calling convention, and variadic sentinel are exposed through `PdbFile::procedure_abi_signature`; `LF_MFUNCTION` additionally exposes class identity and `this` adjustment through `PdbFile::member_function_signature`. The TTD consumer accepts only RSDS identity-matched, executable same-image functions whose scalar or one-level pointer shapes are supported by its Windows x64 validator. End-to-end validation of callbacks and virtual member targets is pending; aggregates by value, nested/function pointers, variadics, adjusted `this`, and non-RSDS identity formats remain unsupported.
 - **Complete:** DBI module symbol streams and the DBI global/public symbol stream for procedure, data, public, and COFF-group records.
@@ -49,10 +50,14 @@ nonzero `this` adjustments, absent PDBs, and mismatched CodeView identities
 remain fail-closed. The sibling-only lookup avoids treating an untrusted PE
 debug path as permission to read an arbitrary local file.
 
-The current `AnalysisContext` has no CodeView debug-directory identity accessor,
-so the names-only analyzer does not silently simulate exact PE/PDB matching.
-The TTD snapshot consumer independently checks the loaded PE's RSDS GUID and
-age before using a sibling PDB for call-boundary ABI evidence.
+`AnalysisContext` exposes the loaded PE's parsed debug entries, so PDB
+application now checks the same immutable image identity used by the analyzer.
+The native automatic/selected path always fails closed for a missing or
+mismatched identity because it has no interactive override dialog. This is
+stricter than Ghidra's interactive legacy `PdbParser.verifyPdbSignature`, which
+can prompt a user to continue after a mismatch; Ghidra headless mode rejects
+that warning. The separate TTD snapshot consumer also checks the loaded PE's
+RSDS GUID and age before using a sibling PDB for call-boundary ABI evidence.
 
 The current model also has no PDB-loaded property or source/line table API.
 Those records are parsed only where they can be represented faithfully and are
@@ -67,6 +72,7 @@ family remain outside the current port.
 ## Original References
 
 - [`PdbUniversalAnalyzer.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbUniversalAnalyzer.java)
+- [`PdbParser.java` legacy signature verification](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb/PdbParser.java)
 - [`PdbParser.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbParser.java)
 - [`PdbNewDebugInfo.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbNewDebugInfo.java)
 - [`SymbolRecords.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/SymbolRecords.java)
@@ -76,5 +82,6 @@ family remain outside the current port.
 - [`AbstractProcedureMsType.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/AbstractProcedureMsType.java)
 - [`src/pdb_universal.cppm`](src/pdb_universal.cppm)
 - [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm)
+- [`pe_loader.cppm` CodeView directory values](../../pe_loader/src/pe_loader.cppm)
 - [`CMakeLists.txt`](CMakeLists.txt)
 - [`README.md`](README.md)

@@ -2547,6 +2547,53 @@ TEST(RuntimeInfrastructureTest, WorkerPoolCapacityWaiterWakesAfterDequeue) {
     EXPECT_EQ(deferred_task->get(), 3);
 }
 
+/// Verifies non-blocking lifecycle work is accepted into the bounded deferred lane and promoted after dequeue.
+TEST(RuntimeInfrastructureTest, WorkerPoolPromotesDeferredSubmissionWhenQueueCapacityOpens) {
+    workers::WorkerPool pool(workers::WorkerPoolConfig{1U, 1U});
+    const core::ProjectId project{"worker-deferred-project"};
+    std::promise<void> worker_started;
+    std::promise<void> release_worker;
+    auto release_signal = release_worker.get_future().share();
+    auto active = pool.submit(project, core::contracts::WorkPriority::background,
+                              [&](core::contracts::CancellationToken) {
+                                  worker_started.set_value();
+                                  release_signal.wait();
+                                  return 1;
+                              });
+    ASSERT_TRUE(active);
+    auto started_signal = worker_started.get_future();
+    if (started_signal.wait_for(std::chrono::seconds{2}) != std::future_status::ready) {
+        release_worker.set_value();
+        FAIL() << "Worker did not start within the bounded deferred-submission deadline";
+        return;
+    }
+
+    auto queued = pool.submit(project, core::contracts::WorkPriority::background,
+                              [](core::contracts::CancellationToken) { return 2; });
+    if (!queued) {
+        release_worker.set_value();
+        FAIL() << queued.error().message;
+        return;
+    }
+    auto deferred = pool.submit(project, core::contracts::WorkPriority::background,
+                                [](core::contracts::CancellationToken) { return 3; }, telemetry::capture_context(),
+                                false, true);
+    if (!deferred) {
+        release_worker.set_value();
+        FAIL() << deferred.error().message;
+        return;
+    }
+    EXPECT_EQ(pool.queued(), 1U);
+    EXPECT_EQ(pool.deferred(), 1U);
+
+    release_worker.set_value();
+    EXPECT_EQ(active->get(), 1);
+    EXPECT_EQ(queued->get(), 2);
+    EXPECT_EQ(deferred->get(), 3);
+    EXPECT_EQ(pool.queued(), 0U);
+    EXPECT_EQ(pool.deferred(), 0U);
+}
+
 /// Verifies shutdown waits for active work, drains accepted queued tasks, and rejects work submitted after closure.
 TEST(RuntimeInfrastructureTest, WorkerPoolShutdownDrainsAcceptedQueue) {
     workers::WorkerPool pool(workers::WorkerPoolConfig{1, 2});
@@ -3203,6 +3250,52 @@ TEST(RuntimeInfrastructureTest, EventLogRecoversIncompleteTail) {
     const auto stream = (*recovered)->read(project, core::Revision{1});
     ASSERT_TRUE(stream);
     EXPECT_EQ(stream->events.size(), 1U);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies a global-sequence tail read skips older records while retaining only the requested project's suffix.
+TEST(RuntimeInfrastructureTest, EventLogTailReadReturnsOnlyTheRequestedProjectSuffix) {
+    const auto directory = temporary_project_path("tail-sequence-read");
+    const auto path = directory / "events.log";
+    const core::ProjectId target{"tail-target-project"};
+    const core::ProjectId unrelated{"tail-unrelated-project"};
+    const core::CorrelationId correlation{"tail-sequence-correlation"};
+    auto opened = event_store::AppendOnlyLog::open(path);
+    ASSERT_TRUE(opened);
+
+    // Interleave project appends to exercise global ordering instead of only a project's local revision history.
+    const auto append_one = [&](const core::ProjectId& project, std::string aggregate_id, std::string idempotency_key) {
+        const core::events::EventDraft draft{project, std::string{"test"}, std::move(aggregate_id),
+                                             std::string{"TestStateChanged"}, 1U, correlation, std::nullopt,
+                                             std::string{"runtime-test"}, std::move(idempotency_key),
+                                             std::string{"value=tail;"}};
+        auto committed = (*opened)->append(project, std::span{&draft, 1U});
+        EXPECT_TRUE(committed);
+        return committed;
+    };
+
+    ASSERT_TRUE(append_one(unrelated, "unrelated-first", "unrelated-first-key"));
+    const auto target_first = append_one(target, "target-first", "target-first-key");
+    ASSERT_TRUE(target_first);
+    ASSERT_TRUE(append_one(unrelated, "unrelated-middle", "unrelated-middle-key"));
+    const auto target_last = append_one(target, "target-last", "target-last-key");
+    ASSERT_TRUE(target_last);
+
+    const auto target_first_sequence = target_first->batch.events.front().global_sequence;
+    const auto target_last_sequence = target_last->batch.events.front().global_sequence;
+    const auto full_target_stream = (*opened)->read(target, core::Revision{target_first_sequence});
+    ASSERT_TRUE(full_target_stream);
+    ASSERT_EQ(full_target_stream->events.size(), 2U);
+    EXPECT_EQ(full_target_stream->events.back().aggregate_id, "target-last");
+
+    const auto suffix = (*opened)->read(target, core::Revision{target_last_sequence});
+    ASSERT_TRUE(suffix);
+    ASSERT_EQ(suffix->events.size(), 1U);
+    EXPECT_EQ(suffix->events.front().aggregate_id, "target-last");
+    EXPECT_EQ(suffix->events.front().global_sequence, target_last_sequence);
+
+    (*opened)->close();
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }

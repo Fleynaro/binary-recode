@@ -447,7 +447,7 @@ public:
         return result;
     }
 
-    /// Returns events at or after a project revision.
+    /// Returns events at or after a global event sequence.
     /// @param project Project identity that scopes this operation.
     /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] core::Result<core::contracts::EventStream> read(const core::ProjectId& project,
@@ -460,9 +460,18 @@ public:
         core::contracts::EventStream stream;
         std::size_t inspected_count{};
         std::uint64_t copied_payload_bytes{};
-        for (const auto& event : records_) {
+        // Append and recovery retain strict global-sequence order, so tail reads should binary-search once rather than
+        // scan unrelated older project history on every incremental retry.
+        const auto first_candidate = std::lower_bound(
+            records_.begin(), records_.end(), from.value,
+            // Compare only the monotonic ordering key to find the first candidate sequence.
+            [](const core::events::EventEnvelope& event, std::uint64_t sequence) {
+                return event.global_sequence < sequence;
+            });
+        for (auto iterator = first_candidate; iterator != records_.end(); ++iterator) {
+            const auto& event = *iterator;
             ++inspected_count;
-            if (event.project == project && event.global_sequence >= from.value) {
+            if (event.project == project) {
                 stream.events.push_back(event);
                 copied_payload_bytes += event.payload.size();
             }

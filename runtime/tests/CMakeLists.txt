@@ -4,7 +4,9 @@ if(BUILD_TESTING)
     target_sources(recode_runtime_tests PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             call_target_currentness_tests.cppm
+            analysis_input_tests.cppm
             event_history_description_tests.cppm
+            external_input_currentness_tests.cppm
             hypothesis_field_lift_tests.cppm
             hypothesis_durability_tests.cppm
             hypothesis_report_contract_tests.cppm
@@ -12,6 +14,10 @@ if(BUILD_TESTING)
     )
     target_link_libraries(recode_runtime_tests PRIVATE ReCode::Runtime GTest::gtest_main)
     target_compile_features(recode_runtime_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        # The shared runtime test module can exceed MSVC's default COFF section count after scheduler contract updates.
+        target_compile_options(recode_runtime_tests PRIVATE /bigobj)
+    endif()
     target_compile_definitions(recode_runtime_tests PRIVATE
         RECODE_RUNTIME_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         RECODE_HYPOTHESIS_TEST_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-reports/hypothesis/runtime"

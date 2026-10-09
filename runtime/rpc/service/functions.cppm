@@ -864,6 +864,382 @@ public:
         }
     }
 
+    /// Reads durable array-member interpretations derived from one exact ABI argument endpoint.
+    /// @param params JSON-RPC object containing `endpointId`, optional `snapshot`, `offset`, and `pageSize`.
+    /// @return Revalidated persisted candidates with exact byte widths, signed index strides, unknown extents, and
+    /// current grounded eligibility.
+    /// @throws RpcError when the endpoint or owner graph is invalid, the snapshot is stale, or a bound is exceeded.
+    [[nodiscard]] JsonValue hypothesis_endpoint_array_fields(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.endpoint.array_fields", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/endpoint/array-fields"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto endpoint_id = required_string(params, "endpointId");
+            std::size_t offset = 0U;
+            if (const auto* requested = params.find("offset"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 0 || static_cast<std::uint64_t>(*integer) > 4096U)
+                    throw RpcError{-32602, "offset must be an integer from zero through 4096"};
+                offset = static_cast<std::size_t>(*integer);
+            }
+            constexpr std::size_t default_page_size = 64U;
+            constexpr std::size_t maximum_page_size = 256U;
+            std::size_t page_size = default_page_size;
+            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
+                    throw RpcError{-32602, "pageSize must be an integer from one through 256"};
+                page_size = static_cast<std::size_t>(*integer);
+            }
+
+            const auto snapshot = resolve_hypothesis_snapshot(params);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            const core::HypothesisId endpoint_hypothesis_id{endpoint_id};
+            const auto endpoint_record = query->hypothesis(endpoint_hypothesis_id);
+            if (!endpoint_record || endpoint_record->identity.kind != core::abi_call_endpoint_hypothesis_kind)
+                throw RpcError{-32602, "endpointId must identify an ABI argument endpoint hypothesis"};
+            const auto endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
+                endpoint_record->identity.payload_key);
+            if (!endpoint)
+                throw_project_error(endpoint.error());
+
+            const auto graph_record = query->hypothesis(endpoint->callee_data_flow_id);
+            if (!graph_record || graph_record->identity.kind != core::function_data_flow_graph_hypothesis_kind)
+                throw RpcError{-32602, "The ABI endpoint does not own a retained callee data-flow graph"};
+            const auto callee_graph = core::decode_function_data_flow_graph_payload(graph_record->identity.payload_key);
+            if (!callee_graph)
+                throw_project_error(callee_graph.error());
+
+            constexpr std::size_t maximum_access_observations = 4096U;
+            const auto inferred = core::derive_abi_call_endpoint_array_fields(
+                endpoint_hypothesis_id, *endpoint, *callee_graph, endpoint_record->identity.scope,
+                maximum_access_observations);
+            if (!inferred)
+                throw_project_error(inferred.error());
+
+            std::vector<const core::AbiCallEndpointArrayFieldCandidate*> persisted_candidates;
+            persisted_candidates.reserve(inferred->candidates.size());
+            for (const auto& candidate : inferred->candidates) {
+                const auto stored = query->hypothesis(candidate.hypothesis.id);
+                // Re-derivation also enumerates conservative proposals that were never durably published.
+                if (!stored)
+                    continue;
+                if (stored->canonical_key != candidate.hypothesis.canonical_key)
+                    throw RpcError{-32000, "A persisted array-field identity disagrees with its endpoint evidence"};
+                persisted_candidates.push_back(std::addressof(candidate));
+            }
+            // Do not return persisted-looking prefixes when this endpoint scan cannot prove completeness.
+            const auto total_items = inferred->evidence_complete && !inferred->budget_exceeded
+                                         ? persisted_candidates.size()
+                                         : 0U;
+            if (offset > total_items)
+                throw RpcError{-32602, "offset exceeds the bounded endpoint array-candidate count"};
+
+            std::set<core::HypothesisId> eligible_hypotheses;
+            if (total_items != 0U) {
+                for (const auto& id : query->eligible_hypotheses())
+                    eligible_hypotheses.emplace(id);
+            }
+            const auto end = offset + std::min(page_size, total_items - offset);
+            JsonValue::Array items;
+            items.reserve(end - offset);
+            std::size_t encoded_items_bytes = 0U;
+            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
+            constexpr std::size_t response_metadata_reserve = 512U;
+            for (std::size_t index = offset; index < end; ++index) {
+                const auto& candidate = *persisted_candidates[index];
+                const auto support_page = query->supporting_derivations(candidate.hypothesis.id, 0U, 64U);
+                if (!support_page)
+                    throw_project_error(support_page.error());
+                const auto payload = core::decode_array_field_hypothesis_payload(
+                    candidate.hypothesis.identity.payload_key);
+                if (!payload)
+                    throw_project_error(payload.error());
+                JsonValue::Array dimensions;
+                dimensions.reserve(payload->dimensions.size());
+                for (const auto& dimension : payload->dimensions)
+                    dimensions.push_back(object({{"strideBytes", std::to_string(dimension.stride_bytes)},
+                                                 {"extent", dimension.extent
+                                                                ? JsonValue{std::to_string(*dimension.extent)}
+                                                                : JsonValue{}}}));
+                JsonValue::Array supporting_operation_ids;
+                supporting_operation_ids.reserve(candidate.access_operation_ids.size());
+                for (const auto operation_id : candidate.access_operation_ids)
+                    supporting_operation_ids.emplace_back(std::to_string(operation_id));
+                auto item = object({{"hypothesisId", candidate.hypothesis.id.value()},
+                                    {"eligible", eligible_hypotheses.contains(candidate.hypothesis.id)},
+                                    {"dataFlowId", endpoint->callee_data_flow_id.value()},
+                                    {"byteOffset", std::to_string(payload->byte_offset)},
+                                    {"pointerWidthBytes", static_cast<std::int64_t>(payload->pointer_width_bytes)},
+                                    {"accessWidthBytes", static_cast<std::int64_t>(payload->access_width_bytes)},
+                                    {"dimensions", JsonValue{std::move(dimensions)}},
+                                    {"supportingOperationIds", JsonValue{std::move(supporting_operation_ids)}},
+                                    {"supportRecipeCount", static_cast<std::int64_t>(support_page->total_items)}});
+                const auto item_bytes = item.stringify().size() + 1U;
+                if (item_bytes > maximum_response_bytes - response_metadata_reserve - encoded_items_bytes)
+                    throw RpcError{-32002, "Array-field candidate page exceeds 1 MiB; reduce pageSize"};
+                encoded_items_bytes += item_bytes;
+                items.push_back(std::move(item));
+            }
+            const auto next_offset = end < total_items ? JsonValue{static_cast<std::int64_t>(end)} : JsonValue{};
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.array_candidate_count", static_cast<std::int64_t>(end - offset));
+            span.attribute("recode.hypothesis.array_candidate_total", static_cast<std::int64_t>(total_items));
+            span.attribute("recode.hypothesis.access_observation_count",
+                           static_cast<std::int64_t>(inferred->access_observation_count));
+            span.attribute("recode.hypothesis.evidence_complete", inferred->evidence_complete);
+            span.attribute("recode.hypothesis.budget_exceeded", inferred->budget_exceeded);
+            span.result(inferred->budget_exceeded     ? "budget_exceeded"
+                        : inferred->evidence_complete ? "complete"
+                                                      : "incomplete");
+            return object({{"endpointId", endpoint_id},
+                           {"revision", static_cast<std::int64_t>(revision.value)},
+                           {"snapshotId", snapshot.snapshot_id},
+                           {"offset", static_cast<std::int64_t>(offset)},
+                           {"totalItems", static_cast<std::int64_t>(total_items)},
+                           {"evidenceComplete", inferred->evidence_complete},
+                           {"budgetExceeded", inferred->budget_exceeded},
+                           {"items", JsonValue{std::move(items)}},
+                           {"nextOffset", next_offset}});
+        } catch (...) {
+            call.fail(std::current_exception());
+            span.fail("ABI endpoint array-field query failed");
+            throw;
+        }
+    }
+
+    /// Returns one snapshot-pinned page from the common supported structure-field query.
+    /// @param params JSON-RPC object containing a tagged typeOccurrence, abiEndpoint, or dfgNode target and optional
+    /// query, traversal, paging, and snapshot controls.
+    /// @return Typed field proposals with active recipes, exact SameType routes, applicability guards, and completeness
+    /// fingerprints.
+    /// @throws RpcError when target identity, query bounds, snapshot lease, or the response byte budget is invalid.
+    [[nodiscard]] JsonValue hypothesis_struct_fields(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.struct_fields", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "hypothesis"};
+        HypothesisRpcTelemetry call{"hypothesis/struct-fields"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+
+            const auto* target_value = params.find("target");
+            if (target_value == nullptr || !target_value->is_object())
+                throw RpcError{-32602, "target must be a tagged typeOccurrence, abiEndpoint, or dfgNode object"};
+            const auto target_type = required_string(*target_value, "type");
+            const auto target_string = [&](const JsonValue& value, std::string_view key) {
+                const auto parsed = required_string(value, key);
+                if (parsed.size() > 4096U)
+                    throw RpcError{-32602, std::string{key} + " exceeds the 4096-byte field-query limit"};
+                return parsed;
+            };
+
+            core::StructFieldQueryTarget target;
+            JsonValue canonical_target;
+            if (target_type == "typeOccurrence") {
+                const auto subject = target_string(*target_value, "subject");
+                const auto level = target_string(*target_value, "level");
+                const auto parse_level = [](std::string_view name) -> std::optional<core::TypeInterpretationLevel> {
+                    if (name == "value")
+                        return core::TypeInterpretationLevel::value;
+                    if (name == "pointer")
+                        return core::TypeInterpretationLevel::pointer;
+                    if (name == "pointee")
+                        return core::TypeInterpretationLevel::pointee;
+                    if (name == "qualified_storage")
+                        return core::TypeInterpretationLevel::qualified_storage;
+                    return std::nullopt;
+                };
+                const auto parsed_level = parse_level(level);
+                if (!parsed_level)
+                    throw RpcError{-32602, "target.level must be value, pointer, pointee, or qualified_storage"};
+                target = core::TypeOccurrenceRef{core::SubjectRef{subject}, *parsed_level};
+                canonical_target = object({{"type", "typeOccurrence"},
+                                           {"subject", subject},
+                                           {"level", std::string{core::type_interpretation_level_name(*parsed_level)}}});
+            } else if (target_type == "abiEndpoint") {
+                const auto endpoint_id = target_string(*target_value, "hypothesisId");
+                target = core::HypothesisId{endpoint_id};
+                canonical_target = object({{"type", "abiEndpoint"}, {"hypothesisId", endpoint_id}});
+            } else if (target_type == "dfgNode") {
+                const auto data_flow_id = target_string(*target_value, "dataFlowHypothesisId");
+                const auto value_id = target_value->find("valueId");
+                if (value_id == nullptr || !std::holds_alternative<std::int64_t>(value_id->storage()) ||
+                    value_id->integer() < 0 ||
+                    static_cast<std::uint64_t>(value_id->integer()) > std::numeric_limits<std::uint32_t>::max())
+                    throw RpcError{-32602, "target.valueId must be an integer from zero through 4294967295"};
+                const auto graph_value_id = static_cast<std::uint32_t>(value_id->integer());
+                target = core::NodeRef{core::HypothesisId{data_flow_id}, graph_value_id};
+                canonical_target = object({{"type", "dfgNode"},
+                                           {"dataFlowHypothesisId", data_flow_id},
+                                           {"valueId", graph_u32(graph_value_id)}});
+            } else {
+                throw RpcError{-32602, "target.type must be typeOccurrence, abiEndpoint, or dfgNode"};
+            }
+
+            const auto optional_bounded_string = [&](std::string_view key) {
+                std::string result;
+                if (const auto* value = params.find(key); value != nullptr) {
+                    if (!value->is_string() || value->string().size() > 4096U)
+                        throw RpcError{-32602, std::string{key} + " must be a string no longer than 4096 bytes"};
+                    result = value->string();
+                }
+                return result;
+            };
+            core::StructFieldQueryOptions options;
+            options.scope = core::ScopeRef{optional_bounded_string("scope")};
+            options.condition_context = core::ConditionContextRef{optional_bounded_string("conditionContext")};
+            if (const auto* composition = params.find("allowContextComposition"); composition != nullptr) {
+                const auto* enabled = std::get_if<bool>(&composition->storage());
+                if (enabled == nullptr)
+                    throw RpcError{-32602, "allowContextComposition must be a boolean"};
+                options.allow_context_composition = *enabled;
+            }
+
+            const auto bounded_size = [&](std::string_view key, std::size_t fallback, std::size_t minimum,
+                                          std::size_t maximum) {
+                const auto* requested = params.find(key);
+                if (requested == nullptr)
+                    return fallback;
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 0 || static_cast<std::uint64_t>(*integer) < minimum ||
+                    static_cast<std::uint64_t>(*integer) > maximum)
+                    throw RpcError{-32602, std::string{key} + " is outside its supported integer range"};
+                return static_cast<std::size_t>(*integer);
+            };
+            options.offset = bounded_size("offset", 0U, 0U, core::maximum_struct_field_query_candidates);
+            options.limit = bounded_size("pageSize", 64U, 1U, 256U);
+            options.maximum_type_states = bounded_size("maximumTypeStates", 4096U, 1U,
+                                                       core::same_type_query_max_states);
+            options.maximum_routes_per_type = bounded_size("maximumRoutesPerType", 32U, 1U,
+                                                           core::same_type_query_max_routes_per_target);
+            options.maximum_context_roots = bounded_size("maximumContextRoots", 64U, 1U,
+                                                         core::maximum_struct_field_query_context_roots);
+
+            const auto snapshot = resolve_hypothesis_snapshot(params);
+            const auto revision = snapshot.query->revision();
+            const auto page = snapshot.query->struct_fields(std::move(target), options);
+            if (!page)
+                throw_project_error(page.error());
+
+            const auto precision_name = [](core::GuardPrecision precision) -> std::string_view {
+                switch (precision) {
+                    case core::GuardPrecision::exact:
+                        return "exact";
+                    case core::GuardPrecision::necessary_overapproximation:
+                        return "necessary_overapproximation";
+                    case core::GuardPrecision::unknown:
+                        return "unknown";
+                }
+                return "unknown";
+            };
+            JsonValue::Array fields;
+            fields.reserve(page->fields.size());
+            std::size_t encoded_items_bytes = 0U;
+            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
+            constexpr std::size_t response_metadata_reserve = 1024U;
+            for (const auto& candidate : page->fields) {
+                const auto& payload = candidate.payload;
+                JsonValue field_type;
+                if (payload.field_type)
+                    field_type = object({{"subject", payload.field_type->subject.value()},
+                                         {"level", std::string{
+                                                       core::type_interpretation_level_name(payload.field_type->level)}}});
+                JsonValue::Array active_supports;
+                active_supports.reserve(candidate.supports.size());
+                for (const auto& support : candidate.supports) {
+                    JsonValue::Array premises;
+                    premises.reserve(support.derivation.premises.size());
+                    for (const auto& premise : support.derivation.premises)
+                        premises.emplace_back(premise.value());
+                    JsonValue::Array activation_ids;
+                    activation_ids.reserve(support.active_activations.size());
+                    for (const auto& activation : support.active_activations)
+                        activation_ids.emplace_back(activation.value());
+                    active_supports.push_back(object({{"derivationId", support.derivation.id.value()},
+                                                      {"recipeKey", support.derivation.recipe_key},
+                                                      {"scope", support.derivation.scope.value()},
+                                                      {"premises", JsonValue{std::move(premises)}},
+                                                      {"activeActivationIds", JsonValue{std::move(activation_ids)}}}));
+                }
+                JsonValue::Array type_routes;
+                type_routes.reserve(candidate.type_routes.size());
+                for (const auto& route : candidate.type_routes) {
+                    JsonValue::Array relation_ids;
+                    relation_ids.reserve(route.proof.relation_ids.size());
+                    for (const auto& relation : route.proof.relation_ids)
+                        relation_ids.emplace_back(relation.value());
+                    JsonValue::Array relation_contexts;
+                    relation_contexts.reserve(route.proof.relation_contexts.size());
+                    for (const auto& relation_context : route.proof.relation_contexts)
+                        relation_contexts.emplace_back(relation_context.value());
+                    JsonValue::Array guards;
+                    guards.reserve(route.proof.guard_expressions.size());
+                    for (const auto& guard : route.proof.guard_expressions)
+                        guards.emplace_back(guard.value());
+                    type_routes.push_back(object({{"conditionContext", route.condition_context.value()},
+                                                  {"relationIds", JsonValue{std::move(relation_ids)}},
+                                                  {"relationContexts", JsonValue{std::move(relation_contexts)}},
+                                                  {"guardExpressions", JsonValue{std::move(guards)}},
+                                                  {"precision", std::string{precision_name(route.proof.precision)}}}));
+                }
+                auto field = object({{"hypothesisId", candidate.record.id.value()},
+                                     {"kind", candidate.record.identity.kind},
+                                     {"subject", candidate.record.identity.subject.value()},
+                                     {"scope", candidate.record.identity.scope.value()},
+                                     {"typeSubject", payload.type_subject.value()},
+                                     {"byteOffset", std::to_string(payload.byte_offset)},
+                                     {"storageWidthBytes", static_cast<std::int64_t>(payload.storage_width_bytes)},
+                                     {"fieldType", std::move(field_type)},
+                                     {"guardExpression", payload.guard_expression
+                                                              ? JsonValue{payload.guard_expression->value()}
+                                                              : JsonValue{}},
+                                     {"guardPrecision", std::string{precision_name(payload.guard_precision)}},
+                                     {"conditionContext", payload.condition_context.value()},
+                                     {"activeSupports", JsonValue{std::move(active_supports)}},
+                                     {"typeRoutes", JsonValue{std::move(type_routes)}}});
+                const auto item_bytes = field.stringify().size() + 1U;
+                if (item_bytes > maximum_response_bytes - response_metadata_reserve - encoded_items_bytes)
+                    throw RpcError{-32002, "Struct-field page exceeds 1 MiB; reduce pageSize"};
+                encoded_items_bytes += item_bytes;
+                fields.push_back(std::move(field));
+            }
+            const auto next_offset = page->offset + page->fields.size();
+            const auto next_value = next_offset < page->total_items ? JsonValue{static_cast<std::int64_t>(next_offset)}
+                                                                    : JsonValue{};
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.struct_field.offset", static_cast<std::int64_t>(page->offset));
+            span.attribute("recode.hypothesis.struct_field.item_count", static_cast<std::int64_t>(page->fields.size()));
+            span.attribute("recode.hypothesis.struct_field.total_items", static_cast<std::int64_t>(page->total_items));
+            span.attribute("recode.hypothesis.struct_field.complete", page->complete);
+            span.attribute("recode.hypothesis.struct_field.enumeration_complete", page->enumeration_complete);
+            span.attribute("recode.hypothesis.struct_field.target_type", target_type);
+            span.result(page->complete ? "complete" : "incomplete");
+            return object({{"target", std::move(canonical_target)},
+                           {"revision", static_cast<std::int64_t>(revision.value)},
+                           {"snapshotId", snapshot.snapshot_id},
+                           {"offset", static_cast<std::int64_t>(page->offset)},
+                           {"totalItems", static_cast<std::int64_t>(page->total_items)},
+                           {"fields", JsonValue{std::move(fields)}},
+                           {"complete", page->complete},
+                           {"enumerationComplete", page->enumeration_complete},
+                           {"incompleteReason", page->incomplete_reason ? JsonValue{*page->incomplete_reason}
+                                                                        : JsonValue{}},
+                           {"readSetFingerprint", page->read_set_fingerprint ? JsonValue{*page->read_set_fingerprint}
+                                                                            : JsonValue{}},
+                           {"enumerationFingerprint", page->enumeration_fingerprint
+                                                          ? JsonValue{*page->enumeration_fingerprint}
+                                                          : JsonValue{}},
+                           {"nextOffset", next_value}});
+        } catch (...) {
+            call.fail(std::current_exception());
+            span.fail("Common structure-field query failed");
+            throw;
+        }
+    }
+
     /// Returns a bounded direct proof page and optionally a resumable depth-limited support tree.
     /// @param params JSON-RPC object containing `hypothesisId`, optional `snapshot`, direct/expansion cursors, and
     /// budgets.
@@ -2372,6 +2748,107 @@ public:
         }
     }
 
+    /// Materializes one eligible aggregate as canonical project types and a generated C++ header snapshot.
+    /// @param params JSON-RPC object containing aggregate identity, chosen name, explicit size/alignment, unknown-byte
+    /// policy, optional field-to-type choices, and expected project revision.
+    /// @return Type identity and layout counts alongside the normal generated-source invalidation result.
+    /// @throws RpcError when the layout is stale, the consumer cannot represent it, or any parameter is malformed.
+    [[nodiscard]] JsonValue hypothesis_aggregate_materialize(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.aggregate.materialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        HypothesisRpcTelemetry call{"hypothesis/aggregate/materialize"};
+        // Preserve the operation boundary in diagnostics because an internal map lookup can fail after publication.
+        std::string_view stage{"request validation"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto aggregate_id = required_string(params, "aggregateHypothesisId");
+            const auto type_name = required_string(params, "typeName");
+            if (aggregate_id.size() > 256U || type_name.size() > 128U)
+                throw RpcError{-32602, "Aggregate ID or type name exceeds its length limit"};
+            const auto read_bounded_integer = [&params](std::string_view key, std::uint32_t maximum) {
+                const auto* value = params.find(key);
+                if (value == nullptr ||
+                    !std::holds_alternative<std::int64_t>(value->storage()) || value->integer() < 0 ||
+                    static_cast<std::uint64_t>(value->integer()) > maximum)
+                    throw RpcError{-32602, std::string(key) + " must be a bounded non-negative integer"};
+                return static_cast<std::uint32_t>(value->integer());
+            };
+            const auto size = read_bounded_integer("size", 16U * 1024U * 1024U);
+            const auto alignment = read_bounded_integer("alignment", 4096U);
+            const auto* preserve_bytes = params.find("preserveUnboundFieldsAsBytes");
+            if (preserve_bytes == nullptr || !preserve_bytes->is_boolean())
+                throw RpcError{-32602, "preserveUnboundFieldsAsBytes must be a required boolean"};
+            const auto expected = expected_revision(params);
+            if (!expected)
+                throw RpcError{-32602, "expectedRevision is required for aggregate materialization"};
+
+            std::vector<recode::runtime::project::StructAggregateFieldTypeChoice> type_choices;
+            if (const auto* encoded_choices = params.find("fieldTypeChoices"); encoded_choices != nullptr) {
+                if (!encoded_choices->is_array() ||
+                    encoded_choices->array().size() > core::maximum_type_aggregate_materialization_fields)
+                    throw RpcError{-32602, "fieldTypeChoices must be an array with at most 1,024 mappings"};
+                type_choices.reserve(encoded_choices->array().size());
+                for (const auto& encoded_choice : encoded_choices->array()) {
+                    if (!encoded_choice.is_object())
+                        throw RpcError{-32602, "Every field type choice must be an object"};
+                    const auto field_id = required_string(encoded_choice, "fieldHypothesisId");
+                    const auto type_id = required_string(encoded_choice, "typeId");
+                    if (field_id.size() > 256U || type_id.size() > 512U)
+                        throw RpcError{-32602, "A field type choice identity exceeds its length limit"};
+                    type_choices.push_back(recode::runtime::project::StructAggregateFieldTypeChoice{
+                        core::HypothesisId{field_id}, type_id});
+                }
+            }
+
+            stage = "canonical type publication";
+            const auto publication = context_.facade->materialize_struct_aggregate(
+                core::HypothesisId{aggregate_id}, type_name, size, alignment, preserve_bytes->boolean(), type_choices,
+                *expected);
+            if (!publication)
+                throw_project_error(publication.error());
+            span.attribute("recode.hypothesis.aggregate.field_count",
+                           static_cast<std::int64_t>(publication->field_count));
+            span.attribute("recode.hypothesis.aggregate.byte_storage_field_count",
+                           static_cast<std::int64_t>(publication->byte_storage_field_count));
+            span.attribute("recode.hypothesis.aggregate.union_group_count",
+                           static_cast<std::int64_t>(publication->union_group_count));
+            span.result(publication->already_applied ? "already_applied" : "materialized");
+
+            stage = "generated source invalidation";
+            JsonValue changed = context_.type_mutation_result
+                                    ? context_.type_mutation_result(publication->type_id,
+                                                                    publication->revision.value,
+                                                                    publication->type_id)
+                                    : object({{"changedFiles", JsonValue::Array{}},
+                                              {"removedFiles", JsonValue::Array{}},
+                                              {"invalidatedFiles", JsonValue::Array{}},
+                                              {"sourceVersion", std::int64_t{0}}});
+            stage = "response construction";
+            auto response = changed.object();
+            response.emplace("aggregateHypothesisId", publication->aggregate_id.value());
+            response.emplace("typeId", publication->type_id);
+            response.emplace("typeName", publication->type_name);
+            response.emplace("relativePath", publication->relative_path);
+            response.emplace("fieldCount", static_cast<std::int64_t>(publication->field_count));
+            response.emplace("byteStorageFieldCount", static_cast<std::int64_t>(publication->byte_storage_field_count));
+            response.emplace("unionGroupCount", static_cast<std::int64_t>(publication->union_group_count));
+            response.emplace("alreadyApplied", publication->already_applied);
+            response.emplace("revision", static_cast<std::int64_t>(publication->revision.value));
+            return JsonValue{std::move(response)};
+        } catch (const std::out_of_range& error) {
+            // A missing internal key is a backend consistency failure, so return its operation stage to aid repair.
+            call.fail(std::current_exception());
+            span.fail("Aggregate materialization hit an inconsistent internal lookup");
+            throw RpcError{-32001, "Aggregate materialization failed during " + std::string{stage} + ": " +
+                                       error.what()};
+        } catch (...) {
+            call.fail(std::current_exception());
+            span.fail("Aggregate layout materialization failed");
+            throw;
+        }
+    }
+
     /// Commits one durable candidate selection through the facade's optimistic project command lane.
     /// @param params JSON-RPC parameter object containing `functionId`, `candidateId`, and optional revision.
     /// @return The committed selection identity, revision, and generated documents invalidated by the selection.
@@ -3488,6 +3965,7 @@ public:
                         matched_storage_pieces.push_back(object({{"addressSpace", storage.space.name()},
                                                                  {"offset", graph_u64(storage.offset)},
                                                                  {"sizeBytes", graph_u32(storage.size)}}));
+                    // Keep a computed address separate from storage overlap: it is a validated SSA value, not bytes.
                     return object(
                         {{"recordType", "abiHighCallTargetCandidate"},
                          {"rawCallObservationIndex", graph_u32(value.raw_call_observation_index)},
@@ -3495,7 +3973,10 @@ public:
                          {"highTargetValueId", graph_u32(value.high_target_value_id)},
                          {"evidenceKind", value.evidence_kind == core::AbiHighCallTargetEvidenceKind::storage_overlap
                                               ? "storageOverlap"
-                                              : "nativeFunctionSpec"},
+                                          : value.evidence_kind == core::AbiHighCallTargetEvidenceKind::native_function_spec
+                                              ? "nativeFunctionSpec"
+                                              : "highConstantValue"},
+                         {"resolvedConstantValue", optional_graph_u64(value.resolved_constant_value)},
                          {"matchedStoragePieces", JsonValue{std::move(matched_storage_pieces)}}});
                 } else if constexpr (std::is_same_v<Item, core::HighPcodeValue>) {
                     return object({{"recordType", "value"},

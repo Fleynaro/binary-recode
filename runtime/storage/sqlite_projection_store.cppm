@@ -10,6 +10,7 @@ import recode.core.events.hypothesis;
 import recode.core.function_candidates;
 import recode.core.struct_field;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.reference_projection;
 import recode.runtime.telemetry;
 
 export namespace recode::runtime::storage {
@@ -79,8 +80,6 @@ public:
             "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS analysis_runs(run_id TEXT PRIMARY KEY, status TEXT NOT NULL, sequence INTEGER "
             "NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS references_projection(entity_id TEXT PRIMARY KEY, source_address INTEGER NOT "
-            "NULL, target_address INTEGER NOT NULL, kind TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, address INTEGER NOT NULL, type TEXT "
             "NOT NULL, value TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
@@ -91,6 +90,13 @@ public:
             span.attribute("recode.storage.sqlite.failure_stage", "create_schema");
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
+        }
+        // Older databases may still have only the original placeholder columns, so migrate this replaceable view
+        // before event replay attempts to insert complete producer-owned rows.
+        if (const auto reference_schema = ensure_analyzer_reference_projection_schema(*connection_); !reference_schema) {
+            span.attribute("recode.storage.sqlite.failure_stage", "migrate_reference_schema");
+            span.fail(reference_schema.error(), "migrate_reference_schema");
+            return std::unexpected(reference_schema.error());
         }
         // Existing projections add this replaceable presentation column in place; startup replay repopulates it from
         // the authoritative event log without changing durable event payloads or their compatibility contract.
@@ -274,7 +280,9 @@ public:
             return value;
         };
         core::Result<void> entity_result{};
-        if (event.event_type == "MemoryStateChanged") {
+        if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
+            entity_result = persist_analyzer_reference_set(*connection_, event);
+        } else if (event.event_type == "MemoryStateChanged") {
             auto start = number("start");
             auto end = number("end");
             if (!start || !end)
@@ -924,6 +932,22 @@ private:
                                        : "unknown";
             append("candidate guard precision", precision);
             append("candidate has condition context", candidate->condition_context.value().empty() ? "no" : "yes");
+        } else if (kind == core::array_field_hypothesis_kind) {
+            const auto candidate = core::decode_array_field_hypothesis_payload(payload_key);
+            if (!candidate)
+                return;
+            append("candidate byte offset", std::to_string(candidate->byte_offset));
+            append("candidate pointer width bytes", std::to_string(candidate->pointer_width_bytes));
+            append("candidate access width bytes", std::to_string(candidate->access_width_bytes));
+            append("candidate dimension count", std::to_string(candidate->dimensions.size()));
+            append("candidate extent knowledge", "unknown");
+            for (std::size_t index = 0U; index < candidate->dimensions.size(); ++index) {
+                const auto prefix = "candidate dimension " + std::to_string(index + 1U);
+                append(prefix + " stride bytes", std::to_string(candidate->dimensions[index].stride_bytes));
+                append(prefix + " extent", candidate->dimensions[index].extent
+                                               ? std::to_string(*candidate->dimensions[index].extent)
+                                               : std::string{"unknown"});
+            }
         } else if (kind == "FunctionBodyHypothesis.v1") {
             const auto candidate = core::decode_function_body_hypothesis_payload(payload_key);
             if (!candidate)
@@ -946,7 +970,8 @@ private:
             "FunctionStateChanged", "FunctionMetadataStateChanged", "SymbolStateChanged", "TypeStateChanged",
             "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "AnalysisRunStateChanged",
             "LegacyFunctionStateMigrationManifestRecorded", "SemanticAuthorityChanged"};
-        return std::ranges::find(event_types, event_type) != event_types.end();
+        return event_type == core::events::analyzer_reference_set_state_changed_event_type ||
+               std::ranges::find(event_types, event_type) != event_types.end();
     }
 
     /// Identifies typed hypothesis events that require their versioned binary decoder.
@@ -979,6 +1004,42 @@ private:
     history_fields(std::string_view event_type, std::uint32_t schema_version, std::string_view payload) {
         using core::events::EventHistoryField;
         std::vector<EventHistoryField> fields;
+        if (event_type == core::events::analyzer_reference_set_state_changed_event_type) {
+            const auto decoded = core::events::decode_fields(payload);
+            const auto append = [&](std::string key, std::string_view source_key) {
+                const auto found = decoded.find(std::string{source_key});
+                if (found != decoded.end() && found->second.size() <= 4096U)
+                    fields.push_back(EventHistoryField{std::move(key), found->second});
+            };
+            // Large complete-set payloads remain exact in the inspector bytes, while their decoded summary stays
+            // bounded so a history detail never expands one analyzer run into an unbounded JSON object.
+            append("producer", "producer_id");
+            append("producer version", "producer_version");
+            append("scope", "scope");
+            append("read-set fingerprint", "read_set_fingerprint");
+            append("reference count", "reference_count");
+            const auto count = decoded.find("reference_count");
+            std::uint64_t reference_count{};
+            if (count != decoded.end()) {
+                const auto [end, error] = std::from_chars(count->second.data(),
+                                                          count->second.data() + count->second.size(),
+                                                          reference_count);
+                if (error == std::errc{} && end == count->second.data() + count->second.size()) {
+                    for (std::uint64_t index = 0; index < std::min<std::uint64_t>(reference_count, 4U); ++index) {
+                        const auto prefix = "reference." + std::to_string(index) + ".";
+                        append("reference " + std::to_string(index + 1U) + " source space",
+                               prefix + "source_space");
+                        append("reference " + std::to_string(index + 1U) + " source address",
+                               prefix + "source_address");
+                        append("reference " + std::to_string(index + 1U) + " target address",
+                               prefix + "target_address");
+                        append("reference " + std::to_string(index + 1U) + " kind", prefix + "kind");
+                        append("reference " + std::to_string(index + 1U) + " access", prefix + "access");
+                    }
+                }
+            }
+            return fields;
+        }
         if (is_field_payload_event(event_type)) {
             const auto decoded = core::events::decode_fields(payload);
             fields.reserve(decoded.size());
@@ -1046,7 +1107,7 @@ private:
         static constexpr std::array allowed{
             "name", "old_name", "new_name", "symbol", "namespace", "kind", "type", "status", "state",
             "mnemonic", "assembly", "reason", "message", "relative_path", "scope", "operation", "authority",
-            "producer", "producer version", "recipe key"};
+            "producer", "producer version", "recipe key", "reference count"};
         return std::ranges::find(allowed, name) != allowed.end();
     }
 
@@ -1108,7 +1169,9 @@ private:
             {"HypothesisProducerPublicationSet", "Update producer support set"},
             {"SemanticAuthorityChanged", "Change semantic authority"}};
         const auto title = titles.find(event.event_type);
-        std::string readable_title = title == titles.end() ? humanize_event_type(event.event_type) : title->second;
+        std::string readable_title = event.event_type == core::events::analyzer_reference_set_state_changed_event_type
+                                         ? "Update analyzer references"
+                                         : title == titles.end() ? humanize_event_type(event.event_type) : title->second;
         const auto field = [&](std::string_view name) -> std::string_view {
             const auto iterator = std::ranges::find(fields, name, &core::events::EventHistoryField::key);
             return iterator == fields.end() ? std::string_view{} : iterator->value;
@@ -1136,6 +1199,8 @@ private:
             summary = std::string{field("recipe key")};
         } else if (event.event_type == "HypothesisProducerPublicationSet") {
             summary = std::string{field("producer")};
+        } else if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
+            summary = std::string{field("reference count")} + " analyzer references";
         } else if (event.event_type == "SemanticAuthorityChanged") {
             summary = std::string{field("kind")} + " → " + std::string{field("authority")};
         }
@@ -1854,6 +1919,17 @@ private:
                 }
                 if (fact("candidate has condition context") == "yes")
                     facts += "; it is restricted to a recorded analysis context";
+            } else if (kind == core::array_field_hypothesis_kind) {
+                const auto offset = fact("candidate byte offset");
+                const auto width = fact("candidate access width bytes");
+                const auto dimensions = fact("candidate dimension count");
+                if (is_bounded_decimal(offset))
+                    facts += " from byte offset " + std::string{offset};
+                if (is_bounded_decimal(width) && width != "0")
+                    facts += " with an observed access width of " + std::string{width} + " bytes";
+                if (is_bounded_decimal(dimensions) && dimensions != "0")
+                    facts += " across " + count_phrase(dimensions, "index term", "index terms");
+                facts += "; element type and extent remain unknown";
             } else if (kind == "FunctionBodyHypothesis.v1") {
                 const auto ranges = count_phrase(fact("candidate body range count"), "body range", "body ranges");
                 const auto instructions = count_phrase(fact("candidate instruction count"), "decoded instruction",
@@ -1874,7 +1950,16 @@ private:
         // Event payloads record the resulting snapshot, not a general before/after pair, so descriptions avoid
         // claiming that an entity was newly created or that a specific old value was replaced unless encoded.
         std::string description;
-        if (event.event_type == "ProjectCreated") {
+        if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
+            const auto producer = readable_field("producer");
+            const auto rows = count_phrase(field("reference count"), "analyzer reference", "analyzer references");
+            description = "Replaced the complete analyzer reference set";
+            if (!producer.empty())
+                description += " owned by" + named(producer);
+            if (!rows.empty())
+                description += " with " + rows;
+            description += ". The event records the exact output scope and input fingerprint for replay.";
+        } else if (event.event_type == "ProjectCreated") {
             description = "Created the project's event history and initialized its persisted project state.";
         } else if (event.event_type == "ProjectInputsChanged") {
             const auto name = readable_field("name");
@@ -2013,6 +2098,9 @@ private:
             if (kind == core::struct_field_hypothesis_kind) {
                 description = "Recorded a structure-field candidate" + details +
                               ". It remains evidence only and does not change the selected structure declaration.";
+            } else if (kind == core::array_field_hypothesis_kind) {
+                description = "Recorded a possible indexed array-member candidate" + details +
+                              ". It preserves affine access evidence without asserting source element type or bounds.";
             } else if (kind == "FunctionBodyHypothesis.v1") {
                 description = "Recorded a function-body candidate" + details +
                               ". It remains an alternative and does not select the project's function body.";
@@ -2031,6 +2119,7 @@ private:
             if (!related_kind.empty())
                 description += " for a " +
                                (related_kind == core::struct_field_hypothesis_kind ? std::string{"structure-field"}
+                                : related_kind == core::array_field_hypothesis_kind ? std::string{"array-member"}
                                 : related_kind == "FunctionBodyHypothesis.v1" ? std::string{"function-body"}
                                                                               : std::string{"recorded"}) +
                                " candidate" + related_details;
@@ -2045,6 +2134,7 @@ private:
             if (!related_kind.empty())
                 description += " backing a " +
                                (related_kind == core::struct_field_hypothesis_kind ? std::string{"structure-field"}
+                                : related_kind == core::array_field_hypothesis_kind ? std::string{"array-member"}
                                 : related_kind == "FunctionBodyHypothesis.v1" ? std::string{"function-body"}
                                                                               : std::string{"recorded"}) +
                                " candidate" + related_details;

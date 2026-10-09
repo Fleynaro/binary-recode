@@ -20,7 +20,9 @@ request lock. Generated-source algorithms live in the `source/` child package.
   endpoints, prototype search and assignment, address resolution, CFG and
   instruction queries, decompiler and High P-Code responses. Project mutation,
   generated-artifact retrieval, and source refresh cross narrow callbacks; the
-  project facade and source overlays remain owned by `BackendService`.
+  project facade and source overlays remain owned by `BackendService`. Its
+  endpoint hypothesis reads also page exact field-access observations and
+  durable indexed-member candidates from one retained project snapshot.
 - [`search.cppm`](search.cppm) owns deterministic global search and paging, marker
   and live-watchpoint deletion, direct function dependencies, and generated-source
   symbol references. It borrows canonical query snapshots and uses narrow callbacks

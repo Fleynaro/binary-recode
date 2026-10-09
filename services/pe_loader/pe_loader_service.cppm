@@ -1,3 +1,6 @@
+// Module purpose: This module adapts the checked PE parser to portable loader facts and an immutable memory provider.
+// It binds loaded bytes to both an explicit artifact identity and the bounded mapped-region view consumed by
+// binary analyzers.
 export module recode.service.pe_loader;
 
 import std;
@@ -10,14 +13,33 @@ export namespace recode::services::pe_loader {
 namespace core = recode::core;
 namespace telemetry = recode::runtime::telemetry;
 
-/// Owns one immutable checked PE image for memory/provider consumers.
+/// Owns a parsed PE image, its generic region view, and their shared stable content identity.
+/// The shared image remains immutable for the provider lifetime, and every fingerprint describes those exact source
+/// bytes plus the loader configuration that produced its memory map.
 class PeImage final : public core::contracts::IMemoryProvider {
 public:
-    /// Takes ownership of one successfully parsed PE image and its core regions.
-    PeImage(std::shared_ptr<const pe::LoadedPeImage> image, std::vector<core::MemoryRegion> regions)
-        : image_(std::move(image)), regions_(std::move(regions)) {}
+    /// Takes ownership of one successfully parsed PE image, its regions, and the fingerprint of that exact view.
+    /// @param image Parsed image retaining the original source bytes used to form mapped memory.
+    /// @param regions Immutable generic memory regions produced under the selected load options.
+    /// @param content_fingerprint Versioned digest covering the source bytes, loader options, and mapped regions.
+    PeImage(std::shared_ptr<const pe::LoadedPeImage> image, std::vector<core::MemoryRegion> regions,
+            std::string content_fingerprint)
+        : image_(std::move(image)), regions_(std::move(regions)), content_fingerprint_(std::move(content_fingerprint)) {}
+
+    /// Returns the identity captured from the exact source bytes and mapped-region view owned by this PE image.
+    /// @return Versioned SHA-256 fingerprint that remains stable for this immutable image lifetime.
+    [[nodiscard]] core::Result<std::string> content_fingerprint() const override {
+        if (content_fingerprint_.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "PE memory image has no captured source-content fingerprint"));
+        return content_fingerprint_;
+    }
 
     /// Reads exactly `size` bytes from the preferred virtual image address.
+    /// @param address Starting preferred virtual address, required to use the PE `ram` space.
+    /// @param size Number of bytes requested from the immutable mapped image.
+    /// @return Exact owned bytes, or an address/range diagnostic when the read is invalid.
     [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
         if (!image_ || address.space.name() != "ram")
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -29,6 +51,8 @@ public:
     }
 
     /// Returns the generic mapped region containing an address.
+    /// @param address Address whose containing region is requested.
+    /// @return A copied region when the address is mapped, otherwise no value.
     [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
         const auto iterator =
             std::ranges::find_if(regions_, [&](const auto& region) { return region.range.contains(address); });
@@ -36,11 +60,13 @@ public:
     }
 
     /// Returns immutable generic memory-region snapshots.
+    /// @return Owned copy of every mapped region descriptor.
     [[nodiscard]] std::vector<core::MemoryRegion> regions() const override {
         return regions_;
     }
 
     /// Returns the checked entry-point VA used to seed analysis.
+    /// @return PE entry address in the canonical `ram` space, or a parse diagnostic.
     [[nodiscard]] core::Result<core::Address> entry_point() const {
         const auto address = image_->entry_point_va();
         if (!address)
@@ -49,18 +75,26 @@ public:
     }
 
     /// Returns whether a complete range is executable according to PE permissions.
+    /// @param address Starting preferred virtual address to check.
+    /// @param size Number of bytes that must all belong to executable PE image data.
+    /// @return True only when the requested range is executable.
     [[nodiscard]] bool is_executable(core::Address address, std::uint64_t size = 1) const noexcept {
         return address.space.name() == "ram" && image_->is_executable(address.offset, size);
     }
 
     /// Returns the underlying read-only image for service-local PE metadata mapping.
+    /// @return Borrowed immutable image reference; its lifetime is bounded by this provider.
     [[nodiscard]] const pe::LoadedPeImage& parsed_image() const noexcept {
         return *image_;
     }
 
 private:
+    /// Parsed image retaining original bytes and the immutable mapped PE representation.
     std::shared_ptr<const pe::LoadedPeImage> image_;
+    /// Generic permission and address-space rows used by project and decoder queries.
     std::vector<core::MemoryRegion> regions_;
+    /// Stable SHA-256 identity over source bytes, loader options, and the derived region map.
+    std::string content_fingerprint_;
 };
 
 /// Adapts the checked PE parser into the core loader contract and immutable image provider.
@@ -70,6 +104,9 @@ public:
     PeLoaderService() = default;
 
     /// Parses an artifact and returns serializable generic load facts.
+    /// @param artifact Stable artifact metadata and source locator to parse.
+    /// @param options Strictness and parser limits governing the image view.
+    /// @return Generic PE facts, or a parse/resource diagnostic without a partial result value.
     [[nodiscard]] core::Result<core::contracts::PeLoadResult>
     load(const core::BinaryArtifact& artifact, const core::contracts::LoadOptions& options) override {
         telemetry::Span span{"pe_loader.load", telemetry::current_operation_id(), telemetry::SpanKind::internal,
@@ -104,6 +141,9 @@ public:
     }
 
     /// Opens an artifact as an immutable memory provider for decoder/decompiler services.
+    /// @param path Binary artifact path to parse and retain through the returned provider.
+    /// @param options Strictness and parser limits that define the returned mapped view.
+    /// @return Provider whose content fingerprint covers its source bytes and mapped regions.
     [[nodiscard]] core::Result<std::shared_ptr<PeImage>> open(const std::filesystem::path& path,
                                                               const core::contracts::LoadOptions& options = {}) const {
         telemetry::Span span{"pe_loader.open_image", telemetry::current_operation_id(), telemetry::SpanKind::internal,
@@ -114,13 +154,84 @@ public:
             return std::unexpected(image.error());
         }
         auto regions = make_regions(**image);
+        auto content_fingerprint = make_memory_content_fingerprint(**image, regions, options);
+        if (!content_fingerprint) {
+            span.fail(content_fingerprint.error(), "memory_view_fingerprint");
+            return std::unexpected(content_fingerprint.error());
+        }
         span.attribute("recode.pe.region_count", static_cast<std::int64_t>(regions.size()));
         span.attribute("recode.pe.image_bytes", static_cast<std::int64_t>((*image)->image_size()));
+        span.attribute("recode.pe.memory_content_fingerprint_available", true);
         span.result("ok");
-        return std::make_shared<PeImage>(std::move(*image), std::move(regions));
+        return std::make_shared<PeImage>(std::move(*image), std::move(regions), std::move(*content_fingerprint));
     }
 
 private:
+    /// Binds the loaded image's raw bytes and parser-produced memory map into one bounded stable input identity.
+    /// @param image Parsed PE image that owns the exact source bytes behind the mapped view.
+    /// @param regions Generic regions derived from the parsed image.
+    /// @param options Strictness and parsing limits that selected this memory view.
+    /// @return Versioned content fingerprint, or a diagnostic if canonicalization or SHA-256 fails.
+    [[nodiscard]] static core::Result<std::string>
+    make_memory_content_fingerprint(const pe::LoadedPeImage& image,
+                                    const std::vector<core::MemoryRegion>& regions,
+                                    const core::contracts::LoadOptions& options) {
+        constexpr std::size_t maximum_canonical_bytes{1024U * 1024U};
+        std::string canonical{"pe-memory-view.v1"};
+        const auto append = [&](std::string_view value) {
+            const auto length = std::to_string(value.size());
+            if (canonical.size() > maximum_canonical_bytes || value.size() > maximum_canonical_bytes - canonical.size() ||
+                length.size() + 1U > maximum_canonical_bytes - canonical.size() - value.size())
+                return false;
+            canonical += length;
+            canonical.push_back(':');
+            canonical.append(value);
+            return true;
+        };
+        try {
+            const auto source_digest = core::hypothesis_digest_hex(image.file_bytes());
+            if (!append("pe-loader-memory-adapter.v1") || !append(source_digest) ||
+                !append(options.strict ? "strict" : "permissive") ||
+                !append(options.parse_directories ? "directories" : "no-directories") ||
+                !append(std::to_string(options.maximum_image_size)) || !append(std::to_string(regions.size())))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "PE memory-view identity exceeds its canonical fingerprint limit"));
+
+            // Region order is parser order and forms part of the view because it also controls stable region IDs.
+            for (const auto& region : regions) {
+                if (!append(region.id.value()) || !append(region.range.start.space.name()) ||
+                    !append(std::to_string(region.range.start.offset)) ||
+                    !append(std::to_string(region.range.end.offset)) || !append(region.name) ||
+                    !append(region.permissions.readable ? "r" : "-") ||
+                    !append(region.permissions.writable ? "w" : "-") ||
+                    !append(region.permissions.executable ? "x" : "-") ||
+                    !append(region.initialized ? "initialized" : "uninitialized") ||
+                    !append(region.headers ? "headers" : "no-headers") ||
+                    !append(region.file_backed ? "file-backed" : "zero-fill") || !append(region.provenance))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "PE memory-view identity exceeds its canonical fingerprint limit"));
+                if (region.artifact_range) {
+                    if (!append(std::to_string(region.artifact_range->first)) ||
+                        !append(std::to_string(region.artifact_range->second)))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "PE memory-view identity exceeds its canonical fingerprint limit"));
+                } else if (!append("no-artifact-range")) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "PE memory-view identity exceeds its canonical fingerprint limit"));
+                }
+            }
+            return "pe-memory-view-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+        } catch (const std::exception&) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "PE memory-view SHA-256 fingerprint could not be computed"));
+        }
+    }
+
     /// Parses one file through the existing checked PE implementation.
     [[nodiscard]] static core::Result<std::shared_ptr<pe::LoadedPeImage>>
     parse(const std::filesystem::path& path, const core::contracts::LoadOptions& options) {
@@ -163,9 +274,28 @@ private:
         return regions;
     }
 
-    /// Builds the contract DTO while retaining all parser details behind the service boundary.
+    /// Builds the contract DTO while retaining parser details and binding artifact metadata to the parsed bytes.
+    /// @param artifact Caller-supplied artifact metadata; an existing digest or byte count must match the source.
+    /// @param image Parsed PE image that owns the exact bytes used to derive loader facts.
+    /// @return Generic load facts with exact source SHA-256 and size, or a conflict for false caller metadata.
     [[nodiscard]] static core::Result<core::contracts::PeLoadResult> make_result(core::BinaryArtifact artifact,
                                                                                  const pe::LoadedPeImage& image) {
+        const auto& source_bytes = image.file_bytes();
+        const auto source_size = static_cast<std::uint64_t>(source_bytes.size());
+        const auto source_digest = core::hypothesis_digest_hex(std::span<const std::uint8_t>{source_bytes});
+        // Caller-provided identity is a pinned assertion; reject it when the parsed bytes disagree instead of
+        // silently replacing evidence that may identify an expected project input.
+        if ((artifact.byte_size != 0U && artifact.byte_size != source_size) ||
+            (!artifact.sha256.empty() && artifact.sha256 != source_digest))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "PE source bytes do not match the supplied primary-artifact identity",
+                "Restore the artifact bytes named by the project or update the project input before loading."));
+
+        // A missing digest is completed from the same immutable byte owner used by this parser result, so promoted
+        // analysis and all later hypotheses can bind to a content-addressed resource.
+        artifact.byte_size = source_size;
+        artifact.sha256 = source_digest;
         core::contracts::PeLoadResult result;
         result.artifact = std::move(artifact);
         result.memory_regions = make_regions(image);
