@@ -57,14 +57,20 @@ namespace {
 /// Reports Java's inconsistent read/write or call references into a post-call instruction address.
 /// @param context Analysis state containing reference and current function ownership.
 /// @param address Fall-through instruction address whose incoming references are being checked.
+/// @param incoming_reference_indices Reference-vector indices grouped by their exact target address; the indices stay
+/// valid for this pass because the evidence walk does not append or reorder references.
 /// @param calling_function Entry of the function containing the original call, or absent for an unowned call.
 /// @return True for any call reference, or a qualifying data reference from the same preceding function.
 [[nodiscard]] bool has_inconsistent_references_to(const AnalysisContext& context, Address address,
+                                                  const std::unordered_map<Address, std::vector<std::size_t>>&
+                                                      incoming_reference_indices,
                                                   std::optional<Address> calling_function) {
-    for (const auto& reference : context.references()) {
-        if (reference.target != address) {
-            continue;
-        }
+    const auto incoming = incoming_reference_indices.find(address);
+    if (incoming == incoming_reference_indices.end()) {
+        return false;
+    }
+    for (const std::size_t reference_index : incoming->second) {
+        const auto& reference = context.references()[reference_index];
         if (is_call_reference(reference.kind)) {
             return true;
         }
@@ -496,70 +502,83 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
         }
     }
     std::map<Address, std::set<Address>> evidence;
-    for (const auto& reference : context.references()) {
-        if (cancellation.is_cancelled()) {
-            cancelled = true;
-            break;
+    {
+        // The original helper linearly searched every reference for every fall-through instruction. Build one
+        // invocation-local index after call repair so each probe examines only edges that actually target its address.
+        std::unordered_map<Address, std::vector<std::size_t>> incoming_reference_indices;
+        incoming_reference_indices.reserve(context.references().size());
+        for (std::size_t reference_index = 0; reference_index < context.references().size(); ++reference_index) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            incoming_reference_indices[context.references()[reference_index].target].push_back(reference_index);
         }
-        if (!is_call_reference(reference.kind)) {
-            continue;
-        }
-        ++call_references;
-        if (!reference.fallthrough)
-            continue;
-        ++calls_with_fallthrough;
-        // Ghidra skips heuristic no-return evidence when the target's resolved call-fixup explicitly falls through.
-        const auto* target_function = context.function_at(reference.target);
-        if (target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough) {
-            ++call_fixup_exclusions;
-            continue;
-        }
-        const auto caller = context.function_containing(reference.source);
-        bool indicator = false;
-        bool boundary = false;
-        Address cursor = *reference.fallthrough;
-        const std::optional<Address> caller_entry = caller ? std::optional<Address>{caller->entry} : std::nullopt;
-        std::set<Address> visited_fallthrough_addresses;
-        while (visited_fallthrough_addresses.insert(cursor).second) {
-            ++fallthrough_addresses_visited;
-            const auto following = context.function_containing(cursor);
-            if (following && (!caller || following->entry != caller->entry)) {
-                boundary = true;
-                ++fallthrough_stopped_at_function_or_data;
+        for (const auto& reference : context.references()) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
                 break;
             }
-            if (context.data().contains(cursor)) {
-                boundary = true;
-                ++fallthrough_stopped_at_function_or_data;
-                break;
+            if (!is_call_reference(reference.kind)) {
+                continue;
             }
-            const auto instruction = context.instructions().find(cursor);
-            if (instruction == context.instructions().end()) {
-                boundary = true;
-                ++fallthrough_stopped_at_missing_instruction;
-                break;
+            ++call_references;
+            if (!reference.fallthrough)
+                continue;
+            ++calls_with_fallthrough;
+            // Ghidra skips heuristic no-return evidence when the target's resolved call-fixup explicitly falls through.
+            const auto* target_function = context.function_at(reference.target);
+            if (target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough) {
+                ++call_fixup_exclusions;
+                continue;
             }
-            if (has_inconsistent_references_to(context, cursor, caller_entry)) {
-                indicator = true;
-                ++inconsistent_reference_indicators;
-                break;
+            const auto caller = context.function_containing(reference.source);
+            bool indicator = false;
+            bool boundary = false;
+            Address cursor = *reference.fallthrough;
+            const std::optional<Address> caller_entry = caller ? std::optional<Address>{caller->entry} : std::nullopt;
+            std::set<Address> visited_fallthrough_addresses;
+            while (visited_fallthrough_addresses.insert(cursor).second) {
+                ++fallthrough_addresses_visited;
+                const auto following = context.function_containing(cursor);
+                if (following && (!caller || following->entry != caller->entry)) {
+                    boundary = true;
+                    ++fallthrough_stopped_at_function_or_data;
+                    break;
+                }
+                if (context.data().contains(cursor)) {
+                    boundary = true;
+                    ++fallthrough_stopped_at_function_or_data;
+                    break;
+                }
+                const auto instruction = context.instructions().find(cursor);
+                if (instruction == context.instructions().end()) {
+                    boundary = true;
+                    ++fallthrough_stopped_at_missing_instruction;
+                    break;
+                }
+                if (has_inconsistent_references_to(context, cursor, incoming_reference_indices, caller_entry)) {
+                    indicator = true;
+                    ++inconsistent_reference_indicators;
+                    break;
+                }
+                if (is_non_return_indicator(instruction->second)) {
+                    indicator = true;
+                    ++instruction_indicators;
+                    break;
+                }
+                // Ghidra follows the listing's fall-through chain until a real boundary; checked addition also prevents
+                // malformed provider addresses from wrapping into an unrelated earlier code range.
+                if (!instruction->second.instruction.flow.has_fallthrough ||
+                    instruction->second.instruction.length > std::numeric_limits<Address>::max() - cursor) {
+                    ++flow_or_overflow_stops;
+                    break;
+                }
+                cursor += instruction->second.instruction.length;
             }
-            if (is_non_return_indicator(instruction->second)) {
-                indicator = true;
-                ++instruction_indicators;
-                break;
+            if (indicator || boundary) {
+                evidence[reference.target].insert(reference.source);
             }
-            // Ghidra follows the listing's fall-through chain until a real boundary; checked addition also prevents
-            // malformed provider addresses from wrapping into an unrelated earlier code range.
-            if (!instruction->second.instruction.flow.has_fallthrough ||
-                instruction->second.instruction.length > std::numeric_limits<Address>::max() - cursor) {
-                ++flow_or_overflow_stops;
-                break;
-            }
-            cursor += instruction->second.instruction.length;
-        }
-        if (indicator || boundary) {
-            evidence[reference.target].insert(reference.source);
         }
     }
     evidence_targets = evidence.size();

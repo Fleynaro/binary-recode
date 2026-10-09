@@ -1,3 +1,6 @@
+// Module purpose: Finds large scalar operands that resolve to mapped addresses and records conservative data references.
+// The analyzer owns scalar-specific mapping, relocation, offcut, and duplicate rules while preserving stronger
+// instruction-flow and existing reference evidence in the shared AnalysisContext.
 export module analyzer_scalar_operand_references;
 
 import analyzer;
@@ -58,6 +61,21 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
         span.result("disabled");
         return;
     }
+    // Direct synthetic instruction records can overlap, so retain the old any-containing-instruction rule with a
+    // prefix maximum instead of assuming one predecessor always owns the target. This turns each target check into a
+    // binary search while building the compact index only once for this analyzer invocation.
+    std::vector<std::pair<Address, Address>> instruction_offcut_index;
+    instruction_offcut_index.reserve(context.instructions().size());
+    std::optional<Address> maximum_instruction_end;
+    for (const auto& [start, record] : context.instructions()) {
+        const std::size_t length = record.instruction.length;
+        if (length == 0U || length - 1U > std::numeric_limits<Address>::max() - start) {
+            continue;
+        }
+        const Address end = start + static_cast<Address>(length - 1U);
+        maximum_instruction_end = maximum_instruction_end ? std::max(*maximum_instruction_end, end) : end;
+        instruction_offcut_index.emplace_back(start, *maximum_instruction_end);
+    }
     const auto relocation_matches_scalar = [&](Address address, std::size_t length, std::uint64_t scalar) {
         ++relocation_checks;
         return std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
@@ -102,12 +120,15 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
                                    });
                            });
     };
+    /// Checks whether an address lies strictly inside any instruction that starts before it.
+    /// @param target Mapped operand value being considered as a scalar reference destination.
+    /// @return True when an earlier code unit contains the target, including when direct synthetic records overlap.
     const auto offcut_instruction = [&](Address target) {
-        return std::any_of(context.instructions().begin(), context.instructions().end(), [&](const auto& item) {
-            const Address start = item.first;
-            const auto end = start + item.second.instruction.length;
-            return target > start && target < end;
-        });
+        const auto after_prior_instructions =
+            std::lower_bound(instruction_offcut_index.begin(), instruction_offcut_index.end(), target,
+                             [](const auto& interval, Address address) { return interval.first < address; });
+        return after_prior_instructions != instruction_offcut_index.begin() &&
+               std::prev(after_prior_instructions)->second >= target;
     };
     const auto offcut_function = [&](Address target) {
         if (const auto* function = context.function_containing(target)) {

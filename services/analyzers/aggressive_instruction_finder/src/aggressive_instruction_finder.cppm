@@ -1,3 +1,6 @@
+// Module purpose: Finds new function starts in executable bytes by combining repeated instruction shapes with bounded
+// flow proofs. It owns the late, opt-in candidate search while delegating decoding and listing mutations to the shared
+// analyzer context, and preserves the existing one-discovery scheduling contract.
 export module analyzer_aggressive_instruction_finder;
 
 import analyzer;
@@ -70,15 +73,38 @@ struct CandidateProof {
     return key;
 }
 
-/// Builds a decoder-stable fallback key when the native Sleigh provider does
-/// not expose instruction masks for relative operands.
+/// Returns a two-instruction mnemonic/length key for candidate filtering, reusing listing records for known starts.
+/// @param context Analysis state providing cached instruction records and decoding for undefined candidate bytes.
+/// @param entry Candidate function entry whose first two sequential instructions define its shape.
+/// @return A stable mnemonic/length key, or no value when either instruction cannot be decoded safely.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> instruction_shape_key(AnalysisContext& context, Address entry) {
-    const auto first = context.decode(entry);
-    if (!first || first->length == 0U) {
+    // Existing function starts have already been decoded by earlier analyzers. Borrow their immutable records so this
+    // frequency pass does not pay for a second full Sleigh decode merely to read each mnemonic and length.
+    /// Borrows a cached decoded instruction or stores a one-off decode when the address is still undefined.
+    /// @param address Exact instruction address to look up or decode.
+    /// @param decoded_storage Owns a fallback decode for the lifetime of the returned pointer when no record exists.
+    /// @return A stable instruction pointer, or null when decoding the address fails.
+    const auto cached_or_decode = [&](Address address, std::optional<sleigh_runtime::Instruction>& decoded_storage)
+        -> const sleigh_runtime::Instruction* {
+        if (const auto cached = context.instructions().find(address); cached != context.instructions().end()) {
+            return &cached->second.instruction;
+        }
+        auto decoded = context.decode(address);
+        if (!decoded) {
+            return nullptr;
+        }
+        decoded_storage.emplace(std::move(*decoded));
+        return &*decoded_storage;
+    };
+    std::optional<sleigh_runtime::Instruction> first_decoded_storage;
+    const auto* first = cached_or_decode(entry, first_decoded_storage);
+    if (first == nullptr || first->length == 0U ||
+        first->length > std::numeric_limits<Address>::max() - first->address) {
         return std::nullopt;
     }
-    const auto second = context.decode(first->address + first->length);
-    if (!second || second->length == 0U) {
+    std::optional<sleigh_runtime::Instruction> second_decoded_storage;
+    const auto* second = cached_or_decode(first->address + first->length, second_decoded_storage);
+    if (second == nullptr || second->length == 0U) {
         return std::nullopt;
     }
     std::vector<std::uint8_t> result;

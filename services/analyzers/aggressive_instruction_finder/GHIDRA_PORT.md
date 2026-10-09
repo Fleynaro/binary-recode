@@ -28,6 +28,11 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
   instruction mask; candidates require a key observed at least four times.
 - Candidates are scanned only in executable mapped regions and only while the
   corresponding native address is undefined.
+- **Runtime optimization, behavior preserved:** when known function starts already have instruction records, shape
+  keys borrow those cached instructions instead of decoding them a second time. Undefined candidate bytes still go
+  through the decoder. The existing repeated-start fixture verifies that cached known starts still lead to discovery
+  of the expected candidate. A separate occupied-range skipping experiment was removed after it did not improve the
+  measured analyzer span.
 - Pseudo-flow requires valid decoded instructions, rejects out-of-memory flow,
   rejects ARM filler/repeated loops, requires more than two instructions, and
   requires a call or jump-to-known-code evidence unless the start is highly

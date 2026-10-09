@@ -52,6 +52,10 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   pass that marks no new function. Existing call-flow repairs are performed on the initial pass, while newly inferred
   functions are repaired as they are discovered. This avoids repeating full function-graph scans after the monotonic
   no-return state has stopped changing; it does not change the evidence rules or the maximum propagation depth.
+- **Runtime optimization, behavior preserved:** each discovered-analysis invocation groups stable reference-vector
+  indices by target before walking post-call fallthrough. The evidence helper now visits only incoming references for
+  the current address, in their original order, instead of rescanning the complete reference vector. Indexing happens
+  after call repairs, and the evidence walk neither appends nor reorders references while the index is used.
 - Focused regression coverage is in [`tests/non_returning_functions_tests.cppm`](tests/non_returning_functions_tests.cppm).
   It checks a real discovered-no-return fixture, a call-fixup rule overriding otherwise sufficient fixture evidence,
   a synthetic `INT3` after 300 one-byte instructions, read/write/unspecified access behavior for an unowned call with a
