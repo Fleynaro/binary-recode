@@ -114,6 +114,12 @@ echo Creating frontend worktree at "%FRONTEND_WORKTREE%"...
 git -C "%FRONTEND_SOURCE%" worktree add -b "%FRONTEND_BRANCH_NAME%" "%FRONTEND_WORKTREE%"
 if errorlevel 1 goto creation_failed
 
+rem Copy each checkout's root environment files after Git creates the clean worktrees.
+call :copy_root_env_files "%BACKEND_SOURCE%" "%BACKEND_WORKTREE%"
+if errorlevel 1 goto creation_failed
+call :copy_root_env_files "%FRONTEND_SOURCE%" "%FRONTEND_WORKTREE%"
+if errorlevel 1 goto creation_failed
+
 copy /Y "%TEMPLATE_PATH%" "%WORKSPACE_FILE%" >nul
 if errorlevel 1 goto creation_failed
 
@@ -142,3 +148,12 @@ git -C "%BACKEND_SOURCE%" worktree remove --force "%BACKEND_WORKTREE%" >nul 2>&1
 git -C "%BACKEND_SOURCE%" branch -D "%BACKEND_BRANCH_NAME%" >nul 2>&1
 rmdir /S /Q "%GROUP_DIR%" >nul 2>&1
 exit /b 1
+
+:copy_root_env_files
+rem Copy all root-level .env-prefixed files while leaving unrelated worktree files alone.
+rem %~1 is the source checkout root and %~2 is its newly created worktree root.
+for %%F in ("%~1\.env*") do if exist "%%~fF" (
+    copy /Y "%%~fF" "%~2\%%~nxF" >nul
+    if errorlevel 1 exit /b 1
+)
+exit /b 0
