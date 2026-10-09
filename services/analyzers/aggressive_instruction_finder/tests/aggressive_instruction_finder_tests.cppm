@@ -44,6 +44,32 @@ TEST(AggressiveInstructionFinderIntegrationTest, FindsUndefinedRepeatedStartCand
     }));
 }
 
+/// Verifies that a valid pseudo-flow candidate is rejected when an unlisted instruction range overlaps defined data.
+TEST(AggressiveInstructionFinderIntegrationTest, RejectsCandidateWhosePseudoFlowIntersectsDefinedData) {
+    auto context = load_fixture("aggressive_instruction_finder");
+    context.options().seed_provider_functions = false;
+    context.options().aggressive_instruction_finder = true;
+    seed_repeated_functions(context);
+
+    constexpr Address candidate_entry = 0x140001300ULL;
+    const auto first = context.decode(candidate_entry);
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_GT(first->length, 0U);
+    const Address overlapped_instruction = candidate_entry + first->length;
+    const auto second = context.decode(overlapped_instruction);
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_GT(second->length, 0U);
+    ASSERT_FALSE(context.instructions().contains(overlapped_instruction));
+    ASSERT_TRUE(context.add_data(
+        DataObject{overlapped_instruction, static_cast<std::uint32_t>(second->length), "test_defined_data"}));
+
+    CancellationToken cancellation;
+    AggressiveInstructionFinderAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(context.instructions().contains(candidate_entry));
+}
+
 /// Verifies the Java minimum-function safety guard suppresses the heuristic on a small program.
 TEST(AggressiveInstructionFinderIntegrationTest, RequiresTwentyKnownFunctions) {
     auto context = load_fixture("aggressive_instruction_finder");

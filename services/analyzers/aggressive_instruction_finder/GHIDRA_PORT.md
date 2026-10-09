@@ -33,10 +33,21 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
   through the decoder. The existing repeated-start fixture verifies that cached known starts still lead to discovery
   of the expected candidate. A separate occupied-range skipping experiment was removed after it did not improve the
   measured analyzer span.
+- **Runtime optimization, behavior preserved:** the byte scan keeps a bounded, invocation-local look-ahead ring of
+  compact mnemonic/length shapes. When the scan later reaches the exact address previously decoded as a candidate's
+  second instruction, it reuses that shape instead of invoking Sleigh again. Every entry carries its address, so a
+  ring collision is treated as a cache miss and cannot change the selected key. Aggregate hit/decode counters are
+  attached to the analyzer span; the ring is discarded at the end of each invocation so listing changes cannot leave
+  stale shapes for later analysis passes.
 - Pseudo-flow requires valid decoded instructions, rejects out-of-memory flow,
   rejects ARM filler/repeated loops, requires more than two instructions, and
   requires a call or jump-to-known-code evidence unless the start is highly
-  repeated. Defined data intersecting the body is rejected.
+  repeated. Defined data intersecting the body is rejected. The native proof
+  retains each decoded instruction extent and checks the ordered, non-overlapping
+  data map by range intersection; this avoids decoding proof instructions again
+  and scanning every data object for every instruction byte. The overlap
+  regression verifies that data inside an otherwise valid candidate body still
+  prevents candidate materialization.
 - Accepted candidates are disassembled through `AnalysisContext` and receive
   the exact `Aggressive Instruction Finder` / `Found code` bookmark.
 
@@ -58,5 +69,6 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 [`tests/aggressive_instruction_finder_tests.cppm`](tests/aggressive_instruction_finder_tests.cppm)
 uses the real fixture and hardcodes the `0x140001300` bookmark from
 [`tests/data/test_aggressive_instruction_finder.md`](tests/data/test_aggressive_instruction_finder.md).
-It never reads Markdown at runtime. PyGhidra generation uses the required
+It also verifies that a defined data range inside the candidate pseudo-flow is
+rejected. The tests never read Markdown at runtime. PyGhidra generation uses the required
 [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat) wrapper.

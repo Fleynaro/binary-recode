@@ -18,8 +18,8 @@ namespace {
 /// Owns temporary copies of external legacy-analysis inputs so a file cannot change between fingerprinting and use.
 class LegacyInputStaging final {
 public:
-    /// Creates a private per-operation directory for staged PDB/archive inputs.
-    /// @param correlation Operation identity used to derive a non-sensitive, collision-resistant directory name.
+    /// Creates a unique private directory for staged PDB/archive inputs associated with one operation.
+    /// @param correlation Operation identity used to derive a non-sensitive directory prefix.
     /// @return Staging owner, or an error when the temporary directory cannot be created safely.
     [[nodiscard]] static recode::core::Result<std::unique_ptr<LegacyInputStaging>> create(
         const recode::core::CorrelationId& correlation) {
@@ -30,14 +30,47 @@ public:
                 recode::core::DiagnosticCode::resource_unavailable,
                 "Temporary storage for immutable legacy analyzer inputs is unavailable",
                 "Check the system temporary directory and retry analysis."));
-        const auto directory = root / ("recode-legacy-inputs-" +
-                                       recode::core::hypothesis_digest_hex(correlation.value()));
-        if (!std::filesystem::create_directory(directory, error) || error)
+        const auto directory_prefix =
+            "recode-legacy-inputs-" + recode::core::hypothesis_digest_hex(correlation.value());
+        const auto time_nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        // Retries and later processes may reuse an operation correlation, while an interrupted older run can leave
+        // its directory behind. The process-wide sequence makes each attempted name distinct; create_directory is
+        // still the atomic arbiter when separate processes happen to choose the same timestamp and sequence.
+        static std::atomic_uint64_t next_directory_sequence{};
+        constexpr std::size_t maximum_directory_attempts{32U};
+        for (std::size_t attempt{}; attempt < maximum_directory_attempts; ++attempt) {
+            const auto sequence = next_directory_sequence.fetch_add(1U, std::memory_order_relaxed);
+            const auto directory = root / (directory_prefix + "-" + std::to_string(time_nonce) + "-" +
+                                           std::to_string(sequence));
+            error.clear();
+            if (std::filesystem::create_directory(directory, error))
+                return std::unique_ptr<LegacyInputStaging>{new LegacyInputStaging{directory}};
+            // Only retry a name collision. Permission, storage, and parent-directory failures need a direct
+            // diagnostic instead of being hidden behind several futile attempts with different suffixes.
+            std::error_code existence_error;
+            const bool name_collision = error == std::errc::file_exists ||
+                                        (!error && std::filesystem::exists(directory, existence_error) &&
+                                         !existence_error);
+            if (name_collision) {
+                error.clear();
+                continue;
+            }
+            if (existence_error)
+                error = existence_error;
+            if (error)
+                return std::unexpected(recode::core::Error::make(
+                    recode::core::DiagnosticCode::resource_unavailable,
+                    "A unique temporary directory for legacy analyzer inputs could not be reserved",
+                    error.message()));
             return std::unexpected(recode::core::Error::make(
-                recode::core::DiagnosticCode::conflict,
+                recode::core::DiagnosticCode::resource_unavailable,
                 "A unique temporary directory for legacy analyzer inputs could not be reserved",
-                "Retry analysis after removing abandoned ReCode analysis temporary files."));
-        return std::unique_ptr<LegacyInputStaging>{new LegacyInputStaging{directory}};
+                "The temporary directory name was unavailable."));
+        }
+        return std::unexpected(recode::core::Error::make(
+            recode::core::DiagnosticCode::resource_unavailable,
+            "A unique temporary directory for legacy analyzer inputs could not be reserved",
+            "Repeated name collisions prevented creation after the bounded retry limit."));
     }
 
     /// Deletes every staged copy when analysis exits, including early-error and exception paths.
