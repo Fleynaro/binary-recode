@@ -1,3 +1,4 @@
+/// This module exercises decompiler-driven switch recovery and its direct analyzer event contract using stable PE fixtures.
 module;
 
 #include <gtest/gtest.h>
@@ -26,7 +27,10 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     ASSERT_TRUE(context.create_function(0x140001000ULL, "switch_target"));
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    analyzer.analyze(context, {}, cancellation);
+    // Direct analyzer tests must provide the event the runtime scheduler normally emits after function creation.
+    const recode::analyzer::AnalysisEvent function_added{
+        recode::analyzer::EventKind::function_added, {0x140001000ULL}, 1U, false};
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_TRUE(function->switch_recovered);

@@ -1,6 +1,10 @@
 find_package(GTest CONFIG REQUIRED)
 
 add_executable(recode_runtime_rpc_tests)
+# Large RPC integration modules can exceed MSVC's default COFF section count in optimized configurations.
+if(MSVC)
+    target_compile_options(recode_runtime_rpc_tests PRIVATE /bigobj)
+endif()
 target_sources(recode_runtime_rpc_tests PRIVATE
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -41,6 +45,8 @@ add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMENT "Copying the private debugger worker beside the RPC integration test"
 )
 if(WIN32)
+    # Resolve the imported target locally so the test can stage the active configuration's DLL beside its fixture.
+    find_package(minhook CONFIG REQUIRED)
     add_executable(recode_runtime_patch_debuggee runtime_patch_debuggee.cpp)
     target_compile_features(recode_runtime_patch_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_debuggee PRIVATE UNICODE _UNICODE)
@@ -81,6 +87,7 @@ if(WIN32)
         RECODE_RUNTIME_PATCH_DEBUGGEE_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/runtime_patch_debuggee.cpp"
         RECODE_RUNTIME_PATCH_DLL_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/runtime_patch_test_dll.cppm"
         RECODE_RUNTIME_PATCH_ANALYZER_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_analyzer_test_dll>"
+        RECODE_RUNTIME_PATCH_MINHOOK_RUNTIME_PATH="$<TARGET_FILE:minhook::minhook>"
     )
     add_dependencies(recode_runtime_rpc_tests
         recode_rpc_attach_debuggee

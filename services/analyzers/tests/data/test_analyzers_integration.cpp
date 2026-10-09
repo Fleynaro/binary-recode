@@ -56,6 +56,15 @@ struct SnapshotFileTime {
 extern "C" __declspec(dllimport) void __stdcall GetSystemTimeAsFileTime(SnapshotFileTime* output);
 /// Global slot through which the target publishes an object returned by the bounded LocalAlloc adapter.
 extern "C" __declspec(dllexport) SnapshotFileTime* snapshot_heap_published_object = nullptr;
+/// Node type used to exercise pointer edges between two separately returned bounded allocations.
+struct SnapshotHeapNode {
+    /// Scalar payload independently initialized by the tested function.
+    unsigned int value;
+    /// Pointer from the published root allocation to a second LocalAlloc result.
+    SnapshotHeapNode* next;
+};
+/// Global slot through which the tested function publishes the root of a newly assembled two-node graph.
+extern "C" __declspec(dllexport) SnapshotHeapNode* snapshot_heap_graph_published = nullptr;
 /// Sorts a caller-owned sequence using the statically linked Universal CRT implementation.
 /// @param base Mutable first element; the pointer must address at least `element_count * element_width` bytes.
 /// @param element_count Number of elements to sort; zero is accepted by the CRT contract.
@@ -551,6 +560,22 @@ extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_kern
     return created->low_date_time ^ created->high_date_time;
 }
 
+/// Builds and publishes a pointer graph from two fresh, bounded mock-return objects.
+/// @return The payloads of both nodes combined, or zero if either allocation fails.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_kernel_heap_graph_publish() {
+    auto* root = static_cast<SnapshotHeapNode*>(LocalAlloc(0x40U, sizeof(SnapshotHeapNode)));
+    auto* child = static_cast<SnapshotHeapNode*>(LocalAlloc(0x40U, sizeof(SnapshotHeapNode)));
+    if (root == nullptr || child == nullptr)
+        return 0U;
+    // The target owns these writes and the link, so the final oracle must include scalar bytes and normalized edges.
+    root->value = 0x135U;
+    child->value = 0x246U;
+    root->next = child;
+    snapshot_heap_graph_published = root;
+    // Follow the edge created above so extraction must discover and normalize the fresh child before reading it.
+    return root->value ^ root->next->value;
+}
+
 /// Delegates its complete result through a terminal indirect Windows API transfer when MSVC enables tail calls.
 /// @return Process identifier supplied directly by GetCurrentProcessId.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_kernel_api_tail() {
@@ -807,8 +832,7 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     engine_global_ticks ^= engine_table_sentinel;
     engine_global_ticks ^= reinterpret_cast<unsigned long long>(engine_pointer_data[0]);
 #if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
-    // Append the new snapshot stress paths after the original stateful cases so existing trace examples retain their
-    // documented input values while the added API, CRT, control-flow, and graph changes remain reachable.
+    // Append the snapshot stress paths after the original stateful cases so trace examples retain their input values.
     engine_state ^= snapshot_kernel_api(0x12345678U);
     int snapshot_sort_values[] = {41, 7, 23, 9, 18};
     engine_state ^= static_cast<unsigned int>(snapshot_static_qsort(snapshot_sort_values, 5U, 2U));
@@ -819,6 +843,7 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     SnapshotFileTime snapshot_filetime{};
     engine_state ^= snapshot_kernel_filetime(&snapshot_filetime);
     engine_state ^= snapshot_kernel_heap_publish();
+    engine_state ^= snapshot_kernel_heap_graph_publish();
     engine_state ^= snapshot_kernel_api_tail();
     static_cast<void>(snapshot_global_write_caller(0x24U));
 #endif

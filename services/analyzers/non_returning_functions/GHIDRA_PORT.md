@@ -48,6 +48,10 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 - **Partial parity:** `targetOnlyCallsNoReturn()` now walks reachable `Function.simple_blocks` from the candidate entry,
   so a disconnected return instruction no longer suppresses no-return inference. Call and jump edges are evaluated
   against the shared function/external no-return state; the Java `CodeBlock.getFlowType()` details are not all modeled.
+- **Runtime optimization, behavior preserved:** transitive target-only propagation now stops at the first fixed-point
+  pass that marks no new function. Existing call-flow repairs are performed on the initial pass, while newly inferred
+  functions are repaired as they are discovered. This avoids repeating full function-graph scans after the monotonic
+  no-return state has stopped changing; it does not change the evidence rules or the maximum propagation depth.
 - Focused regression coverage is in [`tests/non_returning_functions_tests.cppm`](tests/non_returning_functions_tests.cppm).
   It checks a real discovered-no-return fixture, a call-fixup rule overriding otherwise sufficient fixture evidence,
   a synthetic `INT3` after 300 one-byte instructions, read/write/unspecified access behavior for an unowned call with a

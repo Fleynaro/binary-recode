@@ -139,8 +139,6 @@ struct SnapshotMockCallPlan {
     bool indirect_call{};
     /// Whether the selected code pointer must be relocated from a slot in the portable object/global graph.
     bool requires_pointer_slot_relocation{};
-    /// Whether the edited source preserves a call ABI precise enough to compare arguments at replay.
-    bool verify_arguments{true};
     /// Stable callee identity used by function_reference in the generated test.
     core::SnapshotFunctionIdentity callee;
     /// Parameter ordinals whose eight-byte values caller p-code proves alias a captured object/global root.
@@ -183,7 +181,8 @@ struct SnapshotMockReturnMemoryPlan {
     core::SnapshotFunctionIdentity callee;
     /// Bytes read through the result pointer before the caller overwrites them, captured at mock return.
     std::vector<SnapshotMemoryRangePlan> input_ranges;
-    /// Bytes written through the result pointer by the caller, compared after the tested function returns.
+    /// Bytes and complete pointer slots written through the result pointer by the caller; pointer slots become final
+    /// normalized graph edges rather than raw address bytes.
     std::vector<SnapshotMemoryRangePlan> output_ranges;
 };
 

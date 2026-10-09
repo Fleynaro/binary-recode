@@ -64,6 +64,8 @@ public:
             "sequence_key DESC);"
             "CREATE VIRTUAL TABLE IF NOT EXISTS event_history_fts_v2 USING fts5(project_id UNINDEXED,event_id "
             "UNINDEXED,search_text,tokenize='trigram',detail=none);"
+            "CREATE TABLE IF NOT EXISTS event_history_fts_v2_keys(project_id TEXT NOT NULL,event_id TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,event_id));"
             "CREATE TABLE IF NOT EXISTS project_metadata(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS instructions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, address "
             "INTEGER NOT NULL, length INTEGER NOT NULL, mnemonic TEXT NOT NULL, assembly TEXT NOT NULL, bytes TEXT "
@@ -146,6 +148,16 @@ public:
                 search_index_rebuilt = true;
             }
         }
+        // FTS5 does not index its UNINDEXED identity columns. Mirror existing identities into a B-tree so writes can
+        // test idempotency without scanning the entire virtual table once for every event.
+        const auto indexed_keys = connection_->execute(
+            "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) "
+            "SELECT project_id,event_id FROM event_history_fts_v2;");
+        if (!indexed_keys) {
+            span.attribute("recode.storage.sqlite.failure_stage", "backfill_search_index_keys");
+            span.fail(indexed_keys.error(), "backfill_search_index_keys");
+            return std::unexpected(indexed_keys.error());
+        }
         const auto retired_index = connection_->execute("DROP TABLE IF EXISTS event_history_fts;");
         if (!retired_index) {
             span.attribute("recode.storage.sqlite.failure_stage", "retire_legacy_search_index");
@@ -165,26 +177,83 @@ public:
         return {};
     }
 
-    /// Records an applied event identity and advances the durable checkpoint.
-    /// @param event Committed event envelope to encode, apply, or inspect.
+    /// Persists one event through the same transaction path used for larger commits.
+    /// @param event Committed event envelope whose durable rows and checkpoint must be advanced.
+    /// @return Success after the event is stored, or a SQLite persistence error.
     [[nodiscard]] core::Result<void> persist(const core::events::EventEnvelope& event) override {
-        if (!connection_ || !project_)
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::projection_failure, "SQLite projection store is not open"));
-        if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun)
-            return std::unexpected(begun.error());
+        return persist_batch(std::span{&event, 1});
+    }
 
-        const auto fail = [&](const core::Error& error) -> core::Result<void> {
-            if (const auto rollback = connection_->execute("ROLLBACK;"); !rollback) {
+    /// Persists a complete event batch in one SQLite transaction.
+    /// @param events Committed event envelopes whose durable rows and checkpoint must be advanced in input order.
+    /// @return Success after commit, or the persistence error with the transaction rolled back when possible.
+    [[nodiscard]] core::Result<void>
+    persist_batch(std::span<const core::events::EventEnvelope> events) override {
+        telemetry::Span span{"storage.sqlite_projection.persist_batch", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.storage.sqlite.event_count", static_cast<std::int64_t>(events.size()));
+        if (!connection_ || !project_) {
+            auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                           "SQLite projection store is not open");
+            span.fail(error, "validate_store");
+            return std::unexpected(std::move(error));
+        }
+        if (events.empty()) {
+            // Empty appends have no projection state to advance and should not create a SQLite transaction.
+            span.result("empty_batch");
+            return {};
+        }
+        // A single transaction amortizes WAL commits across the complete result and prevents a failed batch from
+        // leaving the durable projection checkpoint at an intermediate event.
+        if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
+            span.fail(begun.error(), "begin_transaction");
+            return std::unexpected(begun.error());
+        }
+
+        // Preserve the original write error while making a rollback failure actionable to the recovery caller.
+        const auto rollback = [&](const core::Error& error) -> core::Result<void> {
+            if (const auto rolled_back = connection_->execute("ROLLBACK;"); !rolled_back) {
                 auto combined = error;
                 combined.message.append("; SQLite rollback also failed (");
-                combined.message.append(core::diagnostic_code_name(rollback.error().code));
+                combined.message.append(core::diagnostic_code_name(rolled_back.error().code));
                 combined.message.append("): ");
-                combined.message.append(rollback.error().message);
+                combined.message.append(rolled_back.error().message);
                 combined.remediation =
                     "Close the project and rebuild its projection from the authoritative event history before retrying.";
                 return std::unexpected(std::move(combined));
             }
+            return std::unexpected(error);
+        };
+
+        // Event encoding remains unchanged; only its transaction owner moves from each event to the whole batch.
+        for (std::size_t index = 0; index < events.size(); ++index) {
+            if (const auto persisted = persist_event_in_transaction(events[index]); !persisted) {
+                span.attribute("recode.storage.sqlite.failure_event_index", static_cast<std::int64_t>(index));
+                span.attribute("recode.event.sequence",
+                               static_cast<std::int64_t>(events[index].global_sequence));
+                span.attribute("recode.event.type", events[index].event_type);
+                auto error = rollback(persisted.error());
+                span.fail(error.error(), "persist_event");
+                return error;
+            }
+        }
+        if (const auto committed = connection_->execute("COMMIT;"); !committed) {
+            auto error = rollback(committed.error());
+            span.fail(error.error(), "commit_transaction");
+            return error;
+        }
+        span.result("persisted");
+        return {};
+    }
+
+private:
+    /// Writes one event's projection rows while the caller owns the enclosing SQLite transaction.
+    /// @param event Committed event envelope whose history, entity state, and checkpoint rows are written.
+    /// @return Success after its rows are staged, or the first encoding or SQLite statement error.
+    /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
+    [[nodiscard]] core::Result<void>
+    persist_event_in_transaction(const core::events::EventEnvelope& event) {
+        const auto fail = [](const core::Error& error) -> core::Result<void> {
             return std::unexpected(error);
         };
         const std::vector<std::string> event_values{event.event_id.value(), std::to_string(event.global_sequence),
@@ -258,14 +327,25 @@ public:
                 history_values);
             !indexed)
             return fail(indexed.error());
-        const std::vector<std::string> search_values{project_->value(), event_id, searchable_text,
-                                                     project_->value(), event_id};
-        if (const auto indexed = connection_->execute(
-                "INSERT INTO event_history_fts_v2(project_id,event_id,search_text) "
-                "SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM event_history_fts_v2 WHERE project_id=? AND event_id=?);",
-                search_values);
-            !indexed)
-            return fail(indexed.error());
+        const std::vector<std::string> search_key_values{project_->value(), event_id};
+        const auto search_key_exists = connection_->scalar_u64(
+            "SELECT EXISTS(SELECT 1 FROM event_history_fts_v2_keys WHERE project_id=? AND event_id=?);",
+            search_key_values);
+        if (!search_key_exists)
+            return fail(search_key_exists.error());
+        if (*search_key_exists == 0U) {
+            // The ordinary primary-key table bounds this check to one B-tree lookup; the prior equivalent FTS5
+            // subquery scanned every unindexed identity row and made large first-time batches quadratic.
+            const std::vector<std::string> search_values{project_->value(), event_id, searchable_text};
+            if (const auto indexed = connection_->execute(
+                    "INSERT INTO event_history_fts_v2(project_id,event_id,search_text) VALUES(?,?,?);", search_values);
+                !indexed)
+                return fail(indexed.error());
+            if (const auto keyed = connection_->execute(
+                    "INSERT INTO event_history_fts_v2_keys(project_id,event_id) VALUES(?,?);", search_key_values);
+                !keyed)
+                return fail(keyed.error());
+        }
         const auto number = [&](std::string_view name) -> core::Result<std::string> {
             const auto value = field(name);
             if (value.empty())
@@ -409,12 +489,10 @@ public:
                 checkpoint_values);
             !checkpoint)
             return fail(checkpoint.error());
-        if (const auto committed = connection_->execute("COMMIT;"); !committed) {
-            return fail(committed.error());
-        }
         return {};
     }
 
+public:
     /// Reads one bounded, newest-first page from the project history index using an immutable sequence watermark.
     /// @param filter Validated server-side query and exact facet/cursor constraints.
     /// @return Matching summary rows and the next exclusive sequence, or an SQLite/history validation error.

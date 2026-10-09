@@ -1,6 +1,10 @@
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     add_executable(recode_runtime_tests)
+    # The aggregate runtime test module exceeds MSVC's default COFF section count in optimized configurations.
+    if(MSVC)
+        target_compile_options(recode_runtime_tests PRIVATE /bigobj)
+    endif()
     target_sources(recode_runtime_tests PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             call_target_currentness_tests.cppm

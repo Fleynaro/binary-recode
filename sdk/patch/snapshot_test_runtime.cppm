@@ -197,8 +197,7 @@ public:
         return result;
     }
 
-    /// Dispatches a relocated trampoline by original target, optionally checking ABI arguments before applying its
-    /// recorded result and effects.
+    /// Dispatches a relocated trampoline by original target after validating its positional ABI arguments.
     /// @param target_index Cached target token embedded in the selected executable thunk.
     /// @param frame Captured Windows x64 argument state with result registers filled on success.
     /// @throws std::runtime_error When the target or call record is stale or any value/effect is incompatible.
@@ -219,10 +218,7 @@ public:
         if (!module_matches(expected_target.at("module"), target.module) ||
             snapshot_runtime_detail::unsigned_field(expected_target, "relativeEntry") != target.relative_entry)
             throw std::runtime_error{"Edited function selected an unexpected indirect callee or changed call order."};
-        // The source-level function-pointer expression may intentionally omit recovered callee parameters; in that
-        // case the trampoline must not mistake residual volatile registers for arguments written by the caller.
-        auto arguments = expected.value("verifyArguments", true) ? read_trampoline_arguments(expected, frame)
-                                                                 : std::vector<SnapshotDispatchArgument>{};
+        auto arguments = read_trampoline_arguments(expected, frame);
         verify_call_arguments(expected, arguments);
         active_mock_arguments_ = arguments;
         active_mock_ordinal_ =
@@ -549,6 +545,24 @@ private:
         for (const auto field : {"objects", "inputs", "mockCalls", "expectedOutputs", "pointerEdges"})
             if (!snapshot_.at(field).is_array())
                 throw std::runtime_error{"Snapshot is missing a required schema-v1 collection."};
+        for (const auto& call : snapshot_.at("mockCalls")) {
+            if (!call.is_object() || !call.contains("arguments") || !call.at("arguments").is_array())
+                throw std::runtime_error{"Snapshot mock call has no positional ABI argument array."};
+            if (call.contains("verifyArguments") && !call.at("verifyArguments").is_boolean())
+                throw std::runtime_error{"Snapshot legacy ABI argument policy has an invalid type."};
+            if (call.contains("verifyArguments") && !call.at("verifyArguments").get<bool>())
+                throw std::runtime_error{"Snapshot disables ABI argument checks; regenerate this snapshot."};
+            if (call.contains("argumentVerification")) {
+                const auto& verification = call.at("argumentVerification");
+                if (!verification.is_array() || verification.size() != call.at("arguments").size())
+                    throw std::runtime_error{"Snapshot mock argument-verification metadata has an invalid shape."};
+                // An unverified slot can be a stale volatile register, so it cannot safely drive dispatch or effects.
+                if (std::ranges::any_of(verification, [](const auto& position) {
+                        return !position.is_boolean() || !position.get<bool>();
+                    }))
+                    throw std::runtime_error{"Snapshot contains an unverified ABI argument position."};
+            }
+        }
         if (snapshot_.contains("expectedPointerEdges") && !snapshot_.at("expectedPointerEdges").is_array())
             throw std::runtime_error{"Snapshot expected pointer edges must be an array."};
         if (snapshot_.contains("functionPointers") && !snapshot_.at("functionPointers").is_array())
@@ -946,10 +960,6 @@ private:
     void verify_call_arguments(const snapshot_runtime_detail::Json& expected,
                                std::span<const SnapshotDispatchArgument> actual) const {
         const auto& values = expected.at("arguments");
-        // Only an explicit unprototyped-boundary policy may skip ABI comparison; an empty edited call with known
-        // recorded parameters is an arity mismatch just like any other changed call expression.
-        if (!expected.value("verifyArguments", true))
-            return;
         if (values.size() != actual.size())
             throw std::runtime_error{"Mock call argument count differs from the recorded caller boundary."};
         for (std::size_t index = 0U; index < values.size(); ++index) {

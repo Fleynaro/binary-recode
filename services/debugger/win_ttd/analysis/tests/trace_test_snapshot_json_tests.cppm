@@ -60,6 +60,7 @@ TEST(TraceTestSnapshotJsonTest, PreservesObjectIdentityWithoutMakingCallsiteARep
             .arguments = {core::SnapshotValue{.kind = core::SnapshotValueKind::object_pointer,
                                               .type_fingerprint = "player*",
                                               .object = core::SnapshotObjectReference{.object_id = 7U}}},
+            .argument_verification = {true},
         },
     };
     const auto encoded = serialize_function_test_snapshot(snapshot);

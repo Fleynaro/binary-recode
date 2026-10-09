@@ -74,7 +74,11 @@ also writes an exported module global that its caller never reloads, exercising
 output-only callee effects.
 It also includes a global linked-node pointer retarget between two captured
 objects. A separate global pointer keeps the replacement node reachable in the
-entry graph, so snapshots can compare the normalized entry and final edges. The
-paired `.run` trace must be regenerated whenever this executable changes.
+entry graph, so snapshots can compare the normalized entry and final edges. A
+Kernel32 `LocalAlloc` case creates two fresh bounded mock-return objects, links
+the first node to the second, publishes the root through a module global, and
+reads the child payload by traversing the new link. The snapshot compares both
+payloads and the normalized final pointer edges.
+The paired `.run` trace must be regenerated whenever this executable changes.
 
 F10 multi-support update (2026-10-05): the dedicated callee reads its `+0x20` member twice through a volatile pointer, compelling MSVC to retain two separate four-byte loads in the optimized PE. The project integration test uses those exact operations to check independent field recipes and withdrawable support; the fixture is still never executed and remains no-PDB/no-CRT.

@@ -372,8 +372,12 @@ bool NonReturningFunctionsAnalyzer::target_only_calls_no_return(const AnalysisCo
     return hit_no_return;
 }
 
-/// Applies known-name and repeated INT3/UD2 evidence to call targets.
-void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// Applies known-name and repeated INT3/UD2 evidence to call targets, then propagates target-only no-return behavior.
+/// @param context Accumulated analysis state containing functions, references, decoded instructions, and options.
+/// @param events Newly delivered events; global evidence is recomputed because no-return chains can cross batches.
+/// @param cancellation Token checked while scanning shared analysis state; cancellation stops further mutations.
+/// @return No value; discovered no-return facts and call-flow repairs are written into `context`.
+void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                             CancellationToken& cancellation) {
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/FindNoReturnFunctionsAnalyzer.java
@@ -382,6 +386,8 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     if (!context.options().non_returning_functions || !context.options().discovered_non_returning_functions) {
         return;
     }
+    // The evidence pass below intentionally uses accumulated context rather than only this triggering batch.
+    static_cast<void>(events);
     if (context.options().known_non_returning_functions) {
         const auto names = load_no_return_names(context);
         for (const auto& symbol : context.image().exported_symbols()) {
@@ -484,16 +490,27 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     // A function with no return and only calls to already-known no-return
     // targets is itself non-returning (FindNoReturnFunctionsAnalyzer's
     // targetOnlyCallsNoReturn() rule).
-    for (std::size_t pass = 0; pass < context.functions().size(); ++pass) {
+    const std::size_t maximum_pass_count = context.functions().size();
+    for (std::size_t pass = 0; pass < maximum_pass_count; ++pass) {
+        bool discovered_new_no_return_function = false;
         for (const auto& [entry, function] : context.functions()) {
             // A fall-through call-fixup is explicit returning-flow evidence and must not be replaced by propagation.
             if (function.call_fixup_name && function.call_fixup_fallthrough) {
                 continue;
             }
             if (target_only_calls_no_return(context, function)) {
-                static_cast<void>(context.set_function_no_return(entry, true));
-                repair_callers(context, entry);
+                const bool newly_marked = context.set_function_no_return(entry, true);
+                discovered_new_no_return_function = newly_marked || discovered_new_no_return_function;
+                // Repair existing targets once per invocation and newly inferred targets as soon as they appear.
+                if (pass == 0U || newly_marked) {
+                    repair_callers(context, entry);
+                }
             }
+        }
+        // No-return is monotonic during this analysis. A pass without a new flag is the fixed point, so another
+        // function-count-wide scan would repeat expensive CFG reconstruction without changing the result.
+        if (!discovered_new_no_return_function) {
+            break;
         }
     }
 }

@@ -136,13 +136,9 @@ public:
                                      telemetry::SpanKind::internal, "storage"};
         persist_span.attribute("recode.projection.commit.event_count",
                                static_cast<std::int64_t>(append->batch.events.size()));
-        for (const auto& event : append->batch.events) {
-            if (const auto persisted = projection_store_->persist(event); !persisted) {
-                persist_span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
-                persist_span.attribute("recode.event.type", event.event_type);
-                persist_span.fail(persisted.error().message);
-                return std::unexpected(record_commit_failure(persisted.error(), "projection_persist", true, span));
-            }
+        if (const auto persisted = projection_store_->persist_batch(append->batch.events); !persisted) {
+            persist_span.fail(persisted.error().message);
+            return std::unexpected(record_commit_failure(persisted.error(), "projection_persist", true, span));
         }
         persist_span.result("persisted");
         telemetry::Span flush_span{"projection.commit.sqlite_flush", telemetry::current_operation_id(),
@@ -216,17 +212,11 @@ public:
         telemetry::Span persist_span{"projection.rebuild.persist_history", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "storage"};
         persist_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(stream->events.size()));
-        for (std::size_t index = 0; index < stream->events.size(); ++index) {
-            const auto& event = stream->events[index];
-            if (const auto persisted = projection_store_->persist(event); !persisted) {
-                persist_span.attribute("recode.projection.rebuild.failure_event_index", static_cast<std::int64_t>(index));
-                persist_span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
-                persist_span.attribute("recode.event.type", event.event_type);
-                persist_span.fail(persisted.error().message);
-                span.attribute("recode.projection.rebuild.failure_stage", "persist_history");
-                span.fail("Projection rebuild could not persist a replayed event");
-                return std::unexpected(persisted.error());
-            }
+        if (const auto persisted = projection_store_->persist_batch(stream->events); !persisted) {
+            persist_span.fail(persisted.error().message);
+            span.attribute("recode.projection.rebuild.failure_stage", "persist_history");
+            span.fail("Projection rebuild could not persist replayed history");
+            return std::unexpected(persisted.error());
         }
         persist_span.result("persisted");
         telemetry::Span flush_span{"projection.rebuild.flush", telemetry::current_operation_id(),

@@ -762,7 +762,7 @@ Keep ABI decoding, stable module/object identity, executable relocation/trampoli
 
 ## 25. Prioritized Findings
 
-All findings are **unresolved**; this task authorizes review only. Checkboxes indicate fix status, not whether evidence was inspected.
+All findings were **unresolved at the initial review**; that review authorized inspection only. The checkboxes below show the current implementation status, and the Implementation Follow-up records the later fixes.
 
 ### Critical
 
@@ -776,49 +776,49 @@ All findings are **unresolved**; this task authorizes review only. Checkboxes in
 
 ### High
 
-- [ ] **H01 — Final observable state is incomplete, including pointer topology and output-only callee writes.**
+- [x] **H01 — Final observable state is incomplete, including pointer topology and output-only callee writes.**
   - **Source:** P:L1140/L1513; R:`complete_invocation` L1262-1424; S:`finish_and_compare` L984-991. C80/12B0 records omit escaping callee globals; P2 clears the object's vptr and passes.
   - **Expected/actual:** Published object edges and relevant callee outputs must match; only selected target STORE ranges/return are compared.
   - **Impact:** Wrong edited memory mutations can pass; successful snapshots are not complete isolated behavioral oracles.
   - **Fix:** Visibility/lifetime-driven final byte and normalized edge contracts, including preserved captured external state and output-only boundary effects.
   - **Risk/validation:** Avoid serializing private stack/unobserved object padding; test pointer changes, preserved input writes, callee-only globals and published fresh objects.
 
-- [ ] **H02 — Indirect ABI values are unchecked, and empty direct argument vectors bypass checks.**
+- [x] **H02 — Indirect ABI values are unchecked, and empty direct argument vectors bypass checks.**
   - **Source:** P:L2768; S:`invoke_trampoline` L222, `verify_call_arguments` L927; `resolve_path` fallback L784. Demonstrated P1.
   - **Expected/actual:** Null/wrong object and wrong consumed integer at a known target must fail; recorded effects/result are returned regardless.
   - **Root cause:** Unprototyped source compatibility disables an entire boundary's argument checks rather than tracking which positions/dependencies are meaningful.
   - **Fix:** Per-position ABI observability and explicit consumed-dependency verification; retain original source syntax and trampolines. Preserve intentional zero-argument decompiler compatibility only under a documented checked dependency contract.
   - **Validation/risk:** Known/unknown prototypes, implicit receiver, mixed FP/stack positions, empty/extra arguments and aliases. Do not compare arbitrary stale unused registers as if they were genuine arguments.
 
-- [ ] **H03 — Whole-body and unused-candidate proofs still veto valid recorded paths.**
+- [x] **H03 — Whole-body and unused-candidate proofs still veto valid recorded paths.**
   - **Source:** P:`validate_scalar_abi` L2571-2605/L2663/L2839; dynamic `analyze_pointer_memory_accesses` L688-751; B:L522-591.
   - **Expected/actual:** Cold unsupported instructions and unselected callees should not matter; preflight/candidate validation can reject them.
   - **Impact:** Common switch/cold helper/SIMD/DIV/indirect dispatch shapes remain non-universal. Focused callback test also rejects an actual supported-looking indexed shape at `0x14000129C`.
   - **Fix:** Executed-PC semantics cache and actual-transfer ABI selection; remove whole-body semantic vetoes after equivalent dynamic safety checks exist.
   - **Risk/validation:** Unknown executed code must reject/decode rather than disappear; add cold-block and incompatible-unselected-candidate traces with positive concrete paths.
 
-- [ ] **H04 — The object graph is still entry-rooted and effectively immutable.**
+- [x] **H04 — The object graph is still entry-rooted and effectively immutable.**
   - **Source:** P:L1013/L1016/L1032/L1035/L1463; M:`make_invocation_snapshot` L720, entry graph L1055; R:L1157; direct-return provenance P:L874-899.
   - **Expected/actual:** Linked traversal, dynamic pointer arrays, fresh publication and local objects crossing a call boundary should grow/change normalized state; ordinary cases reject or lack portable edge outputs.
   - **Root cause:** Fixed symbolic paths and entry reconstruction own object discovery; observed addresses are only checked against them.
   - **Fix:** Dynamic allocation intervals, edge versions, temporary local objects at boundaries, and normalized pointer-producing results/stores.
   - **Validation/risk:** Alias/interior/overlap order, allocation reuse, cycles, graph growth, returned nested pointers and ASLR executable/data pointer values.
 
-- [ ] **H05 — Unknown executed instructions are silently omitted.**
+- [x] **H05 — Unknown executed instructions are silently omitted.**
   - **Source:** R:`dynamic_instruction_callback` L2583-2586; watchpoint envelope L3050; completion check L1007 only inspects recorded PCs.
   - **Expected/actual:** Decode current bytes or mark the invocation incomplete; missing map entries simply continue.
   - **Impact:** Incomplete memory/control observations can still reach normalization. This is source-proven; a resulting false pass was not newly reproduced.
   - **Fix:** On-demand Sleigh decode keyed by current code identity/version, with explicit unsupported/incomplete fallback and coverage accounting.
   - **Validation/risk:** Noncontiguous/cold omitted blocks, thunks, code changes and unexpected exits; distinguish opaque callee PCs from target-owned PCs.
 
-- [ ] **H06 — Concrete p-code is not a complete instruction-local execution model.**
+- [x] **H06 — Concrete p-code is not a complete instruction-local execution model.**
   - **Source:** I:L73/L254/L263/L277/L313/L322; evaluator L113/L176; P whitelist L1572. Original Ghidra comparison in section 16.
   - **Expected/actual:** Internal branches, overlapping storage and STORE/LOAD sequencing should match p-code; current flat/exact-key/pre-memory evaluation can differ.
   - **Impact:** Addresses/values/observations can be wrong or ordinary instructions rejected. Missing FP/carry/div/userop/wide behavior further limits ordinary optimized code.
   - **Fix:** Correct internal p-code PC, byte-addressed state/overlay and explicit supported effect semantics; use TTD to avoid unnecessary cross-instruction arithmetic emulation.
   - **Validation/risk:** Differential original-semantics probes, REP/userops, flags, partial writes, byte order and wide registers. No accepted unknown memory/control effects.
 
-- [ ] **H07 — Ordinary cross-module calls and general tail transfers are outside the boundary model.**
+- [x] **H07 — Ordinary cross-module calls and general tail transfers are outside the boundary model.**
   - **Source:** P:L2663/L2686-2710/L2790-2833; R:`resolve_targets` L2800, unprototyped fallback L1739 and unsupported transfer L2031.
   - **Expected/actual:** Simple DLL scalar/memory calls and delegated completion should be normalized dynamically; same-image/static tail shape rules reject them.
   - **Impact:** Normal optimized application/game code is blocked by compiler layout and module boundaries.
@@ -936,4 +936,18 @@ Acceptance gate for removing an old rejection: the dynamic replacement must prov
 
 Replace competing static memory/call proofs with one actual-event state model: normalized allocation/edge identities, versioned bytes and one external boundary abstraction. Capture consumed dependencies and escaping effects, process only executed semantics, and resolve only the actual callee. This both removes fragile shape-specific machinery and supplies the missing correctness contract. Keep the existing stable identities, relocation/trampoline dispatcher, safety checks and output comparison as foundations.
 
-**Review limits and residual risks:** no fixes, checked-in test edits, new worktrees or UI E2E runs were made. No new large optimized game corpus, external-resource trace, aggregate ABI trace, mutable-graph trace, unknown-PC trace or recursive-memory trace was recorded. Native trampoline exception-unwind metadata, CFG/CET compatibility, AVX ABI, process crash containment and allocation reuse need dedicated validation. The grouped RPC failures and exact contaminating predecessor remain unresolved. Those limits do not weaken the demonstrated false-pass findings or the explicit source rejection branches.
+**Initial review limits and residual risks:** at the time of the review, no fixes, checked-in test edits, new worktrees or UI E2E runs had been made. No large optimized game corpus, external-resource trace, aggregate ABI trace, mutable-graph trace, unknown-PC trace or recursive-memory trace was recorded during that review. Native trampoline exception-unwind metadata, CFG/CET compatibility, AVX ABI, process crash containment and allocation reuse still need dedicated validation. The later H01–H07 implementation adds focused mutable-graph, unknown-PC, API and nested-control-flow cases, but does not resolve those residual risks or C01.
+
+## Implementation Follow-up — 2026-10-09
+
+The main checkout now addresses H01–H07; C01 remains intentionally unchecked and unchanged. The original review scope and evidence above are preserved. The fixes add bounded support with explicit fail-closed behavior, so completion of these findings does not mean arbitrary ABI, instruction, allocation, or DLL support.
+
+- **H01:** [`function_test_snapshot.cppm`](../../../../../core/domain/function_test_snapshot.cppm), [`trace_test_snapshot_replay.cppm`](../trace_test_snapshot_replay.cppm), and [`snapshot_test_runtime.cppm`](../../../../../sdk/patch/snapshot_test_runtime.cppm) carry preserved captured input bytes, output-only modeled callee writes, and final normalized pointer edges into the post-run oracle. Regression coverage checks unchanged inputs, pointer retargeting, callee-global writes, and the final edge between two fresh `LocalAlloc` objects.
+- **H02:** Snapshot schema 1.3 records one verification result per callee ABI position. Core validation and the SDK reject disabled or incomplete argument checks, and SDK regressions cover wrong arity, scalar values, pointer identities, and unverified positions.
+- **H03:** Whole-body tail and call candidates no longer reject a concrete path merely because a cold candidate is malformed or unresolved. The observed transfer selects the boundary ABI; selected unsupported semantics still fail closed. Extraction tests include later-addressed and unresolved cold tail candidates.
+- **H04:** Dynamic bounded `LocalAlloc` results become distinct object identities. Proven pointer stores extend their graph edges, subsequent loads recover the stored object origin, and final output edges/bytes are compared. RPC coverage traverses the newly written `root->next` edge. Unrooted general allocations, ordinary stack locals crossing mock boundaries, and dynamic indexes beneath nested pointer fields remain unsupported.
+- **H05:** An executed target-owned PC absent from the analyzed instruction map marks extraction unsupported with a diagnostic; it is no longer silently skipped. Opaque nested-callee execution remains distinct from target-owned PCs. The coverage helper has positive and negative tests.
+- **H06:** The concrete interpreter's instruction-local p-code path uses ordered byte-addressed storage overlays and internal branch execution, while replay supplies the observed machine state. Unsupported executed operations reject the invocation. Owning extraction/interpreter tests cover partial-register aliases, overlapping accesses, branches, and ordered stores/loads.
+- **H07:** Direct and indirect terminal transfers are planned at each actual decoded boundary, and TTD-observed register/stack arguments identify the selected callee. Kernel32/KernelBase adapters cover scalar APIs, `GetSystemTimeAsFileTime`, and bounded `LocalAlloc`; unallowlisted external APIs, arbitrary resource effects, and unsupported aggregate ABIs remain fail-closed.
+
+Validation completed on 2026-10-09 in the main checkout: the filtered `SnapshotCreationCapturesAdditionalAnalyzerFunctionExamples` RPC test passed; `build.bat all --test` passed all 59 CTest targets. The full-suite log is [`final-backend-all-tests-after-h01-h07.log`](../../../../../build/final-backend-all-tests-after-h01-h07.log), and the task execution report is [`2026-10-08_21-11-26_merge-conflict-backend-tests.md`](../../../../../tasks/2026-10-08_21-11-26_merge-conflict-backend-tests.md).

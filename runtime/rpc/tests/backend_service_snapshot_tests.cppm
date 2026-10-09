@@ -108,12 +108,15 @@ namespace {
 /// @param relative_address Module-relative address carried by a module-global provenance root.
 /// @param byte_offset Byte offset from the resolved provenance root.
 /// @param expected_bytes Exact serialized bytes expected at the selected location.
+/// @param call_ordinal Optional mock call ordinal that distinguishes separate returned objects.
 /// @return True when a record with all requested identity, offset, and byte fields exists.
+/// @throws std::exception When a malformed record omits a required root, path, or byte member.
 [[nodiscard]] bool snapshot_has_memory_record(const JsonValue& snapshot, std::string_view collection,
                                               std::string_view root_kind, std::int64_t argument_index,
                                               std::string_view module, std::int64_t relative_address,
                                               std::int64_t byte_offset,
-                                              std::initializer_list<std::int64_t> expected_bytes) {
+                                              std::initializer_list<std::int64_t> expected_bytes,
+                                              std::optional<std::int64_t> call_ordinal = std::nullopt) {
     const auto* records_value = snapshot.find(collection);
     if (records_value == nullptr || !records_value->is_array())
         return false;
@@ -130,6 +133,9 @@ namespace {
         if (root->at("kind").string() != root_kind || root->at("argumentIndex").integer() != argument_index ||
             root->at("module").string() != module || root->at("relativeAddress").integer() != relative_address ||
             path->at("byteOffset").integer() != byte_offset)
+            continue;
+        // Mock-return roots are ordered by call ordinal independently of their callee argument index.
+        if (call_ordinal && root->at("callOrdinal").integer() != *call_ordinal)
             continue;
         if (snapshot_bytes_equal(record.at("bytes"), expected_bytes))
             return true;
@@ -165,6 +171,47 @@ namespace {
             return std::addressof(record);
     }
     return nullptr;
+}
+
+/// Verifies that every captured input byte is preserved at its corresponding final path.
+/// @param snapshot Snapshot JSON object containing entry inputs and final output records.
+/// @return True when each input byte has an equal-valued output byte at the same portable address.
+/// @throws std::exception When a snapshot record is malformed and required JSON members are absent or mistyped.
+[[nodiscard]] bool snapshot_preserves_all_input_bytes(const JsonValue& snapshot) {
+    const auto& inputs = snapshot.at("inputs").array();
+    const auto& outputs = snapshot.at("expectedOutputs").array();
+    if (inputs.empty())
+        return false;
+    for (const auto& input : inputs) {
+        const auto& input_path = input.at("path");
+        const auto& input_bytes = input.at("bytes").array();
+        const auto input_start = static_cast<std::uint64_t>(input_path.at("byteOffset").integer());
+        for (std::size_t index = 0U; index < input_bytes.size(); ++index) {
+            // Guard the address addition because malformed offsets must not wrap into an apparent output match.
+            if (index > (std::numeric_limits<std::uint64_t>::max)() - input_start)
+                return false;
+            const auto offset = input_start + index;
+            bool matched_byte{};
+            for (const auto& output : outputs) {
+                const auto& output_path = output.at("path");
+                // Provenance paths must match before values are compared; equal bytes at unrelated roots prove nothing.
+                if (input_path.at("root").stringify() != output_path.at("root").stringify() ||
+                    input_path.at("steps").stringify() != output_path.at("steps").stringify())
+                    continue;
+                const auto& output_bytes = output.at("bytes").array();
+                const auto output_start = static_cast<std::uint64_t>(output_path.at("byteOffset").integer());
+                if (offset < output_start || offset - output_start >= output_bytes.size())
+                    continue;
+                const auto output_index = static_cast<std::size_t>(offset - output_start);
+                matched_byte = input_bytes[index].integer() == output_bytes[output_index].integer();
+                if (matched_byte)
+                    break;
+            }
+            if (!matched_byte)
+                return false;
+        }
+    }
+    return true;
 }
 
 /// Supplies the snapshot-selected helper identity to the compiled local reimplementation without a fixed fixture RVA.
@@ -431,12 +478,13 @@ private:
 /// Verifies the reusable fixture resolver classifies procedure, global-data, and internal static-data names separately.
 TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     const PdbSymbolResolver fixture_symbols{std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH}};
-    const std::array<std::string_view, 19> function_names{
+    const std::array<std::string_view, 20> function_names{
         "demangle_fixture::Calculator::add", "engine::Entity::~Entity", "engine::Asset::size",
         "engine::ScriptAsset::size", "engine::Entity::update", "callback_mask", "abort_path_two",
         "mutual_alpha", "update_entity", "snapshot_kernel_api", "snapshot_compare_ints", "snapshot_static_qsort",
         "snapshot_nested_leaf", "snapshot_nested_control_flow", "snapshot_pointer_retarget",
-        "snapshot_kernel_filetime", "snapshot_kernel_api_tail", "snapshot_global_write_helper",
+        "snapshot_kernel_filetime", "snapshot_kernel_api_tail", "snapshot_kernel_heap_graph_publish",
+        "snapshot_global_write_helper",
         "snapshot_global_write_caller",
     };
     for (const auto function_name : function_names)
@@ -445,6 +493,7 @@ TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     EXPECT_GT(fixture_symbols.global_rva("engine_selector"), 0U);
     EXPECT_GT(fixture_symbols.global_rva("engine_state"), 0U);
     EXPECT_GT(fixture_symbols.global_rva("snapshot_output_only_global"), 0U);
+    EXPECT_GT(fixture_symbols.global_rva("snapshot_heap_graph_published"), 0U);
     EXPECT_GT(fixture_symbols.data_rva("engine_static_cache"), 0U);
     EXPECT_THROW(static_cast<void>(fixture_symbols.function_rva("engine_state")), std::runtime_error);
     EXPECT_THROW(static_cast<void>(fixture_symbols.global_rva("update_entity")), std::runtime_error);
@@ -1992,329 +2041,388 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesKernelFiletimeOutp
 #endif
 }
 
-/// Exercises scalar, global, imported-API, static-CRT, nested-call, and indirect-call boundaries, then matches examples
-/// against every invocation file so a later call cannot hide the relevant recorded state.
-TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzerFunctionExamples) {
+/// Shares one multi-target TTD replay across focused analyzer snapshot example tests.
+class AdditionalAnalyzerSnapshotExamples : public BackendServiceIntegrationTest {
+protected:
+    /// Selects the snapshot fixture and captures each target once for all focused tests.
+    void SetUp() override {
+        BackendServiceIntegrationTest::SetUp();
+        if (HasFatalFailure() || prepared_)
+            return;
 #if !defined(RECODE_HAS_TTD_REPLAY)
-    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+        GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    // Preserve the last snapshot-processing boundary when a malformed JSON variant throws before a GTest assertion.
-    std::string failure_phase{"analysis setup"};
-    try {
-    const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
-    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
-
-    const auto trace_source = recorded_trace_value;
-    ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
-    const auto trace_directory = project_root_ / "recode" / "traces";
-    std::error_code error;
-    std::filesystem::create_directories(trace_directory, error);
-    ASSERT_FALSE(error) << error.message();
-    const auto project_trace = trace_directory / "test_analyzers_integration.run";
-    std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
-    ASSERT_FALSE(error) << error.message();
-
-    // Batch callers must receive a clear rejection before replay when their selected target identity is ambiguous.
-    const auto rejects_snapshot_batch = [&](JsonValue::Object parameters) {
+        std::string failure_phase{"analysis setup"};
         try {
-            static_cast<void>(service().handle("traceTestSnapshot/create", JsonValue{std::move(parameters)}));
-        } catch (const RpcError&) {
-            return true;
-        }
-        return false;
-    };
-    EXPECT_TRUE(rejects_snapshot_batch({{"tracePath", project_trace.string()},
-                                        {"functionIds", JsonValue{JsonValue::Array{}}}}));
-    EXPECT_TRUE(rejects_snapshot_batch({{"tracePath", project_trace.string()},
-                                        {"functionIds", JsonValue{JsonValue::Array{JsonValue{"duplicate"},
-                                                                                    JsonValue{"duplicate"}}}}}));
-    EXPECT_TRUE(rejects_snapshot_batch({{"tracePath", project_trace.string()},
-                                        {"functionId", "single"},
-                                        {"functionIds", JsonValue{JsonValue::Array{JsonValue{"single"}}}}}));
+            const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
+            ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
-    const PdbSymbolResolver fixture_symbols{fixture_path_};
-    const auto fixture_module = fixture_path_.filename().string();
-    const auto update_entity_rva = fixture_symbols.function_rva("update_entity");
-    const auto engine_asset_size_rva = fixture_symbols.function_rva("engine::Asset::size");
-    const auto mutual_beta_rva = fixture_symbols.function_rva("mutual_beta");
-    const auto nested_leaf_rva = fixture_symbols.function_rva("snapshot_nested_leaf");
-    const auto callback_add_rva = fixture_symbols.function_rva("callback_add");
-    const auto callback_rotate_rva = fixture_symbols.function_rva("callback_rotate");
-    const auto callback_mask_rva = fixture_symbols.function_rva("callback_mask");
-    const auto pointer_retarget_rva = fixture_symbols.function_rva("snapshot_pointer_retarget");
-    const auto global_write_helper_rva = fixture_symbols.function_rva("snapshot_global_write_helper");
-    const auto output_only_global_rva = fixture_symbols.global_rva("snapshot_output_only_global");
-    const auto heap_publish_global_rva = fixture_symbols.global_rva("snapshot_heap_published_object");
-    const auto engine_selector_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector"));
-    const auto engine_state_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state"));
-    const std::array<std::string_view, 17> requested_targets{
-        "snapshot_nested_control_flow", "snapshot_static_qsort", "snapshot_kernel_api",
-        "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
-        "engine::ScriptAsset::size", "mutual_alpha", "update_entity", "snapshot_nested_leaf",
-        "snapshot_pointer_retarget", "snapshot_kernel_filetime", "snapshot_kernel_heap_publish",
-        "snapshot_kernel_api_tail", "snapshot_global_write_caller", "snapshot_global_write_helper",
-    };
-    ASSERT_TRUE(ensure_snapshot_functions_analyzed(requested_targets)) << analysis_error_;
+            const auto trace_source = recorded_trace_value;
+            ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
+            const auto trace_directory = project_root_ / "recode" / "traces";
+            std::error_code error;
+            std::filesystem::create_directories(trace_directory, error);
+            ASSERT_FALSE(error) << error.message();
+            project_trace = trace_directory / "test_analyzers_integration.run";
+            std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
+            ASSERT_FALSE(error) << error.message();
 
-    // Keep the analyzer-produced signatures as restoration state, then correct only source contracts the PDB omits.
-    // The test uses user-provided source ABIs only to replace missing or width-only fixture signatures.
-    std::vector<std::pair<std::string, JsonValue>> original_prototypes;
-    SnapshotPrototypeRestore restore_snapshot_prototypes{[&original_prototypes] {
-        for (const auto& [function_id, prototype] : original_prototypes)
-            static_cast<void>(BackendServiceIntegrationTest::service().handle(
-                "function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));
-    }};
-    const auto update_entity_function_id = function_id_for_pdb_name("update_entity");
-    const auto update_entity_function =
-        service().handle("function/get", object({{"functionId", update_entity_function_id}}));
-    auto restorable_update_entity_prototype = update_entity_function.at("prototype");
-    // Preserve the original ABI/storage while replacing a native `*param` rendering with valid RPC identifiers.
-    auto restorable_update_entity_parameters = restorable_update_entity_prototype.at("parameters").array();
-    for (std::size_t ordinal = 0U; ordinal < restorable_update_entity_parameters.size(); ++ordinal)
-        restorable_update_entity_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
-    restorable_update_entity_prototype.object()["parameters"] = JsonValue{std::move(restorable_update_entity_parameters)};
-    original_prototypes.emplace_back(update_entity_function_id, restorable_update_entity_prototype);
-    const JsonValue::Array update_entity_parameters{
-        object({{"id", "snapshot.parameter.0"},
-                {"name", "entity"},
-                {"typeId", "type.integration.entity_pointer"},
-                {"ordinal", std::int64_t{0}}}),
-        object({{"id", "snapshot.parameter.1"},
-                {"name", "tick"},
-                {"typeId", "type.int4"},
-                {"ordinal", std::int64_t{1}}}),
-    };
-    const auto update_entity_prototype = object({{"returnTypeId", "type.int4"},
+            // Batch callers must receive a clear rejection before replay when their selected target identity is ambiguous.
+            const auto rejects_snapshot_batch = [&](JsonValue::Object parameters) {
+                try {
+                    static_cast<void>(service().handle("traceTestSnapshot/create", JsonValue{std::move(parameters)}));
+                } catch (const RpcError&) {
+                    return true;
+                }
+                return false;
+            };
+            EXPECT_TRUE(rejects_snapshot_batch({{"tracePath", project_trace.string()},
+                                                {"functionIds", JsonValue{JsonValue::Array{}}}}));
+            EXPECT_TRUE(rejects_snapshot_batch({{"tracePath", project_trace.string()},
+                                                {"functionIds", JsonValue{JsonValue::Array{JsonValue{"duplicate"},
+                                                                                            JsonValue{"duplicate"}}}}}));
+            EXPECT_TRUE(rejects_snapshot_batch({{"tracePath", project_trace.string()},
+                                                {"functionId", "single"},
+                                                {"functionIds", JsonValue{JsonValue::Array{JsonValue{"single"}}}}}));
+
+            const PdbSymbolResolver fixture_symbols{fixture_path_};
+            fixture_module = fixture_path_.filename().string();
+            update_entity_rva = fixture_symbols.function_rva("update_entity");
+            engine_asset_size_rva = fixture_symbols.function_rva("engine::Asset::size");
+            mutual_beta_rva = fixture_symbols.function_rva("mutual_beta");
+            nested_leaf_rva = fixture_symbols.function_rva("snapshot_nested_leaf");
+            callback_add_rva = fixture_symbols.function_rva("callback_add");
+            callback_rotate_rva = fixture_symbols.function_rva("callback_rotate");
+            callback_mask_rva = fixture_symbols.function_rva("callback_mask");
+            pointer_retarget_rva = fixture_symbols.function_rva("snapshot_pointer_retarget");
+            global_write_helper_rva = fixture_symbols.function_rva("snapshot_global_write_helper");
+            output_only_global_rva = fixture_symbols.global_rva("snapshot_output_only_global");
+            heap_publish_global_rva = fixture_symbols.global_rva("snapshot_heap_published_object");
+            heap_graph_global_rva = fixture_symbols.global_rva("snapshot_heap_graph_published");
+            engine_selector_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector"));
+            engine_state_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state"));
+            const std::array<std::string_view, 18> requested_targets{
+                "snapshot_nested_control_flow", "snapshot_static_qsort", "snapshot_kernel_api",
+                "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
+                "engine::ScriptAsset::size", "mutual_alpha", "update_entity", "snapshot_nested_leaf",
+                "snapshot_pointer_retarget", "snapshot_kernel_filetime", "snapshot_kernel_heap_publish",
+                "snapshot_kernel_heap_graph_publish", "snapshot_kernel_api_tail", "snapshot_global_write_caller",
+                "snapshot_global_write_helper",
+            };
+            ASSERT_TRUE(ensure_snapshot_functions_analyzed(requested_targets)) << analysis_error_;
+
+            // Keep the analyzer-produced signatures as restoration state, then correct only source contracts the PDB omits.
+            // The test uses user-provided source ABIs only to replace missing or width-only fixture signatures.
+            std::vector<std::pair<std::string, JsonValue>> original_prototypes;
+            SnapshotPrototypeRestore restore_snapshot_prototypes{[&original_prototypes] {
+                for (const auto& [function_id, prototype] : original_prototypes)
+                    static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                        "function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));
+            }};
+            const auto update_entity_function_id = function_id_for_pdb_name("update_entity");
+            const auto update_entity_function =
+                service().handle("function/get", object({{"functionId", update_entity_function_id}}));
+            auto restorable_update_entity_prototype = update_entity_function.at("prototype");
+            // Preserve the original ABI/storage while replacing a native `*param` rendering with valid RPC identifiers.
+            auto restorable_update_entity_parameters = restorable_update_entity_prototype.at("parameters").array();
+            for (std::size_t ordinal = 0U; ordinal < restorable_update_entity_parameters.size(); ++ordinal)
+                restorable_update_entity_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
+            restorable_update_entity_prototype.object()["parameters"] = JsonValue{std::move(restorable_update_entity_parameters)};
+            original_prototypes.emplace_back(update_entity_function_id, restorable_update_entity_prototype);
+            const JsonValue::Array update_entity_parameters{
+                object({{"id", "snapshot.parameter.0"},
+                        {"name", "entity"},
+                        {"typeId", "type.integration.entity_pointer"},
+                        {"ordinal", std::int64_t{0}}}),
+                object({{"id", "snapshot.parameter.1"},
+                        {"name", "tick"},
+                        {"typeId", "type.int4"},
+                        {"ordinal", std::int64_t{1}}}),
+            };
+            const auto update_entity_prototype = object({{"returnTypeId", "type.int4"},
+                                                         {"callingConvention", "unknown"},
+                                                         {"compilerSpecId", "windows"},
+                                                         {"varargs", false},
+                                                         {"noReturn", false},
+                                                         {"inline", false},
+                                                         {"thisCall", false},
+                                                         {"parameters", JsonValue{update_entity_parameters}}});
+            // The compiled fixture is `int update_entity(Entity&, int)`; supplying that source ABI keeps its nested virtual
+            // calls, object graph, and return width in the test contract instead of inheriting incomplete decompiler guesses.
+            static_cast<void>(service().handle(
+                "function/prototype/set",
+                object({{"functionId", update_entity_function_id}, {"prototype", update_entity_prototype}})));
+
+            // Install complete source ABIs for roots whose prototype metadata is only width-based or omitted. A user
+            // signature is authoritative, so setting only its return type would incorrectly discard PDB-proven parameters.
+            const auto kernel_api_function_id = function_id_for_pdb_name("snapshot_kernel_api");
+            const auto kernel_api_function =
+                service().handle("function/get", object({{"functionId", kernel_api_function_id}}));
+            auto restorable_kernel_api_prototype = kernel_api_function.at("prototype");
+            auto restorable_kernel_api_parameters = restorable_kernel_api_prototype.at("parameters").array();
+            for (std::size_t ordinal = 0U; ordinal < restorable_kernel_api_parameters.size(); ++ordinal)
+                restorable_kernel_api_parameters[ordinal].object()["name"] =
+                    "snapshot_parameter_" + std::to_string(ordinal);
+            restorable_kernel_api_prototype.object()["parameters"] =
+                JsonValue{std::move(restorable_kernel_api_parameters)};
+            original_prototypes.emplace_back(kernel_api_function_id, restorable_kernel_api_prototype);
+            const JsonValue::Array kernel_api_parameters{
+                object({{"id", "snapshot.parameter.0"},
+                        {"name", "seed"},
+                        {"typeId", "type.uint4"},
+                        {"ordinal", std::int64_t{0}}}),
+            };
+            const auto kernel_api_prototype = object({{"returnTypeId", "type.uint4"},
+                                                      {"callingConvention", "unknown"},
+                                                      {"compilerSpecId", "windows"},
+                                                      {"varargs", false},
+                                                      {"noReturn", false},
+                                                      {"inline", false},
+                                                      {"thisCall", false},
+                                                      {"parameters", JsonValue{kernel_api_parameters}}});
+            // An explicit complete source ABI preserves the seed argument when the import boundary clobbers volatile RCX.
+            static_cast<void>(service().handle(
+                "function/prototype/set",
+                object({{"functionId", kernel_api_function_id}, {"prototype", kernel_api_prototype}})));
+            const auto qsort_function_id = function_id_for_pdb_name("snapshot_static_qsort");
+            const auto qsort_function = service().handle("function/get", object({{"functionId", qsort_function_id}}));
+            auto restorable_qsort_prototype = qsort_function.at("prototype");
+            auto restorable_qsort_parameters = restorable_qsort_prototype.at("parameters").array();
+            for (std::size_t ordinal = 0U; ordinal < restorable_qsort_parameters.size(); ++ordinal)
+                restorable_qsort_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
+            restorable_qsort_prototype.object()["parameters"] = JsonValue{std::move(restorable_qsort_parameters)};
+            original_prototypes.emplace_back(qsort_function_id, restorable_qsort_prototype);
+            const JsonValue::Array qsort_parameters{
+                object({{"id", "snapshot.parameter.0"},
+                        {"name", "values"},
+                        {"typeId", "type.integration.int_pointer"},
+                        {"ordinal", std::int64_t{0}}}),
+                object({{"id", "snapshot.parameter.1"},
+                        {"name", "count"},
+                        {"typeId", "type.uint4"},
+                        {"ordinal", std::int64_t{1}}}),
+                object({{"id", "snapshot.parameter.2"},
+                        {"name", "selected_index"},
+                        {"typeId", "type.uint4"},
+                        {"ordinal", std::int64_t{2}}}),
+            };
+            const auto qsort_prototype = object({{"returnTypeId", "type.int4"},
                                                  {"callingConvention", "unknown"},
                                                  {"compilerSpecId", "windows"},
                                                  {"varargs", false},
                                                  {"noReturn", false},
                                                  {"inline", false},
                                                  {"thisCall", false},
-                                                 {"parameters", JsonValue{update_entity_parameters}}});
-    // The compiled fixture is `int update_entity(Entity&, int)`; supplying that source ABI keeps its nested virtual
-    // calls, object graph, and return width in the test contract instead of inheriting incomplete decompiler guesses.
-    static_cast<void>(service().handle(
-        "function/prototype/set",
-        object({{"functionId", update_entity_function_id}, {"prototype", update_entity_prototype}})));
+                                                 {"parameters", JsonValue{qsort_parameters}}});
+            // A complete user ABI keeps the PDB-proven array pointer available after the qsort call clobbers volatile GPRs.
+            static_cast<void>(service().handle(
+                "function/prototype/set",
+                object({{"functionId", qsort_function_id}, {"prototype", qsort_prototype}})));
+            const auto nested_leaf_function_id = function_id_for_pdb_name("snapshot_nested_leaf");
+            const auto nested_leaf_function =
+                service().handle("function/get", object({{"functionId", nested_leaf_function_id}}));
+            auto restorable_nested_leaf_prototype = nested_leaf_function.at("prototype");
+            auto restorable_nested_leaf_parameters = restorable_nested_leaf_prototype.at("parameters").array();
+            for (std::size_t ordinal = 0U; ordinal < restorable_nested_leaf_parameters.size(); ++ordinal)
+                restorable_nested_leaf_parameters[ordinal].object()["name"] =
+                    "snapshot_parameter_" + std::to_string(ordinal);
+            restorable_nested_leaf_prototype.object()["parameters"] =
+                JsonValue{std::move(restorable_nested_leaf_parameters)};
+            original_prototypes.emplace_back(nested_leaf_function_id, restorable_nested_leaf_prototype);
+            const JsonValue::Array nested_leaf_parameters{
+                object({{"id", "snapshot.parameter.0"},
+                        {"name", "value"},
+                        {"typeId", "type.uint4"},
+                        {"ordinal", std::int64_t{0}}}),
+                object({{"id", "snapshot.parameter.1"},
+                        {"name", "depth"},
+                        {"typeId", "type.uint4"},
+                        {"ordinal", std::int64_t{1}}}),
+            };
+            const auto nested_leaf_prototype = object({{"returnTypeId", "type.uint4"},
+                                                       {"callingConvention", "unknown"},
+                                                       {"compilerSpecId", "windows"},
+                                                       {"varargs", false},
+                                                       {"noReturn", false},
+                                                       {"inline", false},
+                                                       {"thisCall", false},
+                                                       {"parameters", JsonValue{nested_leaf_parameters}}});
+            // The PDB proves two unsigned parameters; replace the stale third inferred register without changing the fixture.
+            static_cast<void>(service().handle(
+                "function/prototype/set",
+                object({{"functionId", nested_leaf_function_id}, {"prototype", nested_leaf_prototype}})));
+            JsonValue::Array function_id_values;
+            function_id_values.reserve(requested_targets.size());
 
-    // Install complete source ABIs for roots whose prototype metadata is only width-based or omitted. A user
-    // signature is authoritative, so setting only its return type would incorrectly discard PDB-proven parameters.
-    const auto kernel_api_function_id = function_id_for_pdb_name("snapshot_kernel_api");
-    const auto kernel_api_function =
-        service().handle("function/get", object({{"functionId", kernel_api_function_id}}));
-    auto restorable_kernel_api_prototype = kernel_api_function.at("prototype");
-    auto restorable_kernel_api_parameters = restorable_kernel_api_prototype.at("parameters").array();
-    for (std::size_t ordinal = 0U; ordinal < restorable_kernel_api_parameters.size(); ++ordinal)
-        restorable_kernel_api_parameters[ordinal].object()["name"] =
-            "snapshot_parameter_" + std::to_string(ordinal);
-    restorable_kernel_api_prototype.object()["parameters"] =
-        JsonValue{std::move(restorable_kernel_api_parameters)};
-    original_prototypes.emplace_back(kernel_api_function_id, restorable_kernel_api_prototype);
-    const JsonValue::Array kernel_api_parameters{
-        object({{"id", "snapshot.parameter.0"},
-                {"name", "seed"},
-                {"typeId", "type.uint4"},
-                {"ordinal", std::int64_t{0}}}),
-    };
-    const auto kernel_api_prototype = object({{"returnTypeId", "type.uint4"},
-                                              {"callingConvention", "unknown"},
-                                              {"compilerSpecId", "windows"},
-                                              {"varargs", false},
-                                              {"noReturn", false},
-                                              {"inline", false},
-                                              {"thisCall", false},
-                                              {"parameters", JsonValue{kernel_api_parameters}}});
-    // An explicit complete source ABI preserves the seed argument when the import boundary clobbers volatile RCX.
-    static_cast<void>(service().handle(
-        "function/prototype/set",
-        object({{"functionId", kernel_api_function_id}, {"prototype", kernel_api_prototype}})));
-    const auto qsort_function_id = function_id_for_pdb_name("snapshot_static_qsort");
-    const auto qsort_function = service().handle("function/get", object({{"functionId", qsort_function_id}}));
-    auto restorable_qsort_prototype = qsort_function.at("prototype");
-    auto restorable_qsort_parameters = restorable_qsort_prototype.at("parameters").array();
-    for (std::size_t ordinal = 0U; ordinal < restorable_qsort_parameters.size(); ++ordinal)
-        restorable_qsort_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
-    restorable_qsort_prototype.object()["parameters"] = JsonValue{std::move(restorable_qsort_parameters)};
-    original_prototypes.emplace_back(qsort_function_id, restorable_qsort_prototype);
-    const JsonValue::Array qsort_parameters{
-        object({{"id", "snapshot.parameter.0"},
-                {"name", "values"},
-                {"typeId", "type.integration.int_pointer"},
-                {"ordinal", std::int64_t{0}}}),
-        object({{"id", "snapshot.parameter.1"},
-                {"name", "count"},
-                {"typeId", "type.uint4"},
-                {"ordinal", std::int64_t{1}}}),
-        object({{"id", "snapshot.parameter.2"},
-                {"name", "selected_index"},
-                {"typeId", "type.uint4"},
-                {"ordinal", std::int64_t{2}}}),
-    };
-    const auto qsort_prototype = object({{"returnTypeId", "type.int4"},
-                                         {"callingConvention", "unknown"},
-                                         {"compilerSpecId", "windows"},
-                                         {"varargs", false},
-                                         {"noReturn", false},
-                                         {"inline", false},
-                                         {"thisCall", false},
-                                         {"parameters", JsonValue{qsort_parameters}}});
-    // A complete user ABI keeps the PDB-proven array pointer available after the qsort call clobbers volatile GPRs.
-    static_cast<void>(service().handle(
-        "function/prototype/set",
-        object({{"functionId", qsort_function_id}, {"prototype", qsort_prototype}})));
-    const auto nested_leaf_function_id = function_id_for_pdb_name("snapshot_nested_leaf");
-    const auto nested_leaf_function =
-        service().handle("function/get", object({{"functionId", nested_leaf_function_id}}));
-    auto restorable_nested_leaf_prototype = nested_leaf_function.at("prototype");
-    auto restorable_nested_leaf_parameters = restorable_nested_leaf_prototype.at("parameters").array();
-    for (std::size_t ordinal = 0U; ordinal < restorable_nested_leaf_parameters.size(); ++ordinal)
-        restorable_nested_leaf_parameters[ordinal].object()["name"] =
-            "snapshot_parameter_" + std::to_string(ordinal);
-    restorable_nested_leaf_prototype.object()["parameters"] =
-        JsonValue{std::move(restorable_nested_leaf_parameters)};
-    original_prototypes.emplace_back(nested_leaf_function_id, restorable_nested_leaf_prototype);
-    const JsonValue::Array nested_leaf_parameters{
-        object({{"id", "snapshot.parameter.0"},
-                {"name", "value"},
-                {"typeId", "type.uint4"},
-                {"ordinal", std::int64_t{0}}}),
-        object({{"id", "snapshot.parameter.1"},
-                {"name", "depth"},
-                {"typeId", "type.uint4"},
-                {"ordinal", std::int64_t{1}}}),
-    };
-    const auto nested_leaf_prototype = object({{"returnTypeId", "type.uint4"},
-                                               {"callingConvention", "unknown"},
-                                               {"compilerSpecId", "windows"},
-                                               {"varargs", false},
-                                               {"noReturn", false},
-                                               {"inline", false},
-                                               {"thisCall", false},
-                                               {"parameters", JsonValue{nested_leaf_parameters}}});
-    // The PDB proves two unsigned parameters; replace the stale third inferred register without changing the fixture.
-    static_cast<void>(service().handle(
-        "function/prototype/set",
-        object({{"functionId", nested_leaf_function_id}, {"prototype", nested_leaf_prototype}})));
-    std::map<std::string, std::vector<JsonValue>> snapshots_by_name;
-    std::map<std::string, std::vector<std::filesystem::path>> snapshot_files_by_name;
-    std::map<std::string, std::string, std::less<>> function_ids_by_name;
-    std::map<std::string, std::uint64_t, std::less<>> relative_entries_by_name;
-    JsonValue::Array function_id_values;
-    function_id_values.reserve(requested_targets.size());
+            // Prepare every isolated target directory before submitting one bounded multi-target trace replay.
+            for (const auto function_name : requested_targets) {
+                failure_phase = std::format("resolving requested target {}", function_name);
+                const auto relative_entry = fixture_symbols.function_rva(function_name);
+                const auto function_id = function_id_for_pdb_name(function_name);
+                const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+                const auto preferred_entry = preferred_image_base() + relative_entry;
+                ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0), preferred_entry) << function.stringify();
 
-    // Prepare every isolated target directory before submitting one bounded multi-target trace replay.
-    for (const auto function_name : requested_targets) {
-        failure_phase = std::format("resolving requested target {}", function_name);
-        const auto relative_entry = fixture_symbols.function_rva(function_name);
-        const auto function_id = function_id_for_pdb_name(function_name);
-        const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-        const auto preferred_entry = preferred_image_base() + relative_entry;
-        ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0), preferred_entry) << function.stringify();
+                // Use the projected symbol spelling because project folders follow the active analyzer's naming policy.
+                const auto function_test_directory = test_directory_for_function(function_id);
+                std::filesystem::create_directories(function_test_directory, error);
+                ASSERT_FALSE(error) << error.message();
+                const auto snapshot_directory = function_test_directory / "snapshots";
+                std::filesystem::remove_all(snapshot_directory, error);
+                ASSERT_FALSE(error) << error.message();
+                const auto key = std::string{function_name};
+                function_ids_by_name.emplace(key, function_id);
+                relative_entries_by_name.emplace(key, relative_entry);
+                function_id_values.emplace_back(function_id);
+            }
 
-        // Use the projected symbol spelling because project folders follow the active analyzer's naming policy.
-        const auto function_test_directory = test_directory_for_function(function_id);
-        std::filesystem::create_directories(function_test_directory, error);
-        ASSERT_FALSE(error) << error.message();
-        const auto snapshot_directory = function_test_directory / "snapshots";
-        std::filesystem::remove_all(snapshot_directory, error);
-        ASSERT_FALSE(error) << error.message();
-        const auto key = std::string{function_name};
-        function_ids_by_name.emplace(key, function_id);
-        relative_entries_by_name.emplace(key, relative_entry);
-        function_id_values.emplace_back(function_id);
-    }
+            JsonValue result;
+            failure_phase = "creating snapshots for the selected multi-target batch";
+            try {
+                result = service().handle("traceTestSnapshot/create",
+                                          object({{"tracePath", project_trace.string()},
+                                                  {"functionIds", JsonValue{std::move(function_id_values)}}}));
+            } catch (const std::exception& error_exception) {
+                FAIL() << "traceTestSnapshot/create batch threw: " << error_exception.what();
+            }
+            ASSERT_TRUE(result.is_object()) << result.stringify();
+            ASSERT_TRUE(result.at("targets").is_array()) << result.stringify();
+            ASSERT_EQ(result.at("targets").array().size(), requested_targets.size()) << result.stringify();
+            for (const auto function_name : requested_targets) {
+                failure_phase = std::format("matching generated snapshots for {}", function_name);
+                const auto key = std::string{function_name};
+                const auto& function_id = function_ids_by_name.at(key);
+                const auto target_iterator = std::ranges::find_if(result.at("targets").array(), [&](const JsonValue& target) {
+                    const auto* result_function_id = target.find("functionId");
+                    return result_function_id != nullptr && result_function_id->is_string() &&
+                           result_function_id->string() == function_id;
+                });
+                ASSERT_NE(target_iterator, result.at("targets").array().end())
+                    << "Batch snapshot result omitted " << function_name << ": " << result.stringify();
+                const auto& target = *target_iterator;
+                ASSERT_EQ(target.at("status").string(), "created")
+                    << "No invocation snapshots were created for " << function_name << ": "
+                    << target.at("diagnostics").stringify() << "; result=" << target.stringify();
+                ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
+                ASSERT_GT(target.at("snapshotsCreated").integer(), 0) << target.stringify();
+                ASSERT_EQ(target.at("snapshotsCreated").integer(),
+                          static_cast<std::int64_t>(target.at("snapshotFiles").array().size()))
+                    << target.stringify();
+                if (function_name == "update_entity")
+                    ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer())
+                        << "update_entity must produce one complete snapshot for every observed invocation: "
+                        << target.stringify();
 
-    JsonValue result;
-    failure_phase = "creating snapshots for the selected multi-target batch";
-    try {
-        result = service().handle("traceTestSnapshot/create",
-                                  object({{"tracePath", project_trace.string()},
-                                          {"functionIds", JsonValue{std::move(function_id_values)}}}));
-    } catch (const std::exception& error_exception) {
-        FAIL() << "traceTestSnapshot/create batch threw: " << error_exception.what();
-    }
-    ASSERT_TRUE(result.is_object()) << result.stringify();
-    ASSERT_TRUE(result.at("targets").is_array()) << result.stringify();
-    ASSERT_EQ(result.at("targets").array().size(), requested_targets.size()) << result.stringify();
-    for (const auto function_name : requested_targets) {
-        failure_phase = std::format("matching generated snapshots for {}", function_name);
-        const auto key = std::string{function_name};
-        const auto& function_id = function_ids_by_name.at(key);
-        const auto target_iterator = std::ranges::find_if(result.at("targets").array(), [&](const JsonValue& target) {
-            const auto* result_function_id = target.find("functionId");
-            return result_function_id != nullptr && result_function_id->is_string() &&
-                   result_function_id->string() == function_id;
-        });
-        ASSERT_NE(target_iterator, result.at("targets").array().end())
-            << "Batch snapshot result omitted " << function_name << ": " << result.stringify();
-        const auto& target = *target_iterator;
-        ASSERT_EQ(target.at("status").string(), "created")
-            << "No invocation snapshots were created for " << function_name << ": "
-            << target.at("diagnostics").stringify() << "; result=" << target.stringify();
-        ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
-        ASSERT_GT(target.at("snapshotsCreated").integer(), 0) << target.stringify();
-        ASSERT_EQ(target.at("snapshotsCreated").integer(),
-                  static_cast<std::int64_t>(target.at("snapshotFiles").array().size()))
-            << target.stringify();
-        if (function_name == "update_entity")
-            ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer())
-                << "update_entity must produce one complete snapshot for every observed invocation: "
-                << target.stringify();
+                // Load every output path because the trace may produce multiple snapshots for the same function.
+                failure_phase = std::format("loading snapshot files for {}", function_name);
+                const auto snapshot_directory = test_directory_for_function(function_id) / "snapshots";
+                for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
+                    auto snapshot_path = std::filesystem::path{snapshot_file.string()};
+                    if (!snapshot_path.is_absolute())
+                        snapshot_path = snapshot_directory / snapshot_path;
+                    std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+                    ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+                    const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream},
+                                                    std::istreambuf_iterator<char>{}};
+                    auto snapshot = JsonValue::parse(snapshot_text);
+                    ASSERT_EQ(static_cast<std::uint64_t>(snapshot.at("targetFunction").at("relativeEntry").integer()),
+                              relative_entries_by_name.at(key))
+                        << snapshot.stringify();
+                    snapshot_files_by_name[key].push_back(snapshot_path);
+                    snapshots_by_name[key].push_back(std::move(snapshot));
+                }
+            }
 
-        // Load every output path because the trace may produce multiple snapshots for the same function.
-        failure_phase = std::format("loading snapshot files for {}", function_name);
-        const auto snapshot_directory = test_directory_for_function(function_id) / "snapshots";
-        for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
-            auto snapshot_path = std::filesystem::path{snapshot_file.string()};
-            if (!snapshot_path.is_absolute())
-                snapshot_path = snapshot_directory / snapshot_path;
-            std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
-            ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
-            const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream},
-                                            std::istreambuf_iterator<char>{}};
-            auto snapshot = JsonValue::parse(snapshot_text);
-            ASSERT_EQ(static_cast<std::uint64_t>(snapshot.at("targetFunction").at("relativeEntry").integer()),
-                      relative_entries_by_name.at(key))
-                << snapshot.stringify();
-            snapshot_files_by_name[key].push_back(snapshot_path);
-            snapshots_by_name[key].push_back(std::move(snapshot));
+            prepared_ = true;
+        } catch (const std::exception& exception) {
+            ADD_FAILURE() << "Snapshot integration threw during " << failure_phase << ": " << exception.what();
+        } catch (...) {
+            ADD_FAILURE() << "Snapshot integration threw during " << failure_phase << " with an unknown exception.";
         }
+#endif
     }
 
-    // Match by expected data rather than file order; extra invocations may precede the sample invocation.
-    const auto has_matching_snapshot = [&](std::string_view function_name, auto&& predicate) {
+    /// Searches all invocation snapshots for one example-specific contract.
+    /// @param function_name PDB name of the target function.
+    /// @param predicate Contract that a matching invocation must satisfy.
+    /// @return True when any invocation satisfies the contract.
+    template <typename Predicate>
+    static bool has_matching_snapshot(std::string_view function_name, Predicate&& predicate) {
+        const auto found = snapshots_by_name.find(std::string{function_name});
+        return found != snapshots_by_name.end() &&
+               std::ranges::any_of(found->second, std::forward<Predicate>(predicate));
+    }
+
+    /// Serializes a bounded sample to make failed assertions useful without flooding test output.
+    /// @param function_name PDB name of the target function.
+    /// @return Up to four snapshots capped at 24 KiB, or a missing-snapshot marker.
+    static std::string snapshot_debug_details(std::string_view function_name) {
         const auto found = snapshots_by_name.find(std::string{function_name});
         if (found == snapshots_by_name.end())
-            return false;
-        return std::ranges::any_of(found->second, std::forward<decltype(predicate)>(predicate));
-    };
-    // Keep bounded serialized examples in failed assertions so changed fixture inputs and malformed results are visible.
-    const auto snapshot_debug_details = [&](std::string_view function_name) {
-        const auto found = snapshots_by_name.find(std::string{function_name});
-        if (found == snapshots_by_name.end())
-            return std::string{"<no snapshot files>"};
+            return "<no snapshot files>";
         std::string details;
         constexpr std::size_t maximum_debug_snapshots = 4U;
         constexpr std::size_t maximum_debug_characters = 24U * 1024U;
-        const auto debug_snapshot_count = found->second.size() < maximum_debug_snapshots
-                                              ? found->second.size()
-                                              : maximum_debug_snapshots;
-        for (std::size_t index = 0U; index < debug_snapshot_count && details.size() < maximum_debug_characters;
-             ++index) {
+        const auto count = found->second.size() < maximum_debug_snapshots ? found->second.size()
+                                                                           : maximum_debug_snapshots;
+        for (std::size_t index = 0U; index < count && details.size() < maximum_debug_characters; ++index) {
             const auto serialized = std::format("\n  snapshot {}: {}", index, found->second[index].stringify());
             const auto remaining = maximum_debug_characters - details.size();
-            const auto copied_characters = serialized.size() < remaining ? serialized.size() : remaining;
-            details.append(serialized, 0U, copied_characters);
+            details.append(serialized, 0U, serialized.size() < remaining ? serialized.size() : remaining);
             if (serialized.size() > remaining) {
                 details += "\n  <snapshot diagnostics truncated>";
                 break;
             }
         }
         return details;
-    };
+    }
 
-    failure_phase = "matching engine::Entity::update snapshot";
+    /// Guards the capture so the expensive trace replay occurs once.
+    inline static bool prepared_{};
+    /// Stores snapshots by target name for independent matching.
+    inline static std::map<std::string, std::vector<JsonValue>> snapshots_by_name;
+    /// Stores snapshot paths for runner execution checks.
+    inline static std::map<std::string, std::vector<std::filesystem::path>> snapshot_files_by_name;
+    /// Maps PDB names to analyzed function identities.
+    inline static std::map<std::string, std::string, std::less<>> function_ids_by_name;
+    /// Records expected fixture-relative function entries.
+    inline static std::map<std::string, std::uint64_t, std::less<>> relative_entries_by_name;
+    /// Path to the copied trace used for snapshot generation.
+    inline static std::filesystem::path project_trace;
+    /// Fixture module identity used by snapshot predicates.
+    inline static std::string fixture_module;
+    /// Stores update_entity's entry offset in the expanded fixture.
+    inline static std::uint64_t update_entity_rva{};
+    /// Stores Asset::size's entry offset in the expanded fixture.
+    inline static std::uint64_t engine_asset_size_rva{};
+    /// Stores mutual_beta's entry offset for recursion checks.
+    inline static std::uint64_t mutual_beta_rva{};
+    /// Stores the nested leaf entry offset for direct and indirect call checks.
+    inline static std::uint64_t nested_leaf_rva{};
+    /// Stores callback_add's entry offset for indirect destination checks.
+    inline static std::uint64_t callback_add_rva{};
+    /// Stores callback_rotate's entry offset for indirect destination checks.
+    inline static std::uint64_t callback_rotate_rva{};
+    /// Stores callback_mask's entry offset for indirect destination checks.
+    inline static std::uint64_t callback_mask_rva{};
+    /// Stores the pointer-retarget target offset in the fixture.
+    inline static std::uint64_t pointer_retarget_rva{};
+    /// Stores the global-write helper offset used by caller-effect validation.
+    inline static std::uint64_t global_write_helper_rva{};
+    /// Stores the output-only global offset inspected by snapshot predicates.
+    inline static std::uint64_t output_only_global_rva{};
+    /// Stores the published heap-object global offset.
+    inline static std::uint64_t heap_publish_global_rva{};
+    /// Stores the published heap-graph global offset.
+    inline static std::uint64_t heap_graph_global_rva{};
+    /// Stores the engine selector global offset used by fixture state assertions.
+    inline static std::int64_t engine_selector_rva{};
+    /// Stores the engine state global offset used by input/output assertions.
+    inline static std::int64_t engine_state_rva{};
+};
+
+/// The Entity::update scenario checks an object receiver, scalar input, global transition, and return value.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleEntityUpdate) {
     EXPECT_TRUE(has_matching_snapshot("engine::Entity::update", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         return arguments.size() == 2U && arguments[0].at("kind").string() == "object_pointer" &&
@@ -2332,8 +2440,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {26, 0, 0, 0});
     })) << "No engine::Entity::update snapshot matched the object/global input, global output, and return example"
         << snapshot_debug_details("engine::Entity::update");
+}
 
-    failure_phase = "matching engine::Asset::size snapshot";
+/// The Asset::size scenario checks that a method receiver and its size result are captured with the expected object layout.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleAssetSize) {
     EXPECT_TRUE(has_matching_snapshot("engine::Asset::size", [](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         return arguments.size() == 1U && arguments.front().at("kind").string() == "object_pointer" &&
@@ -2343,8 +2453,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined1" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {1});
     })) << "No engine::Asset::size snapshot matched its one-byte input and undefined1 return";
+}
 
-    failure_phase = "matching callback_mask snapshots";
+/// The callback_mask scenario checks that callback invocations and their scalar effects survive snapshot capture.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleCallbackMask) {
     const auto has_documented_callback_sample = has_matching_snapshot("callback_mask", [](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         return arguments.size() == 1U && arguments.front().at("kind").string() == "scalar" &&
@@ -2368,8 +2480,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     });
     EXPECT_TRUE(has_documented_callback_sample || has_semantically_matching_callback)
         << "No callback_mask snapshot matched the supplied input/result example or the function's mask rule";
+}
 
-    failure_phase = "matching abort_path_two snapshot";
+/// The abort_path_two scenario checks that an early-abort path records its completion and outputs.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleAbortPathTwo) {
     EXPECT_TRUE(has_matching_snapshot("abort_path_two", [&](const JsonValue& snapshot) {
         return snapshot.at("arguments").array().empty() && snapshot.at("expectedReturn").is_null() &&
                snapshot.at("mockCalls").array().empty() &&
@@ -2384,8 +2498,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                                           {56, 0, 0, 0});
     })) << "No abort_path_two snapshot matched its two global inputs and global output"
         << snapshot_debug_details("abort_path_two");
+}
 
-    failure_phase = "matching engine::ScriptAsset::size snapshot";
+/// The ScriptAsset::size scenario checks a second method receiver and return contract independently.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleScriptAssetSize) {
     EXPECT_TRUE(has_matching_snapshot("engine::ScriptAsset::size", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         const auto& mock_calls = snapshot.at("mockCalls").array();
@@ -2415,8 +2531,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {2, 16, 0, 0});
     })) << "No engine::ScriptAsset::size snapshot matched its engine::Asset::size mock result and object effect";
+}
 
-    failure_phase = "matching mutual_alpha snapshot";
+/// The mutual_alpha scenario checks that a mutually recursive function retains its call and return state.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleMutualAlpha) {
     EXPECT_TRUE(has_matching_snapshot("mutual_alpha", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         const auto& mock_calls = snapshot.at("mockCalls").array();
@@ -2451,7 +2569,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     })) << "No mutual_alpha snapshot matched its recursive mutual_beta result and caller return";
 
     // The imported API's real return must be preserved as an external mock input to the caller's result.
-    failure_phase = "matching snapshot_kernel_api snapshot";
+}
+
+/// The Windows API scenario checks that an imported kernel call is recorded with its arguments and result.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleKernelApi) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_kernel_api", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         const auto& calls = snapshot.at("mockCalls").array();
@@ -2476,7 +2597,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         << snapshot_debug_details("snapshot_kernel_api");
 
     // The external API's sole FILETIME pointer must retain its target-object identity and output-only byte changes.
-    failure_phase = "matching snapshot_kernel_filetime snapshot";
+}
+
+/// The FILETIME scenario checks that pointer identity and bounded output bytes survive a kernel call.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleKernelFiletime) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_kernel_filetime", [&](const JsonValue& snapshot) {
         const auto* arguments_value = snapshot.find("arguments");
         const auto* calls_value = snapshot.find("mockCalls");
@@ -2534,7 +2658,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         << snapshot_debug_details("snapshot_kernel_filetime");
 
     // A bounded allocation return must become a mock-return root whose object can be published through a global edge.
-    failure_phase = "matching snapshot_kernel_heap_publish snapshot";
+}
+
+/// The heap-publish scenario checks that a heap object published through a global is represented.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleKernelHeapPublish) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_kernel_heap_publish", [&](const JsonValue& snapshot) {
         const auto* calls_value = snapshot.find("mockCalls");
         const auto* objects_value = snapshot.find("objects");
@@ -2628,8 +2755,84 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     })) << "No snapshot materialized LocalAlloc's bounded mock-return object and published its final global edge"
         << snapshot_debug_details("snapshot_kernel_heap_publish");
 
+    // Separate LocalAlloc calls must become distinct graph nodes, and the caller's pointer store must survive as a
+    // final edge between those nodes instead of raw process-address bytes.
+}
+
+/// The heap-graph scenario checks that connected published objects retain their relationships.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleKernelHeapGraphPublish) {
+    std::string heap_graph_mismatch;
+    EXPECT_TRUE(has_matching_snapshot("snapshot_kernel_heap_graph_publish", [&](const JsonValue& snapshot) {
+        const auto reject = [&](std::string_view reason) {
+            heap_graph_mismatch = reason;
+            return false;
+        };
+        const auto* calls_value = snapshot.find("mockCalls");
+        const auto* objects_value = snapshot.find("objects");
+        const auto* final_edges_value = snapshot.find("expectedPointerEdges");
+        if (calls_value == nullptr || !calls_value->is_array() || calls_value->array().size() != 2U ||
+            objects_value == nullptr || !objects_value->is_array() || final_edges_value == nullptr ||
+            !final_edges_value->is_array())
+            return reject("expected exactly two mock calls, an object list, and final pointer edges");
+        std::array<std::int64_t, 2U> allocated_object_ids{};
+        for (std::size_t ordinal = 0U; ordinal < calls_value->array().size(); ++ordinal) {
+            const auto& call = calls_value->array()[ordinal];
+            const auto* result = call.find("result");
+            if (call.at("callOrdinal").integer() != static_cast<std::int64_t>(ordinal) || result == nullptr ||
+                !result->is_object() || result->at("kind").string() != "object_pointer" ||
+                !result->at("object").is_object())
+                return reject("a LocalAlloc result is missing or has an unexpected call ordinal");
+            allocated_object_ids[ordinal] = result->at("object").at("objectId").integer();
+        }
+        if (allocated_object_ids[0] == allocated_object_ids[1])
+            return reject("the two LocalAlloc calls resolved to the same snapshot object");
+        const auto global_object = std::ranges::find_if(objects_value->array(), [&](const JsonValue& object) {
+            const auto* aliases = object.find("aliases");
+            return aliases != nullptr && aliases->is_array() &&
+                   std::ranges::any_of(aliases->array(), [&](const JsonValue& alias) {
+                       const auto& root = alias.at("root");
+                       return root.at("kind").string() == "module_global" &&
+                              root.at("module").string() == fixture_module &&
+                              root.at("relativeAddress").integer() ==
+                                  static_cast<std::int64_t>(heap_graph_global_rva);
+                    });
+        });
+        if (global_object == objects_value->array().end())
+            return reject("the published module global has no materialized snapshot object");
+        const auto root_publish_edge = std::ranges::find_if(
+            final_edges_value->array(), [&](const JsonValue& edge) {
+                const auto& target = edge.at("target");
+                return edge.at("sourceObjectId").integer() == global_object->at("objectId").integer() &&
+                       edge.at("sourceOffset").integer() == 0 && target.is_object() &&
+                       target.at("objectId").integer() == allocated_object_ids[0];
+            });
+        const auto linked_child_edge = std::ranges::find_if(
+            final_edges_value->array(), [&](const JsonValue& edge) {
+                const auto& target = edge.at("target");
+                return edge.at("sourceObjectId").integer() == allocated_object_ids[0] &&
+                       edge.at("sourceOffset").integer() == 8 && target.is_object() &&
+                       target.at("objectId").integer() == allocated_object_ids[1];
+            });
+        if (root_publish_edge == final_edges_value->array().end())
+            return reject("the module global's final pointer does not target the first allocation");
+        if (linked_child_edge == final_edges_value->array().end())
+            return reject("the first allocation's final next pointer does not target the second allocation");
+        if (!snapshot_has_memory_record(snapshot, "expectedOutputs", "mock_return", 0, "", 0, 0,
+                                        {0x35, 0x01, 0, 0}, 0))
+            return reject("the first LocalAlloc object is missing its expected payload bytes");
+        if (!snapshot_has_memory_record(snapshot, "expectedOutputs", "mock_return", 0, "", 0, 0,
+                                        {0x46, 0x02, 0, 0}, 1))
+            return reject("the second LocalAlloc object is missing its expected payload bytes");
+        return true;
+    })) << "No snapshot retained both allocated nodes, their portable link, and caller-written payloads; matcher: "
+         << heap_graph_mismatch
+         << snapshot_debug_details("snapshot_kernel_heap_graph_publish");
+
     // A terminal indirect transfer must retain its real external destination and delegated return value.
-    failure_phase = "matching snapshot_kernel_api_tail snapshot";
+}
+
+/// The tail-call scenario checks that a kernel API reached through a tail transfer is captured.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleKernelApiTail) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_kernel_api_tail", [&](const JsonValue& snapshot) {
         const auto* calls_value = snapshot.find("mockCalls");
         const auto* expected_return = snapshot.find("expectedReturn");
@@ -2656,7 +2859,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         << snapshot_debug_details("snapshot_kernel_api_tail");
 
     // An opaque helper's global write must be applied and compared even when its caller never reloads that global.
-    failure_phase = "matching snapshot_global_write_caller snapshot";
+}
+
+/// The global-write caller scenario checks caller-visible state after a callee mutation.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleGlobalWriteCaller) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_global_write_caller", [&](const JsonValue& snapshot) {
         const auto* calls_value = snapshot.find("mockCalls");
         const auto* expected_return = snapshot.find("expectedReturn");
@@ -2694,8 +2900,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         });
     })) << "No snapshot preserved an output-only same-image callee global write"
         << snapshot_debug_details("snapshot_global_write_caller");
+}
 
-    failure_phase = "matching snapshot_global_write_helper snapshot";
+/// The global-write helper scenario checks the helper's global input and output records.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleGlobalWriteHelper) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_global_write_helper", [&](const JsonValue& snapshot) {
         return snapshot.at("arguments").array().size() == 1U &&
                snapshot_bytes_equal(snapshot.at("arguments").array().front().at("bytes"), {36, 0, 0, 0}) &&
@@ -2708,7 +2916,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
 
     // The CRT call must carry the sorted caller-owned bytes back through a mock pointer effect, and the caller's
     // modulo-indexed read must select the recorded element from that post-sort array.
-    failure_phase = "matching snapshot_static_qsort snapshot";
+}
+
+/// The static qsort scenario checks the CRT boundary and callback behavior.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleStaticQsort) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_static_qsort", [&](const JsonValue& snapshot) {
         const auto* calls_value = snapshot.find("mockCalls");
         if (calls_value == nullptr || !calls_value->is_array() || calls_value->array().size() != 1U)
@@ -2756,7 +2967,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
 
     // This recorded seed reaches both add and rotate from one nested path; the other table entry is covered by the
     // per-invocation callback test, whose trace selects all four table positions.
-    failure_phase = "matching snapshot_nested_control_flow snapshot";
+}
+
+/// The nested control-flow scenario checks deep branches, loops, direct calls, and indirect callbacks.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleNestedControlFlow) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_nested_control_flow", [&](const JsonValue& snapshot) {
         const auto& calls = snapshot.at("mockCalls").array();
         if (calls.size() < 6U)
@@ -2792,8 +3006,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot.at("expectedReturn").at("bytes").array().size() == 4U;
     })) << "No nested snapshot preserved ordered direct helper and all indirect callback destinations"
         << snapshot_debug_details("snapshot_nested_control_flow");
+}
 
-    failure_phase = "matching snapshot_nested_leaf snapshot";
+/// The nested-leaf scenario checks standalone scalar arguments and its return value.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleNestedLeaf) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_nested_leaf", [](const JsonValue& snapshot) {
         return snapshot.at("arguments").array().size() == 2U && snapshot.at("mockCalls").array().empty() &&
                snapshot.at("expectedReturn").at("bytes").array().size() == 4U;
@@ -2801,7 +3017,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
          << snapshot_debug_details("snapshot_nested_leaf");
 
     // The final edge must point to the replacement object while the entry edge still identifies the old node.
-    failure_phase = "matching snapshot_pointer_retarget snapshot";
+}
+
+/// The pointer-retarget scenario checks entry and final edges to old and replacement objects.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExamplePointerRetarget) {
     EXPECT_TRUE(has_matching_snapshot("snapshot_pointer_retarget", [&](const JsonValue& snapshot) {
         const auto& entry_edges = snapshot.at("pointerEdges").array();
         const auto& final_edges = snapshot.at("expectedPointerEdges").array();
@@ -2810,7 +3029,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             !snapshot.at("mockCalls").array().empty() || entry_edges.empty() ||
             final_edges.size() != entry_edges.size() ||
             snapshot.at("objects").array().size() < 3U ||
-            !snapshot.at("expectedOutputs").array().empty() ||
+            !snapshot_preserves_all_input_bytes(snapshot) ||
             !snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {60, 0, 0, 0}))
             return false;
         return std::ranges::any_of(entry_edges, [&](const JsonValue& entry_edge) {
@@ -2827,6 +3046,11 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     })) << "No snapshot normalized the entry-to-final pointer retarget between captured objects"
          << snapshot_debug_details("snapshot_pointer_retarget");
 
+}
+
+/// The update_entity scenario checks ordered indirect calls, pointer effects, global outputs, and runner execution.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleUpdateEntity) {
+    const PdbSymbolResolver fixture_symbols{fixture_path_};
     // Select the documented update_entity invocation by exact injected values across every generated snapshot.
     const auto update_entity_snapshot_matches = [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
@@ -2844,12 +3068,18 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             arguments[1].at("typeFingerprint").string() != "type.int4" || objects.size() < 3U ||
             mock_calls.size() != 2U || function_pointers.size() != 2U ||
             snapshot.at("abi").at("callingConvention").string() != "windows-x64" ||
-            snapshot.at("invocation").at("completion").string() != "normal_return" ||
+                snapshot.at("invocation").at("completion").string() != "normal_return" ||
             !snapshot.at("invocation").at("hermetic").boolean() || !snapshot.at("diagnostics").array().empty())
             return false;
         for (std::size_t ordinal = 0U; ordinal < mock_calls.size(); ++ordinal) {
             const auto& mock = mock_calls[ordinal];
             const auto& function_pointer = function_pointers[ordinal];
+            const auto& recorded_arguments = mock.at("arguments").array();
+            const auto& argument_verification = mock.at("argumentVerification").array();
+            if (argument_verification.size() != recorded_arguments.size() ||
+                std::ranges::any_of(argument_verification,
+                                    [](const JsonValue& verified) { return !verified.is_boolean() || !verified.boolean(); }))
+                return false;
             if (mock.at("callOrdinal").integer() != static_cast<std::int64_t>(ordinal) ||
                 mock.at("callee").at("module").string() != fixture_module ||
                 function_pointer.at("target").at("module").string() != mock.at("callee").at("module").string() ||
@@ -2952,7 +3182,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0}) &&
                return_matches_first_result;
     };
-    failure_phase = "matching update_entity snapshot contracts";
     EXPECT_TRUE(has_matching_snapshot("update_entity", update_entity_snapshot_matches))
         << "No update_entity snapshot contains both executable slot relocations, ordered mock calls, "
            "the returned-pointer byte effect, the engine_state input/output, and the expected return";
@@ -2970,7 +3199,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         std::distance(update_entity_snapshots->second.begin(), matching_update_entity));
     const auto& sample_file = update_entity_files->second[sample_index];
     const auto& sample = *matching_update_entity;
-    failure_phase = "opening and running the compiled update_entity snapshot";
     snapshot_update_entity_module =
         std::filesystem::path{sample.at("targetFunction").at("module").string()}.wstring();
     snapshot_engine_state_rva = fixture_symbols.global_rva("engine_state");
@@ -2998,13 +3226,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         EXPECT_EQ(memory.Protect & 0xffU, PAGE_EXECUTE_READ) << sample.stringify();
 #endif
     }
-    } catch (const std::exception& exception) {
-        ADD_FAILURE() << "Snapshot integration threw during " << failure_phase << ": " << exception.what();
-    } catch (...) {
-        ADD_FAILURE() << "Snapshot integration threw during " << failure_phase << " with an unknown exception.";
-    }
-#endif
 }
+
 
 } // namespace
 } // namespace recode::runtime::rpc::tests

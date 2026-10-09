@@ -14,6 +14,11 @@ if defined RECODE_BUILD_SHORT_PATH set "SCRIPT_DIR=%~dp0"
 
 set "MODE=%~1"
 if not defined MODE set "MODE=all"
+set "BUILD_CONFIG=RelWithDebInfo"
+set "BUILD_CONFIG_SPECIFIED="
+set "BUILD_CONFIG_SKIP_NEXT="
+set "BUILD_CONFIG_ERROR="
+set "NORMALIZED_BUILD_CONFIG="
 
 if /I "%MODE%"=="help" goto usage
 if /I "%MODE%"=="/?" goto usage
@@ -338,6 +343,20 @@ if defined GTEST_FILTER_PARSE_ERROR (
     echo ERROR: %GTEST_FILTER_PARSE_ERROR%
     exit /b 2
 )
+if defined BUILD_CONFIG_ERROR (
+    echo ERROR: %BUILD_CONFIG_ERROR%
+    exit /b 2
+)
+if /I "%BUILD_CONFIG%"=="Debug" set "NORMALIZED_BUILD_CONFIG=Debug"
+if /I "%BUILD_CONFIG%"=="Release" set "NORMALIZED_BUILD_CONFIG=Release"
+if /I "%BUILD_CONFIG%"=="RelWithDebInfo" set "NORMALIZED_BUILD_CONFIG=RelWithDebInfo"
+if /I "%BUILD_CONFIG%"=="MinSizeRel" set "NORMALIZED_BUILD_CONFIG=MinSizeRel"
+if not defined NORMALIZED_BUILD_CONFIG (
+    echo ERROR: Unsupported build configuration "%BUILD_CONFIG%".
+    echo Supported configurations: Debug, Release, RelWithDebInfo, MinSizeRel.
+    exit /b 2
+)
+set "BUILD_CONFIG=%NORMALIZED_BUILD_CONFIG%"
 if defined GTEST_FILTER_SPECIFIED if "%RUN_TESTS%"=="0" (
     echo ERROR: --gtest_filter requires tests to be enabled.
     exit /b 2
@@ -457,10 +476,11 @@ if not exist "%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" (
 set "CMAKE_EXE=%VCPKG_ROOT%\downloads\tools\cmake-4.4.2-windows\cmake-4.4.2-windows-x86_64\bin\cmake.exe"
 if not exist "%CMAKE_EXE%" set "CMAKE_EXE=cmake"
 
+echo CMake build configuration: %BUILD_CONFIG%
 "%CMAKE_EXE%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G "Ninja" ^
     -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
     -DVCPKG_TARGET_TRIPLET=x64-windows ^
-    -DCMAKE_BUILD_TYPE=Debug ^
+    -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
     -DBUILD_TESTING=%RUN_TESTS% ^
     -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
     "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
@@ -500,14 +520,31 @@ if errorlevel 1 exit /b 1
 
 echo Build completed successfully.
 echo Build mode: %MODE%
+echo Build configuration: %BUILD_CONFIG%
 echo Build directory: "%BUILD_DIR%"
 endlocal
 exit /b 0
 
 :clear_published_backend
+rem Force post-build dependency staging to refresh configuration-specific DLLs.
+if exist "%BUILD_DIR%\recode-backend.exe" del /q /f "%BUILD_DIR%\recode-backend.exe"
+if exist "%BUILD_DIR%\abseil_dll.dll" (
+    del /q /f "%BUILD_DIR%\abseil_dll.dll"
+    if exist "%BUILD_DIR%\abseil_dll.dll" (
+        echo ERROR: Could not refresh "%BUILD_DIR%\abseil_dll.dll". Close any backend process using this build and retry.
+        exit /b 1
+    )
+)
 if not defined RECODE_SOURCE_ROOT exit /b 0
 if exist "%RECODE_SOURCE_ROOT%\build\recode-backend.exe" del /q /f "%RECODE_SOURCE_ROOT%\build\recode-backend.exe"
 for %%D in (sqlite3.dll pugixml.dll zd.dll TTDReplay.dll TTDReplayCPU.dll recode-debugger-worker.exe) do if exist "%RECODE_SOURCE_ROOT%\build\%%D" del /q /f "%RECODE_SOURCE_ROOT%\build\%%D"
+if exist "%RECODE_SOURCE_ROOT%\build\abseil_dll.dll" (
+    del /q /f "%RECODE_SOURCE_ROOT%\build\abseil_dll.dll"
+    if exist "%RECODE_SOURCE_ROOT%\build\abseil_dll.dll" (
+        echo ERROR: Could not refresh the published Abseil DLL. Close any backend process using this build and retry.
+        exit /b 1
+    )
+)
 exit /b 0
 
 :publish_backend
@@ -536,7 +573,7 @@ copy /y "%BUILD_DIR%\recode-debugger-worker.exe" "%PUBLISH_DIR_FULL%\recode-debu
 if errorlevel 1 exit /b 1
 if exist "%BUILD_DIR%\.env" copy /y "%BUILD_DIR%\.env" "%PUBLISH_DIR_FULL%\.env" >nul
 if errorlevel 1 exit /b 1
-for %%D in (sqlite3.dll pugixml.dll zd.dll TTDReplay.dll TTDReplayCPU.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%PUBLISH_DIR_FULL%\%%D" >nul
+for %%D in (abseil_dll.dll sqlite3.dll pugixml.dll zd.dll TTDReplay.dll TTDReplayCPU.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%PUBLISH_DIR_FULL%\%%D" >nul
 echo Published RPC backend: "%PUBLISH_DIR_FULL%\recode-backend.exe"
 exit /b 0
 
@@ -609,6 +646,32 @@ exit /b 0
 
 rem Apply one test/build switch and forward the adjacent token to the GoogleTest filter parser.
 :parse_build_argument
+if defined BUILD_CONFIG_SKIP_NEXT (
+    set "BUILD_CONFIG_SKIP_NEXT="
+    exit /b 0
+)
+set "BUILD_ARGUMENT=%~1"
+if /I "%BUILD_ARGUMENT%"=="--config" (
+    if defined BUILD_CONFIG_SPECIFIED (
+        set "BUILD_CONFIG_ERROR=The --config option may only be specified once."
+    ) else if "%~2"=="" (
+        set "BUILD_CONFIG_ERROR=The --config option requires a configuration value."
+    ) else (
+        set "BUILD_CONFIG=%~2"
+        set "BUILD_CONFIG_SPECIFIED=1"
+        set "BUILD_CONFIG_SKIP_NEXT=1"
+    )
+    exit /b 0
+)
+if /I "%BUILD_ARGUMENT:~0,9%"=="--config=" (
+    if defined BUILD_CONFIG_SPECIFIED (
+        set "BUILD_CONFIG_ERROR=The --config option may only be specified once."
+    ) else (
+        set "BUILD_CONFIG=%BUILD_ARGUMENT:~9%"
+        set "BUILD_CONFIG_SPECIFIED=1"
+        if not defined BUILD_CONFIG set "BUILD_CONFIG_ERROR=The --config option requires a configuration value."
+    )
+)
 if /I "%~1"=="--test" set "RUN_TESTS=1"
 if /I "%~1"=="--profile" set "PROFILE_TESTS=1"
 if /I "%~1"=="--clean" set "CLEAN_BUILD=1"
@@ -616,9 +679,11 @@ call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_analysis^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--test] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_analysis^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
+echo Default configuration: RelWithDebInfo. It uses optimized code and keeps debug information.
+echo Use --config=Release for maximum MSVC optimization, or --config=Debug for unoptimized debugging.
 echo Tests are disabled by default; add --test to run the selected registered tests.
 echo Use a module mode to build only that module.
 echo Use all to build every target; add --test to run every registered test.

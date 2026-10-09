@@ -40,7 +40,7 @@ environment automatically.
 .\build.bat ttd_all --test
 ```
 
-Tests are disabled by default. Add `--test` to run the selected registered tests; compile-only builds need no extra option. The focused service modes preserve the existing names (`sleigh`, `pe`, `function_id`, `decompiler`, `bsim`, `hello`, and `analyzer`). Use `--clean` only when the build graph changes. Inspect registered tests with `ctest --test-dir build -N`.
+Every mode, including `all`, `rpc`, `decompiler`, and module-local wrappers, uses the shared build configuration. It defaults to `RelWithDebInfo` for optimized code with debug information; select `--config=Release` for maximum optimization or `--config=Debug` for unoptimized debugging. For example, use `build.bat rpc --config=Release`. Tests are disabled by default. Add `--test` to run the selected registered tests; compile-only builds need no extra option. The focused service modes preserve the existing names (`sleigh`, `pe`, `function_id`, `decompiler`, `bsim`, `hello`, and `analyzer`). Use `--clean` only when the build graph changes. Inspect registered tests with `ctest --test-dir build -N`.
 
 The `patch` mode builds and tests the independent Windows Patch SDK, including a real MinHook/trampoline/unhook cycle. It is built as a sibling target and is not linked into `recode-backend`. Use `format.bat patch` and `tidy.bat patch --check` for its source workflow. Runtime injection and the generated patch-DLL CMake project are covered by the focused `rpc` integration suite.
 

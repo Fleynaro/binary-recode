@@ -161,15 +161,28 @@ AnalyzerDescriptor DecompilerSwitchAnalysisAnalyzer::descriptor() const {
     return {"Decompiler Switch Analysis", 902, {EventKind::function_added, EventKind::function_changed}, {}};
 }
 
-/// Runs the frontend, then adds only the native switch block destinations it reports.
-void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// Runs the frontend only for functions changed in this event batch, then records reported switch destinations.
+/// @param context Accumulated function bodies, decoded instructions, references, and decompiler providers.
+/// @param events Coalesced function-add/change events whose addresses identify the candidates for this pass.
+/// @param cancellation Cooperative stop signal checked between candidate decompilations.
+/// @return No value; recovered switch labels, references, and completion flags are written into `context`.
+void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                                CancellationToken& cancellation) {
     if (!context.options().decompiler_switch_analysis)
         return;
     std::vector<Address> entries;
-    for (const auto& [entry, function] : context.functions())
-        if (!function.external && !function.switch_recovered)
-            entries.push_back(entry);
+    for (const auto& event : events) {
+        if (event.kind != EventKind::function_added && event.kind != EventKind::function_changed)
+            continue;
+        for (const Address address : event.addresses) {
+            const auto* function = context.function_at(address);
+            if (function != nullptr && !function->external && !function->switch_recovered)
+                entries.push_back(function->entry);
+        }
+    }
+    // Different event kinds are delivered separately, so deduplicate a function that was both created and changed.
+    std::ranges::sort(entries);
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
     for (const Address entry : entries) {
         if (cancellation.is_cancelled())
             return;

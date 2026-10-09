@@ -47,6 +47,20 @@ public:
     /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] virtual Result<void> persist(const events::EventEnvelope& event) = 0;
 
+    /// Persists a committed batch in input order, allowing durable stores to group its writes.
+    /// @param events Committed event envelopes whose durable records and checkpoint must be advanced.
+    /// @return Success after the batch is stored, or the first persistence error; callers must retry with the same
+    /// event identities because an implementation may have persisted a prefix before reporting failure.
+    [[nodiscard]] virtual Result<void> persist_batch(std::span<const events::EventEnvelope> events) {
+        // Keep the fallback compatible with stores that only support per-event writes; optimized stores can override
+        // this boundary to make their batch durable atomically.
+        for (const auto& event : events) {
+            if (const auto persisted = persist(event); !persisted)
+                return std::unexpected(persisted.error());
+        }
+        return {};
+    }
+
     /// Returns the durable projection checkpoint.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<Revision> checkpoint(const ProjectId& project) const = 0;

@@ -1169,11 +1169,11 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysStackPointerAliasesNullAndNestedObject
                  std::runtime_error);
 }
 
-/// Verifies stale ABI argument observations do not block an edited zero-argument call from consuming its return.
-TEST(PatchSdkSnapshotRuntimeTests, ReplaysZeroArgumentCallAgainstRecoveredCalleePrototype) {
+/// Rejects a legacy record that disabled ABI checks for stale arguments on a zero-argument edited call.
+TEST(PatchSdkSnapshotRuntimeTests, RejectsLegacyUncheckedZeroArgumentCallAgainstRecoveredCalleePrototype) {
     SnapshotFixtureFile fixture;
     rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
-        // TTD observed stale register values, but the recovered source call has no explicit arguments to verify.
+        // The old all-or-none escape hatch has no checked dependency contract, so it cannot authorize replay.
         document["mockCalls"][0]["verifyArguments"] = false;
         document["mockCalls"][0]["arguments"] = {
             nlohmann::ordered_json{{"kind", "scalar"},
@@ -1187,9 +1187,12 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysZeroArgumentCallAgainstRecoveredCallee
             {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {47U, 0U, 0U, 0U}}, {"object", nullptr}};
         document["mockCalls"][0]["effects"] = nlohmann::ordered_json::array();
     });
-    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
-
-    EXPECT_EQ(runtime->run(&snapshot_zero_argument_mock_function), 47);
+    try {
+        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1"));
+        FAIL() << "A legacy mock call with disabled ABI checks unexpectedly opened.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("disables ABI argument checks"), std::string_view::npos);
+    }
 }
 
 /// Ensures an empty edited argument list cannot bypass a verifiable two-position recorded call boundary.
@@ -1252,14 +1255,18 @@ TEST(PatchSdkSnapshotRuntimeTests, RelocatesIndirectSlotsToCachedIdentityChecked
                            {"bytes", Json::array()},
                            {"object", Json{{"objectId", 1U}, {"offset", 0U}}}};
         Json callee{{"module", module}, {"relativeEntry", snapshot_mock_rva}};
-        const auto mock = [&](std::uint32_t ordinal, Json arguments, std::uint32_t result, bool verify_arguments,
+        const auto mock = [&](std::uint32_t ordinal, Json arguments, std::uint32_t result,
                               Json effects = Json::array()) {
+            Json argument_verification = Json::array();
+            for (std::size_t index = 0U; index < arguments.size(); ++index)
+                argument_verification.push_back(true);
             return Json{{"callee", callee},
                         {"callOrdinal", ordinal},
                         {"calleeOccurrence", ordinal},
                         {"diagnosticCallsiteAddress", nullptr},
                         {"arguments", std::move(arguments)},
-                        {"verifyArguments", verify_arguments},
+                        {"argumentVerification", std::move(argument_verification)},
+                        {"verifyArguments", true},
                         {"result", Json{{"kind", "scalar"},
                                         {"typeFingerprint", "type.uint4"},
                                         {"bytes", {result, 0U, 0U, 0U}},
@@ -1289,13 +1296,9 @@ TEST(PatchSdkSnapshotRuntimeTests, RelocatesIndirectSlotsToCachedIdentityChecked
         // The second callback changes the caller's first object field before returning its scalar result.
         const Json effect{{"path", Json{{"root", effect_root}, {"steps", Json::array()}, {"byteOffset", 0U}}},
                           {"bytes", {40U, 0U, 0U, 0U}}};
-        // The first call is source-level zero-argument syntax even though TTD saw stale values in callee registers.
-        const Json stale_argument{{"kind", "scalar"},
-                                  {"typeFingerprint", "type.int8"},
-                                  {"bytes", {0xdeU, 0xadU, 0xbeU, 0xefU, 0U, 0U, 0U, 0U}},
-                                  {"object", nullptr}};
-        document["mockCalls"] = Json::array({mock(0U, Json::array({stale_argument}), 7U, false),
-                                             mock(1U, Json::array({pointer_value}), 35U, true, Json::array({effect}))});
+        // The first indirect function type has no parameters, so its portable boundary records no stale register slots.
+        document["mockCalls"] = Json::array({mock(0U, Json::array(), 7U),
+                                             mock(1U, Json::array({pointer_value}), 35U, Json::array({effect}))});
         document["expectedOutputs"] =
             Json::array({Json{{"path", Json{{"root", argument_root}, {"steps", Json::array()}, {"byteOffset", 0U}}},
                               {"bytes", {40U, 0U, 0U, 0U}}}});
@@ -1325,13 +1328,26 @@ TEST(PatchSdkSnapshotRuntimeTests, RelocatesIndirectSlotsToCachedIdentityChecked
     } catch (const std::runtime_error& error) {
         EXPECT_NE(std::string_view{error.what()}.find("unexpected indirect callee"), std::string_view::npos);
     }
+
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        // The edited callback still receives object 1; a changed expected identity must fail before effects apply.
+        document["functionPointers"][1]["target"]["relativeEntry"] = snapshot_mock_rva;
+        document["mockCalls"][1]["arguments"][0]["object"]["objectId"] = 2U;
+    });
+    auto wrong_pointer_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    try {
+        static_cast<void>(wrong_pointer_runtime->run(&snapshot_two_indirect_calls_function));
+        FAIL() << "An indirect callback with a different normalized pointer argument unexpectedly passed.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("pointer argument differs"), std::string_view::npos);
+    }
 }
 
-/// Verifies recorded pointer-backed effects still reach the isolated object when decompiled call syntax omits args.
-TEST(PatchSdkSnapshotRuntimeTests, AppliesRecordedPointerEffectToZeroArgumentCallObject) {
+/// Rejects pointer effects rooted in stale callee registers when edited call syntax omits those arguments.
+TEST(PatchSdkSnapshotRuntimeTests, RejectsPointerEffectOnUncheckedZeroArgumentCallObject) {
     SnapshotFixtureFile fixture;
     rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
-        // Keep stale register values for diagnostics while disabling an invalid source-arity comparison.
+        // The fixture's pointer effect depends on a recovered pointer argument absent from the edited call.
         document["mockCalls"][0]["verifyArguments"] = false;
         document["mockCalls"][0]["result"] = nlohmann::ordered_json{
             {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {7U, 0U, 0U, 0U}}, {"object", nullptr}};
@@ -1339,9 +1355,23 @@ TEST(PatchSdkSnapshotRuntimeTests, AppliesRecordedPointerEffectToZeroArgumentCal
         document["expectedOutputs"][0]["bytes"] = {40U, 0U, 0U, 0U};
         document["expectedReturn"]["bytes"] = {40U, 0U, 0U, 0U};
     });
-    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_THROW((static_cast<void>(SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1"))),
+                 std::runtime_error);
+}
 
-    EXPECT_EQ(runtime->run(&snapshot_zero_argument_mock_effect_function), 40);
+/// Rejects snapshots whose positional metadata marks even one observed callee argument as unverifiable.
+TEST(PatchSdkSnapshotRuntimeTests, RejectsUnverifiedPerPositionArgumentMetadata) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["mockCalls"][0]["argumentVerification"] = {false};
+    });
+
+    try {
+        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1"));
+        FAIL() << "A snapshot with an unverified ABI argument position unexpectedly opened.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("unverified ABI argument position"), std::string_view::npos);
+    }
 }
 /// Verifies repeated calls to one function identity consume their corresponding effects by ordinal.
 TEST(PatchSdkSnapshotRuntimeTests, ReplaysRepeatedMockCallsInRecordedOrder) {
