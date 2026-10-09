@@ -12,6 +12,9 @@
 
 ## Port Status
 
+- **Runtime optimization, behavior preserved:** the p-code adapter reuses a listing instruction only when its address is
+  currently decodable and its stored bytes exactly match the immutable PE image. Missing, synthetic, or mismatched
+  records continue through the production decoder. Aggregate reuse/fallback counts are attached to the decompile span.
 - **Complete for the current provider contract:** bounded bodies are decompiled through production Sleigh and the native engine; committed callee prototypes are supplied so their signatures can inform call analysis.
 - **Complete:** the result exposes both the final structured `FuncProto` and ordered input measurements from the Ghidra `ParamIDAnalysis(fd, false)` path. Each measurement copies its native datatype, byte width, address space, offset, and rank into value data; no native pointers escape.
 - **Partial:** native rank traversal can reject an unsupported input graph. In that case the frontend reports a sanitized warning and keeps the completed decompilation usable while omitting the optional measurements; the analyzer retains any existing parameter facts and does not claim newly measured inputs.

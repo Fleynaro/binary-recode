@@ -29,6 +29,10 @@ Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
   mapped-memory validation; eight-byte cells retain the original unshifted value.
 - Search is restricted to initialized regions having at least one read/write/
   execute permission, with table-start and pointer-target alignment enforced.
+- Repeated instruction and data listing checks use sorted address ranges with
+  prefix maximum ends, preserving overlap detection while avoiding a full listing
+  scan for each candidate cell. The snapshot is rebuilt after table materialization
+  and reachable-code disassembly so later candidates see the updated listing.
 - Nonempty scheduler events constrain candidate checks to their affected addresses;
   a `memory_added` event at a mapped block start scans that block. Direct calls with
   no events retain a whole-image scan for focused tests and explicit callers.
@@ -110,6 +114,8 @@ UTF-16 boundary test asserts trimming at the first cell whose fourth byte overla
 five-code-unit string; a four-code-unit run does not trigger trimming. Scheduler-scope
 coverage verifies an unrelated code event cannot discover the fixture table and a
 data event at the table address can. A separate test verifies an existing Address Table bookmark suppresses duplicate materialization.
+The listing-range index is covered by regressions for a candidate inside overlapping
+instruction units and a candidate inside defined non-pointer data.
 Tests never read Markdown at runtime.
 PyGhidra scripts use the required
 [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat) wrapper.

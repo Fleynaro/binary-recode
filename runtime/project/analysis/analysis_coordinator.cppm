@@ -621,7 +621,8 @@ public:
             if (stale_profile_retry_attempt >= maximum_stale_profile_restarts) {
                 const auto error = core::Error::make(
                     core::DiagnosticCode::conflict,
-                    "Compatibility inputs kept changing during every bounded full-profile restart",
+                    "Compatibility inputs kept changing during every bounded full-profile restart: " +
+                        std::string{stale_reason},
                     "Retry analysis after project and external artifact updates have settled.");
                 span.fail("Stale compatibility input restart limit was exhausted");
                 log_failure("stale_profile_retry_exhausted", error);
@@ -689,7 +690,7 @@ public:
         }
         if (!legacy_analysis) {
             if (include_legacy_profile && legacy_analysis.error().code == core::DiagnosticCode::conflict)
-                return restart_stale_profile("legacy_adapter_conflict");
+                return restart_stale_profile("legacy_adapter_conflict: " + legacy_analysis.error().message);
             legacy_span.fail(legacy_analysis.error(), "legacy_analysis_adapter");
             span.attribute("recode.analysis.failure_stage", "legacy_analysis_adapter");
             log_failure("legacy_analysis_adapter", legacy_analysis.error());

@@ -3248,7 +3248,9 @@ public:
             core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
         auto committed = context_.facade->execute(request);
-        constexpr std::size_t maximum_revision_conflict_retries = 3U;
+        // A completing native delta wave can publish several small revisions after this RPC reads the current
+        // prototype. The explicit user prototype is safe to replay, so allow a bounded one-second settling window.
+        constexpr std::size_t maximum_revision_conflict_retries = 40U;
         std::size_t revision_conflict_retries{};
         while (!committed && revision_conflict_retries < maximum_revision_conflict_retries &&
                committed.error().message.find("Project revision changed before commit") != std::string::npos) {

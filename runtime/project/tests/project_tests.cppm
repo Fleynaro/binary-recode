@@ -1399,10 +1399,23 @@ TEST(ProjectRuntimeTest, OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupSta
         << "A newly consumed PDB must change the complete profile's typed input fingerprint";
     EXPECT_TRUE(std::filesystem::is_regular_file(adjacent_pdb))
         << "Analysis must leave the caller-owned sidecar untouched";
-    const auto staging_directory = std::filesystem::temp_directory_path() /
-                                  ("recode-legacy-inputs-" +
-                                   core::hypothesis_digest_hex(pdb_publication->second.value()));
-    EXPECT_FALSE(std::filesystem::exists(staging_directory))
+    const auto staging_prefix = "recode-legacy-inputs-" +
+                                core::hypothesis_digest_hex(pdb_publication->second.value()) + "-";
+    bool leaked_staging_directory{};
+    std::error_code staging_scan_error;
+    const auto temporary_root = std::filesystem::temp_directory_path(staging_scan_error);
+    ASSERT_FALSE(staging_scan_error) << staging_scan_error.message();
+    // The suffix distinguishes this run's cleaned directory from older unsuffixed paths left by interrupted runs.
+    for (std::filesystem::directory_iterator iterator{temporary_root, staging_scan_error}, end;
+         !staging_scan_error && iterator != end; iterator.increment(staging_scan_error)) {
+        if (iterator->is_directory(staging_scan_error) &&
+            iterator->path().filename().string().starts_with(staging_prefix)) {
+            leaked_staging_directory = true;
+            break;
+        }
+    }
+    ASSERT_FALSE(staging_scan_error) << staging_scan_error.message();
+    EXPECT_FALSE(leaked_staging_directory)
         << "The private byte-verified copy must be removed after the analyzer pass";
 
     facade->close();
