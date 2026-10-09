@@ -61,17 +61,47 @@ public:
     /// Borrows the production decoder for one synchronous operation.
     explicit Pcode(const AnalysisContext& context) : context_(context) {}
 
-    /// Decodes one instruction and preserves its complete p-code sequence.
+    /// Supplies an exact listing snapshot or decodes one instruction, preserving its complete p-code sequence.
     [[nodiscard]] std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError>
     decode(std::uint64_t address) const override {
+        if (context_.can_disassemble(address)) {
+            const auto existing = context_.instructions().find(address);
+            if (existing != context_.instructions().end()) {
+                const auto& instruction = existing->second.instruction;
+                if (instruction.length != 0U && instruction.bytes.size() == instruction.length) {
+                    const auto current_bytes = context_.image().read_memory(address, instruction.length);
+                    // Test-injected instructions may share an address with the image; reuse only a byte-identical
+                    // production listing record so synthetic evidence still takes the original decode path.
+                    if (current_bytes && *current_bytes == instruction.bytes) {
+                        ++listing_reuse_count_;
+                        return instruction;
+                    }
+                }
+            }
+        }
+        ++fresh_decode_count_;
         const auto decoded = context_.decode(address);
         if (!decoded)
             return std::unexpected(recode::decompiler::ProviderError{decoded.error().message});
         return *decoded;
     }
 
+    /// Reports listing-backed decodes served during this synchronous frontend call.
+    [[nodiscard]] std::size_t listing_reuse_count() const noexcept {
+        return listing_reuse_count_;
+    }
+
+    /// Reports requests that fell back to the production decoder.
+    [[nodiscard]] std::size_t fresh_decode_count() const noexcept {
+        return fresh_decode_count_;
+    }
+
 private:
     const AnalysisContext& context_;
+    /// Counts exact byte matches reused from the immutable analysis listing.
+    mutable std::size_t listing_reuse_count_{};
+    /// Counts missing, synthetic, or mismatched listing records decoded from image bytes.
+    mutable std::size_t fresh_decode_count_{};
 };
 
 /// Supplies committed signatures for known callees so decompilation can propagate call-site type evidence.
@@ -235,6 +265,8 @@ void DecompilerParameterIdAnalyzer::analyze(AnalysisContext& context,
     std::int64_t committed_count = 0;
     std::int64_t failed_count = 0;
     std::int64_t decompile_attempts = 0;
+    std::int64_t listing_reuse_count = 0;
+    std::int64_t fresh_decode_count = 0;
     std::int64_t missing_function_count = 0;
     std::int64_t unusable_body_count = 0;
     std::int64_t empty_source_count = 0;
@@ -268,11 +300,14 @@ void DecompilerParameterIdAnalyzer::analyze(AnalysisContext& context,
             }
             ++decompile_attempts;
             recode::decompiler::ProviderContext providers;
-            providers.pcode = std::make_shared<Pcode>(context);
+            auto pcode = std::make_shared<Pcode>(context);
+            providers.pcode = pcode;
             providers.memory = std::make_shared<Memory>(context);
             providers.prototypes = std::make_shared<FunctionPrototypeProvider>(context, entry);
             recode::decompiler::Decompiler frontend(architecture(), std::move(providers));
             const auto result = frontend.decompile({function->name, function->entry, *end});
+            listing_reuse_count += static_cast<std::int64_t>(pcode->listing_reuse_count());
+            fresh_decode_count += static_cast<std::int64_t>(pcode->fresh_decode_count());
             const auto& recovered = result.recovered_prototype;
             if (result.c_source.empty()) {
                 ++empty_source_count;
@@ -402,6 +437,8 @@ void DecompilerParameterIdAnalyzer::analyze(AnalysisContext& context,
     }
     const bool cancelled = cancellation_count != 0;
     decompile_span.attribute("recode.decompiler.attempt_count", decompile_attempts);
+    decompile_span.attribute("recode.decompiler.listing_instruction_reuse_count", listing_reuse_count);
+    decompile_span.attribute("recode.decompiler.fresh_decode_count", fresh_decode_count);
     decompile_span.attribute("recode.decompiler.missing_function_count", missing_function_count);
     decompile_span.attribute("recode.decompiler.unusable_body_count", unusable_body_count);
     decompile_span.attribute("recode.decompiler.empty_source_count", empty_source_count);

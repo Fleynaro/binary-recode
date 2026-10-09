@@ -7,6 +7,10 @@ with fixture verification in [`tests/decompiler_switch_analysis_tests.cppm`](tes
 
 ## Status
 
+- **Runtime optimization, behavior preserved:** before native decompilation, the analyzer checks whether the candidate's
+  bounded entry-to-end interval contains an instruction already listed as an indirect branch. The recovery path later
+  requires that same listing evidence before it can add switch references, so candidates without it are skipped.
+  TRACE spans report the number excluded by this gate.
 - **Complete:** Uses the existing native decompiler flow and C/control-flow artifacts.
 - **Complete:** Persists recovered switch destinations as analysis-source computed-jump references and the observable `switchD` label.
 - **Runtime optimization, behavior preserved:** each analyzer invocation now decompiles only distinct function entries

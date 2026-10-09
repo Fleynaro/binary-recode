@@ -182,6 +182,51 @@ TEST(CreateAddressTablesIntegrationTest, SkipsCandidateWithExistingAddressTableB
     EXPECT_EQ(context.bookmarks().size(), bookmark_count);
     EXPECT_TRUE(context.data().empty());
 }
+
+/// Verifies an earlier long instruction remains a conflict when a later overlapping instruction ends before the candidate.
+TEST(CreateAddressTablesIntegrationTest, DetectsCandidateInsideOverlappingInstructionRanges) {
+    auto context = load_fixture("create_address_tables");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 4U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+
+    // The shorter later range forces the prefix-maximum index to look behind the nearest start address.
+    sleigh_runtime::Instruction long_instruction;
+    long_instruction.address = 0x140002030ULL;
+    long_instruction.length = 16U;
+    ASSERT_TRUE(context.define_instruction(std::move(long_instruction)));
+    sleigh_runtime::Instruction short_overlapping_instruction;
+    short_overlapping_instruction.address = 0x140002034ULL;
+    short_overlapping_instruction.length = 2U;
+    ASSERT_TRUE(context.define_instruction(std::move(short_overlapping_instruction)));
+
+    CancellationToken cancellation;
+    CreateAddressTablesAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(context.address_tables().empty());
+}
+
+/// Verifies defined non-pointer data at a table start still blocks the candidate after data ranges are indexed.
+TEST(CreateAddressTablesIntegrationTest, RejectsCandidateInsideDefinedDataRange) {
+    auto context = load_fixture("create_address_tables");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 4U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    ASSERT_TRUE(context.add_data(DataObject{0x140002038ULL, 8U, "byte"}));
+
+    CancellationToken cancellation;
+    CreateAddressTablesAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(context.address_tables().empty());
+    EXPECT_EQ(context.data().at(0x140002038ULL).type, "byte");
+}
+
 /// Verifies scheduler events constrain table search to their changed range while a memory-block seed still scans that
 /// block. The negative event must not rediscover an unrelated table elsewhere in the image.
 TEST(CreateAddressTablesIntegrationTest, HonorsChangedAddressScope) {

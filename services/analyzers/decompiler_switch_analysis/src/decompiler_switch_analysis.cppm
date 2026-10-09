@@ -179,6 +179,7 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t external_exclusions{};
     std::size_t already_recovered_exclusions{};
     std::size_t duplicate_candidates{};
+    std::size_t no_indirect_branch_evidence_exclusions{};
     std::size_t decompile_attempts{};
     std::size_t decompile_unavailable{};
     std::size_t no_switch_results{};
@@ -219,6 +220,12 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     const auto unique_end = std::unique(entries.begin(), entries.end());
     duplicate_candidates = static_cast<std::size_t>(entries.end() - unique_end);
     entries.erase(unique_end, entries.end());
+    std::vector<Address> indirect_branch_addresses;
+    for (const auto& [address, record] : context.instructions()) {
+        if (record.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch) {
+            indirect_branch_addresses.push_back(address);
+        }
+    }
     telemetry::Span decompile_span{"analyzer.decompiler_switch_analysis.decompile", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "analyzer"};
     decompile_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
@@ -230,6 +237,17 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         const auto* function = context.function_at(entry);
         if (!function)
             continue;
+        const auto body_end = end_of(*function);
+        if (body_end && *body_end > entry) {
+            // The recovery path below accepts a switch only when a raw instruction maps back to an indirect
+            // branch already present in this listing; functions without that exact evidence cannot change output.
+            const auto branch = std::lower_bound(indirect_branch_addresses.begin(), indirect_branch_addresses.end(),
+                                                 entry);
+            if (branch == indirect_branch_addresses.end() || *branch >= *body_end) {
+                ++no_indirect_branch_evidence_exclusions;
+                continue;
+            }
+        }
         try {
             ++decompile_attempts;
             const auto result = decompile(context, *function);
@@ -297,6 +315,8 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     decompile_span.attribute("recode.analyzer.decompile_unavailable_count",
                              static_cast<std::int64_t>(decompile_unavailable));
     decompile_span.attribute("recode.analyzer.no_switch_count", static_cast<std::int64_t>(no_switch_results));
+    decompile_span.attribute("recode.analyzer.no_indirect_branch_evidence_exclusions",
+                             static_cast<std::int64_t>(no_indirect_branch_evidence_exclusions));
     decompile_span.attribute("recode.analyzer.indirect_branch_count", static_cast<std::int64_t>(indirect_branches));
     decompile_span.attribute("recode.analyzer.switch_target_count", static_cast<std::int64_t>(resolved_switch_targets));
     decompile_span.attribute("recode.analyzer.reference_added_count", static_cast<std::int64_t>(references_added));
@@ -309,6 +329,8 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     span.attribute("recode.analyzer.already_recovered_exclusions",
                    static_cast<std::int64_t>(already_recovered_exclusions));
     span.attribute("recode.analyzer.duplicate_candidate_count", static_cast<std::int64_t>(duplicate_candidates));
+    span.attribute("recode.analyzer.no_indirect_branch_evidence_exclusions",
+                   static_cast<std::int64_t>(no_indirect_branch_evidence_exclusions));
     span.attribute("recode.analyzer.functions_recovered", static_cast<std::int64_t>(recovered_functions));
     span.attribute("recode.analyzer.cancelled", cancelled);
     span.result(cancelled ? "cancelled" : failed_candidates != 0U ? "partial" : "completed");
