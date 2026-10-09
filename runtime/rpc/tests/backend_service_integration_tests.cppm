@@ -730,7 +730,9 @@ export class BackendServiceIntegrationTest : public ::testing::Test {
 protected:
     /// Creates the native service and loads the real executable once per suite.
     static void SetUpTestSuite() {
-        fixture_path_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
+        fixture_path_for_general_tests_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
+        fixture_path_ = fixture_path_for_general_tests_;
+        snapshot_fixture_path_ = std::filesystem::path(RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH);
         suite_token_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         // Nested MSVC build logs exceed legacy Windows path limits unless the shared integration root stays short.
         project_root_ = std::filesystem::temp_directory_path() / ("rrpc-" + suite_token_);
@@ -743,8 +745,9 @@ protected:
             return;
         }
         project_roots_.push_back(project_root_);
-        if (!std::filesystem::is_regular_file(fixture_path_)) {
-            setup_error_ = "Real RPC fixture is missing: " + fixture_path_.string();
+        if (!std::filesystem::is_regular_file(fixture_path_) || !std::filesystem::is_regular_file(snapshot_fixture_path_)) {
+            setup_error_ = "A real RPC fixture is missing: compact='" + fixture_path_.string() + "', snapshot='" +
+                           snapshot_fixture_path_.string() + "'";
             return;
         }
         service_ = std::make_unique<BackendService>();
@@ -797,9 +800,38 @@ protected:
 
     /// Fails each scenario clearly when the one-time fixture setup did not complete.
     void SetUp() override {
-        if (setup_error_.empty())
-            reopen_after_close();
+        if (setup_error_.empty()) {
+            select_fixture_for_current_test();
+            if (setup_error_.empty())
+                reopen_after_close();
+        }
         ASSERT_TRUE(setup_error_.empty()) << setup_error_;
+    }
+
+    /// Uses the expanded static-CRT image only for snapshot creation cases that consume its paired TTD recording.
+    /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
+    /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
+    static void select_fixture_for_current_test() {
+        const auto* current_test = ::testing::UnitTest::GetInstance()->current_test_info();
+        const bool needs_snapshot_fixture =
+            current_test != nullptr && std::string_view{current_test->name()}.starts_with("SnapshotCreation");
+        const auto& desired_fixture = needs_snapshot_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
+        if (fixture_path_ == desired_fixture)
+            return;
+
+        try {
+            const auto status = service().handle("project/status", object({}));
+            if (status.at("state").string() == "open") {
+                const auto closed = service().handle("project/close", object({}));
+                if (closed.at("state").string() != "closed")
+                    throw std::runtime_error("project/close did not close the current fixture");
+            }
+            fixture_path_ = desired_fixture;
+        } catch (const std::exception& error) {
+            setup_error_ = "Unable to select the integration fixture for the current test: " + std::string(error.what());
+        } catch (...) {
+            setup_error_ = "Unable to select the integration fixture for the current test: unknown RPC failure";
+        }
     }
 
     /// Reopens the persisted real project only when a shuffled test follows the close scenario.
@@ -929,12 +961,18 @@ protected:
         return project_root_ / "recode" / "functions" / std::format("FUN_{:X}", entry) / "build" / "tests";
     }
 
-    /// Returns the shared parsed PDB index used to anchor integration cases to source-level fixture symbols.
-    /// @return Resolver whose lifetime spans the test suite and whose maps are built from the paired PE and PDB.
-    /// @throws std::runtime_error If the fixture PDB or PE cannot be loaded.
+    /// Returns the cached PDB index for the fixture currently selected by this test case.
+    /// @return Resolver whose maps match the active fixture PE and PDB and remain cached until fixture selection changes.
+    /// @throws std::runtime_error If the active fixture PDB or PE cannot be loaded.
     [[nodiscard]] static const PdbSymbolResolver& fixture_symbols() {
-        static const PdbSymbolResolver symbols{fixture_path_};
-        return symbols;
+        static std::filesystem::path cached_fixture_path;
+        static std::unique_ptr<PdbSymbolResolver> cached_symbols;
+        if (!cached_symbols || cached_fixture_path != fixture_path_) {
+            auto replacement = std::make_unique<PdbSymbolResolver>(fixture_path_);
+            cached_fixture_path = fixture_path_;
+            cached_symbols = std::move(replacement);
+        }
+        return *cached_symbols;
     }
 
     /// Returns the preferred load base reported for the currently open fixture image.
@@ -1111,7 +1149,12 @@ protected:
     /// Backend service shared by integration-test cases in this fixture.
     inline static std::unique_ptr<BackendService> service_;
     /// Path to the binary fixture used by the integration-test suite.
+    /// Current PE selected for the shared integration project and its PDB lookup helpers.
     inline static std::filesystem::path fixture_path_;
+    /// Compact image used by broad project, analyzer, and RPC integration queries.
+    inline static std::filesystem::path fixture_path_for_general_tests_;
+    /// Expanded static-CRT image paired with the snapshot universality TTD recording.
+    inline static std::filesystem::path snapshot_fixture_path_;
     /// Temporary project directory currently used by the shared fixture.
     inline static std::filesystem::path project_root_;
     /// Temporary project directories that fixture cleanup must remove.

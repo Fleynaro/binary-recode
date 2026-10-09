@@ -551,6 +551,61 @@ normalize_observed_pointer(const ActiveInvocation& invocation, std::uint64_t add
     return std::nullopt;
 }
 
+/// Captures an image-relative pointer target when final object state publishes a module-global destination.
+/// @param invocation Active snapshot whose portable object table and trace-local address map receive the alias.
+/// @param target Loaded module bounds and stable module name used to form the image-relative identity.
+/// @param address Nonzero pointer observed in a final pointer slot; the process address is never serialized.
+/// @param minimum_size Required target extent, or zero when only stable pointer identity is needed.
+/// @return Existing or newly aliased module-global object reference, or no value for pointers outside the image.
+/// @post New objects use a module-relative alias and retain the trace address only in the private replay map.
+[[nodiscard]] std::optional<core::SnapshotObjectReference>
+capture_module_global_pointer_target(ActiveInvocation& invocation, const TargetRuntime& target,
+                                     std::uint64_t address, std::uint32_t minimum_size) {
+    constexpr std::uint64_t maximum_object_extent = 64U * 1024U;
+    if (address == 0U || address < target.module_base)
+        return std::nullopt;
+    const auto relative_address = address - target.module_base;
+    const auto bounded_size = std::max<std::uint64_t>(minimum_size, 1U);
+    if (relative_address >= target.module_size || bounded_size > maximum_object_extent ||
+        bounded_size > target.module_size - relative_address)
+        return std::nullopt;
+
+    if (const auto normalized = normalize_observed_pointer(invocation, address, minimum_size))
+        return normalized;
+
+    // Reuse an exact module-global alias if another pointer slot already introduced this image address.
+    const auto existing = std::ranges::find_if(invocation.snapshot.objects, [&](const core::SnapshotObject& object) {
+        return std::ranges::any_of(object.aliases, [&](const core::SnapshotMemoryPath& alias) {
+            return alias.root.kind == core::SnapshotRootKind::module_global &&
+                   alias.root.module == target.result.target.module && alias.root.relative_address == relative_address &&
+                   alias.byte_offset == 0U && alias.steps.empty();
+        });
+    });
+    if (existing != invocation.snapshot.objects.end()) {
+        invocation.trace_object_addresses.insert_or_assign(existing->object_id, address);
+        return core::SnapshotObjectReference{.object_id = existing->object_id, .offset = 0U};
+    }
+
+    const auto last_object =
+        std::ranges::max_element(invocation.snapshot.objects, {}, &core::SnapshotObject::object_id);
+    if (last_object != invocation.snapshot.objects.end() &&
+        last_object->object_id == std::numeric_limits<std::uint64_t>::max())
+        return std::nullopt;
+    const auto object_id =
+        last_object == invocation.snapshot.objects.end() ? std::uint64_t{1U} : last_object->object_id + 1U;
+    // A final vtable may be installed only at function exit; a one-byte alias is sufficient to relocate its identity.
+    invocation.snapshot.objects.push_back(core::SnapshotObject{
+        .object_id = object_id,
+        .byte_size = bounded_size,
+        .alignment = 1U,
+        .aliases = {core::SnapshotMemoryPath{
+            .root = core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::module_global,
+                                             .module = target.result.target.module,
+                                             .relative_address = relative_address}}}});
+    invocation.trace_object_addresses.emplace(object_id, address);
+    return core::SnapshotObjectReference{.object_id = object_id, .offset = 0U};
+}
+
 /// Adds a bounded anonymous object for a validated mock pointer result that is outside the target's entry roots.
 /// @param invocation Active snapshot whose portable object table and callback-only address map are being extended.
 /// @param address Nonzero pointer returned by an ABI-validated mock; this trace address is never serialized.
@@ -1784,6 +1839,8 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
         std::optional<core::SnapshotObjectReference> final_target;
         if (*observed_pointer != 0U) {
             final_target = normalize_observed_pointer(active, *observed_pointer, 0U);
+            if (!final_target)
+                final_target = capture_module_global_pointer_target(active, target, *observed_pointer, 0U);
             if (!final_target) {
                 mark_invocation_unsupported(
                     active, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -2709,6 +2766,63 @@ struct SnapshotExternalApiAbi {
         if (candidate != owner_target.abi_plan->mock_calls.end())
             call_site = std::addressof(*candidate);
     }
+    SnapshotMockCallPlan observed_call_site;
+    if (call_site == nullptr) {
+        // Some decoders retain the executed call instruction but omit a static dependency when the callee is an
+        // IAT thunk. TTD's exact caller fallthrough can safely recover that boundary from the bounded instruction.
+        const auto preferred_image_base =
+            request_target.function.key.entry.offset >= request_target.identity.relative_entry
+                ? request_target.function.key.entry.offset - request_target.identity.relative_entry
+                : 0U;
+        const auto executed_call = std::ranges::find_if(
+            request_target.instructions, [&](const core::Instruction& instruction) {
+                if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
+                    return false;
+                const auto instruction_rva = instruction.key.address.offset - preferred_image_base;
+                if (instruction_rva > std::numeric_limits<std::uint64_t>::max() - instruction.length ||
+                    instruction_rva + instruction.length != return_rva)
+                    return false;
+                const bool has_call_flow = instruction.flow.kind == core::FlowKind::call ||
+                                           instruction.flow.kind == core::FlowKind::conditional_call ||
+                                           instruction.flow.kind == core::FlowKind::indirect_call;
+                const bool has_call_pcode = std::ranges::any_of(
+                    instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                        return operation.opcode == core::PcodeOpcode::call ||
+                               operation.opcode == core::PcodeOpcode::call_ind;
+                    });
+                return has_call_flow || has_call_pcode;
+            });
+        if (executed_call != request_target.instructions.end()) {
+            const auto call_site_rva = executed_call->key.address.offset - preferred_image_base;
+            const bool indirect_call = executed_call->flow.kind == core::FlowKind::indirect_call ||
+                                       std::ranges::any_of(executed_call->pcode.operations,
+                                                           [](const core::PcodeOp& operation) {
+                                                               return operation.opcode == core::PcodeOpcode::call_ind;
+                                                           });
+            std::optional<std::uint64_t> imported_slot_rva;
+            if (executed_call->flow.target && executed_call->flow.target->offset >= preferred_image_base &&
+                executed_call->flow.target->offset - preferred_image_base < owner_target.module_size)
+                imported_slot_rva = executed_call->flow.target->offset - preferred_image_base;
+            if (!imported_slot_rva)
+                imported_slot_rva = imported_indirect_call_slot_rva(
+                    *executed_call, preferred_image_base, owner_target.module_size);
+            const auto imported_target = imported_slot_rva
+                ? std::ranges::find_if(request_target.call_targets, [&](const auto& candidate) {
+                      return candidate.identity.module.empty() &&
+                             candidate.identity.relative_entry == *imported_slot_rva &&
+                             !candidate.external_module.empty() && !candidate.external_symbol.empty();
+                  })
+                : request_target.call_targets.end();
+            if (indirect_call || imported_target != request_target.call_targets.end()) {
+                observed_call_site.call_site_rva = call_site_rva;
+                observed_call_site.return_rva = return_rva;
+                observed_call_site.indirect_call = indirect_call;
+                if (imported_target != request_target.call_targets.end())
+                    observed_call_site.callee = imported_target->identity;
+                call_site = std::addressof(observed_call_site);
+            }
+        }
+    }
     if (call_site == nullptr)
         return false;
 
@@ -2970,7 +3084,9 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
                                                                            : std::numeric_limits<std::uint64_t>::max();
         const SnapshotMockCallPlan* matched_call_site{};
         if (planned_tail_call != nullptr) {
-            if (planned_tail_call->tail_call && planned_tail_call->indirect_call &&
+            // TTD omits a return event for both direct and indirect tail JMPs; the prepared plan already identifies
+            // the same-image destination, so indirectness does not decide whether that boundary can be mocked.
+            if (planned_tail_call->tail_call &&
                 (planned_tail_call->callee.module.empty() || planned_tail_call->callee == callee->second.identity))
                 matched_call_site = planned_tail_call;
             else {
@@ -3212,11 +3328,52 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         const auto& request_target = run.request->targets[owner_target.request_index];
         const auto callee_rva = callee_entry >= owner_target.module_base ? callee_entry - owner_target.module_base
                                                                          : std::numeric_limits<std::uint64_t>::max();
+        const auto observed_return_rva = return_address >= owner_target.module_base
+                                             ? return_address - owner_target.module_base
+                                             : std::numeric_limits<std::uint64_t>::max();
         const auto analyzed_callee_count = std::ranges::count_if(
             request_target.call_targets, [&](const core::contracts::TraceTestSnapshotCallTarget& candidate) {
                 return candidate.identity.relative_entry == callee_rva &&
                        module_identity(candidate.identity.module) == module_identity(owner_target.result.target.module);
             });
+        const auto& owner_abi_plan = owner_target.abi_plan;
+        const auto plan_count = owner_abi_plan ? owner_abi_plan->mock_calls.size() : 0U;
+        const auto plans_at_return = owner_abi_plan
+            ? std::ranges::count_if(owner_abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+                  return !candidate.tail_call && candidate.return_rva == observed_return_rva;
+              })
+            : 0;
+        const auto preferred_image_base =
+            request_target.function.key.entry.offset >= request_target.identity.relative_entry
+                ? request_target.function.key.entry.offset - request_target.identity.relative_entry
+                : 0U;
+        const auto decoded_calls_at_return = std::ranges::count_if(
+            request_target.instructions, [&](const core::Instruction& instruction) {
+                if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
+                    return false;
+                const auto instruction_rva = instruction.key.address.offset - preferred_image_base;
+                if (instruction_rva > std::numeric_limits<std::uint64_t>::max() - instruction.length ||
+                    instruction_rva + instruction.length != observed_return_rva)
+                    return false;
+                return instruction.flow.kind == core::FlowKind::call ||
+                       instruction.flow.kind == core::FlowKind::conditional_call ||
+                       instruction.flow.kind == core::FlowKind::indirect_call ||
+                       std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                           return operation.opcode == core::PcodeOpcode::call ||
+                                  operation.opcode == core::PcodeOpcode::call_ind;
+                       });
+            });
+        const auto imported_api_candidate_count =
+            std::ranges::count_if(request_target.call_targets, [](const auto& candidate) {
+                return candidate.identity.module.empty() && !candidate.external_module.empty() &&
+                       !candidate.external_symbol.empty();
+            });
+        const auto last_observed_instruction_rva = [&]() -> std::optional<std::uint64_t> {
+            if (owner.dynamic_instruction_observations.empty() ||
+                owner.dynamic_instruction_observations.back().instruction_address < preferred_image_base)
+                return std::nullopt;
+            return owner.dynamic_instruction_observations.back().instruction_address - preferred_image_base;
+        }();
         const auto direct_tail_plan_count =
             owner_target.abi_plan ? std::ranges::count_if(owner_target.abi_plan->mock_calls,
                                                           [](const SnapshotMockCallPlan& candidate) {
@@ -3226,9 +3383,13 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         std::string transfer_diagnostic = std::format(
             "A TTD-observed transfer to module RVA 0x{:X} inside target '{}' at RVA 0x{:X} "
             "has no analyzed same-image scalar callee identity (matching analyzed prototypes {}, validated "
-            "callees {}, planned direct tail calls {}).",
+            "callees {}, planned direct tail calls {}, call plans {}, plans at return RVA 0x{:X} {}, decoded "
+            "call instructions at return {}, PE import candidates {}, last observed instruction RVA {}).",
             callee_rva, owner_target.result.target.module, owner_target.result.target.relative_entry,
-            analyzed_callee_count, owner_target.callees.size(), direct_tail_plan_count);
+            analyzed_callee_count, owner_target.callees.size(), direct_tail_plan_count, plan_count,
+            observed_return_rva, plans_at_return, decoded_calls_at_return, imported_api_candidate_count,
+            last_observed_instruction_rva ? std::format("0x{:X}", *last_observed_instruction_rva)
+                                          : std::string{"none"});
         // Cold direct calls stay ignored during the static scan; once TTD proves one executed, report its rejected
         // prototype with the same callsite detail used by static tail-call ABI failures.
         const auto invalid_direct_callee = std::ranges::find_if(
@@ -3236,13 +3397,6 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
                 return candidate.identity.relative_entry == callee_rva &&
                        module_identity(candidate.identity.module) == module_identity(owner_target.result.target.module);
             });
-        const auto preferred_image_base = request_target.function.key.entry.offset >= request_target.identity.relative_entry
-                                              ? request_target.function.key.entry.offset -
-                                                    request_target.identity.relative_entry
-                                              : 0U;
-        const auto observed_return_rva = return_address >= owner_target.module_base
-                                             ? return_address - owner_target.module_base
-                                             : std::numeric_limits<std::uint64_t>::max();
         auto executed_direct_call = std::ranges::find_if(
             request_target.instructions, [&](const core::Instruction& instruction) {
                 if (instruction.flow.kind != core::FlowKind::call || !instruction.flow.target ||
@@ -4162,6 +4316,19 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
             target.result.diagnostics.push_back(*target.unsupported_reason);
         run.targets.push_back(std::move(target));
     }
+    // When a bounded batch includes both a direct callee and its caller, reuse the callee's analyzed global-output
+    // summary at that call boundary. This preserves writes that the caller never reloads without expanding analysis
+    // to unrelated functions or pretending that every direct call is memory-pure.
+    for (auto& owner : run.targets)
+        for (auto& [absolute_entry, callee] : owner.callees) {
+            if (module_identity(callee.identity.module) != module_identity(owner.result.target.module))
+                continue;
+            const auto analyzed_callee = std::ranges::find_if(run.targets, [&](const TargetRuntime& candidate) {
+                return candidate.absolute_entry == absolute_entry && candidate.abi_plan.has_value();
+            });
+            if (analyzed_callee != run.targets.end())
+                callee.abi.global_memory = analyzed_callee->abi_plan->global_memory;
+        }
     return {};
 }
 

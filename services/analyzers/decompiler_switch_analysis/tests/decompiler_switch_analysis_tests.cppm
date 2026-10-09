@@ -42,7 +42,8 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
 /// Verifies that one unsupported integration body cannot escape switch
 /// recovery and prevent later functions from being considered.
 TEST(DecompilerSwitchAnalysis, IsolatesUnsupportedIntegrationBodies) {
-    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" / "test_analyzers_integration.exe";
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration_core.exe";
     auto image = pe::PeLoader::load_file(path);
     ASSERT_TRUE(image.has_value()) << image.error().message;
     recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");

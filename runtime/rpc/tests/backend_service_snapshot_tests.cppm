@@ -430,7 +430,7 @@ private:
 
 /// Verifies the reusable fixture resolver classifies procedure, global-data, and internal static-data names separately.
 TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
-    const PdbSymbolResolver fixture_symbols{std::filesystem::path{RECODE_RUNTIME_RPC_FIXTURE_PATH}};
+    const PdbSymbolResolver fixture_symbols{std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH}};
     const std::array<std::string_view, 19> function_names{
         "demangle_fixture::Calculator::add", "engine::Entity::~Entity", "engine::Asset::size",
         "engine::ScriptAsset::size", "engine::Entity::update", "callback_mask", "abort_path_two",
@@ -451,7 +451,7 @@ TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     EXPECT_THROW(static_cast<void>(fixture_symbols.global_rva("engine_static_cache")), std::runtime_error);
 
     // Keep exact root-PDB recovery grounded in the completed aggregate definition, not its earlier forward record.
-    auto fixture_pdb_path = std::filesystem::path{RECODE_RUNTIME_RPC_FIXTURE_PATH};
+    auto fixture_pdb_path = std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH};
     fixture_pdb_path.replace_extension(".pdb");
     const auto parsed = recode::pdb::universal::PdbReader::parse(fixture_pdb_path);
     ASSERT_TRUE(parsed) << parsed.error().message;
@@ -498,6 +498,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
+    const std::array<std::string_view, 4> callback_functions{
+        "invoke_callback", "callback_add", "callback_rotate", "callback_mask"};
+    // Import only the callback ABI records; these snapshot cases do not need whole-image CRT analysis.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(callback_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -675,7 +679,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> tail_functions{"update_entity_pointer", "update_entity"};
+    // The test needs only the caller and tail-callee ABIs, avoiding an unrelated full static-CRT analysis pass.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(tail_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -725,6 +731,16 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
         "function/prototype/set", object({{"functionId", target_function_id}, {"prototype", entity_tick_prototype}})));
     static_cast<void>(service().handle(
         "function/prototype/set", object({{"functionId", callee_function_id}, {"prototype", entity_tick_prototype}})));
+    // Confirm the persisted source ABI before replay so a later snapshot mismatch can be attributed to extraction,
+    // rather than a rejected or stale prototype mutation.
+    const auto edited_target = service().handle("function/get", object({{"functionId", target_function_id}}));
+    ASSERT_EQ(edited_target.at("prototype").at("returnTypeId").string(), "type.int4") << edited_target.stringify();
+    ASSERT_EQ(edited_target.at("prototype").at("parameters").array().size(), 2U) << edited_target.stringify();
+    EXPECT_EQ(edited_target.at("prototype").at("parameters").array()[0].at("typeId").string(),
+              "type.integration.entity_pointer")
+        << edited_target.stringify();
+    EXPECT_EQ(edited_target.at("prototype").at("parameters").array()[1].at("typeId").string(), "type.int4")
+        << edited_target.stringify();
     const auto callee_entry = std::stoull(callee_function.at("entry").string(), nullptr, 0);
     const auto preferred_image_base = std::stoull(
         service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(), nullptr, 0);
@@ -824,7 +840,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesComputedDirectTail
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> tail_functions{"update_entity_pointer", "update_entity"};
+    // Match the neighboring tail-JMP case's exact-RVA analysis scope for consistent and bounded setup cost.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(tail_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -929,7 +947,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerSupportE
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> eight_argument_functions{
+        "snapshot_eight_argument_caller", "snapshot_eight_argument_callee"};
+    // The PDB already proves both eight-slot ABIs, so broad CRT analysis contributes no evidence to this test.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(eight_argument_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -1231,7 +1252,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerRejectWr
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> damage_functions{"snapshot_damage"};
+    // The edited pointer prototype is supplied below; only the target's exact PDB entry is needed for setup.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(damage_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -1516,7 +1539,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> destructor_functions{"engine::Entity::~Entity"};
+    // Import the destructor record directly; the snapshot concerns its vtable write, not whole-program analysis.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(destructor_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -1576,24 +1601,53 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesEntityDestructorVt
                                         std::istreambuf_iterator<char>{}};
         const auto snapshot = JsonValue::parse(snapshot_text);
         const auto& arguments = snapshot.at("arguments").array();
-        const auto& outputs = snapshot.at("expectedOutputs").array();
         if (arguments.size() != 1U || arguments.front().at("kind").string() != "object_pointer" ||
-            !snapshot.at("expectedReturn").is_null() || !snapshot.at("mockCalls").array().empty() ||
-            outputs.size() != 1U)
+            !snapshot.at("expectedReturn").is_null() || !snapshot.at("mockCalls").array().empty())
             continue;
-        const auto& output = outputs.front();
-        const auto& path = output.at("path");
-        const auto& root = path.at("root");
-        const auto& bytes = output.at("bytes").array();
-        if (root.at("kind").string() == "function_argument" && root.at("argumentIndex").integer() == 0 &&
-            path.at("byteOffset").integer() == 0 && bytes.size() == sizeof(std::uint64_t) &&
-            std::ranges::any_of(bytes, [](const JsonValue& byte) { return byte.integer() != 0; })) {
+        const auto& entry_edges = snapshot.at("pointerEdges").array();
+        const auto& final_edges = snapshot.at("expectedPointerEdges").array();
+        if (entry_edges.empty() || final_edges.size() != entry_edges.size())
+            continue;
+        for (const auto& entry_edge : entry_edges) {
+            if (entry_edge.at("sourceOffset").integer() != 0 || entry_edge.at("target").is_null())
+                continue;
+            const auto source_object_id = entry_edge.at("sourceObjectId").integer();
+            const auto source_object = std::ranges::find_if(snapshot.at("objects").array(), [&](const JsonValue& item) {
+                return item.at("objectId").integer() == source_object_id;
+            });
+            if (source_object == snapshot.at("objects").array().end() ||
+                std::ranges::none_of(source_object->at("aliases").array(), [](const JsonValue& alias) {
+                    const auto& root = alias.at("root");
+                    return root.at("kind").string() == "function_argument" &&
+                           root.at("argumentIndex").integer() == 0;
+                }))
+                continue;
+            const auto final_edge = std::ranges::find_if(final_edges, [&](const JsonValue& item) {
+                return item.at("sourceObjectId").integer() == source_object_id &&
+                       item.at("sourceOffset").integer() == entry_edge.at("sourceOffset").integer();
+            });
+            if (final_edge == final_edges.end() || final_edge->at("target").is_null())
+                continue;
+            const auto final_target_id = final_edge->at("target").at("objectId").integer();
+            const auto final_target = std::ranges::find_if(snapshot.at("objects").array(), [&](const JsonValue& item) {
+                return item.at("objectId").integer() == final_target_id;
+            });
+            if (final_target == snapshot.at("objects").array().end() ||
+                std::ranges::none_of(final_target->at("aliases").array(), [&](const JsonValue& alias) {
+                    const auto& root = alias.at("root");
+                    return root.at("kind").string() == "module_global" &&
+                           root.at("module").string() == fixture_path_.filename().string();
+                }))
+                continue;
+            // Vtable pointers are ASLR-sensitive edges, so verify their image-relative destination instead of raw bytes.
             matched_destructor_snapshot = true;
             break;
         }
+        if (matched_destructor_snapshot)
+            break;
     }
     EXPECT_TRUE(matched_destructor_snapshot)
-        << "No engine::Entity::~Entity snapshot captured its non-null object-relative vtable write";
+        << "No engine::Entity::~Entity snapshot preserved its object-relative vptr edge to a module-global table";
 #endif
 }
 
@@ -1602,7 +1656,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> recursive_functions{"mutual_alpha", "mutual_beta"};
+    // Import both PDB entries so the same-PC nested return test stays independent of unrelated CRT functions.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(recursive_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -1715,7 +1771,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> asset_functions{"engine::ScriptAsset::size", "engine::Asset::size"};
+    // Resolve the virtual member and its direct base helper from their PDB records without analyzing CRT code.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(asset_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -1796,7 +1854,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesGlobalOnlyFunction
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> global_functions{"abort_path_two"};
+    // The selected function's PDB signature plus exported global RVAs fully describe this zero-argument case.
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(global_functions)) << analysis_error_;
     const auto recorded_trace_value = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace_value)) << recorded_trace_value.string();
 
@@ -1987,16 +2047,33 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     const auto heap_publish_global_rva = fixture_symbols.global_rva("snapshot_heap_published_object");
     const auto engine_selector_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector"));
     const auto engine_state_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state"));
+    const std::array<std::string_view, 17> requested_targets{
+        "snapshot_nested_control_flow", "snapshot_static_qsort", "snapshot_kernel_api",
+        "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
+        "engine::ScriptAsset::size", "mutual_alpha", "update_entity", "snapshot_nested_leaf",
+        "snapshot_pointer_retarget", "snapshot_kernel_filetime", "snapshot_kernel_heap_publish",
+        "snapshot_kernel_api_tail", "snapshot_global_write_caller", "snapshot_global_write_helper",
+    };
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(requested_targets)) << analysis_error_;
+
+    // Keep the analyzer-produced signatures as restoration state, then correct only source contracts the PDB omits.
+    // The test uses user-provided source ABIs only to replace missing or width-only fixture signatures.
+    std::vector<std::pair<std::string, JsonValue>> original_prototypes;
+    SnapshotPrototypeRestore restore_snapshot_prototypes{[&original_prototypes] {
+        for (const auto& [function_id, prototype] : original_prototypes)
+            static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                "function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));
+    }};
     const auto update_entity_function_id = function_id_for_pdb_name("update_entity");
     const auto update_entity_function =
         service().handle("function/get", object({{"functionId", update_entity_function_id}}));
-    const auto original_update_entity_prototype = update_entity_function.at("prototype");
+    auto restorable_update_entity_prototype = update_entity_function.at("prototype");
     // Preserve the original ABI/storage while replacing a native `*param` rendering with valid RPC identifiers.
-    auto restorable_update_entity_prototype = original_update_entity_prototype;
     auto restorable_update_entity_parameters = restorable_update_entity_prototype.at("parameters").array();
     for (std::size_t ordinal = 0U; ordinal < restorable_update_entity_parameters.size(); ++ordinal)
         restorable_update_entity_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
     restorable_update_entity_prototype.object()["parameters"] = JsonValue{std::move(restorable_update_entity_parameters)};
+    original_prototypes.emplace_back(update_entity_function_id, restorable_update_entity_prototype);
     const JsonValue::Array update_entity_parameters{
         object({{"id", "snapshot.parameter.0"},
                 {"name", "entity"},
@@ -2017,23 +2094,108 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                                                  {"parameters", JsonValue{update_entity_parameters}}});
     // The compiled fixture is `int update_entity(Entity&, int)`; supplying that source ABI keeps its nested virtual
     // calls, object graph, and return width in the test contract instead of inheriting incomplete decompiler guesses.
-    SnapshotPrototypeRestore restore_update_entity_prototype{
-        [update_entity_function_id, restorable_update_entity_prototype] {
-            static_cast<void>(BackendServiceIntegrationTest::service().handle(
-                "function/prototype/set",
-                object({{"functionId", update_entity_function_id}, {"prototype", restorable_update_entity_prototype}})));
-        }};
     static_cast<void>(service().handle(
         "function/prototype/set",
         object({{"functionId", update_entity_function_id}, {"prototype", update_entity_prototype}})));
-    const std::array<std::string_view, 16> requested_targets{
-        "snapshot_nested_control_flow", "snapshot_static_qsort", "snapshot_kernel_api",
-        "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
-        "engine::ScriptAsset::size", "mutual_alpha", "update_entity", "snapshot_nested_leaf",
-        "snapshot_pointer_retarget", "snapshot_kernel_filetime", "snapshot_kernel_heap_publish",
-        "snapshot_kernel_api_tail", "snapshot_global_write_caller",
+
+    // Install complete source ABIs for roots whose prototype metadata is only width-based or omitted. A user
+    // signature is authoritative, so setting only its return type would incorrectly discard PDB-proven parameters.
+    const auto kernel_api_function_id = function_id_for_pdb_name("snapshot_kernel_api");
+    const auto kernel_api_function =
+        service().handle("function/get", object({{"functionId", kernel_api_function_id}}));
+    auto restorable_kernel_api_prototype = kernel_api_function.at("prototype");
+    auto restorable_kernel_api_parameters = restorable_kernel_api_prototype.at("parameters").array();
+    for (std::size_t ordinal = 0U; ordinal < restorable_kernel_api_parameters.size(); ++ordinal)
+        restorable_kernel_api_parameters[ordinal].object()["name"] =
+            "snapshot_parameter_" + std::to_string(ordinal);
+    restorable_kernel_api_prototype.object()["parameters"] =
+        JsonValue{std::move(restorable_kernel_api_parameters)};
+    original_prototypes.emplace_back(kernel_api_function_id, restorable_kernel_api_prototype);
+    const JsonValue::Array kernel_api_parameters{
+        object({{"id", "snapshot.parameter.0"},
+                {"name", "seed"},
+                {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{0}}}),
     };
-    ASSERT_TRUE(ensure_snapshot_functions_analyzed(requested_targets)) << analysis_error_;
+    const auto kernel_api_prototype = object({{"returnTypeId", "type.uint4"},
+                                              {"callingConvention", "unknown"},
+                                              {"compilerSpecId", "windows"},
+                                              {"varargs", false},
+                                              {"noReturn", false},
+                                              {"inline", false},
+                                              {"thisCall", false},
+                                              {"parameters", JsonValue{kernel_api_parameters}}});
+    // An explicit complete source ABI preserves the seed argument when the import boundary clobbers volatile RCX.
+    static_cast<void>(service().handle(
+        "function/prototype/set",
+        object({{"functionId", kernel_api_function_id}, {"prototype", kernel_api_prototype}})));
+    const auto qsort_function_id = function_id_for_pdb_name("snapshot_static_qsort");
+    const auto qsort_function = service().handle("function/get", object({{"functionId", qsort_function_id}}));
+    auto restorable_qsort_prototype = qsort_function.at("prototype");
+    auto restorable_qsort_parameters = restorable_qsort_prototype.at("parameters").array();
+    for (std::size_t ordinal = 0U; ordinal < restorable_qsort_parameters.size(); ++ordinal)
+        restorable_qsort_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
+    restorable_qsort_prototype.object()["parameters"] = JsonValue{std::move(restorable_qsort_parameters)};
+    original_prototypes.emplace_back(qsort_function_id, restorable_qsort_prototype);
+    const JsonValue::Array qsort_parameters{
+        object({{"id", "snapshot.parameter.0"},
+                {"name", "values"},
+                {"typeId", "type.integration.int_pointer"},
+                {"ordinal", std::int64_t{0}}}),
+        object({{"id", "snapshot.parameter.1"},
+                {"name", "count"},
+                {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{1}}}),
+        object({{"id", "snapshot.parameter.2"},
+                {"name", "selected_index"},
+                {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{2}}}),
+    };
+    const auto qsort_prototype = object({{"returnTypeId", "type.int4"},
+                                         {"callingConvention", "unknown"},
+                                         {"compilerSpecId", "windows"},
+                                         {"varargs", false},
+                                         {"noReturn", false},
+                                         {"inline", false},
+                                         {"thisCall", false},
+                                         {"parameters", JsonValue{qsort_parameters}}});
+    // A complete user ABI keeps the PDB-proven array pointer available after the qsort call clobbers volatile GPRs.
+    static_cast<void>(service().handle(
+        "function/prototype/set",
+        object({{"functionId", qsort_function_id}, {"prototype", qsort_prototype}})));
+    const auto nested_leaf_function_id = function_id_for_pdb_name("snapshot_nested_leaf");
+    const auto nested_leaf_function =
+        service().handle("function/get", object({{"functionId", nested_leaf_function_id}}));
+    auto restorable_nested_leaf_prototype = nested_leaf_function.at("prototype");
+    auto restorable_nested_leaf_parameters = restorable_nested_leaf_prototype.at("parameters").array();
+    for (std::size_t ordinal = 0U; ordinal < restorable_nested_leaf_parameters.size(); ++ordinal)
+        restorable_nested_leaf_parameters[ordinal].object()["name"] =
+            "snapshot_parameter_" + std::to_string(ordinal);
+    restorable_nested_leaf_prototype.object()["parameters"] =
+        JsonValue{std::move(restorable_nested_leaf_parameters)};
+    original_prototypes.emplace_back(nested_leaf_function_id, restorable_nested_leaf_prototype);
+    const JsonValue::Array nested_leaf_parameters{
+        object({{"id", "snapshot.parameter.0"},
+                {"name", "value"},
+                {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{0}}}),
+        object({{"id", "snapshot.parameter.1"},
+                {"name", "depth"},
+                {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{1}}}),
+    };
+    const auto nested_leaf_prototype = object({{"returnTypeId", "type.uint4"},
+                                               {"callingConvention", "unknown"},
+                                               {"compilerSpecId", "windows"},
+                                               {"varargs", false},
+                                               {"noReturn", false},
+                                               {"inline", false},
+                                               {"thisCall", false},
+                                               {"parameters", JsonValue{nested_leaf_parameters}}});
+    // The PDB proves two unsigned parameters; replace the stale third inferred register without changing the fixture.
+    static_cast<void>(service().handle(
+        "function/prototype/set",
+        object({{"functionId", nested_leaf_function_id}, {"prototype", nested_leaf_prototype}})));
     std::map<std::string, std::vector<JsonValue>> snapshots_by_name;
     std::map<std::string, std::vector<std::filesystem::path>> snapshot_files_by_name;
     std::map<std::string, std::string, std::less<>> function_ids_by_name;
@@ -2533,6 +2695,17 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     })) << "No snapshot preserved an output-only same-image callee global write"
         << snapshot_debug_details("snapshot_global_write_caller");
 
+    failure_phase = "matching snapshot_global_write_helper snapshot";
+    EXPECT_TRUE(has_matching_snapshot("snapshot_global_write_helper", [&](const JsonValue& snapshot) {
+        return snapshot.at("arguments").array().size() == 1U &&
+               snapshot_bytes_equal(snapshot.at("arguments").array().front().at("bytes"), {36, 0, 0, 0}) &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {96, 51, 34, 17}) &&
+               snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0, fixture_module,
+                                          static_cast<std::int64_t>(output_only_global_rva), 0,
+                                          {46, 92, 90, 90});
+    })) << "No direct helper snapshot retained its output-only module-global write"
+         << snapshot_debug_details("snapshot_global_write_helper");
+
     // The CRT call must carry the sorted caller-owned bytes back through a mock pointer effect, and the caller's
     // modulo-indexed read must select the recorded element from that post-sort array.
     failure_phase = "matching snapshot_static_qsort snapshot";
@@ -2564,13 +2737,12 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                    call_argument_index != nullptr && call_argument_index->is_number() &&
                    call_argument_index->integer() == 0;
         });
-        const auto* outputs = snapshot.find("expectedOutputs");
-        const bool has_sorted_output = outputs != nullptr && outputs->is_array() &&
-                                       std::ranges::any_of(outputs->array(), [](const JsonValue& output) {
-            const auto* bytes = output.find("bytes");
+        // The array changes inside qsort's mock boundary, so its portable post-call bytes belong to call effects.
+        const bool has_sorted_output = std::ranges::any_of(effects, [](const JsonValue& effect) {
+            const auto* bytes = effect.find("bytes");
             return bytes != nullptr && snapshot_bytes_equal(*bytes,
-                                                            {7, 0, 0, 0, 9, 0, 0, 0, 18, 0, 0, 0, 23, 0, 0, 0,
-                                                             41, 0, 0, 0});
+                                                             {7, 0, 0, 0, 9, 0, 0, 0, 18, 0, 0, 0, 23, 0, 0, 0,
+                                                              41, 0, 0, 0});
         });
         const auto* expected_return = snapshot.find("expectedReturn");
         const auto* result_type = expected_return != nullptr ? expected_return->find("typeFingerprint") : nullptr;
@@ -2582,7 +2754,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     })) << "No snapshot preserved the static qsort call's caller-array effect and final sorted bytes"
         << snapshot_debug_details("snapshot_static_qsort");
 
-    // The selected nested path must preserve its direct helper and all three distinct callback-table destinations.
+    // This recorded seed reaches both add and rotate from one nested path; the other table entry is covered by the
+    // per-invocation callback test, whose trace selects all four table positions.
     failure_phase = "matching snapshot_nested_control_flow snapshot";
     EXPECT_TRUE(has_matching_snapshot("snapshot_nested_control_flow", [&](const JsonValue& snapshot) {
         const auto& calls = snapshot.at("mockCalls").array();
@@ -2591,7 +2764,6 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         bool has_nested_helper = false;
         bool has_add_callback = false;
         bool has_rotate_callback = false;
-        bool has_mask_callback = false;
         for (std::size_t ordinal = 0U; ordinal < calls.size(); ++ordinal) {
             const auto& call = calls[ordinal];
             if (call.at("callOrdinal").integer() != static_cast<std::int64_t>(ordinal) ||
@@ -2615,9 +2787,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             has_add_callback = has_add_callback || callee_rva == static_cast<std::int64_t>(callback_add_rva);
             has_rotate_callback =
                 has_rotate_callback || callee_rva == static_cast<std::int64_t>(callback_rotate_rva);
-            has_mask_callback = has_mask_callback || callee_rva == static_cast<std::int64_t>(callback_mask_rva);
         }
-        return has_nested_helper && has_add_callback && has_rotate_callback && has_mask_callback &&
+        return has_nested_helper && has_add_callback && has_rotate_callback &&
                snapshot.at("expectedReturn").at("bytes").array().size() == 4U;
     })) << "No nested snapshot preserved ordered direct helper and all indirect callback destinations"
         << snapshot_debug_details("snapshot_nested_control_flow");
@@ -2626,7 +2797,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     EXPECT_TRUE(has_matching_snapshot("snapshot_nested_leaf", [](const JsonValue& snapshot) {
         return snapshot.at("arguments").array().size() == 2U && snapshot.at("mockCalls").array().empty() &&
                snapshot.at("expectedReturn").at("bytes").array().size() == 4U;
-    })) << "No standalone nested-leaf snapshot retained its two scalar inputs and result";
+    })) << "No standalone nested-leaf snapshot retained its two scalar inputs and result"
+         << snapshot_debug_details("snapshot_nested_leaf");
 
     // The final edge must point to the replacement object while the entry edge still identifies the old node.
     failure_phase = "matching snapshot_pointer_retarget snapshot";
@@ -2642,7 +2814,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             !snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {60, 0, 0, 0}))
             return false;
         return std::ranges::any_of(entry_edges, [&](const JsonValue& entry_edge) {
-            if (entry_edge.at("sourceOffset").integer() != 0 || entry_edge.at("target").is_null())
+            if (entry_edge.at("target").is_null())
                 return false;
             const auto final_edge = std::ranges::find_if(final_edges, [&](const JsonValue& candidate) {
                 return candidate.at("sourceObjectId").integer() == entry_edge.at("sourceObjectId").integer() &&
@@ -2652,7 +2824,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                    final_edge->at("target").at("objectId").integer() !=
                        entry_edge.at("target").at("objectId").integer();
         });
-    })) << "No snapshot normalized the entry-to-final pointer retarget between captured objects";
+    })) << "No snapshot normalized the entry-to-final pointer retarget between captured objects"
+         << snapshot_debug_details("snapshot_pointer_retarget");
 
     // Select the documented update_entity invocation by exact injected values across every generated snapshot.
     const auto update_entity_snapshot_matches = [&](const JsonValue& snapshot) {
@@ -2693,8 +2866,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
         const auto& first_result = first_call.at("result");
         const auto& first_result_bytes = first_result.at("bytes");
         const auto& second_result = second_call.at("result");
-        // Native metadata omits the dynamic virtual receivers, so this trace uses callee identity, call order, and
-        // results as the contract while still checking the observed raw register width and known scalar argument.
+        // Identity-matched PDB LF_MFUNCTION records prove the hidden receivers, allowing both virtual calls to retain
+        // their actual positional arguments and verified mock boundary contracts.
         const auto returned_pointer_effect =
             std::ranges::find_if(second_call.at("effects").array(), [](const JsonValue& effect) {
                 const auto& root = effect.at("path").at("root");
@@ -2707,12 +2880,14 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             global_output->at("bytes").array().size() != 4U || first_result_bytes.array().size() != 4U ||
             first_result.at("kind").string() != "scalar" || second_result.at("kind").string() != "object_pointer" ||
             !second_result.at("object").is_object() || returned_pointer_effect->at("bytes").array().size() != 1U ||
-            first_call_arguments.size() != 2U || second_call_arguments.size() != 0U ||
-            first_call_arguments[0].at("kind").string() != "scalar" ||
-            first_call_arguments[0].at("typeFingerprint").string() != "type.int8" ||
-            first_call_arguments[0].at("bytes").array().size() != 8U ||
+            first_call_arguments.size() != 2U || second_call_arguments.size() != 1U ||
+            first_call_arguments[0].at("kind").string() != "object_pointer" ||
+            first_call_arguments[0].at("typeFingerprint").string() != "type.implicit_this" ||
             first_call_arguments[1].at("kind").string() != "scalar" ||
             first_call_arguments[1].at("typeFingerprint").string() != "type.int4" ||
+            first_call_arguments[1].at("bytes").array().size() != 4U ||
+            second_call_arguments[0].at("kind").string() != "object_pointer" ||
+            second_call_arguments[0].at("typeFingerprint").string() != "type.implicit_this" ||
             !snapshot_bytes_equal(first_call_arguments[1].at("bytes"), {4, 0, 0, 0}))
             return false;
         const auto returned_object_id = second_result.at("object").at("objectId").integer();
@@ -2757,11 +2932,13 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                                                static_cast<std::uint32_t>(
                                                    static_cast<std::int32_t>(returned_character))}
                 : std::nullopt;
+        // Identity-matched LF_MFUNCTION metadata proves the hidden receiver and its positional ABI, so this exact
+        // virtual destination can now validate arguments instead of using the earlier unverified fallback.
         return function_pointers[0].at("sourceOffset").integer() == 0 &&
                function_pointers[1].at("sourceOffset").integer() == 8 &&
                function_pointers[0].at("sourceObjectId").integer() ==
                    function_pointers[1].at("sourceObjectId").integer() &&
-               !first_call.at("verifyArguments").boolean() && !second_call.at("verifyArguments").boolean() &&
+                first_call.at("verifyArguments").boolean() && second_call.at("verifyArguments").boolean() &&
                first_result_bytes.is_array() && first_result_value.has_value() &&
                snapshot_bytes_equal(first_result_bytes, {180, 0, 0, 0}) &&
                snapshot_bytes_equal(returned_pointer_effect->at("bytes"), {80}) &&

@@ -393,7 +393,7 @@ def write_report(output_path: Path, input_path: Path, enabled: list[str], missin
 def main() -> int:
     """Import, configure, analyze, summarize, save, and close one temporary project."""
     fixture_dir = Path(__file__).resolve().parent / "data"
-    input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_analyzers_integration.exe"
+    input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_analyzers_integration_core.exe"
     output_path = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else fixture_dir / "test_analyzers_integration.md"
     if not input_path.is_file():
         print(f"Input file does not exist: {input_path}", file=sys.stderr)

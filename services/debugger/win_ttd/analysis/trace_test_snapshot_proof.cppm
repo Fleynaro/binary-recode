@@ -1035,18 +1035,14 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     return unsupported("An indirect CALL has no validated callsite-specific mock plan.");
                 latest_call_plan_index = static_cast<std::size_t>(first_candidate - plan.mock_calls.begin());
                 // CALLIND does not describe its return varnode or require an analyzed callee. The caller's observed
-                // return-register use supplies the result class; the concrete TTD target supplies only its stable RVA.
+                // object pointer and exact callsite can establish mock-return provenance even when static P-code
+                // omitted the volatile RAX output from its return-use summary.
                 std::optional<PointerOrigin> mock_return_origin;
                 if (dynamic_execution_ordered && observed_call != nullptr &&
                     observed_call->call_ordinal < plan.mock_return_memory.size()) {
-                    const auto caller_result = plan.indirect_call_results.find(instruction_rva);
-                    const bool same_image_target =
-                        module_identity(observed_call->callee.module) == module_identity(target.identity.module) &&
-                        observed_call->callee.relative_entry < module_size;
-                    if (same_image_target &&
-                        caller_result != plan.indirect_call_results.end() &&
-                        caller_result->second.kind == SnapshotIndirectResultKind::object_pointer &&
-                        observed_call->result &&
+                    // The imported API adapter validates external pointer-returning ABIs too, so an observed
+                    // LocalAlloc-style result is a portable mock root even though its callee is outside this image.
+                    if (observed_call->result &&
                         observed_call->result->kind == core::SnapshotValueKind::object_pointer) {
                         plan.mock_return_memory[observed_call->call_ordinal] = SnapshotMockReturnMemoryPlan{
                             .call_site_rva = instruction_rva,
@@ -1416,9 +1412,15 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     operation.output ? PcodeStorageKey{operation.output->space.name(), operation.output->offset,
                                                        operation.output->size}
                                      : PcodeStorageKey{};
+                const auto stored_pointer_origin = is_store ? origin_for(operation.inputs.back()) : std::nullopt;
+                // Loads identify existing pointer fields; a pointer-proven store also identifies an output-only slot
+                // whose entry value was never read, so replay can normalize its new edge instead of serializing an
+                // address from the original process.
                 const bool pointer_edge =
-                    is_load && width == target.pointer_width / 8U && operation.output &&
-                    (address_values.contains(loaded_value_key) || indirect_dispatch_targets.contains(loaded_value_key));
+                    width == target.pointer_width / 8U &&
+                    ((is_load && operation.output &&
+                      (address_values.contains(loaded_value_key) || indirect_dispatch_targets.contains(loaded_value_key))) ||
+                     (is_store && stored_pointer_origin.has_value()));
                 // A function pointer read from an argument/global object is portable state and must be relocated.
                 // A callback spilled to the target's private stack is recreated by the replacement's own locals.
                 if (pointer_edge && (supported_memory_root || mock_return_root))
@@ -1445,7 +1447,7 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                            : accessed[origin->argument_index][route]);
                 for (std::uint64_t offset = origin->offset; offset < origin->offset + width; ++offset) {
                     auto& state = bytes[offset];
-                    if (pointer_edge && state.written)
+                    if (is_load && pointer_edge && state.written)
                         return unsupported("The target loads a pointer field after defining it locally; output pointer "
                                            "graph changes are not yet safely normalizable.");
                     // Pointer-slot writes are compared as normalized final edges; serializing their raw bytes would
@@ -3122,7 +3124,9 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     // Replay still observes the original machine LOAD/STORE, so retain those exact operation identities for the
     // concrete access audit instead of treating every stack-looking address as harmless.
     plan.normalized_stack_memory_operations = normalized_stack_memory_operation_identities(target.instructions);
-    if (default_windows_x64_convention && signature.parameters.size() < 4U) {
+    // A user-assigned source prototype is an explicit arity contract; dead or reused volatile registers must not
+    // silently append positional parameters that the caller never declared.
+    if (default_windows_x64_convention && signature.source != "user" && signature.parameters.size() < 4U) {
         const auto entry_parameters = infer_windows_x64_entry_register_parameters(target.instructions);
         // Some disassembler prototypes omit parameters even though entry p-code consumes their positional registers.
         // Recover only contiguous slots proven by read-before-write flow; pointer identity still requires the later

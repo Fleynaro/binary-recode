@@ -390,7 +390,10 @@ TEST_F(DebuggerFixture, SessionShutdownResolvesPendingTask) {
     auto owned_session = std::move(session_);
     owned_session.reset();
     const auto result = running.get();
-    EXPECT_TRUE(result || result.error().code == core::DiagnosticCode::cancelled);
+    // Shutdown may cancel a wait already installed on the engine thread or reject the queued command before it starts.
+    EXPECT_TRUE(result || result.error().code == core::DiagnosticCode::cancelled ||
+                result.error().code == core::DiagnosticCode::project_closed)
+        << (result ? "Unexpected successful result" : result.error().message);
 }
 
 /// Verifies detach leaves the target alive and records the detached lifecycle state.

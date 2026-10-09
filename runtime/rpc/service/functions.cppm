@@ -2758,6 +2758,8 @@ public:
                 }
             }
         }
+        // Snapshot ABI repair must be able to distinguish an explicit user prototype from analyzer-derived guesses.
+        signature.source = "user";
         const core::contracts::CommandRequest request{
             core::CommandId{"rpc-set-function-prototype-" + function_id + "-" +
                             std::to_string(context_.source_version())},

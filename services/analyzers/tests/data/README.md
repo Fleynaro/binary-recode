@@ -21,13 +21,17 @@ their sources.
   Windows string-table, dialog, and menu resources.
 - [`resource.h`](resource.h) defines resource identifiers used by the source.
 - [`build.bat`](build.bat) invokes MSVC, the Windows resource compiler, and the
-  linker with `/MT`, explicit static CRT support libraries, `/NODEFAULTLIB`,
-  `/OPT:REF`, `/OPT:NOICF`, and `/DEBUG:FULL`. Exported fixture functions stay
-  as analysis roots while unreferenced CRT routines are discarded. Its custom
-  `fixture_entry` entry point bypasses CRT startup while allowing the fixture
-  to call the statically linked MSVC `qsort` implementation.
-- `test_analyzers_integration.exe` and its PDB are generated inputs, not runtime
-  report data.
+  linker to produce two deterministic variants from the same source. The
+  compact `_core` variant keeps the original no-CRT image shape for broad
+  analyzer, project, and architecture integration runs. The universal variant
+  opts in to snapshot targets and links `/MT` plus explicit static CRT support
+  libraries with `/NODEFAULTLIB`, `/OPT:REF`, `/OPT:NOICF`, and `/DEBUG:FULL`;
+  exported roots remain available while unused CRT routines are discarded.
+  Its custom `fixture_entry` bypasses CRT startup while reaching MSVC's
+  statically linked `qsort` implementation.
+- `test_analyzers_integration_core.exe/.pdb` and
+  `test_analyzers_integration.exe/.pdb` are generated analysis inputs, not
+  runtime report data. The `.run` trace is paired only with the universal image.
 - [`hypothesis_f10_fixture.cpp`](hypothesis_f10_fixture.cpp) and
   [`build_hypothesis_f10_fixture.bat`](build_hypothesis_f10_fixture.bat) define
   a separate no-PDB, no-CRT caller/callee PE fixture. The caller forwards a
@@ -52,7 +56,7 @@ dependencies. Its snapshot scenarios execute `GetTickCount`, so that API's
 captured value is intentionally trace-specific. The separate F10 hypothesis
 fixture remains a no-PDB, no-CRT binary.
 
-Snapshot-recorder coverage includes imported Kernel32 calls with scalar
+Snapshot-recorder coverage in the universal image includes imported Kernel32 calls with scalar
 results (`GetTickCount`, `GetCurrentProcessId`) and a pointer output
 (`GetSystemTimeAsFileTime`), statically linked `qsort` mutations through a
 caller-owned array, and nested loops and conditionals that combine direct

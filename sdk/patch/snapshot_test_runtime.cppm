@@ -259,7 +259,7 @@ public:
     }
 
     /// Resolves a generated data reference into an isolated module-global allocation alias.
-    /// @param target Stable module-relative identity of the requested global.
+    /// @param target Stable module-relative identity of the requested global or interior global slot.
     /// @param data_type Static data type expected by generated code.
     /// @param size Required byte count for typed access.
     /// @param alignment Required alignment for typed access.
@@ -269,19 +269,36 @@ public:
                                      std::size_t alignment) override {
         static_cast<void>(data_type);
         const auto module = module_name_for_snapshot(target);
+        std::byte* resolved_storage{};
         for (const auto& object : snapshot_.at("objects")) {
             for (const auto& alias : object.at("aliases")) {
                 const auto& root = alias.at("root");
                 if (root.at("kind") != "module_global" || !module_matches(root.at("module"), module) ||
-                    snapshot_runtime_detail::unsigned_field(root, "relativeAddress") != target.rva())
+                    !alias.at("steps").empty())
                     continue;
+                const auto root_rva = snapshot_runtime_detail::unsigned_field(root, "relativeAddress");
+                const auto alias_offset = snapshot_runtime_detail::unsigned_field(alias, "byteOffset");
+                if (alias_offset > std::numeric_limits<std::uint64_t>::max() - root_rva)
+                    continue;
+                const auto alias_rva = root_rva + alias_offset;
+                if (target.rva() < alias_rva)
+                    continue;
+                // Global objects may hold several callback slots; resolve each slot from the shared table base.
+                const auto object_offset = target.rva() - alias_rva;
                 auto* storage = resolve_allocation_alias(object, alias);
-                if (!contains(storage, size) || alignment == 0U ||
-                    reinterpret_cast<std::uintptr_t>(storage) % alignment != 0U)
+                if (object_offset > std::numeric_limits<std::size_t>::max())
+                    continue;
+                auto* selected_storage = storage + static_cast<std::size_t>(object_offset);
+                if (!contains(selected_storage, size) || alignment == 0U ||
+                    reinterpret_cast<std::uintptr_t>(selected_storage) % alignment != 0U)
                     throw std::runtime_error{"Snapshot global reference exceeds aligned arena storage."};
-                return storage;
+                if (resolved_storage != nullptr && resolved_storage != selected_storage)
+                    throw std::runtime_error{"Snapshot global reference maps to more than one isolated object alias."};
+                resolved_storage = selected_storage;
             }
         }
+        if (resolved_storage != nullptr)
+            return resolved_storage;
         throw std::runtime_error{"Snapshot test blocked an unrecorded global reference to protect isolation."};
     }
 
@@ -1063,8 +1080,22 @@ private:
         if (!snapshot_.contains("expectedPointerEdges"))
             return;
         for (const auto& edge : snapshot_.at("expectedPointerEdges")) {
-            const auto& source = allocation(snapshot_runtime_detail::unsigned_field(edge, "sourceObjectId"));
-            const auto offset = snapshot_runtime_detail::unsigned_field(edge, "sourceOffset");
+            const auto source_object_id = snapshot_runtime_detail::unsigned_field(edge, "sourceObjectId");
+            const auto source_offset = snapshot_runtime_detail::unsigned_field(edge, "sourceOffset");
+            // Function-pointer slots are rewritten to private trampolines before execution; their callee identity is
+            // verified by mock dispatch, so comparing them as ordinary object pointers would compare the trampoline
+            // address with the trace's original code address and reject a valid replay.
+            const bool is_relocated_function_pointer =
+                snapshot_.contains("functionPointers") &&
+                std::ranges::any_of(snapshot_.at("functionPointers"), [&](const auto& function_pointer) {
+                    return snapshot_runtime_detail::unsigned_field(function_pointer, "sourceObjectId") ==
+                               source_object_id &&
+                           snapshot_runtime_detail::unsigned_field(function_pointer, "sourceOffset") == source_offset;
+                });
+            if (is_relocated_function_pointer)
+                continue;
+            const auto& source = allocation(source_object_id);
+            const auto offset = source_offset;
             if (offset > source.size || sizeof(void*) > source.size - offset)
                 throw std::runtime_error{"Snapshot final pointer check exceeds its source allocation."};
             void* actual{};

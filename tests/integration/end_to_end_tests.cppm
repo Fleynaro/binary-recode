@@ -29,7 +29,8 @@ TEST(ArchitectureIntegrationTest, FullPeRuntimePipelineProducesProjectionAndRepo
 /// decompiler.
 TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     const auto root = std::filesystem::path(RECODE_INTEGRATION_ROOT);
-    const auto fixture = root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe";
+    const auto fixture =
+        root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration_core.exe";
     const auto specification = root / "services" / "sleigh" / "specifications" / "x86-64.sla";
     const auto project_directory =
         std::filesystem::temp_directory_path() /
@@ -38,7 +39,7 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     config.id = recode::core::ProjectId{"bitfield-fixture-integration"};
     config.directory = project_directory;
     config.primary_artifact = recode::core::BinaryArtifact{recode::core::ArtifactId{"integration-input"},
-                                                           "test_analyzers_integration.exe",
+                                                           "test_analyzers_integration_core.exe",
                                                            "PE",
                                                            fixture.string(),
                                                            0,

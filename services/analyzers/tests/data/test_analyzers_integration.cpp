@@ -38,6 +38,8 @@ extern "C" __declspec(dllimport) int __stdcall LoadStringW(void* instance, unsig
                                                            int buffer_length);
 extern "C" __declspec(dllimport) void __stdcall OutputDebugStringA(const char* message);
 extern "C" __declspec(dllimport) unsigned long __stdcall GetTickCount(void);
+// Keep snapshot-only imports out of the compact fixture used by broad analyzer and runtime integration tests.
+#if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
 extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
 /// Allocates a fixed local-heap block for the bounded fresh-object snapshot case.
 /// @param flags LocalAlloc behavior flags; this fixture requests fixed, zero-initialized storage.
@@ -54,7 +56,6 @@ struct SnapshotFileTime {
 extern "C" __declspec(dllimport) void __stdcall GetSystemTimeAsFileTime(SnapshotFileTime* output);
 /// Global slot through which the target publishes an object returned by the bounded LocalAlloc adapter.
 extern "C" __declspec(dllexport) SnapshotFileTime* snapshot_heap_published_object = nullptr;
-extern "C" __declspec(dllimport) __declspec(noreturn) void __stdcall ExitProcess(unsigned int code);
 /// Sorts a caller-owned sequence using the statically linked Universal CRT implementation.
 /// @param base Mutable first element; the pointer must address at least `element_count * element_width` bytes.
 /// @param element_count Number of elements to sort; zero is accepted by the CRT contract.
@@ -63,15 +64,20 @@ extern "C" __declspec(dllimport) __declspec(noreturn) void __stdcall ExitProcess
 /// @return No value; the function reorders the supplied sequence in place.
 extern "C" void __cdecl qsort(void* base, unsigned __int64 element_count, unsigned __int64 element_width,
                               int(__cdecl* compare)(const void*, const void*));
+#endif
+extern "C" __declspec(dllimport) __declspec(noreturn) void __stdcall ExitProcess(unsigned int code);
 // MSVC emits this marker when floating-point code is linked without the CRT.
 extern "C" int _fltused = 0;
 
 extern "C" __declspec(dllexport) volatile unsigned int engine_state = 0U;
+#if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
 extern "C" __declspec(dllexport) volatile unsigned int snapshot_output_only_global = 0U;
+#endif
 extern "C" __declspec(dllexport) volatile int engine_selector = 3;
 extern "C" __declspec(dllexport) volatile unsigned long long engine_global_ticks = 0ULL;
 static volatile unsigned int engine_static_cache = 0U;
 
+#if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
 /// One linked-list node used to prove that snapshots preserve pointer-slot retargeting.
 struct SnapshotLinkNode {
     /// Link followed by the fixture target before it replaces the root's edge.
@@ -88,6 +94,7 @@ extern "C" __declspec(dllexport) SnapshotLinkNode snapshot_retarget_new{nullptr,
 extern "C" __declspec(dllexport) SnapshotLinkNode* snapshot_retarget_replacement{&snapshot_retarget_new};
 /// Root object whose pointer slot changes from the original node to the replacement node.
 extern "C" __declspec(dllexport) SnapshotLinkNode snapshot_retarget_root{&snapshot_retarget_old, 5U};
+#endif
 
 // These initialized values provide ordinary global, array, structure, pointer,
 // and cross-section data references for Reference and Data Reference.
@@ -511,6 +518,7 @@ extern "C" __declspec(dllexport) __declspec(noinline) void system_calls() {
     engine_global_ticks += static_cast<unsigned long long>(GetTickCount());
 }
 
+#if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
 /// Calls a Kernel32 API and makes its captured return part of the target result.
 /// @param seed Caller-owned input mixed with the API result after the call returns.
 /// @return The seed and observed tick count combined with a stable additive constant.
@@ -668,6 +676,7 @@ extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_poin
         snapshot_retarget_root.next = replacement;
     return previous_value + replacement_value;
 }
+#endif
 
 /// Provides a no-return wrapper around the imported process termination API.
 extern "C" __declspec(dllexport) __declspec(noinline) __declspec(noreturn) void shutdown_engine() {
@@ -797,12 +806,14 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     engine_state ^= static_cast<unsigned int>(snapshot_damage(nullptr, 7));
     engine_global_ticks ^= engine_table_sentinel;
     engine_global_ticks ^= reinterpret_cast<unsigned long long>(engine_pointer_data[0]);
+#if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
     // Append the new snapshot stress paths after the original stateful cases so existing trace examples retain their
     // documented input values while the added API, CRT, control-flow, and graph changes remain reachable.
     engine_state ^= snapshot_kernel_api(0x12345678U);
     int snapshot_sort_values[] = {41, 7, 23, 9, 18};
     engine_state ^= static_cast<unsigned int>(snapshot_static_qsort(snapshot_sort_values, 5U, 2U));
     engine_state ^= snapshot_nested_leaf(0x1234U, 3U);
+    // Keep this seed paired with the checked-in TTD trace; it exercises nested calls and two indirect destinations.
     engine_state ^= snapshot_nested_control_flow(5U);
     engine_state ^= snapshot_pointer_retarget();
     SnapshotFileTime snapshot_filetime{};
@@ -810,6 +821,7 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     engine_state ^= snapshot_kernel_heap_publish();
     engine_state ^= snapshot_kernel_api_tail();
     static_cast<void>(snapshot_global_write_caller(0x24U));
+#endif
 }
 
 /// Adds every positional argument so values five through eight exercise stack-passed mock capture.

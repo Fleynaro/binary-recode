@@ -12,7 +12,8 @@ namespace {
 
 /// Loads the one integration PE from the aggregate analyzer fixture directory.
 [[nodiscard]] AnalysisContext load_integration_fixture() {
-    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" / "test_analyzers_integration.exe";
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration_core.exe";
     auto image = pe::PeLoader::load_file(path);
     if (!image)
         throw std::runtime_error(image.error().message);
@@ -144,7 +145,16 @@ struct AnalysisFingerprint {
     for (const auto& reference : context.references()) {
         std::ostringstream row;
         row << std::hex << reference.source << ':' << reference.target << ':' << reference_kind_name(reference.kind)
-            << ':' << static_cast<unsigned>(reference.flow_override);
+            << ':' << static_cast<unsigned>(reference.flow_override) << ':';
+        if (reference.operand_index)
+            row << *reference.operand_index;
+        else
+            row << '-';
+        row << ':';
+        if (reference.stack_offset)
+            row << *reference.stack_offset;
+        else
+            row << '-';
         result.references.push_back(row.str());
     }
     for (const auto& string : context.strings()) {
@@ -262,13 +272,22 @@ struct AnalysisFingerprint {
     return true;
 }
 
-/// Verifies exact reference identities are unique after all event-driven passes.
+/// Verifies the complete analyzer-owned reference identity stays unique after all event-driven passes.
 [[nodiscard]] bool has_unique_references(const AnalysisContext& context) {
     std::set<std::string> identities;
     for (const auto& reference : context.references()) {
         std::ostringstream row;
         row << reference.source << ':' << reference.target << ':' << static_cast<unsigned>(reference.kind) << ':'
-            << static_cast<unsigned>(reference.flow_override);
+            << static_cast<unsigned>(reference.flow_override) << ':';
+        if (reference.operand_index)
+            row << *reference.operand_index;
+        else
+            row << '-';
+        row << ':';
+        if (reference.stack_offset)
+            row << *reference.stack_offset;
+        else
+            row << '-';
         if (!identities.insert(row.str()).second)
             return false;
     }

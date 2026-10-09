@@ -687,7 +687,10 @@ struct GraphInvariantMutation final {
     std::ifstream input(path, std::ios::binary);
     if (!input)
         return std::nullopt;
-    return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    auto report = std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    // Source checkouts may preserve CRLF while generated reports intentionally use LF for deterministic comparison.
+    std::erase(report, '\r');
+    return report;
 }
 
 /// Formats a raw storage operand for deterministic review without assigning an ABI meaning.

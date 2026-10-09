@@ -28,6 +28,8 @@ set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
+set "CTEST_PARALLEL_ARGUMENT=--parallel"
+if defined CTEST_PARALLEL_LEVEL set "CTEST_PARALLEL_ARGUMENT=--parallel %CTEST_PARALLEL_LEVEL%"
 set "FULL_BUILD=0"
 set "PROFILE_TESTS=0"
 set "PROFILE_HAS_TESTS=1"
@@ -484,9 +486,9 @@ if "%RUN_TESTS%"=="1" (
         "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
     ) else (
         if "%FULL_BUILD%"=="1" (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" --parallel
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" %CTEST_PARALLEL_ARGUMENT%
         ) else (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" --parallel
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" %CTEST_PARALLEL_ARGUMENT%
         )
     )
     if errorlevel 1 exit /b 1
@@ -623,5 +625,6 @@ echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
+echo Set CTEST_PARALLEL_LEVEL to bound the number of test executables CTest runs at once.
 endlocal
 exit /b 0

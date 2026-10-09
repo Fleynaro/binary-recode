@@ -1173,6 +1173,8 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysStackPointerAliasesNullAndNestedObject
 TEST(PatchSdkSnapshotRuntimeTests, ReplaysZeroArgumentCallAgainstRecoveredCalleePrototype) {
     SnapshotFixtureFile fixture;
     rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        // TTD observed stale register values, but the recovered source call has no explicit arguments to verify.
+        document["mockCalls"][0]["verifyArguments"] = false;
         document["mockCalls"][0]["arguments"] = {
             nlohmann::ordered_json{{"kind", "scalar"},
                                    {"typeFingerprint", "i64"},
@@ -1276,6 +1278,10 @@ TEST(PatchSdkSnapshotRuntimeTests, RelocatesIndirectSlotsToCachedIdentityChecked
              Json{{"objectId", 2U}, {"byteSize", 16U}, {"alignment", 8U}, {"aliases", Json::array()}}});
         document["pointerEdges"] = Json::array(
             {Json{{"sourceObjectId", 1U}, {"sourceOffset", 0U}, {"target", Json{{"objectId", 2U}, {"offset", 0U}}}}});
+        // The trace's generic pointer graph also records the first callback slot as an object edge. Replay must let
+        // functionPointers own that slot because the runtime replaces its code address with an identity-checking thunk.
+        document["expectedPointerEdges"] = Json::array(
+            {Json{{"sourceObjectId", 2U}, {"sourceOffset", 0U}, {"target", Json{{"objectId", 1U}, {"offset", 0U}}}}});
         document["functionPointers"] =
             Json::array({Json{{"sourceObjectId", 2U}, {"sourceOffset", 0U}, {"target", callee}},
                          Json{{"sourceObjectId", 2U}, {"sourceOffset", 8U}, {"target", callee}}});
@@ -1325,6 +1331,8 @@ TEST(PatchSdkSnapshotRuntimeTests, RelocatesIndirectSlotsToCachedIdentityChecked
 TEST(PatchSdkSnapshotRuntimeTests, AppliesRecordedPointerEffectToZeroArgumentCallObject) {
     SnapshotFixtureFile fixture;
     rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        // Keep stale register values for diagnostics while disabling an invalid source-arity comparison.
+        document["mockCalls"][0]["verifyArguments"] = false;
         document["mockCalls"][0]["result"] = nlohmann::ordered_json{
             {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {7U, 0U, 0U, 0U}}, {"object", nullptr}};
         document["mockCalls"][0]["effects"][0]["bytes"] = {40U, 0U, 0U, 0U};

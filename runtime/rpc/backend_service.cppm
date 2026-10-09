@@ -233,8 +233,15 @@ struct SnapshotPdbType {
     if (auto value = scalar(base)) {
         if (value->kind != core::DataTypeKind::void_type && value->size == 0U)
             return std::nullopt;
-        return SnapshotPdbType{.type_id = core::DataTypeId{"undefined" + std::to_string(value->size)},
-                              .abi_type = *value};
+        // Keep exact CodeView integer signedness in the snapshot fingerprint instead of reducing it to a width-only
+        // `undefinedN` placeholder; these primitive identities are registered for every supported integer width.
+        auto type_id = "undefined" + std::to_string(value->size);
+        if (value->kind == core::DataTypeKind::signed_integer ||
+            value->kind == core::DataTypeKind::unsigned_integer) {
+            const auto prefix = value->kind == core::DataTypeKind::signed_integer ? "type.int" : "type.uint";
+            type_id = std::string{prefix} + std::to_string(value->size);
+        }
+        return SnapshotPdbType{.type_id = core::DataTypeId{std::move(type_id)}, .abi_type = *value};
     }
     const auto named_type = std::ranges::find_if(pdb.types, [&](const pdb_universal::PdbType& candidate) {
         return candidate.name == base && candidate.kind == "enum" && candidate.size > 0U && candidate.size <= 8U;
@@ -255,15 +262,26 @@ struct SnapshotPdbType {
 /// @param module Stable filename stored in snapshot function identities.
 /// @param expected_image_base Preferred image base used by the canonical project view.
 /// @param selected_entry Optional exact RVA to recover when only one root signature is needed.
+/// @param selected_code_extent Optional output for the selected root's bounded code extent from PDB or PE metadata.
 /// @return Bounded scalar/pointer direct and member call targets; malformed, missing, mismatched, or unsupported
 /// records are omitted without changing the project model.
 [[nodiscard]] std::vector<core::contracts::TraceTestSnapshotCallTarget>
 snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string& module,
                           std::uint64_t expected_image_base,
-                          std::optional<std::uint64_t> selected_entry = std::nullopt) {
+                          std::optional<std::uint64_t> selected_entry = std::nullopt,
+                          std::uint32_t* selected_code_extent = nullptr) {
     auto image = pe::PeLoader::load_file(binary);
     if (!image || image->optional_header().image_base != expected_image_base)
         return {};
+    if (selected_entry && selected_code_extent != nullptr) {
+        // Exported/public PDB symbols can identify a root RVA without carrying a procedure type record or code size.
+        // Prefer an exact PE exception-directory range when the function has unwind metadata.
+        const auto runtime_function = std::ranges::find_if(image->exception_functions(), [&](const auto& candidate) {
+            return candidate.begin_rva == *selected_entry && candidate.end_rva > candidate.begin_rva;
+        });
+        if (runtime_function != image->exception_functions().end())
+            *selected_code_extent = runtime_function->end_rva - runtime_function->begin_rva;
+    }
     const auto code_view_entry = std::ranges::find_if(image->debug_entries(), [](const auto& entry) {
         return entry.type == pe::DebugType::code_view && entry.code_view && entry.code_view->valid &&
                entry.code_view->signature == "RSDS" && entry.code_view->identifier.size() == 16U;
@@ -284,6 +302,40 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
         !std::ranges::equal(code_view_entry->code_view->identifier, parsed->identity.guid))
         return {};
 
+    if (selected_entry && selected_code_extent != nullptr && *selected_code_extent == 0U) {
+        // A leaf export may have only an S_PUB32 record and no unwind row. Bound its decode window by the next
+        // executable PDB entry in the same PE section; exact procedure extents below replace this fallback when
+        // available, while the decoder can still stop early on an undecodable padding byte.
+        const auto& image_sections = image->sections();
+        std::optional<std::uint16_t> root_section_number;
+        for (std::size_t index = 0U; index < image_sections.size(); ++index) {
+            const auto& section = image_sections[index];
+            if ((section.characteristics & pe::section_characteristics::memory_execute) != 0U &&
+                *selected_entry >= section.virtual_address &&
+                *selected_entry - section.virtual_address < section.loaded_size) {
+                root_section_number = static_cast<std::uint16_t>(index + 1U);
+                break;
+            }
+        }
+        if (root_section_number) {
+            auto next_code_entry = std::numeric_limits<std::uint64_t>::max();
+            for (const auto& symbol : parsed->symbols) {
+                if (symbol.section != *root_section_number || (!symbol.function && symbol.kind != "public"))
+                    continue;
+                const auto& section = image_sections[symbol.section - 1U];
+                if ((section.characteristics & pe::section_characteristics::memory_execute) == 0U ||
+                    symbol.offset >= section.loaded_size)
+                    continue;
+                const auto candidate_rva = static_cast<std::uint64_t>(section.virtual_address) + symbol.offset;
+                if (candidate_rva > *selected_entry)
+                    next_code_entry = std::min(next_code_entry, candidate_rva);
+            }
+            if (next_code_entry != std::numeric_limits<std::uint64_t>::max() &&
+                next_code_entry - *selected_entry <= 1024U * 1024U)
+                *selected_code_extent = static_cast<std::uint32_t>(next_code_entry - *selected_entry);
+        }
+    }
+
     std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
     std::set<std::uint64_t> included_rvas;
     const auto& sections = image->sections();
@@ -300,6 +352,10 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
         const auto rva = static_cast<std::uint64_t>(section.virtual_address) + symbol.offset;
         if (selected_entry && rva != *selected_entry)
             return;
+        if (selected_entry && selected_code_extent != nullptr && rva < image->optional_header().size_of_image &&
+            symbol.size > 0U &&
+            symbol.size <= image->optional_header().size_of_image - rva)
+            *selected_code_extent = symbol.size;
         if (rva >= image->optional_header().size_of_image || included_rvas.contains(rva))
             return;
 
@@ -367,13 +423,13 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
     return call_targets;
 }
 
-/// Describes the FILETIME import ABI at its image-local IAT slot so proof can bind output bytes to argument zero.
+/// Describes allowlisted Kernel32 imports at their image-local IAT slots so replay can verify each API boundary.
 /// @param binary PE image whose parsed import directory supplies the IAT slot and requested DLL/export names.
 /// @param expected_image_base Preferred image base used by the canonical analysis view.
-/// @return Bounded ABI candidates for supported FILETIME imports, or an empty vector when the PE identity is stale.
+/// @return Bounded ABI candidates for supported Kernel32 APIs, or an empty vector when the PE identity is stale.
 /// @post Imported identities retain the IAT RVA but no loaded-module name; replay resolves the forwarded export.
 [[nodiscard]] std::vector<core::contracts::TraceTestSnapshotCallTarget>
-snapshot_filetime_import_call_targets(const std::filesystem::path& binary, std::uint64_t expected_image_base) {
+snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std::uint64_t expected_image_base) {
     auto image = pe::PeLoader::load_file(binary);
     if (!image || image->optional_header().image_base != expected_image_base)
         return {};
@@ -392,36 +448,84 @@ snapshot_filetime_import_call_targets(const std::filesystem::path& binary, std::
         if (imported_module != "kernel32.dll" && imported_module != "kernelbase.dll")
             continue;
         for (const auto& symbol : descriptor.symbols) {
-            if (normalize_name(symbol.name) != "getsystemtimeasfiletime" ||
-                symbol.iat_slot_rva >= image->optional_header().size_of_image ||
+            if (symbol.name.empty() || symbol.iat_slot_rva >= image->optional_header().size_of_image ||
                 !included_iat_rvas.insert(symbol.iat_slot_rva).second)
                 continue;
 
-            // FILETIME is exactly two DWORDs; its bounded extent lets proof classify the SDK call's output bytes.
             core::FunctionSignature signature;
             signature.calling_convention = core::CallingConvention{"windows-x64", {}};
-            signature.return_type = core::DataTypeId{"type.void"};
-            signature.parameters.push_back(core::FunctionParameter{
-                .name = "lpSystemTimeAsFileTime",
-                .type = core::DataTypeId{"undefined8"},
-                .storage = {core::StorageLocation{"register", 8U, 8U}},
-                .ordinal = 0U,
-            });
+            std::vector<core::contracts::TraceTestSnapshotAbiType> parameter_types;
+            core::contracts::TraceTestSnapshotAbiType return_type{.kind = core::DataTypeKind::void_type};
+            const auto add_parameter = [&](std::string name, std::string type_id,
+                                           core::contracts::TraceTestSnapshotAbiType abi_type,
+                                           std::uint64_t register_offset) {
+                const auto ordinal = static_cast<std::uint32_t>(parameter_types.size());
+                signature.parameters.push_back(core::FunctionParameter{
+                    .name = std::move(name),
+                    .type = core::DataTypeId{std::move(type_id)},
+                    .storage = {core::StorageLocation{"register", register_offset, abi_type.size}},
+                    .ordinal = ordinal,
+                });
+                parameter_types.push_back(std::move(abi_type));
+            };
+            const auto unsigned_4 = core::contracts::TraceTestSnapshotAbiType{
+                .kind = core::DataTypeKind::unsigned_integer, .size = 4U};
+            const auto unsigned_8 = core::contracts::TraceTestSnapshotAbiType{
+                .kind = core::DataTypeKind::unsigned_integer, .size = 8U};
+            const auto signed_4 = core::contracts::TraceTestSnapshotAbiType{
+                .kind = core::DataTypeKind::signed_integer, .size = 4U, .signed_value = true};
+            const auto normalized_symbol = normalize_name(symbol.name);
+            if (normalized_symbol == "gettickcount" || normalized_symbol == "getcurrentprocessid" ||
+                normalized_symbol == "getcurrentthreadid") {
+                signature.return_type = core::DataTypeId{"undefined4"};
+                signature.return_storage = {core::StorageLocation{"register", 0U, 4U}};
+                return_type = unsigned_4;
+            } else if (normalized_symbol == "gettickcount64") {
+                signature.return_type = core::DataTypeId{"undefined8"};
+                signature.return_storage = {core::StorageLocation{"register", 0U, 8U}};
+                return_type = unsigned_8;
+            } else if (normalized_symbol == "muldiv") {
+                add_parameter("nNumber", "undefined4", signed_4, 8U);
+                add_parameter("nNumerator", "undefined4", signed_4, 16U);
+                add_parameter("nDenominator", "undefined4", signed_4, 32U);
+                signature.return_type = core::DataTypeId{"undefined4"};
+                signature.return_storage = {core::StorageLocation{"register", 0U, 4U}};
+                return_type = signed_4;
+            } else if (normalized_symbol == "getsystemtimeasfiletime") {
+                // FILETIME has two DWORD fields, so its output extent remains exactly eight bytes.
+                add_parameter("lpSystemTimeAsFileTime", "undefined8",
+                              core::contracts::TraceTestSnapshotAbiType{
+                                  .kind = core::DataTypeKind::pointer,
+                                  .size = 8U,
+                                  .pointee_kind = core::DataTypeKind::structure,
+                                  .pointee_size = 8U,
+                                  .pointee_alignment = 4U,
+                                  .pointee_fingerprint = "type.FILETIME",
+                              },
+                              8U);
+                signature.return_type = core::DataTypeId{"type.void"};
+            } else if (normalized_symbol == "localalloc") {
+                add_parameter("uFlags", "undefined4", unsigned_4, 8U);
+                add_parameter("uBytes", "undefined8", unsigned_8, 16U);
+                signature.return_type = core::DataTypeId{"undefined8"};
+                signature.return_storage = {core::StorageLocation{"register", 0U, 8U}};
+                return_type = core::contracts::TraceTestSnapshotAbiType{
+                    .kind = core::DataTypeKind::pointer,
+                    .size = 8U,
+                    // Replay replaces this minimum byte view with the size proven by LocalAlloc's second argument.
+                    .pointee_kind = core::DataTypeKind::unsigned_integer,
+                    .pointee_size = 1U,
+                    .pointee_alignment = 1U,
+                    .pointee_fingerprint = "type.uint1",
+                };
+            } else {
+                continue;
+            }
             call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
                 .identity = {"", symbol.iat_slot_rva},
                 .signature = std::move(signature),
-                .parameter_types = {core::contracts::TraceTestSnapshotAbiType{
-                    .kind = core::DataTypeKind::pointer,
-                    .size = 8U,
-                    .pointee_kind = core::DataTypeKind::structure,
-                    .pointee_size = 8U,
-                    .pointee_alignment = 4U,
-                    .pointee_fingerprint = "type.FILETIME",
-                }},
-                .return_type = core::contracts::TraceTestSnapshotAbiType{
-                    .kind = core::DataTypeKind::void_type,
-                    .size = 0U,
-                },
+                .parameter_types = std::move(parameter_types),
+                .return_type = std::move(return_type),
                 .external_module = descriptor.dll_name,
                 .external_symbol = symbol.name,
             });
@@ -961,16 +1065,21 @@ private:
                    left.pointee_alignment == right.pointee_alignment && left.pointee_signed == right.pointee_signed &&
                    left.pointee_fingerprint == right.pointee_fingerprint;
         };
+        std::uint64_t function_rva{};
+        std::uint32_t root_code_extent{};
         if (pointer_width == 64U && project_state_.descriptor.architecture == "x86-64") {
             telemetry::Span pdb_root_abi_span{"rpc.trace_test_snapshot.pdb_root_abi",
                                               telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
-            const auto function_rva = function.key.entry.offset - query_state_.preferred_image_base;
+            function_rva = function.key.entry.offset - query_state_.preferred_image_base;
             const auto pdb_root = snapshot_pdb_call_targets(binary, module, query_state_.preferred_image_base,
-                                                           function_rva);
+                                                           function_rva, &root_code_extent);
+            // A complete prototype assigned through function/prototype/set is the user's source contract; PDB's
+            // width-only ABI must not downgrade a precise pointer or structure type back to undefinedN.
+            const bool preserve_user_signature = signature.source == "user";
             bool recovered_root_return{};
             bool recovered_root_convention{};
             std::size_t recovered_root_parameter_count{};
-            if (!pdb_root.empty() && pdb_root.front().parameter_types.size() ==
+            if (!preserve_user_signature && !pdb_root.empty() && pdb_root.front().parameter_types.size() ==
                                          pdb_root.front().signature.parameters.size()) {
                 const auto& recovered = pdb_root.front();
                 const bool can_recover_missing_root_parameters =
@@ -1059,7 +1168,70 @@ private:
                                         static_cast<std::int64_t>(recovered_root_parameter_count));
             const bool recovered_root_abi =
                 recovered_root_return || recovered_root_convention || recovered_root_parameter_count != 0U;
-            pdb_root_abi_span.result(recovered_root_abi ? "recovered" : "no_compatible_root_abi");
+            pdb_root_abi_span.result(preserve_user_signature ? "preserved_user_signature"
+                                                              : recovered_root_abi ? "recovered"
+                                                                                   : "no_compatible_root_abi");
+        }
+        if (root_code_extent > 0U && root_code_extent <= 1024U * 1024U && project_state_.facade) {
+            telemetry::Span body_decode_span{"rpc.trace_test_snapshot.body_decode",
+                                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
+            body_decode_span.attribute("recode.trace_test_snapshot.code_extent_size",
+                                       static_cast<std::int64_t>(root_code_extent));
+            std::size_t decoded_instruction_count{};
+            bool decoded_complete_body{};
+            auto loaded_image = pe::PeLoader::load_file(binary);
+            if (loaded_image && loaded_image->optional_header().image_base == query_state_.preferred_image_base &&
+                function_rva < loaded_image->optional_header().size_of_image &&
+                root_code_extent <= loaded_image->optional_header().size_of_image - function_rva &&
+                function.key.entry.offset <= std::numeric_limits<std::uint64_t>::max() - root_code_extent) {
+                // PDB-only analysis can create an exact function symbol without decoding its body. Fill that gap from
+                // the PE's bounded PDB code extent so TTD call boundaries still have real Sleigh instructions.
+                std::map<std::uint64_t, core::Instruction> body_instructions;
+                for (const auto& instruction : instructions)
+                    body_instructions.try_emplace(instruction.key.address.offset, instruction);
+                const auto code_end_rva = function_rva + root_code_extent;
+                auto cursor_rva = function_rva;
+                while (cursor_rva < code_end_rva) {
+                    const auto address = core::Address{
+                        function.key.entry.space, query_state_.preferred_image_base + cursor_rva};
+                    auto existing = body_instructions.find(address.offset);
+                    if (existing != body_instructions.end() && existing->second.length > 0U &&
+                        !existing->second.pcode.operations.empty() &&
+                        existing->second.length <= code_end_rva - cursor_rva) {
+                        cursor_rva += existing->second.length;
+                        continue;
+                    }
+
+                    const auto available = std::min<std::uint64_t>(15U, code_end_rva - cursor_rva);
+                    auto raw_bytes = loaded_image->read_memory(address.offset, available);
+                    if (!raw_bytes)
+                        break;
+                    const core::contracts::DecodeRequest decode_request{
+                        address, core::Bytes{std::move(*raw_bytes)}, instruction_processor_context()};
+                    const auto decoded = project_state_.facade->decode_instruction(decode_request);
+                    if (!decoded || decoded->length == 0U || decoded->length > available ||
+                        decoded->length > code_end_rva - cursor_rva)
+                        break;
+
+                    auto materialized = core::materialize_decoded_instruction(*decoded, address);
+                    if (existing == body_instructions.end())
+                        body_instructions.emplace(address.offset, std::move(materialized));
+                    else
+                        existing->second = std::move(materialized);
+                    cursor_rva += decoded->length;
+                    ++decoded_instruction_count;
+                }
+                decoded_complete_body = cursor_rva == code_end_rva;
+                instructions.clear();
+                instructions.reserve(body_instructions.size());
+                for (auto& [address, instruction] : body_instructions) {
+                    static_cast<void>(address);
+                    instructions.push_back(std::move(instruction));
+                }
+            }
+            body_decode_span.attribute("recode.trace_test_snapshot.decoded_instruction_count",
+                                       static_cast<std::int64_t>(decoded_instruction_count));
+            body_decode_span.result(decoded_complete_body ? "complete" : "partial_or_unavailable");
         }
         // The SDK uses one positional Windows x64 name after any exact-RVA PDB repair establishes receiver metadata.
         const auto snapshot_calling_convention = ttd_analysis::normalize_windows_x64_calling_convention(
@@ -1160,8 +1332,8 @@ private:
                 .return_type = callee_return_type,
             });
         }
-        // PE imports have no analyzed function entry; include only the FILETIME SDK ABI whose writes are captured.
-        for (auto imported_target : snapshot_filetime_import_call_targets(binary, query_state_.preferred_image_base)) {
+        // PE imports have no analyzed function entry; include only APIs with an exact replay-side ABI adapter.
+        for (auto imported_target : snapshot_kernel_api_import_call_targets(binary, query_state_.preferred_image_base)) {
             if (included_callees.insert(imported_target.identity.relative_entry).second)
                 call_targets.push_back(std::move(imported_target));
         }

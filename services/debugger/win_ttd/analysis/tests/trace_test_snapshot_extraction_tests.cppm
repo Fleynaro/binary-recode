@@ -20,6 +20,50 @@ import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_interpreter;
 namespace recode::services::debugger::win_ttd::analysis::tests {
 namespace {
 
+/// Adds one exact-address low-p-code record for a compiled fixture instruction omitted from a synthetic contract.
+/// @param target Snapshot target whose instruction index is consumed by concrete replay callbacks.
+/// @param offset Fixture-relative start address of the modeled instruction.
+/// @param operations P-code effects for this instruction, including register/frame updates needed by later boundaries.
+/// @param flow Control-flow classification required when the instruction is a return or branch boundary.
+/// @param terminal True when this instruction ends the current basic block without fallthrough.
+/// @return No value; the supplied instruction is appended unless that exact address is already modeled.
+/// @pre `offset` lies within the compiled fixture function and does not overlap another instruction.
+void add_fixture_instruction_coverage(
+    recode::core::contracts::TraceTestSnapshotTarget& target, std::uint64_t offset,
+    std::vector<recode::core::PcodeOp> operations, recode::core::FlowKind flow = recode::core::FlowKind::none,
+    bool terminal = false) {
+    namespace core = recode::core;
+    const core::Address address{target.function.key.entry.space, target.function.key.entry.offset + offset};
+    const auto already_modeled = std::ranges::any_of(target.instructions, [&](const core::Instruction& candidate) {
+        return candidate.key.address == address;
+    });
+    if (already_modeled)
+        return;
+
+    core::Instruction instruction;
+    instruction.key = {core::EntityId{std::format("fixture-coverage-{:X}", offset)}, address};
+    instruction.length = 1U;
+    instruction.architecture = target.architecture;
+    instruction.provenance = "compiled-ttd-fixture-coverage-low-pcode";
+    instruction.pcode.instruction = address;
+    instruction.pcode.operations = std::move(operations);
+    instruction.flow.kind = flow;
+    instruction.flow.terminal = terminal;
+    instruction.flow.has_fallthrough = !terminal;
+    target.instructions.push_back(std::move(instruction));
+}
+
+/// Builds the Low-P-code state transition used for a fixture prologue or epilogue stack allocation.
+/// @param subtract True when the instruction decreases RSP; false when it releases stack storage.
+/// @param byte_count Exact immediate stack delta in bytes.
+/// @return An integer add/subtract operation that updates the canonical Windows x64 RSP storage.
+[[nodiscard]] recode::core::PcodeOp make_fixture_stack_adjustment(bool subtract, std::uint64_t byte_count) {
+    using namespace recode::core;
+    const StorageLocation stack_pointer{"register", 0x20U, 8U};
+    return PcodeOp{subtract ? PcodeOpcode::int_sub : PcodeOpcode::int_add, stack_pointer,
+                   {stack_pointer, StorageLocation{"const", byte_count, 8U}}};
+}
+
 /// Verifies the x86 0x90 no-op remains covered even when a decoder gives it an alias mnemonic.
 TEST(TraceTestSnapshotCoverage, RecognizesArchitecturalNopByEncoding) {
     const std::array<std::uint8_t, 1U> nop{0x90U};
@@ -709,7 +753,7 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
     instruction.flow.terminal = true;
     instruction.flow.has_fallthrough = false;
 
-    return core::contracts::TraceTestSnapshotTarget{
+    core::contracts::TraceTestSnapshotTarget target{
         .function = std::move(function),
         .identity = {executable.filename().string(), relative_entry},
         .architecture = "x86:LE:64:default",
@@ -727,6 +771,7 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
         .instructions = {std::move(instruction)},
         .snapshot_directory = output_directory,
     };
+    return target;
 }
 
 /// Builds the `int8` plus `int4` signature whose first argument becomes an object root only through fixed-offset
@@ -774,7 +819,7 @@ make_opaque_integer_address_target(const std::filesystem::path& executable,
     instruction.flow.terminal = true;
     instruction.flow.has_fallthrough = false;
 
-    return core::contracts::TraceTestSnapshotTarget{
+    core::contracts::TraceTestSnapshotTarget target{
         .function = std::move(function),
         .identity = {executable.filename().string(), relative_entry},
         .architecture = "x86:LE:64:default",
@@ -791,6 +836,7 @@ make_opaque_integer_address_target(const std::filesystem::path& executable,
         .instructions = {std::move(instruction)},
         .snapshot_directory = output_directory,
     };
+    return target;
 }
 
 /// Builds a real TTD target whose valid process address is reconstructed by unrooted XOR arithmetic.
@@ -1337,7 +1383,7 @@ make_six_argument_call_target(const std::filesystem::path& executable, const std
     return_instruction.flow.terminal = true;
     return_instruction.flow.has_fallthrough = false;
 
-    return core::contracts::TraceTestSnapshotTarget{
+    core::contracts::TraceTestSnapshotTarget target{
         .function = std::move(function),
         .identity = {executable.filename().string(), caller_entry},
         .architecture = "x86:LE:64:default",
@@ -1356,6 +1402,7 @@ make_six_argument_call_target(const std::filesystem::path& executable, const std
         .instructions = {std::move(call), std::move(increment), std::move(return_instruction)},
         .snapshot_directory = output_directory,
     };
+    return target;
 }
 
 /// Describes one compiled eight-scalar call so TTD verifies four register and four stack positions on both sides.
@@ -1520,7 +1567,7 @@ make_indirect_dispatch_target(const std::filesystem::path& executable, const std
     call.length = 2U;
     call.architecture = "x86:LE:64:default";
     call.provenance = "compiled-indirect-dispatch-low-pcode-contract";
-    call.pcode.instruction = entry;
+    call.pcode.instruction = call.key.address;
     call.pcode.operations = {core::PcodeOp{core::PcodeOpcode::call_ind, std::nullopt, {callback_register}}};
     call.flow.kind = core::FlowKind::indirect_call;
     call.flow.indirect_target = callback_register;
@@ -1761,7 +1808,7 @@ make_fifth_pointer_target(const std::filesystem::path& executable, const std::fi
     const core::StorageLocation field_value{"register", 8U, 4U};
     core::Instruction body;
     body.key = {core::EntityId{"snapshot-increment-fifth-pointer-body"}, entry};
-    body.length = 0x0dU;
+    body.length = 5U;
     body.architecture = "x86:LE:64:default";
     body.provenance = "compiled-fifth-pointer-target-low-pcode-contract";
     body.pcode.instruction = entry;
@@ -1770,14 +1817,6 @@ make_fifth_pointer_target(const std::filesystem::path& executable, const std::fi
                       stack_argument_address,
                       {core::StorageLocation{"register", 0x20U, 8U}, core::StorageLocation{"const", 0x28U, 8U}}},
         core::PcodeOp{core::PcodeOpcode::load, pointer_value, {stack_argument_address}, core::AddressSpaceId{"ram"}},
-        core::PcodeOp{core::PcodeOpcode::load, field_value, {pointer_value}, core::AddressSpaceId{"ram"}},
-        core::PcodeOp{core::PcodeOpcode::int_add, field_value, {field_value, core::StorageLocation{"const", 1U, 4U}}},
-        core::PcodeOp{
-            core::PcodeOpcode::store, std::nullopt, {pointer_value, field_value}, core::AddressSpaceId{"ram"}},
-        core::PcodeOp{core::PcodeOpcode::load,
-                      core::StorageLocation{"register", 0U, 4U},
-                      {pointer_value},
-                      core::AddressSpaceId{"ram"}},
     };
     body.flow.has_fallthrough = true;
 
@@ -1873,9 +1912,8 @@ make_fifth_pointer_effect_target(const std::filesystem::path& executable, const 
     };
     std::vector<core::Instruction> instructions;
     instructions.push_back(make_instruction(
-        "snapshot-fifth-pointer-effect-frame", 0U, 6U,
-        {core::PcodeOp{core::PcodeOpcode::int_sub, rsp, {rsp, core::StorageLocation{"const", 8U, 8U}}},
-         core::PcodeOp{core::PcodeOpcode::int_sub, rsp, {rsp, core::StorageLocation{"const", 0x30U, 8U}}}}));
+        "snapshot-fifth-pointer-effect-push-rbx", 0U, 2U,
+        {core::PcodeOp{core::PcodeOpcode::int_sub, rsp, {rsp, core::StorageLocation{"const", 8U, 8U}}}}));
     instructions.push_back(make_instruction(
         "snapshot-fifth-pointer-effect-entry-arg", 6U, 5U,
         {core::PcodeOp{core::PcodeOpcode::int_add, incoming_slot, {rsp, core::StorageLocation{"const", 0x60U, 8U}}},
@@ -1931,7 +1969,7 @@ make_fifth_pointer_effect_target(const std::filesystem::path& executable, const 
     function.key = {core::EntityId{"snapshot-observe-fifth-pointer-effect"}, entry};
     function.name = "snapshot_observe_fifth_pointer_effect";
     function.signature = std::move(target_signature);
-    return core::contracts::TraceTestSnapshotTarget{
+    core::contracts::TraceTestSnapshotTarget target{
         .function = std::move(function),
         .identity = {executable.filename().string(), caller_entry},
         .architecture = "x86:LE:64:default",
@@ -1944,6 +1982,8 @@ make_fifth_pointer_effect_target(const std::filesystem::path& executable, const 
         .call_targets = {callee},
         .instructions = std::move(instructions),
         .snapshot_directory = output_directory};
+    add_fixture_instruction_coverage(target, 0x02U, {make_fixture_stack_adjustment(true, 0x30U)});
+    return target;
 }
 
 /// Builds a branch-sensitive mock target whose selected path reads memory after a helper changes it.
@@ -2181,7 +2221,7 @@ make_loop_target(const std::filesystem::path& executable, const std::filesystem:
     add_instruction("snapshot-loop-return", 0x1eU, 1U, {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}},
                     core::FlowKind::return_op, true, false);
 
-    return core::contracts::TraceTestSnapshotTarget{
+    core::contracts::TraceTestSnapshotTarget target{
         .function = std::move(function),
         .identity = {executable.filename().string(), relative_entry},
         .architecture = "x86:LE:64:default",
@@ -2201,6 +2241,7 @@ make_loop_target(const std::filesystem::path& executable, const std::filesystem:
         .instructions = std::move(instructions),
         .snapshot_directory = output_directory,
     };
+    return target;
 }
 
 /// Builds the fixed two-by-three nested-loop TTD case with a pointer loaded from a known root's fixed-offset field.
@@ -2782,11 +2823,12 @@ make_concurrent_global_target(const std::filesystem::path& executable, const std
     };
 
     core::Instruction helper_call;
-    helper_call.key = {core::EntityId{"snapshot-observe-concurrent-helper"}, entry};
+    helper_call.key = {core::EntityId{"snapshot-observe-concurrent-helper"},
+                       core::Address{entry.space, relative_entry + 4U}};
     helper_call.length = 5U;
     helper_call.architecture = "x86:LE:64:default";
     helper_call.provenance = "sleigh-fixture-contract";
-    helper_call.pcode.instruction = entry;
+    helper_call.pcode.instruction = helper_call.key.address;
     helper_call.pcode.operations = {core::PcodeOp{core::PcodeOpcode::call, std::nullopt, {}}};
     helper_call.flow.kind = core::FlowKind::call;
     helper_call.flow.target = core::Address{core::AddressSpaceId{"ram"}, helper_relative_entry};
@@ -2796,21 +2838,18 @@ make_concurrent_global_target(const std::filesystem::path& executable, const std
     const core::StorageLocation loaded_value{"unique", 0x2200U, 4U};
     core::Instruction observe_global;
     observe_global.key = {core::EntityId{"snapshot-observe-concurrent-global-load"},
-                          core::Address{core::AddressSpaceId{"ram"}, relative_entry + 5U}};
-    observe_global.length = 1U;
+                          core::Address{core::AddressSpaceId{"ram"}, relative_entry + 9U}};
+    observe_global.length = 6U;
     observe_global.architecture = "x86:LE:64:default";
     observe_global.provenance = "sleigh-fixture-contract";
     observe_global.pcode.instruction = observe_global.key.address;
     observe_global.pcode.operations = {
         core::PcodeOp{core::PcodeOpcode::load, loaded_value, {global_address}, core::AddressSpaceId{"ram"}},
         core::PcodeOp{core::PcodeOpcode::copy, std::nullopt, {loaded_value}},
-        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
     };
-    observe_global.flow.kind = core::FlowKind::return_op;
-    observe_global.flow.terminal = true;
-    observe_global.flow.has_fallthrough = false;
+    observe_global.flow.has_fallthrough = true;
 
-    return core::contracts::TraceTestSnapshotTarget{
+    core::contracts::TraceTestSnapshotTarget target{
         .function = std::move(function),
         .identity = {executable.filename().string(), relative_entry},
         .architecture = "x86:LE:64:default",
@@ -2827,6 +2866,13 @@ make_concurrent_global_target(const std::filesystem::path& executable, const std
         .instructions = {std::move(helper_call), std::move(observe_global)},
         .snapshot_directory = output_directory,
     };
+    add_fixture_instruction_coverage(
+        target, 0U, {make_fixture_stack_adjustment(true, 0x28U)});
+    add_fixture_instruction_coverage(
+        target, 0x0fU, {make_fixture_stack_adjustment(false, 0x28U)});
+    add_fixture_instruction_coverage(target, 0x13U, {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}},
+                                     core::FlowKind::return_op, true);
+    return target;
 }
 
 /// Builds a target that locally initializes a pointee, passes it to one direct mock, then observes the mock overwrite.
@@ -2864,22 +2910,32 @@ make_call_effect_target(const std::filesystem::path& executable, const std::file
     const core::StorageLocation local_value{"const", 50U, 4U};
     const core::StorageLocation loaded_value{"unique", 0x1308U, 4U};
     core::Instruction save_pointer;
-    save_pointer.key = {core::EntityId{"snapshot-observe-effect-save"}, entry};
-    save_pointer.length = 1U;
+    save_pointer.key = {core::EntityId{"snapshot-observe-effect-save"},
+                        core::Address{entry.space, relative_entry + 6U}};
+    save_pointer.length = 3U;
     save_pointer.architecture = "x86:LE:64:default";
     save_pointer.provenance = "sleigh-fixture-contract";
-    save_pointer.pcode.instruction = entry;
-    save_pointer.pcode.operations = {
-        core::PcodeOp{core::PcodeOpcode::copy, saved_pointer, {pointer_register}},
-        core::PcodeOp{
-            core::PcodeOpcode::store, std::nullopt, {pointer_register, local_value}, core::AddressSpaceId{"ram"}},
-    };
+    save_pointer.pcode.instruction = save_pointer.key.address;
+    save_pointer.pcode.operations = {core::PcodeOp{core::PcodeOpcode::copy, saved_pointer, {pointer_register}}};
     save_pointer.flow.kind = core::FlowKind::none;
     save_pointer.flow.has_fallthrough = true;
 
+    core::Instruction initialize_value;
+    initialize_value.key = {core::EntityId{"snapshot-observe-effect-initialize"},
+                            core::Address{entry.space, relative_entry + 9U}};
+    initialize_value.length = 6U;
+    initialize_value.architecture = "x86:LE:64:default";
+    initialize_value.provenance = "sleigh-fixture-contract";
+    initialize_value.pcode.instruction = initialize_value.key.address;
+    initialize_value.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::store, std::nullopt, {pointer_register, local_value},
+                      core::AddressSpaceId{"ram"}},
+    };
+    initialize_value.flow.has_fallthrough = true;
+
     core::Instruction call;
     call.key = {core::EntityId{"snapshot-observe-effect-call"},
-                core::Address{core::AddressSpaceId{"ram"}, relative_entry + 1U}};
+                core::Address{core::AddressSpaceId{"ram"}, relative_entry + 0x0fU}};
     call.length = 5U;
     call.architecture = "x86:LE:64:default";
     call.provenance = "sleigh-fixture-contract";
@@ -2891,21 +2947,18 @@ make_call_effect_target(const std::filesystem::path& executable, const std::file
 
     core::Instruction observe;
     observe.key = {core::EntityId{"snapshot-observe-effect-return"},
-                   core::Address{core::AddressSpaceId{"ram"}, relative_entry + 6U}};
-    observe.length = 1U;
+                   core::Address{core::AddressSpaceId{"ram"}, relative_entry + 0x14U}};
+    observe.length = 2U;
     observe.architecture = "x86:LE:64:default";
     observe.provenance = "sleigh-fixture-contract";
     observe.pcode.instruction = observe.key.address;
     observe.pcode.operations = {
-        core::PcodeOp{core::PcodeOpcode::copy, pointer_register, {saved_pointer}},
-        core::PcodeOp{core::PcodeOpcode::load, loaded_value, {pointer_register}, core::AddressSpaceId{"ram"}},
-        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
+        core::PcodeOp{core::PcodeOpcode::load, loaded_value, {saved_pointer}, core::AddressSpaceId{"ram"}},
     };
-    observe.flow.kind = core::FlowKind::return_op;
-    observe.flow.terminal = true;
-    observe.flow.has_fallthrough = false;
+    observe.flow.kind = core::FlowKind::none;
+    observe.flow.has_fallthrough = true;
 
-    return core::contracts::TraceTestSnapshotTarget{
+    core::contracts::TraceTestSnapshotTarget target{
         .function = std::move(function),
         .identity = {executable.filename().string(), relative_entry},
         .architecture = "x86:LE:64:default",
@@ -2933,9 +2986,17 @@ make_call_effect_target(const std::filesystem::path& executable, const std::file
             }},
             .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
         }},
-        .instructions = {std::move(save_pointer), std::move(call), std::move(observe)},
+        .instructions = {std::move(save_pointer), std::move(initialize_value), std::move(call), std::move(observe)},
         .snapshot_directory = output_directory,
     };
+    add_fixture_instruction_coverage(target, 0U, {make_fixture_stack_adjustment(true, 8U)});
+    add_fixture_instruction_coverage(target, 0x02U, {make_fixture_stack_adjustment(true, 0x20U)});
+    add_fixture_instruction_coverage(target, 0x16U, {make_fixture_stack_adjustment(false, 0x20U)});
+    add_fixture_instruction_coverage(target, 0x1aU, {make_fixture_stack_adjustment(false, 8U)});
+    add_fixture_instruction_coverage(target, 0x1bU,
+                                     {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}},
+                                     core::FlowKind::return_op, true);
+    return target;
 }
 
 /// Builds a memory-writing target whose final direct JMP transfers to a same-image void helper.
@@ -3341,6 +3402,32 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
                                                            direct_tail_target_rva, direct_tail_callee_rva);
     auto branch_mock_effect = make_branch_mock_effect_target(executable, output_root / "snapshot_branch_mock_effect",
                                                              branch_mock_target_rva, effect_callee_rva);
+    // The checked-in executable's real ABI setup instructions need low-p-code because replay observes exact PCs.
+    add_fixture_instruction_coverage(recursive, 0x04U, {make_fixture_stack_adjustment(true, 0x28U)});
+    add_fixture_instruction_coverage(six_argument_caller, 0x00U, {make_fixture_stack_adjustment(true, 0x38U)});
+    add_fixture_instruction_coverage(
+        fifth_pointer, 0x05U,
+        {core::PcodeOp{core::PcodeOpcode::load, core::StorageLocation{"register", 8U, 4U},
+                       {core::StorageLocation{"register", 0U, 8U}}, core::AddressSpaceId{"ram"}}});
+    add_fixture_instruction_coverage(
+        fifth_pointer, 0x07U,
+        {core::PcodeOp{core::PcodeOpcode::int_add, core::StorageLocation{"register", 8U, 4U},
+                       {core::StorageLocation{"register", 8U, 4U}, core::StorageLocation{"const", 1U, 4U}}}});
+    add_fixture_instruction_coverage(
+        fifth_pointer, 0x09U,
+        {core::PcodeOp{core::PcodeOpcode::store, std::nullopt,
+                       {core::StorageLocation{"register", 0U, 8U}, core::StorageLocation{"register", 8U, 4U}},
+                       core::AddressSpaceId{"ram"}}});
+    add_fixture_instruction_coverage(
+        fifth_pointer, 0x0bU,
+        {core::PcodeOp{core::PcodeOpcode::load, core::StorageLocation{"register", 0U, 4U},
+                       {core::StorageLocation{"register", 0U, 8U}}, core::AddressSpaceId{"ram"}}});
+    add_fixture_instruction_coverage(indirect_dispatch, 0x00U, {make_fixture_stack_adjustment(true, 0x28U)});
+    add_fixture_instruction_coverage(virtual_dispatch, 0x00U, {make_fixture_stack_adjustment(true, 8U)});
+    add_fixture_instruction_coverage(virtual_dispatch, 0x02U, {make_fixture_stack_adjustment(true, 0x20U)});
+    add_fixture_instruction_coverage(eight_argument_caller, 0x00U, {make_fixture_stack_adjustment(true, 0x48U)});
+    add_fixture_instruction_coverage(branch_mock_effect, 0x00U, {make_fixture_stack_adjustment(true, 8U)});
+    add_fixture_instruction_coverage(branch_mock_effect, 0x02U, {make_fixture_stack_adjustment(true, 0x20U)});
     core::contracts::TraceTestSnapshotRequest request{.trace_path = trace,
                                                       .targets = {std::move(scalar),
                                                                   std::move(recursive),
@@ -3382,9 +3469,11 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_EQ(result->invocations_scanned, 42U);
     std::string unsupported_target_diagnostics;
     for (const auto& target_result : result->targets)
-        if (target_result.status == core::contracts::TraceTestSnapshotTargetStatus::unsupported)
+        if (target_result.status == core::contracts::TraceTestSnapshotTargetStatus::unsupported ||
+            target_result.status == core::contracts::TraceTestSnapshotTargetStatus::failed)
             unsupported_target_diagnostics += std::format(
-                "{}+0x{:X}: {}", target_result.target.module, target_result.target.relative_entry,
+                "{}+0x{:X} (status {}): {}\n", target_result.target.module, target_result.target.relative_entry,
+                static_cast<unsigned int>(target_result.status),
                 target_result.diagnostics.empty() ? "no diagnostic" : target_result.diagnostics.front().message);
     EXPECT_EQ(result->snapshots_created, 36U) << unsupported_target_diagnostics;
     EXPECT_EQ(result->invocations_unsupported, 6U) << unsupported_target_diagnostics;

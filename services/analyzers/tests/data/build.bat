@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
-rem Build the single native executable used by the complete analyzer integration test.
+rem Build compact and snapshot-universality variants from the same reviewed source fixture.
 where cl >nul 2>&1
 if errorlevel 1 (
     set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -27,8 +27,25 @@ if errorlevel 1 (
 rc /nologo /I . /fo test_analyzers_integration.res test_analyzers_integration.rc
 if errorlevel 1 exit /b 1
 
-cl /nologo /c test_analyzers_integration.cpp /Fo:test_analyzers_integration.obj ^
-    /Zi /O2 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- /MT /W4 /WX /Brepro
+rem Preserve the original no-CRT image shape for broad analyzer and end-to-end tests.
+cl /nologo /c test_analyzers_integration.cpp /Fo:test_analyzers_integration_core.obj ^
+    /Zi /O2 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- /W4 /WX /Brepro
+if errorlevel 1 exit /b 1
+
+link /nologo test_analyzers_integration_core.obj test_analyzers_integration.res kernel32.lib user32.lib ^
+    /OUT:test_analyzers_integration_core.exe /PDB:test_analyzers_integration_core.pdb /DEBUG:FULL ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF ^
+    /INCREMENTAL:NO /BREPRO
+if errorlevel 1 exit /b 1
+if not exist test_analyzers_integration_core.pdb (
+    echo ERROR: The linker did not produce test_analyzers_integration_core.pdb.
+    exit /b 1
+)
+
+rem This opt-in image keeps the Kernel32, static-CRT, nested-control-flow, and pointer-graph stress targets reachable.
+cl /nologo /c /DRECODE_SNAPSHOT_UNIVERSALITY_FIXTURE test_analyzers_integration.cpp ^
+    /Fo:test_analyzers_integration.obj /Zi /O2 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- ^
+    /Zc:inline- /MT /W4 /WX /Brepro
 if errorlevel 1 exit /b 1
 
 link /nologo test_analyzers_integration.obj test_analyzers_integration.res kernel32.lib user32.lib ^
@@ -42,7 +59,8 @@ if not exist test_analyzers_integration.pdb (
     exit /b 1
 )
 
-del /q test_analyzers_integration.obj test_analyzers_integration.res >nul 2>&1
+del /q test_analyzers_integration_core.obj test_analyzers_integration.obj test_analyzers_integration.res >nul 2>&1
+del /q test_analyzers_integration_core.lib test_analyzers_integration_core.exp >nul 2>&1
 del /q test_analyzers_integration.lib test_analyzers_integration.exp vc140.pdb >nul 2>&1
-echo Built test_analyzers_integration.exe and .pdb
+echo Built test_analyzers_integration_core.exe and test_analyzers_integration.exe with matching PDB files
 exit /b 0

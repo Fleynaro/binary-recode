@@ -638,7 +638,8 @@ write_report(const std::filesystem::path& path, const ReportInput& input, const 
 export [[nodiscard]] std::expected<void, std::string>
 run_full_pipeline_report(const std::filesystem::path& root, const std::filesystem::path& report_path,
                          const std::filesystem::path& golden_path) {
-    const auto fixture = root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe";
+    const auto fixture =
+        root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration_core.exe";
     const auto sla = root / "services" / "sleigh" / "specifications" / "x86-64.sla";
     const auto directory = report_path.parent_path() / "project";
     const auto database = directory / "projection.sqlite";

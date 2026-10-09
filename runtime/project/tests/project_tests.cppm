@@ -2636,7 +2636,7 @@ TEST(ProjectRuntimeTest, NativeF05ComposesCallContextsAcrossThreeFunctions) {
 /// writes.
 TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     const auto fixture = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" / "tests" /
-                         "data" / "test_analyzers_integration.exe";
+                         "data" / "test_analyzers_integration_core.exe";
     const auto specification =
         std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
     ProjectConfig config;
@@ -6397,7 +6397,7 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
     std::error_code filesystem_error;
     std::filesystem::remove_all(directory, filesystem_error);
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
-                         "data" / "test_analyzers_integration.exe";
+                         "data" / "test_analyzers_integration_core.exe";
     ProjectConfig config;
     config.id = core::ProjectId{"late-abi-endpoint-project"};
     config.directory = directory;
