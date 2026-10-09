@@ -1545,10 +1545,13 @@ template <typename T>
     return rendered.str();
 }
 
+} // namespace
+
 /// Emits metadata-only diagnostics when a consumer requests bytes the mapped PE image cannot provide.
 /// @param source Stable low-cardinality operation name identifying the checked memory API.
 /// @param error Typed failure; the diagnostic text is deliberately omitted because it can contain caller data.
-void log_memory_failure(std::string_view source, const MemoryError& error) {
+/// The exported definition stays outside the anonymous parser-helper namespace so it satisfies the public declaration.
+export void log_memory_failure(std::string_view source, const MemoryError& error) {
     const std::string_view category = error.code == MemoryErrorCode::overflow ? "overflow"
                                      : error.code == MemoryErrorCode::outside_image ? "outside_image"
                                                                                    : "unmapped";
@@ -1563,6 +1566,8 @@ void log_memory_failure(std::string_view source, const MemoryError& error) {
                               telemetry::Field{"recode.pe.memory.address_hex", parse_offset_hex(error.address)},
                               telemetry::Field{"recode.pe.memory.size_bucket", std::string{size_bucket}}});
 }
+
+namespace {
 
 /// Attaches only bounded typed parser error data to a span; messages may contain paths and are intentionally omitted.
 /// @param span Active parser stage or outer parse span receiving the failure fields.

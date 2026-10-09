@@ -49,7 +49,7 @@ public:
         static_cast<void>(events);
         telemetry::Span span{"analyzer.entry_materialization", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analyzer"};
-        span.attribute("recode.analysis.revision", static_cast<std::int64_t>(snapshot.revision));
+        span.attribute("recode.analysis.revision", static_cast<std::int64_t>(snapshot.revision.value));
         span.attribute("recode.analysis.scope", "project");
         const auto function_count = snapshot.query
                                         ? std::optional<std::size_t>{snapshot.query->functions().size()}
@@ -58,7 +58,7 @@ public:
                                            ? std::optional<std::size_t>{snapshot.query->instructions().size()}
                                            : std::nullopt;
         auto result = evaluate(snapshot.revision, function_count, instruction_count, context.cancellation);
-        record_observation(span, snapshot.query.has_value(), function_count, instruction_count,
+        record_observation(span, snapshot.query != nullptr, function_count, instruction_count,
                            context.cancellation.stop_requested(), result);
         return make_task(std::move(result), std::move(context.operation));
     }
@@ -71,7 +71,7 @@ public:
     analyze(const core::contracts::AnalyzerInput& input, core::contracts::OperationContext context) override {
         telemetry::Span span{"analyzer.entry_materialization", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analyzer"};
-        span.attribute("recode.analysis.revision", static_cast<std::int64_t>(input.snapshot.revision));
+        span.attribute("recode.analysis.revision", static_cast<std::int64_t>(input.snapshot.revision.value));
         span.attribute("recode.analysis.scope", "project");
         const auto function_count =
             input.project_model_collection_count(core::contracts::ProjectModelEnumerationKind::functions);
