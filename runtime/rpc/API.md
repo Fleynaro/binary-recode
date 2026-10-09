@@ -305,10 +305,13 @@ project returns `-32001`.
 | `source/refreshEntity` | `RefreshEntityRequest`: `entityId`. | `MutationResponse` after regenerating the selected entity's source. |
 | `symbol/references` | `SymbolReferencesRequest`: `symbolId`. | `SourceLocationReference[]`, each containing document path, exact range, entity type/ID, name, and `isDeclaration`. Results are gathered from generated source maps. Exact function names, global names, owned type/field declarations, and earliest local/parameter tokens are marked as declarations; global declaration type tokens are excluded from variable references. |
 
-For generated function sources, each instruction mapping first uses the statement containing its exact primary Clang
+For generated function sources, each instruction mapping first uses the exact source span of its primary Clang
 operation reference. When one machine address has several distinct primary operations, the last operation in sequence
-order owns the mapping; repeated appearances of that same operation retain the first source occurrence. A debugger
-statement anchor is the next fallback, followed by the most specific exact markup span.
+order owns the mapping; repeated appearances of that same operation retain the first source occurrence. If that
+operation node has no exact source span, its enclosing statement anchor is retained. When no primary operation mapping
+is available, a debugger statement anchor is used before the most specific exact markup span. Keeping condition
+operation spans separate from body-operation spans lets breakpoints distinguish a control condition from the first
+command in its body.
 
 ### Data Types and Type Files
 

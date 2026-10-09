@@ -818,14 +818,15 @@ protected:
         ASSERT_TRUE(setup_error_.empty()) << setup_error_;
     }
 
-    /// Uses the expanded static-CRT image only for snapshot creation cases that consume its paired TTD recording.
+    /// Uses the expanded static-CRT image for recorded snapshot scenarios and the long-function source-map regression.
     /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
     /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
     static void select_fixture_for_current_test() {
         const auto* current_test = ::testing::UnitTest::GetInstance()->current_test_info();
-        const bool needs_snapshot_fixture =
-            current_test != nullptr && std::string_view{current_test->name()}.starts_with("SnapshotCreation");
-        const auto& desired_fixture = needs_snapshot_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
+        const std::string_view test_name = current_test == nullptr ? std::string_view{} : current_test->name();
+        const bool needs_expanded_fixture =
+            test_name.starts_with("SnapshotCreation") || test_name.starts_with("SourceBreakpointMapping");
+        const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
             return;
 
@@ -4906,6 +4907,69 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
     ASSERT_NE(lea_mapping, add_mappings.end()) << "LEA has no source mapping";
     EXPECT_EQ(lea_mapping->at("range").at("startLine").integer(), add_assignment_line);
     EXPECT_NE(lea_mapping->at("range").at("startLine").integer(), add_return_line);
+}
+
+/// Verifies condition and body instructions keep distinct source owners in the expanded analyzer fixture.
+TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionAndBodyCommands) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140002292");
+    ASSERT_FALSE(function_id.empty()) << "The breakpoint regression function is missing from the expanded fixture";
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+
+    const auto source_path = source_file->at("absolutePath").string();
+    std::ifstream generated_file(source_path, std::ios::binary);
+    ASSERT_TRUE(generated_file) << "Unable to read generated breakpoint regression source " << source_path;
+    const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
+    const auto source_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto& mappings = source_map.at("instructionMappings").array();
+
+    /// Converts a generated-source byte offset into its zero-based line number for stable text-based assertions.
+    /// @param offset Byte offset within the generated UTF-8 source.
+    /// @return The zero-based source line containing the offset.
+    const auto line_at = [&source](std::size_t offset) {
+        return static_cast<std::int64_t>(std::ranges::count(std::string_view{source}.substr(0U, offset), '\n'));
+    };
+    /// Checks whether one source-map record assigns an exact machine address to a source line.
+    /// @param address Preferred-image instruction address emitted by the fixture.
+    /// @param line Expected zero-based source line from the generated C++ text.
+    /// @return True when any semantic instruction mapping contains both the address and source line.
+    const auto has_mapping = [&mappings](std::string_view address, std::int64_t line) {
+        return std::ranges::any_of(mappings, [&](const auto& mapping) {
+            return mapping.at("range").at("startLine").integer() == line &&
+                   std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
+                       return candidate.string() == address;
+                   });
+        });
+    };
+
+    constexpr std::string_view condition_marker = "if (unaff_R13 < pxVar5)";
+    constexpr std::string_view body_marker = "(&xStack0000000000000030 + uStackX_20 * 8) = unaff_R13;";
+    const auto body_offset = source.find(body_marker);
+    ASSERT_NE(body_offset, std::string::npos) << source;
+    // The decompiler can repeat an identical condition elsewhere; bind this test to the nearest one before its body.
+    const auto condition_offset = source.rfind(condition_marker, body_offset);
+    ASSERT_NE(condition_offset, std::string::npos) << source;
+    const auto condition_line = line_at(condition_offset);
+    const auto body_line = line_at(body_offset);
+    ASSERT_NE(condition_line, body_line) << source;
+
+    EXPECT_TRUE(has_mapping("0x140002502", condition_line)) << source_map.stringify();
+    EXPECT_FALSE(has_mapping("0x140002502", body_line)) << source_map.stringify();
+    EXPECT_TRUE(has_mapping("0x140002505", condition_line)) << source_map.stringify();
+    EXPECT_TRUE(has_mapping("0x140002507", body_line)) << source_map.stringify();
+    EXPECT_FALSE(has_mapping("0x140002507", condition_line)) << source_map.stringify();
+
+    const auto resolved_compare = service().handle("source/resolveAddress", object({{"address", "0x140002502"}}));
+    const auto resolved_body_command =
+        service().handle("source/resolveAddress", object({{"address", "0x140002507"}}));
+    ASSERT_FALSE(resolved_compare.is_null());
+    ASSERT_FALSE(resolved_body_command.is_null());
+    EXPECT_EQ(resolved_compare.at("line").integer(), condition_line);
+    EXPECT_EQ(resolved_body_command.at("line").integer(), body_line);
 }
 
 /// Verifies generated declarations and uses map to stable ordinal parameter IDs before and after a prototype edit.
