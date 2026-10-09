@@ -1,4 +1,6 @@
 @echo off
+rem Root entry point for ReCode's CMake/Ninja builds. It selects the requested target set,
+rem initializes the MSVC/vcpkg environment, and optionally runs the matching registered tests.
 setlocal
 
 set "SCRIPT_DIR=%~dp0"
@@ -476,17 +478,28 @@ if not exist "%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" (
 set "CMAKE_EXE=%VCPKG_ROOT%\downloads\tools\cmake-4.4.2-windows\cmake-4.4.2-windows-x86_64\bin\cmake.exe"
 if not exist "%CMAKE_EXE%" set "CMAKE_EXE=cmake"
 
-echo CMake build configuration: %BUILD_CONFIG%
-"%CMAKE_EXE%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G "Ninja" ^
-    -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
-    -DVCPKG_TARGET_TRIPLET=x64-windows ^
-    -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
-    -DBUILD_TESTING=%RUN_TESTS% ^
-    -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
-    "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
-    "-DRECODE_VTUNE_TEST_FILTER=%TEST_FILTER%" ^
-    "-DRECODE_VTUNE_GTEST_FILTER=%GTEST_FILTER%"
-if errorlevel 1 exit /b 1
+rem Reuse a matching cache; Ninja tracks CMake inputs and will regenerate the graph when they change.
+set "NEEDS_CMAKE_CONFIGURE=1"
+if exist "%BUILD_DIR%\build.ninja" if exist "%BUILD_DIR%\CMakeCache.txt" (
+    powershell -NoProfile -File "%SCRIPT_DIR%scripts\cmake_build_cache_matches.ps1"
+    if not errorlevel 1 set "NEEDS_CMAKE_CONFIGURE=0"
+)
+
+if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
+    echo CMake build configuration: %BUILD_CONFIG%
+    "%CMAKE_EXE%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G "Ninja" ^
+        -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
+        -DVCPKG_TARGET_TRIPLET=x64-windows ^
+        -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
+        -DBUILD_TESTING=%RUN_TESTS% ^
+        -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
+        "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
+        "-DRECODE_VTUNE_TEST_FILTER=%TEST_FILTER%" ^
+        "-DRECODE_VTUNE_GTEST_FILTER=%GTEST_FILTER%"
+    if errorlevel 1 exit /b 1
+) else (
+    echo Reusing the existing CMake configuration; Ninja will reconfigure changed project inputs.
+)
 
 if "%FULL_BUILD%"=="1" (
     "%CMAKE_EXE%" --build "%BUILD_DIR%" --parallel
