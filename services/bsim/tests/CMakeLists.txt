@@ -2,6 +2,10 @@ find_package(GTest CONFIG REQUIRED)
 
 add_executable(bsim_fixture data/bsim_fixture.cpp)
 target_compile_features(bsim_fixture PRIVATE cxx_std_23)
+# BSim oracle vectors depend on the fixture's stable, source-shaped function bodies, not the backend build optimization level.
+if(MSVC)
+    target_compile_options(bsim_fixture PRIVATE /Od /Ob0 /Oi- /Oy- /GL-)
+endif()
 set_target_properties(bsim_fixture PROPERTIES LINK_FLAGS "/INCREMENTAL:NO")
 
 add_executable(bsim_tests bsim_tests.cppm)

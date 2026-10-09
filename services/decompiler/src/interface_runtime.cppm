@@ -5880,6 +5880,10 @@ PcodeOp* FlowInfo::target(const Address& addr) const {
         // Visit fall thru address in case of no-op
         iter = visited.find((*iter).first + (*iter).second.size);
     }
+    // Bounded provider bodies represent out-of-range branch destinations with missing-op stubs outside visited.
+    PcodeOp* missingOp = obank.findLastOp(addr);
+    if (missingOp != (PcodeOp*)0 && (missingOp->getHaltType() & PcodeOp::missing) != 0)
+        return missingOp;
     ostringstream errmsg;
     errmsg << "Could not find op at target address: (";
     errmsg << addr.getSpace()->getName() << ',';

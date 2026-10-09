@@ -7385,7 +7385,8 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchLaunchInjectsAnalyzerHookAndWr
 #else
     const std::filesystem::path executable{RECODE_RUNTIME_RPC_FIXTURE_PATH};
     const std::filesystem::path library{RECODE_RUNTIME_PATCH_ANALYZER_DLL_PATH};
-    const auto minhook_runtime = library.parent_path() / "minhook.x64d.dll";
+    // CMake supplies MinHook's configuration-specific runtime path because Debug and optimized builds use different DLL names.
+    const std::filesystem::path minhook_runtime{RECODE_RUNTIME_PATCH_MINHOOK_RUNTIME_PATH};
     ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
     ASSERT_TRUE(std::filesystem::is_regular_file(library)) << library;
     ASSERT_TRUE(std::filesystem::is_regular_file(minhook_runtime)) << minhook_runtime;

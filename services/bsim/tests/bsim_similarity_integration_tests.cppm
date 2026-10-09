@@ -1,3 +1,4 @@
+/// This module validates BSim signatures and similarity against executable PE fixtures and Ghidra-derived reference values.
 module;
 
 #include <gtest/gtest.h>
@@ -59,9 +60,35 @@ private:
     return std::nullopt;
 }
 
+/// Finds a conservative scan boundary for an exported leaf function absent from the PE unwind table.
+/// @param image Parsed fixture containing exported symbols and runtime-function entries.
+/// @param address Export address whose body end needs a fallback.
+/// @return The closest later executable entry, or a bounded 0x200-byte fallback when no entry follows.
+[[nodiscard]] std::uint64_t fallback_function_bound(const pe::LoadedPeImage& image, std::uint64_t address) {
+    constexpr std::uint64_t fallback_size = 0x200U;
+    auto bound = address <= std::numeric_limits<std::uint64_t>::max() - fallback_size
+                     ? address + fallback_size
+                     : std::numeric_limits<std::uint64_t>::max();
+    // Leaf exports may have no unwind row, so stop at the first independently known code entry instead of scanning it.
+    for (const auto& symbol : image.exported_symbols())
+        if (!symbol.forwarded && symbol.address_va > address && image.is_executable(symbol.address_va))
+            bound = std::min(bound, symbol.address_va);
+    for (const auto& entry : image.exception_functions())
+        if (entry.begin_va > address && image.is_executable(entry.begin_va))
+            bound = std::min(bound, entry.begin_va);
+    return bound;
+}
+
 /// Trims exception-table padding so native decompilation receives Ghidra's code body boundary.
+/// @param pcode Sleigh decoder used to validate each instruction in the bounded body.
+/// @param address Export address where the fixture function begins.
+/// @param upper_bound Exclusive end address from the PE exception table or fallback range.
+/// @param name Export name included in invalid-range diagnostics.
+/// @return Exclusive address after the final terminal instruction, or the supplied bound when none is found.
+/// @throws std::runtime_error If decoding fails or the provider returns an invalid instruction range.
 [[nodiscard]] std::uint64_t function_body_end(const recode::decompiler::SleighPcodeProvider& pcode,
-                                              std::uint64_t address, std::uint64_t upper_bound) {
+                                              std::uint64_t address, std::uint64_t upper_bound,
+                                              std::string_view name) {
     std::uint64_t cursor = address;
     std::uint64_t last_terminal_end = address;
     while (cursor < upper_bound) {
@@ -70,7 +97,10 @@ private:
             throw std::runtime_error("Unable to decode fixture while finding function body end: " +
                                      decoded.error().message);
         if (decoded->length == 0 || decoded->length > upper_bound - cursor)
-            throw std::runtime_error("Fixture decoder returned an invalid function-body instruction range");
+            throw std::runtime_error("Fixture decoder returned an invalid function-body instruction range for " +
+                                     std::string(name) + " (entry " + std::to_string(address) + ") at " +
+                                     std::to_string(cursor) + " (bound " + std::to_string(upper_bound) + ", length " +
+                                     std::to_string(decoded->length) + ")");
         cursor += decoded->length;
         if (decoded->flow.terminal)
             last_terminal_end = cursor;
@@ -78,7 +108,11 @@ private:
     return last_terminal_end == address ? upper_bound : last_terminal_end;
 }
 
-/// Decompiles every named fixture export through PE, Sleigh, native Decompiler, and BSim.
+/// Decompiles every requested fixture export through PE, Sleigh, native Decompiler, and BSim.
+/// @param image Parsed executable image whose named exports are decompiled.
+/// @param names Export names to analyze; every name must resolve to an executable fixture symbol.
+/// @return Similarity results keyed by the requested export name.
+/// @throws std::runtime_error If an export is missing, decompilation fails, or BSim analysis rejects a result.
 [[nodiscard]] std::map<std::string, recode::core::contracts::FunctionSimilarityResult>
 analyze_fixture(const std::shared_ptr<const pe::LoadedPeImage>& image, const std::vector<std::string>& names) {
     auto memory = std::make_shared<PeMemoryProvider>(image);
@@ -96,8 +130,8 @@ analyze_fixture(const std::shared_ptr<const pe::LoadedPeImage>& image, const std
         const auto address = exported_address(*image, name);
         if (!address)
             throw std::runtime_error("Fixture export is missing: " + name);
-        const auto exception_end = runtime_end(*image, *address).value_or(address.value() + 0x200);
-        const auto end = function_body_end(*pcode, *address, exception_end);
+        const auto exception_end = runtime_end(*image, *address).value_or(fallback_function_bound(*image, *address));
+        const auto end = function_body_end(*pcode, *address, exception_end, name);
         recode::decompiler::DecompilationResult native;
         try {
             native = decompiler.decompile(
