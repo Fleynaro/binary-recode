@@ -775,8 +775,18 @@ protected:
         std::error_code error;
         std::filesystem::path failed_root;
         for (const auto& root : project_roots_) {
-            make_tree_writable(root);
-            std::filesystem::remove_all(root, error);
+            constexpr std::size_t cleanup_attempt_count = 20U;
+            for (std::size_t attempt = 0U; attempt < cleanup_attempt_count; ++attempt) {
+                error.clear();
+                make_tree_writable(root);
+                std::filesystem::remove_all(root, error);
+                if (!error)
+                    break;
+                // A generated MSVC test executable can briefly keep its PDB open after CTest observes process exit.
+                // Retry the same bounded cleanup so that this transient Windows handle does not fail the RPC suite.
+                if (attempt + 1U < cleanup_attempt_count)
+                    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            }
             if (error) {
                 failed_root = root;
                 break;
@@ -869,11 +879,36 @@ protected:
         return *service_;
     }
 
+    /// Starts a profile only after an already queued native delta releases the project's single-run lifecycle slot.
+    /// @param params Validated analysis/start request whose analyzer selection remains unchanged across retries.
+    /// @return The completed RPC analysis response.
+    /// @throws std::exception If the backend reports another error or automatic analysis does not quiesce in 30 seconds.
+    [[nodiscard]] static JsonValue start_analysis_when_idle(JsonValue params) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        while (true) {
+            try {
+                return service().handle("analysis/start", params);
+            } catch (const std::exception& error) {
+                // Project load and hypothesis publication can enqueue a native-only delta; the RPC contract asks
+                // callers to wait, so retry only this transient lifecycle conflict and preserve all other failures.
+                if (std::string_view{error.what()}.find("Another project analysis run is still active") ==
+                    std::string_view::npos)
+                    throw;
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error("Timed out waiting for automatic project analysis to finish: " +
+                                             std::string{error.what()});
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+        }
+    }
+
     /// Runs the shared native-facts profile once without coupling general RPC queries to DIA COM registration.
-    /// @return True when the available integration analyzers complete without an error; failures are cached.
+    /// @return True when the available integration analyzers complete without an error; failures are reported by the
+    /// current call and a later test may retry.
     [[nodiscard]] static bool ensure_analyzed() {
         if (analyzed_)
             return analysis_error_.empty();
+        analysis_error_.clear();
         try {
             const auto catalog = service().handle("analysis/catalog", object({}));
             JsonValue::Array analyzer_ids;
@@ -886,7 +921,7 @@ protected:
                 analyzer_ids.emplace_back(analyzer_id);
             }
             analysis_result_ =
-                service().handle("analysis/start", object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}}));
+                start_analysis_when_idle(object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}}));
             analyzed_ = true;
         } catch (const std::exception& error) {
             analysis_error_ = error.what();
@@ -903,6 +938,7 @@ protected:
     [[nodiscard]] static bool ensure_snapshot_functions_analyzed(std::span<const std::string_view> source_names) {
         if (analyzed_)
             return analysis_error_.empty();
+        analysis_error_.clear();
         if (source_names.empty()) {
             analysis_error_ = "Focused snapshot analysis requires at least one PDB procedure name";
             return false;
@@ -917,8 +953,7 @@ protected:
             }
             auto pdb_path = fixture_path_;
             pdb_path.replace_extension(".pdb");
-            analysis_result_ = service().handle(
-                "analysis/start",
+            analysis_result_ = start_analysis_when_idle(
                 object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
                         {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()},
                                                                           {"functionRvas", function_rvas}})}})}}));
@@ -3351,22 +3386,31 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain",
-                                    object({{"hypothesisId", graph_id}, {"maxRecipes", std::int64_t{0}}}));
+                                    object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"maxRecipes", std::int64_t{0}}}));
         },
         -32602, "maxRecipes");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain",
-                                    object({{"hypothesisId", graph_id}, {"maxRecipes", std::int64_t{65}}}));
+                                    object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"maxRecipes", std::int64_t{65}}}));
         },
         -32602, "maxRecipes");
     expect_rpc_error(
-        [&] { return service().handle("hypothesis/explain", object({{"hypothesisId", "missing-hypothesis-id"}})); },
+        [&] {
+            return service().handle("hypothesis/explain", object({{"hypothesisId", "missing-hypothesis-id"},
+                                                                    {"snapshot", explanation.at("snapshotId")}}));
+        },
         -32602, "Unknown hypothesis ID");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain",
-                                    object({{"hypothesisId", graph_id}, {"cursor", "not-a-cursor"}}));
+                                    object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"cursor", "not-a-cursor"}}));
         },
         -32602, "cursor is malformed");
     const auto encoded_explanation_cursor = "hxe1." + std::to_string(explanation.at("revision").integer()) + ".0.";
@@ -3374,22 +3418,29 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
         [&] {
             return service().handle(
                 "hypothesis/explain",
-                object({{"hypothesisId", graph_id}, {"cursor", encoded_explanation_cursor + candidate_id}}));
+                object({{"hypothesisId", graph_id},
+                        {"snapshot", explanation.at("snapshotId")},
+                        {"cursor", encoded_explanation_cursor + candidate_id}}));
         },
         -32602, "different hypothesis");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain",
                                     object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
                                             {"cursor", "hxe1." + std::to_string(explanation.at("revision").integer()) +
                                                            ".2." + graph_id}}));
         },
         -32602, "cursor offset");
 
-    // Recursive pages preserve depth-first row order and expose when a deeper proof branch is bounded.
+    // Recursive pages preserve depth-first row order in the exact retained registry selected by the direct explanation;
+    // unrelated background hypothesis deltas must not move these cursor assertions to a newer query epoch.
     const auto first_expansion_page = service().handle(
         "hypothesis/explain",
-        object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{1}}, {"maxItems", std::int64_t{1}}}));
+        object({{"hypothesisId", graph_id},
+                {"snapshot", explanation.at("snapshotId")},
+                {"maxDepth", std::int64_t{1}},
+                {"maxItems", std::int64_t{1}}}));
     EXPECT_EQ(first_expansion_page.at("snapshotId").string(), candidate_snapshot_id);
     const auto& first_expansion = first_expansion_page.at("expansion");
     EXPECT_EQ(first_expansion.at("maxDepth").integer(), std::int64_t{1});
@@ -3420,7 +3471,10 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     for (std::size_t page_number = 0U; !expansion_cursor.empty() && page_number < 64U; ++page_number) {
         const auto page = service().handle(
             "hypothesis/explain",
-            object({{"hypothesisId", graph_id}, {"expansionCursor", expansion_cursor}, {"maxItems", std::int64_t{1}}}));
+            object({{"hypothesisId", graph_id},
+                    {"snapshot", explanation.at("snapshotId")},
+                    {"expansionCursor", expansion_cursor},
+                    {"maxItems", std::int64_t{1}}}));
         EXPECT_EQ(page.at("revision").integer(), explanation.at("revision").integer());
         const auto& recursive_page = page.at("expansion");
         EXPECT_EQ(recursive_page.at("maxDepth").integer(), std::int64_t{1});
@@ -3447,7 +3501,10 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     // A zero premise depth still returns the root recipe and says exactly which evidence was left unexplored.
     const auto depth_limited_page = service().handle(
         "hypothesis/explain",
-        object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{0}}, {"maxItems", std::int64_t{64}}}));
+        object({{"hypothesisId", graph_id},
+                {"snapshot", explanation.at("snapshotId")},
+                {"maxDepth", std::int64_t{0}},
+                {"maxItems", std::int64_t{64}}}));
     const auto& depth_limited_expansion = depth_limited_page.at("expansion");
     EXPECT_FALSE(depth_limited_expansion.at("complete").boolean());
     EXPECT_TRUE(depth_limited_expansion.at("truncatedByDepth").boolean());
@@ -3460,19 +3517,25 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain",
-                                    object({{"hypothesisId", graph_id}, {"maxItems", std::int64_t{1}}}));
+                                    object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"maxItems", std::int64_t{1}}}));
         },
         -32602, "maxItems requires");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain",
-                                    object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{17}}}));
+                                    object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"maxDepth", std::int64_t{17}}}));
         },
         -32602, "maxDepth");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain",
-                                    object({{"hypothesisId", graph_id}, {"maxBytes", std::int64_t{1}}}));
+                                    object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"maxBytes", std::int64_t{1}}}));
         },
         -32002, "maxBytes");
     const auto direct_response_bytes = explanation.stringify().size();
@@ -3480,6 +3543,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
         [&] {
             return service().handle("hypothesis/explain",
                                     object({{"hypothesisId", graph_id},
+                                            {"snapshot", explanation.at("snapshotId")},
                                             {"maxDepth", std::int64_t{0}},
                                             {"maxItems", std::int64_t{64}},
                                             {"maxBytes", static_cast<std::int64_t>(direct_response_bytes + 256U)}}));
@@ -3489,18 +3553,23 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
         [&] {
             return service().handle(
                 "hypothesis/explain",
-                object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{1}}, {"expansionCursor", "malformed"}}));
+                object({{"hypothesisId", graph_id},
+                        {"snapshot", explanation.at("snapshotId")},
+                        {"maxDepth", std::int64_t{1}},
+                        {"expansionCursor", "malformed"}}));
         },
         -32602, "expansionCursor is malformed");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain", object({{"hypothesisId", candidate_id},
+                                                                  {"snapshot", explanation.at("snapshotId")},
                                                                   {"expansionCursor", first_expansion_cursor}}));
         },
         -32602, "different root");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/explain", object({{"hypothesisId", graph_id},
+                                                                  {"snapshot", explanation.at("snapshotId")},
                                                                   {"maxDepth", std::int64_t{2}},
                                                                   {"expansionCursor", first_expansion_cursor}}));
         },
@@ -3509,7 +3578,10 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     // Direct dependency pages preserve relation meaning and bind continuations to the exact identity and mode.
     const auto first_ownership_page = service().handle(
         "hypothesis/dependencies",
-        object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{1}}}));
+        object({{"hypothesisId", candidate_id},
+                {"snapshot", explanation.at("snapshotId")},
+                {"mode", "ownership"},
+                {"pageSize", std::int64_t{1}}}));
     EXPECT_EQ(first_ownership_page.at("revision").integer(), explanation.at("revision").integer());
     EXPECT_EQ(first_ownership_page.at("snapshotId").string(), candidate_snapshot_id);
     EXPECT_EQ(first_ownership_page.at("offset").integer(), std::int64_t{0});
@@ -3521,18 +3593,25 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
         [&] {
             return service().handle(
                 "hypothesis/dependencies",
-                object({{"hypothesisId", graph_id}, {"mode", "ownership"}, {"cursor", ownership_cursor}}));
+                object({{"hypothesisId", graph_id},
+                        {"snapshot", explanation.at("snapshotId")},
+                        {"mode", "ownership"},
+                        {"cursor", ownership_cursor}}));
         },
         -32602, "different hypothesis or dependency mode");
     expect_rpc_error(
         [&] {
             return service().handle(
                 "hypothesis/dependencies",
-                object({{"hypothesisId", candidate_id}, {"mode", "dependents"}, {"cursor", ownership_cursor}}));
+                object({{"hypothesisId", candidate_id},
+                        {"snapshot", explanation.at("snapshotId")},
+                        {"mode", "dependents"},
+                        {"cursor", ownership_cursor}}));
         },
         -32602, "different hypothesis or dependency mode");
     const auto second_ownership_page =
         service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id},
+                                                            {"snapshot", explanation.at("snapshotId")},
                                                             {"mode", "ownership"},
                                                             {"cursor", ownership_cursor},
                                                             {"pageSize", std::int64_t{1}}}));
@@ -3547,6 +3626,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     auto following_ownership_cursor = second_ownership_page.at("nextCursor").string();
     while (!following_ownership_cursor.empty()) {
         const auto page = service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id},
+                                                                              {"snapshot", explanation.at("snapshotId")},
                                                                               {"mode", "ownership"},
                                                                               {"cursor", following_ownership_cursor},
                                                                               {"pageSize", std::int64_t{1}}}));
@@ -3563,14 +3643,18 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_NE(std::ranges::find(owned_graph_ids, graph_id), owned_graph_ids.end());
 
     const auto graph_premises_page =
-        service().handle("hypothesis/dependencies", object({{"hypothesisId", graph_id}, {"mode", "premises"}}));
+        service().handle("hypothesis/dependencies", object({{"hypothesisId", graph_id},
+                                                             {"snapshot", explanation.at("snapshotId")},
+                                                             {"mode", "premises"}}));
     ASSERT_EQ(graph_premises_page.at("items").array().size(), 1U);
     EXPECT_EQ(graph_premises_page.at("items").array().front().at("recordType").string(), "premiseRecipe");
     EXPECT_EQ(graph_premises_page.at("items").array().front().at("derivationId").string(),
               explanation_recipe.at("derivationId").string());
 
     const auto candidate_dependents_page =
-        service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id}, {"mode", "dependents"}}));
+        service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id},
+                                                             {"snapshot", explanation.at("snapshotId")},
+                                                             {"mode", "dependents"}}));
     std::vector<std::string> dependent_graph_ids;
     std::vector<std::string> dependent_derivation_ids;
     for (const auto& dependency : candidate_dependents_page.at("items").array()) {
@@ -3585,20 +3669,26 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/dependencies",
-                                    object({{"hypothesisId", candidate_id}, {"mode", "unknown"}}));
+                                    object({{"hypothesisId", candidate_id},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"mode", "unknown"}}));
         },
         -32602, "mode must be");
     expect_rpc_error(
         [&] {
             return service().handle(
                 "hypothesis/dependencies",
-                object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"cursor", "malformed"}}));
+                object({{"hypothesisId", candidate_id},
+                        {"snapshot", explanation.at("snapshotId")},
+                        {"mode", "ownership"},
+                        {"cursor", "malformed"}}));
         },
         -32602, "cursor is malformed");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/dependencies",
                                     object({{"hypothesisId", candidate_id},
+                                            {"snapshot", explanation.at("snapshotId")},
                                             {"mode", "ownership"},
                                             {"cursor", "hxd1." + std::to_string(explanation.at("revision").integer()) +
                                                            ".4.ownership." + candidate_id}}));
@@ -3608,20 +3698,28 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
         [&] {
             return service().handle(
                 "hypothesis/dependencies",
-                object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{0}}}));
+                object({{"hypothesisId", candidate_id},
+                        {"snapshot", explanation.at("snapshotId")},
+                        {"mode", "ownership"},
+                        {"pageSize", std::int64_t{0}}}));
         },
         -32602, "pageSize");
     expect_rpc_error(
         [&] {
             return service().handle(
                 "hypothesis/dependencies",
-                object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{65}}}));
+                object({{"hypothesisId", candidate_id},
+                        {"snapshot", explanation.at("snapshotId")},
+                        {"mode", "ownership"},
+                        {"pageSize", std::int64_t{65}}}));
         },
         -32602, "pageSize");
     expect_rpc_error(
         [&] {
             return service().handle("hypothesis/dependencies",
-                                    object({{"hypothesisId", "missing-hypothesis-id"}, {"mode", "ownership"}}));
+                                    object({{"hypothesisId", "missing-hypothesis-id"},
+                                            {"snapshot", explanation.at("snapshotId")},
+                                            {"mode", "ownership"}}));
         },
         -32602, "Unknown hypothesis ID");
 

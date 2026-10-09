@@ -3237,7 +3237,7 @@ public:
         }
         // Snapshot ABI repair must be able to distinguish an explicit user prototype from analyzer-derived guesses.
         signature.source = "user";
-        const core::contracts::CommandRequest request{
+        core::contracts::CommandRequest request{
             core::CommandId{"rpc-set-function-prototype-" + function_id + "-" +
                             std::to_string(context_.source_version())},
             core::ProjectId{context_.project_id},
@@ -3247,7 +3247,24 @@ public:
             core::contracts::ExecutionMode::inline_mode,
             core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
-        const auto committed = context_.facade->execute(request);
+        auto committed = context_.facade->execute(request);
+        constexpr std::size_t maximum_revision_conflict_retries = 3U;
+        std::size_t revision_conflict_retries{};
+        while (!committed && revision_conflict_retries < maximum_revision_conflict_retries &&
+               committed.error().message.find("Project revision changed before commit") != std::string::npos) {
+            // This RPC has no caller-supplied revision fence; retrying its unchanged explicit prototype is safe when
+            // a hypothesis delta wins the short interval between our fresh query and the project writer commit.
+            ++revision_conflict_retries;
+            telemetry::log(
+                telemetry::Severity::debug, "rpc",
+                "Retrying function prototype assignment after a concurrent project revision change",
+                std::array{telemetry::Field{"recode.rpc.method", std::string{"function/prototype/set"}},
+                           telemetry::Field{"recode.rpc.revision_conflict_retry",
+                                            static_cast<std::int64_t>(revision_conflict_retries)}});
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            request.expected_revision = context_.facade->query()->current_revision();
+            committed = context_.facade->execute(request);
+        }
         if (!committed)
             throw RpcError{-32602, committed.error().message};
         if (committed->status != core::contracts::CommandStatus::completed)

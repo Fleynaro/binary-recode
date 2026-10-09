@@ -3668,15 +3668,20 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     runtime->shutdown();
     const auto committed_history = read_project_event_history(config);
     ASSERT_TRUE(committed_history) << (committed_history ? "" : committed_history.error().message);
-    std::size_t post_cut_analysis_run_marker_count{};
+    std::vector<std::string> post_cut_analysis_run_markers;
     for (const auto& event : *committed_history) {
         if (event.global_sequence <= post_cut_analysis_first_sequence.value ||
             event.global_sequence > post_cut_analysis_last_sequence.value)
             continue;
         EXPECT_NE(event.event_type, "FunctionStateChanged")
             << "A post-cut legacy analyzer run cannot append a whole-body function snapshot";
-        if (event.event_type == "AnalysisRunStateChanged")
-            ++post_cut_analysis_run_marker_count;
+        if (event.event_type == "AnalysisRunStateChanged" && event.aggregate_id == post_cut_analysis->run.value()) {
+            // Match the returned run identity because commit can enqueue a distinct hypothesis-triggered delta as
+            // soon as the explicit full-profile call returns.
+            const auto fields = core::events::decode_fields(event.payload);
+            post_cut_analysis_run_markers.push_back(
+                event.aggregate_id + ":" + fields.at("status") + "@" + std::to_string(event.global_sequence));
+        }
         if (event.event_type == "FunctionMetadataStateChanged") {
             const auto fields = core::events::decode_fields(event.payload);
             EXPECT_EQ(fields.at("end"), "0");
@@ -3684,8 +3689,12 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
             EXPECT_EQ(fields.at("block_count"), "0");
         }
     }
-    EXPECT_EQ(post_cut_analysis_run_marker_count, 2U)
-        << "The inspected sequence interval must cover the completed post-cut analyzer run";
+    std::string marker_details;
+    for (const auto& marker : post_cut_analysis_run_markers)
+        marker_details += (marker_details.empty() ? "" : ", ") + marker;
+    EXPECT_EQ(post_cut_analysis_run_markers.size(), 2U)
+        << "Expected exactly one started/completed pair for the explicit post-cut analyzer run; observed ["
+        << marker_details << "]";
     std::error_code error;
     std::filesystem::remove_all(config.directory, error);
 }

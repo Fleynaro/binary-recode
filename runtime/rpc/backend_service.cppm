@@ -3544,25 +3544,63 @@ private:
 
     /// Runs the established full profile for a project reopened as analyzed.
     void run_native_analysis() {
-        run_native_analysis_impl(std::nullopt);
+        run_native_analysis_impl(std::nullopt, true);
     }
 
     /// Runs the user-selected native analyzer profile and commits its projection.
     /// @param options Options that configure how this operation runs.
     void run_native_analysis(legacy::AnalysisOptions options) {
-        run_native_analysis_impl(std::move(options));
+        run_native_analysis_impl(std::move(options), false);
     }
 
-    /// Retries native analysis once after a stale revision, preserving the requested profile.
+    /// Waits for a queued automatic delta only during reopen, and retries one stale revision without changing the profile.
     /// @param options Options that configure how this operation runs.
-    void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options) {
+    /// @param wait_for_automatic_delta Whether an initial reopen should wait for load-triggered native analysis to end.
+    /// @throws RpcError when analysis fails, or when an automatic delta does not release the run slot within 30 seconds.
+    void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options, bool wait_for_automatic_delta) {
         if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
-        auto analyzed = options ? project_state_.facade->analyze(*options) : project_state_.facade->analyze();
-        if (!analyzed && analyzed.error().message.find("revision changed") != std::string::npos)
-            analyzed = options ? project_state_.facade->analyze(*options) : project_state_.facade->analyze();
-        if (!analyzed)
-            throw RpcError{-32001, "Native analysis failed: " + analyzed.error().message};
+        telemetry::Span span{"rpc.backend.native_analysis", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        const auto active_delta_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        std::size_t attempt_count{};
+        bool stale_revision_retry_used{};
+        bool automatic_delta_wait_logged{};
+        for (;;) {
+            ++attempt_count;
+            auto analyzed = options ? project_state_.facade->analyze(*options) : project_state_.facade->analyze();
+            if (analyzed)
+                break;
+
+            const auto& failure = analyzed.error().message;
+            if (wait_for_automatic_delta && failure.find("Another project analysis run is still active") !=
+                                                std::string::npos) {
+                if (!automatic_delta_wait_logged) {
+                    // Loading can enqueue a native hypothesis delta before the persisted ready-mode profile starts.
+                    telemetry::log(telemetry::Severity::debug, "analysis",
+                                   "Waiting for load-triggered native analysis before the ready-mode profile",
+                                   std::array{telemetry::Field{"recode.analysis.retry_reason",
+                                                               std::string{"automatic_delta_active"}}});
+                    automatic_delta_wait_logged = true;
+                }
+                if (std::chrono::steady_clock::now() >= active_delta_deadline) {
+                    span.attribute("recode.analysis.attempt_count", static_cast<std::int64_t>(attempt_count));
+                    span.result("automatic_delta_timeout");
+                    throw RpcError{-32001, "Native analysis timed out waiting for load-triggered analysis: " + failure};
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                continue;
+            }
+            if (!stale_revision_retry_used && failure.find("revision changed") != std::string::npos) {
+                stale_revision_retry_used = true;
+                continue;
+            }
+            span.attribute("recode.analysis.attempt_count", static_cast<std::int64_t>(attempt_count));
+            span.fail("Native analysis failed");
+            throw RpcError{-32001, "Native analysis failed: " + failure};
+        }
+        span.attribute("recode.analysis.attempt_count", static_cast<std::int64_t>(attempt_count));
+        span.result(automatic_delta_wait_logged ? "completed_after_automatic_delta" : "completed");
         project_state_.analyzed = true;
         refresh_model();
         write_descriptor();

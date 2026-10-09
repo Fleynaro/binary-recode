@@ -800,10 +800,11 @@ struct GraphInvariantMutation final {
 }
 
 /// Reads the reviewed source-tree baseline for the complete graph invariant mutation matrix.
-/// @return Exact fixed UTF-8 report bytes, or no value when the baseline is missing or unreadable.
+/// @return Fixed UTF-8 report text with platform newline conversion, or no value when unavailable.
 [[nodiscard]] std::optional<std::string> read_graph_invariant_report() {
     const auto path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "high-pcode-invariants.md";
-    std::ifstream input(path, std::ios::binary);
+    // Text mode maps Git's Windows checkout line endings back to the renderer's canonical LF text.
+    std::ifstream input(path);
     if (!input)
         return std::nullopt;
     return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
@@ -870,10 +871,11 @@ struct GraphInvariantMutation final {
 }
 
 /// Reads the reviewed source-tree baseline for the pre-optimization storage-evidence contract.
-/// @return Exact fixed UTF-8 report bytes, or no value when the baseline is missing or unreadable.
+/// @return Fixed UTF-8 report text with platform newline conversion, or no value when unavailable.
 [[nodiscard]] std::optional<std::string> read_raw_low_pcode_report() {
     const auto path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "raw-low-pcode-evidence.md";
-    std::ifstream input(path, std::ios::binary);
+    // This Markdown contract uses text semantics, so checkout-only CRLF bytes must not change equality.
+    std::ifstream input(path);
     if (!input)
         return std::nullopt;
     return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
@@ -899,10 +901,11 @@ struct GraphInvariantMutation final {
 }
 
 /// Reads the reviewed source-tree baseline for exact native prototype-query capture.
-/// @return Exact fixed UTF-8 report bytes, or no value when the baseline is missing or unreadable.
+/// @return Fixed UTF-8 report text with platform newline conversion, or no value when unavailable.
 [[nodiscard]] std::optional<std::string> read_prototype_assumption_report() {
     const auto path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "prototype-assumptions.md";
-    std::ifstream input(path, std::ios::binary);
+    // Normalize only line delimiters; all provider assumptions and fingerprint characters remain compared exactly.
+    std::ifstream input(path);
     if (!input)
         return std::nullopt;
     return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
@@ -928,10 +931,11 @@ struct GraphInvariantMutation final {
 }
 
 /// Reads the reviewed baseline for native High CFG edge-condition provenance.
-/// @return Exact fixed UTF-8 report bytes, or no value when the baseline is missing or unreadable.
+/// @return Fixed UTF-8 report text with platform newline conversion, or no value when unavailable.
 [[nodiscard]] std::optional<std::string> read_branch_condition_report() {
     const auto path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "branch-condition-provenance.md";
-    std::ifstream input(path, std::ios::binary);
+    // The renderer emits LF; text mode removes only the checkout-specific CRLF conversion on Windows.
+    std::ifstream input(path);
     if (!input)
         return std::nullopt;
     return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
@@ -1193,7 +1197,8 @@ TEST(HighPcodeGraph, PreservesMemorySpaceSelectorsAndDecodesOlderOperations) {
     ASSERT_TRUE(generated.good());
     const auto baseline_path =
         std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "memory-space-provenance.md";
-    std::ifstream baseline(baseline_path, std::ios::binary);
+    // This reviewed Markdown report is compared as text so Windows checkout newlines cannot mask schema changes.
+    std::ifstream baseline(baseline_path);
     ASSERT_TRUE(baseline.good()) << "Reviewed memory-space report golden is missing: " << baseline_path.string();
     const std::string baseline_report{std::istreambuf_iterator<char>{baseline}, std::istreambuf_iterator<char>{}};
     EXPECT_EQ(generated_report, baseline_report) << "The complete generated report is in " << generated_path.string();

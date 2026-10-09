@@ -1,3 +1,4 @@
+// Module purpose: This module runs the native PE integration pipeline and writes its bounded Markdown golden report.
 module;
 
 #include <sqlite3.h>
@@ -18,6 +19,36 @@ namespace core = recode::core;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
 namespace workers = recode::runtime::workers;
+
+/// Waits until loading-triggered hypothesis deltas have left the project and worker queues idle.
+/// @param facade Open project facade whose lifecycle must return to ready before explicit analysis begins.
+/// @param worker_pool Runtime worker pool used to observe queued and deferred automatic work.
+/// @param timeout Maximum duration to wait for a stable idle state.
+/// @param stable_idle Required uninterrupted idle interval that covers a worker dequeue/status transition.
+/// @return True when the project remained ready with both worker queues empty for the requested interval.
+export [[nodiscard]] bool wait_for_project_analysis_quiescence(
+    const api::ProjectFacade& facade, const std::shared_ptr<workers::WorkerPool>& worker_pool,
+    std::chrono::milliseconds timeout = std::chrono::seconds{10},
+    std::chrono::milliseconds stable_idle = std::chrono::milliseconds{250}) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    auto idle_since = std::chrono::steady_clock::time_point{};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto ready = facade.state().status == project::ProjectStatus::ready;
+        const auto no_queued_work = worker_pool->queued() == 0U && worker_pool->deferred() == 0U;
+        if (ready && no_queued_work) {
+            // A just-dequeued automatic job is absent from both queues, so require a quiet interval after status settles.
+            if (idle_since == std::chrono::steady_clock::time_point{})
+                idle_since = now;
+            if (now - idle_since >= stable_idle)
+                return true;
+        } else {
+            idle_since = {};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return false;
+}
 
 /// Bounds every potentially large section of a golden report and supplies the
 /// per-test seed used by deterministic random sampling.
@@ -656,8 +687,16 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     project::ProjectConfig config;
     config.id = core::ProjectId{"architecture-integration"};
     config.directory = directory;
+    // Let the PE loader compute the fixture digest from the exact source bytes instead of pinning a placeholder hash.
     config.primary_artifact = core::BinaryArtifact{
-        core::ArtifactId{"integration-input"}, "fixture.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
+        .id = core::ArtifactId{"integration-input"},
+        .display_name = "fixture.exe",
+        .format = "PE",
+        .locator = fixture.string(),
+        .byte_size = 0U,
+        .sha256 = {},
+        .architecture_hint = "x86-64",
+        .primary = true};
     config.sleigh_specification = sla;
     auto runtime = std::make_shared<project::RuntimeCore>(project::RuntimeConfig{workers::WorkerPoolConfig{2, 64}});
     auto facade = api::ProjectFacade::open(runtime, config);
@@ -666,9 +705,13 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     const auto loaded = (*facade)->load();
     if (!loaded)
         return std::unexpected("ProjectFacade::load failed: " + loaded.error().message);
+    if (!wait_for_project_analysis_quiescence(**facade, runtime->workers()))
+        return std::unexpected("Loading-triggered analysis did not return to a stable idle state");
     const auto analyzed = (*facade)->analyze();
     if (!analyzed)
         return std::unexpected("ProjectFacade::analyze failed: " + analyzed.error().message);
+    if (!wait_for_project_analysis_quiescence(**facade, runtime->workers()))
+        return std::unexpected("Analysis-triggered hypothesis deltas did not return to a stable idle state");
     const auto query = (*facade)->query();
     if (!query)
         return std::unexpected("ProjectFacade returned a null project query");
