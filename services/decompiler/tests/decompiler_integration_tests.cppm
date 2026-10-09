@@ -24,6 +24,363 @@ namespace recode::decompiler::tests {
 using namespace recode::decompiler::test_support;
 namespace report = recode::decompiler::report;
 namespace low_pcode = recode::core::low_pcode;
+using PcodeOp = recode::core::PcodeOp;
+using StorageLocation = recode::core::StorageLocation;
+
+
+/// Builds a generic 64-bit provider architecture with separate code and data spaces.
+/// @param big_endian Whether data loads, stores, and memory metadata use big-endian byte order.
+/// @return An architecture with explicit argument, return, stack, and scratch storage for direct Low P-Code tests.
+[[nodiscard]] static ArchitectureDescription advanced_low_pcode_architecture(bool big_endian = false) {
+    ArchitectureDescription architecture;
+    architecture.name = "generic-64-low-pcode";
+    architecture.calling_convention = "generic_lowpcode_cc";
+    architecture.default_calling_convention = "generic_lowpcode_cc";
+    architecture.pointer_size = 8;
+    architecture.code_space = "program";
+    architecture.data_space = "data";
+    architecture.stack_register = "SP";
+    architecture.wchar_size = 4;
+    architecture.spaces = {
+        SpaceDescription{"program", 8, 1, big_endian, 2, 0, true},
+        SpaceDescription{"data", 8, 1, big_endian, 3, 0, true},
+        SpaceDescription{"registers", 8, 1, false, 4, 0, true},
+    };
+    architecture.registers = {
+        RegisterDescription{"RRET", Storage{"registers", 0, 8}},
+        RegisterDescription{"SP", Storage{"registers", 8, 8}},
+        RegisterDescription{"A0", Storage{"registers", 0x10, 8}},
+        RegisterDescription{"A1", Storage{"registers", 0x18, 8}},
+        RegisterDescription{"A2", Storage{"registers", 0x20, 8}},
+        RegisterDescription{"A3", Storage{"registers", 0x28, 8}},
+        RegisterDescription{"SAVED", Storage{"registers", 0x30, 8}},
+        RegisterDescription{"PTR_SAVED", Storage{"registers", 0x38, 8}},
+    };
+    // Named eight-byte slots expose partial-width writes without machine-specific register aliases.
+    for (std::uint64_t offset = 0x40; offset < 0x240; offset += 8) {
+        architecture.registers.push_back(
+            RegisterDescription{"V" + std::to_string(offset), Storage{"registers", offset, 8}});
+    }
+    return architecture;
+}
+
+/// Holds provider-only operations and resolves symbolic branches to code-space addresses.
+class AdvancedLowPcodeProgram final {
+public:
+    /// Starts a deterministic sequence of one-byte synthetic instruction records.
+    /// @param entry Address of the first record; each added operation advances by one byte.
+    /// @param code_space Name of the architecture's code address space.
+    explicit AdvancedLowPcodeProgram(std::uint64_t entry, std::string code_space = "program")
+        : entry_(entry), code_space_(std::move(code_space)) {}
+
+    /// Associates a unique label with the next instruction record.
+    /// @param name Block identifier referenced by a branch.
+    /// @throws std::invalid_argument when the same label is declared more than once.
+    void label(std::string_view name) {
+        if (!labels_.emplace(std::string(name), operations_.size()).second) {
+            throw std::invalid_argument("Advanced Low P-Code label was declared twice");
+        }
+    }
+
+    /// Converts a previously declared label into its synthetic code-space address.
+    /// @param name Label whose instruction address is needed by a test-owned read-only jump table.
+    /// @return Address of the first provider record associated with `name`.
+    /// @throws std::invalid_argument when the label has no instruction inside the program.
+    [[nodiscard]] std::uint64_t address_for_label(std::string_view name) const {
+        const auto position = labels_.find(name);
+        // An indirect table must never encode a dangling or end-exclusive block address.
+        if (position == labels_.end() || position->second >= operations_.size()) {
+            throw std::invalid_argument("Advanced Low P-Code label has no instruction address");
+        }
+        return entry_ + position->second;
+    }
+
+    /// Adds one p-code operation as one provider record.
+    /// @param operation Canonical operation supplied directly to the native decompiler.
+    /// @param assembly Optional readable scenario description stored with the input.
+    /// @throws std::overflow_error if its synthetic source address would wrap.
+    void add(PcodeOp operation, std::string assembly = {}) {
+        // Every record gets a unique byte address so native branch targets can be resolved without a decoder.
+        if (entry_ > std::numeric_limits<std::uint64_t>::max() - operations_.size()) {
+            throw std::overflow_error("Advanced Low P-Code instruction address would overflow");
+        }
+        const std::uint64_t address = entry_ + operations_.size();
+        if (assembly.empty()) {
+            assembly = std::string(pcode_opcode_name(operation.opcode));
+        }
+        operations_.emplace_back(
+            Instruction{address, 1, "LOW_PCODE", std::move(assembly), {std::move(operation)}});
+    }
+
+    /// Adds an unconditional transfer that is resolved when finish is called.
+    /// @param target Destination label.
+    /// @throws std::invalid_argument from finish if the target label is absent or outside the program.
+    void branch(std::string_view target) {
+        add_branch_fixup(low_pcode::BRANCH(low_pcode::constant(placeholder, 8)), target);
+    }
+
+    /// Adds a conditional transfer; the next provider record remains its false fallthrough.
+    /// @param target Destination label selected by a nonzero condition.
+    /// @param condition One-byte condition varnode.
+    /// @throws std::invalid_argument from finish if the target label is absent or outside the program.
+    void cbranch(std::string_view target, StorageLocation condition) {
+        add_branch_fixup(low_pcode::CBRANCH(low_pcode::constant(placeholder, 8), std::move(condition)), target);
+    }
+
+    /// Reports the number of emitted provider instruction records.
+    /// @return Instruction count for FunctionDescription's exclusive end address.
+    [[nodiscard]] std::size_t instruction_count() const noexcept {
+        return operations_.size();
+    }
+
+    /// Patches every symbolic label and returns the provider instructions.
+    /// @return Ordered instructions with code-space branch targets.
+    /// @throws std::invalid_argument if any branch fixup has no in-range label.
+    [[nodiscard]] std::vector<Instruction> finish() const {
+        std::vector<Instruction> result = operations_;
+        for (const BranchFixup& fixup : fixups_) {
+            const auto position = labels_.find(fixup.target);
+            // Reject incomplete labels rather than silently routing a test block into another provider range.
+            if (position == labels_.end() || position->second >= result.size()) {
+                throw std::invalid_argument("Advanced Low P-Code branch target is missing or outside the body");
+            }
+            result.at(fixup.instruction).pcode.front().inputs.at(fixup.input) =
+                StorageLocation{code_space_, entry_ + position->second, 8};
+        }
+        return result;
+    }
+
+private:
+    /// Placeholder immediate that is replaced before provider construction.
+    static constexpr std::uint64_t placeholder = std::numeric_limits<std::uint64_t>::max();
+    /// Identifies one branch target awaiting label resolution.
+    struct BranchFixup {
+        /// Instruction record containing the branch.
+        std::size_t instruction;
+        /// Target operand index within the branch.
+        std::size_t input;
+        /// Name resolved against the program's label table.
+        std::string target;
+    };
+    /// First synthetic instruction address.
+    std::uint64_t entry_;
+    /// Address-space name used by resolved branch operands.
+    std::string code_space_;
+    /// Ordered scripted instructions, one operation per record.
+    std::vector<Instruction> operations_;
+    /// Mapping from a block label to its instruction index.
+    std::map<std::string, std::size_t, std::less<>> labels_;
+    /// Unresolved branch target operands.
+    std::vector<BranchFixup> fixups_;
+
+    /// Appends a branch and remembers its placeholder input.
+    /// @param operation Branch operation whose first operand is a temporary constant.
+    /// @param target Block label to resolve after all instructions are known.
+    void add_branch_fixup(PcodeOp operation, std::string_view target) {
+        const std::size_t instruction = operations_.size();
+        add(std::move(operation));
+        fixups_.push_back(BranchFixup{instruction, 0, std::string(target)});
+    }
+};
+
+/// Owns a native result together with providers needed for its deterministic golden report.
+/// This keeps provider metadata alive while a report serializes the exact direct Low P-Code input and analysis output.
+struct AdvancedLowPcodeRun {
+    /// Providers that supplied Low P-Code, memory and metadata.
+    ProviderContext providers;
+    /// Raw, High, control-flow and C artifacts from native analysis.
+    DecompilationResult result;
+    /// Program entry printed into the report.
+    std::uint64_t entry{};
+    /// Number of one-operation input records offered to the provider.
+    std::size_t input_operation_count{};
+};
+
+/// Runs a direct provider program through the generic 64-bit architecture.
+/// @param entry Code-space address assigned to the program's first operation.
+/// @param program Ordered test-authored Low P-Code and symbolic branch labels.
+/// @param function_name Source-level function name passed to native analysis.
+/// @param providers Types, prototypes, symbols, flow facts, or caller-supplied memory used by this scenario.
+/// @param big_endian Selects target memory byte order for endian-specific scenarios.
+/// @param volatile_ranges Default-memory ranges whose accesses retain volatile side effects.
+/// @return Completed native artifacts and their provider context, or no value after reporting a provider/native error.
+[[nodiscard]] static std::optional<AdvancedLowPcodeRun>
+run_advanced_low_pcode(std::uint64_t entry, AdvancedLowPcodeProgram program, std::string function_name,
+                       ProviderContext providers, bool big_endian = false,
+                       std::vector<MemoryRangeDescription> volatile_ranges = {}) {
+    std::vector<Instruction> instructions;
+    try {
+        instructions = program.finish();
+    } catch (const std::exception& error) {
+        ADD_FAILURE() << "Invalid test-owned Low P-Code program: " << error.what();
+        return std::nullopt;
+    }
+    const std::size_t operation_count = instructions.size();
+    providers.pcode = std::make_shared<ScriptedPcodeProvider>(instructions);
+    if (!providers.memory) {
+        providers.memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>(0x4000), std::move(volatile_ranges));
+    }
+    try {
+        Decompiler decompiler(advanced_low_pcode_architecture(big_endian), providers);
+        auto result =
+            decompiler.decompile(FunctionDescription{std::move(function_name), entry, entry + operation_count});
+        return AdvancedLowPcodeRun{std::move(providers), std::move(result), entry, operation_count};
+    } catch (const ghidra::LowlevelError& error) {
+        // Preserve the native diagnostic so a malformed test input is distinguishable from an output assertion.
+        ADD_FAILURE() << "Native analysis rejected direct Low P-Code: " << error.explain;
+    } catch (const std::exception& error) {
+        // Include provider exceptions in the owning test rather than terminating the test executable.
+        ADD_FAILURE() << "Direct Low P-Code decompilation failed: " << error.what();
+    }
+    return std::nullopt;
+}
+
+
+/// Counts a canonical opcode in materialized provider instructions.
+/// @param result Native result whose raw source operations are inspected.
+/// @param opcode Operation family whose presence is part of this test's input contract.
+/// @param minimum_count Smallest number of occurrences required after provider materialization.
+/// @return No value; records a GoogleTest expectation when the count is too small.
+static void expect_raw_opcode(const DecompilationResult& result, PcodeOpcode opcode, std::size_t minimum_count) {
+    std::size_t actual_count = 0;
+    for (const Instruction& instruction : result.raw_instructions) {
+        actual_count += static_cast<std::size_t>(
+            std::ranges::count(instruction.pcode, opcode, &PcodeOperation::opcode));
+    }
+    EXPECT_GE(actual_count, minimum_count) << "P-Code opcode " << pcode_opcode_name(opcode);
+}
+
+/// Checks complete artifacts, one required C contract and a complete per-case golden report.
+/// @param run Native artifacts and the still-live providers used to construct the case.
+/// @param report_name Stable filename stem for the complete Markdown golden.
+/// @param function_name Expected source function identifier retained in generated C.
+/// @param description Human-readable summary embedded in the report.
+/// @param required_c C fragments that protect this scenario's key source-level structure.
+/// @return No value; writes the generated report and records any artifact or contract mismatches as test failures.
+static void expect_advanced_low_pcode_report(const AdvancedLowPcodeRun& run, std::string report_name,
+                                             std::string function_name, std::string description,
+                                             std::initializer_list<std::string_view> required_c) {
+    expect_complete_analysis(run.result);
+    EXPECT_LE(run.result.raw_instructions.size(), run.input_operation_count);
+    expect_contains(run.result.c_source, function_name);
+    for (const std::string_view token : required_c) {
+        expect_contains(run.result.c_source, token);
+    }
+    report::verify_function_report(std::move(report_name), std::move(description),
+                                   "Direct generic 64-bit P-Code provider; Sleigh was bypassed", run.entry, {},
+                                   run.providers, run.result, true);
+}
+
+
+/// Builds scalar types shared by the advanced generic 64-bit fixtures.
+/// @return A fresh set of integer, floating-point, pointer, and common composite types for one provider context.
+[[nodiscard]] static std::vector<TypeDescription> advanced_common_types() {
+    auto types = composite_types();
+    types.push_back(integer_type("uint64_t", 8, false));
+    types.push_back(integer_type("uint16_t", 2, false));
+    types.push_back(integer_type("uint8_t", 1, false));
+    types.push_back(integer_type("int8_t", 1, true));
+    types.push_back(integer_type("int64_t", 8, true));
+    types.push_back(floating_type("float64", 8));
+    types.push_back(pointer_type("uint8_t *", "uint8_t"));
+    types.push_back(pointer_type("uint16_t *", "uint16_t"));
+    types.push_back(pointer_type("uint32_t *", "uint32"));
+    types.push_back(pointer_type("uint64_t *", "uint64_t"));
+    types.push_back(pointer_type("int32_t *", "int32"));
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(pointer_type("float64 *", "float64"));
+    return types;
+}
+
+/// Creates generic register locations while retaining default widths when copied into fixture-local aliases.
+struct AdvancedRegisterBuilder final {
+    /// Builds one register-space varnode for the generic test architecture.
+    /// @param offset Byte offset of the register in the architecture's register space.
+    /// @param size Width in bytes; defaults to one full generic register.
+    /// @return A provider storage location in the test architecture's register space.
+    [[nodiscard]] StorageLocation operator()(std::uint64_t offset, std::uint32_t size = 8) const {
+        return low_pcode::reg(offset, size, "registers");
+    }
+};
+
+/// Creates constant locations while retaining default widths when copied into fixture-local aliases.
+struct AdvancedConstantBuilder final {
+    /// Builds one constant-space varnode with an optional explicit operand width.
+    /// @param value Unsigned bit pattern represented by the constant offset.
+    /// @param size Width in bytes; defaults to the generic pointer width.
+    /// @return A constant-space storage location consumable by Low P-Code operations.
+    [[nodiscard]] StorageLocation operator()(std::uint64_t value, std::uint32_t size = 8) const {
+        return low_pcode::constant(value, size);
+    }
+};
+
+/// Callable register builder shared by the hand-authored advanced fixtures.
+static constexpr AdvancedRegisterBuilder advanced_reg{};
+/// Callable immediate builder shared by the hand-authored advanced fixtures.
+static constexpr AdvancedConstantBuilder advanced_const{};
+
+/// Creates an expression temporary of a specified byte width.
+/// @param offset Byte offset in the p-code unique address space.
+/// @param size Temporary width in bytes.
+/// @return A canonical unique-space varnode.
+[[nodiscard]] static StorageLocation advanced_unique(std::uint64_t offset, std::uint32_t size) {
+    return low_pcode::unique(offset, size);
+}
+
+/// Creates explicit prototype parameter storage from compact fixture rows.
+/// @param rows Ordered tuples of source name, type spelling, register offset, and storage width.
+/// @return Provider parameter records bound to the generic register space.
+[[nodiscard]] static std::vector<PrototypeParameterDescription>
+advanced_parameters(std::initializer_list<std::tuple<std::string, std::string, std::uint64_t, std::uint32_t>> rows) {
+    std::vector<PrototypeParameterDescription> parameters;
+    parameters.reserve(rows.size());
+    for (const auto& [name, type, offset, size] : rows) {
+        parameters.push_back(parameter(name, type, Storage{"registers", offset, size}));
+    }
+    return parameters;
+}
+
+/// Composes an entry prototype and zero or more direct-callee prototypes for one fixture.
+/// @param entry Address keyed to the function being decompiled.
+/// @param return_type Named return type of the entry function.
+/// @param return_storage ABI location holding the entry function's scalar or pointer result.
+/// @param parameters Ordered named input parameters with explicit generic-register storage.
+/// @param types All types resolvable by this scenario, including any function-specific composites.
+/// @param callees Address-keyed prototypes for direct calls referenced by the p-code.
+/// @param symbols Named functions and data objects visible to the native emitter.
+/// @param locals Explicit named local variables keyed by function address.
+/// @return A populated provider context for the entry and any direct callees.
+[[nodiscard]] static ProviderContext advanced_metadata(
+    std::uint64_t entry, std::string return_type, Storage return_storage,
+    std::vector<PrototypeParameterDescription> parameters, std::vector<TypeDescription> types,
+    std::vector<std::pair<std::uint64_t, PrototypeDescription>> callees = {},
+    std::vector<SymbolDescription> symbols = {},
+    std::vector<std::pair<std::uint64_t, std::vector<VariableDescription>>> locals = {}) {
+    std::vector<std::pair<std::uint64_t, PrototypeDescription>> prototypes;
+    prototypes.emplace_back(entry, make_prototype("generic_lowpcode_cc", std::move(return_type),
+                                                 std::move(return_storage), std::move(parameters)));
+    prototypes.insert(prototypes.end(), std::make_move_iterator(callees.begin()),
+                      std::make_move_iterator(callees.end()));
+    return make_metadata(std::move(symbols), std::move(types), std::move(prototypes), std::move(locals));
+}
+
+/// Emits an operation with an output and ordered inputs, including opcodes without named builder wrappers.
+/// @param opcode Canonical Low P-Code operation identifier.
+/// @param output Destination varnode written by the operation.
+/// @param inputs Ordered input varnodes consumed by the operation.
+/// @return One canonical operation record with the supplied operands.
+[[nodiscard]] static PcodeOp advanced_operation(PcodeOpcode opcode, StorageLocation output,
+                                                std::initializer_list<StorageLocation> inputs) {
+    return low_pcode::operation(opcode, std::move(output), inputs);
+}
+
+/// Emits one side-effect or flow operation with no output.
+/// @param opcode Canonical Low P-Code operation identifier, such as CALL or BRANCHIND.
+/// @param inputs Ordered inputs consumed by the side effect or control transfer.
+/// @return One canonical no-output operation record.
+[[nodiscard]] static PcodeOp advanced_effect(PcodeOpcode opcode, std::initializer_list<StorageLocation> inputs) {
+    return low_pcode::operation(opcode, std::nullopt, inputs);
+}
 
 /// Verifies that typed parameters and a mixed arithmetic Low P-Code stream pass directly to native analysis.
 /// The provider supplies COPY, arithmetic, comparison, extension, and return operations as one source record,
@@ -140,6 +497,1211 @@ TEST(DecompilerLowPcode, DecompilesLoadAndStoreDirectly) {
     report::verify_function_report("DirectLowPcodeLoadStoreEndToEnd",
                                    "Hand-authored Low P-Code memory operations passed directly to native analysis.",
                                    "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
+/// Verifies that a condition in direct Low P-Code selects between two independently terminating paths.
+/// The single provider record has an internal relative CBRANCH whose sequence offset targets the second arm;
+/// the false arm falls through. Distinct return values ensure native flow recovery preserves both outcomes.
+TEST(DecompilerLowPcode, DirectRelativeBranchDiamond) {
+    constexpr std::uint64_t entry = 0x4300;
+    std::vector<PcodeOperation> operations{
+        low_pcode::INT_NOTEQUAL(low_pcode::unique(0x00, 1), low_pcode::reg(0x08, 8), low_pcode::constant(0, 8)),
+        // The relative offset is measured in p-code sequence slots: operation 1 + 3 targets operation 4.
+        low_pcode::CBRANCH(low_pcode::constant(3, 8), low_pcode::unique(0x00, 1)),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::constant(5, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::constant(9, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    ProviderContext providers;
+    providers.pcode = std::make_shared<ScriptedPcodeProvider>(std::vector<Instruction>{
+        Instruction{entry, 1, "LOW_PCODE", "conditional branch diamond", std::move(operations)}});
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    const ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint64_t", 8, false))
+            .prototype(entry, make_prototype("__cdecl", "uint64_t", storage("register", 0, 8),
+                                             {parameter("condition", "uint64_t", storage("register", 8, 8))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"pcode_branch_diamond", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    const auto& raw = result.raw_instructions.front().pcode;
+    ASSERT_EQ(raw.size(), 6U);
+    EXPECT_EQ(raw[1].opcode, PcodeOpcode::cbranch);
+    ASSERT_EQ(raw[1].inputs.size(), 2U);
+    EXPECT_EQ(raw[1].inputs[0].offset, 3U);
+    EXPECT_EQ(raw[1].inputs[1].size, 1U);
+    expect_contains(result.control_flow, "If");
+    expect_function_body_contains(result, "pcode_branch_diamond", "if");
+    expect_function_body_contains(result, "pcode_branch_diamond", "5");
+    expect_function_body_contains(result, "pcode_branch_diamond", "9");
+    report::verify_function_report("DirectLowPcodeBranchDiamond",
+                                   "A direct Low P-Code conditional sequence branch preserves both return arms.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
+/// Verifies a byte extraction that straddles the 64-bit boundary of a 128-bit PIECE value.
+/// The SUBPIECE offset is seven bytes, so the returned 64-bit window combines the low operand's last byte
+/// with the high operand's lower seven bytes. Checking both named inputs and the full report protects that
+/// byte-order and truncation boundary without depending on a particular C printer's parentheses.
+TEST(DecompilerLowPcode, SubpieceCrossesPieceBoundary) {
+    constexpr std::uint64_t entry = 0x4400;
+    std::vector<PcodeOperation> operations{
+        low_pcode::PIECE(low_pcode::unique(0x20, 16), low_pcode::reg(0x08, 8), low_pcode::reg(0x10, 8)),
+        low_pcode::SUBPIECE(low_pcode::unique(0x30, 8), low_pcode::unique(0x20, 16), low_pcode::constant(7, 8)),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::unique(0x30, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    ProviderContext providers;
+    providers.pcode = std::make_shared<ScriptedPcodeProvider>(
+        std::vector<Instruction>{Instruction{entry, 1, "LOW_PCODE", "PIECE / SUBPIECE boundary", std::move(operations)}});
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    const ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint64_t", 8, false))
+            .prototype(entry, make_prototype("__cdecl", "uint64_t", storage("register", 0, 8),
+                                             {parameter("high", "uint64_t", storage("register", 8, 8)),
+                                              parameter("low", "uint64_t", storage("register", 0x10, 8))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"pcode_subpiece_boundary", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    const auto& raw = result.raw_instructions.front().pcode;
+    ASSERT_EQ(raw.size(), 4U);
+    ASSERT_TRUE(raw[0].output.has_value());
+    EXPECT_EQ(raw[0].opcode, PcodeOpcode::piece);
+    EXPECT_EQ(raw[0].output->size, 16U);
+    ASSERT_EQ(raw[0].inputs.size(), 2U);
+    EXPECT_EQ(raw[0].inputs[0].size, 8U);
+    EXPECT_EQ(raw[0].inputs[1].size, 8U);
+    ASSERT_TRUE(raw[1].output.has_value());
+    EXPECT_EQ(raw[1].opcode, PcodeOpcode::subpiece);
+    EXPECT_EQ(raw[1].output->size, 8U);
+    ASSERT_EQ(raw[1].inputs.size(), 2U);
+    EXPECT_EQ(raw[1].inputs[0].size, 16U);
+    EXPECT_EQ(raw[1].inputs[1].offset, 7U);
+    expect_function_body_contains(result, "pcode_subpiece_boundary", "high");
+    expect_function_body_contains(result, "pcode_subpiece_boundary", "low");
+    report::verify_function_report("DirectLowPcodeSubpieceBoundary",
+                                   "A direct Low P-Code SUBPIECE window crosses the join between two 64-bit inputs.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
+/// Verifies unsigned addition keeps its one-byte result width at the provider boundary.
+/// The byte-sized destination forces modulo-256 truncation in Low P-Code itself, rather than relying only on
+/// assignment to a narrow C return type after a wider addition has already occurred.
+TEST(DecompilerLowPcode, NarrowUnsignedAdditionKeepsByteWidth) {
+    constexpr std::uint64_t entry = 0x4500;
+    std::vector<PcodeOperation> operations{
+        low_pcode::INT_ADD(low_pcode::unique(0x00, 1), low_pcode::reg(0x08, 1), low_pcode::constant(1, 1)),
+        low_pcode::COPY(low_pcode::reg(0x00, 1), low_pcode::unique(0x00, 1)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    ProviderContext providers;
+    providers.pcode = std::make_shared<ScriptedPcodeProvider>(std::vector<Instruction>{
+        Instruction{entry, 1, "LOW_PCODE", "one-byte unsigned increment", std::move(operations)}});
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    const ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint8_t", 1, false))
+            .prototype(entry, make_prototype("__cdecl", "uint8_t", storage("register", 0, 1),
+                                             {parameter("value", "uint8_t", storage("register", 8, 1))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"pcode_byte_increment", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    const auto& raw = result.raw_instructions.front().pcode;
+    ASSERT_EQ(raw.size(), 3U);
+    ASSERT_TRUE(raw[0].output.has_value());
+    EXPECT_EQ(raw[0].opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(raw[0].output->size, 1U);
+    ASSERT_EQ(raw[0].inputs.size(), 2U);
+    EXPECT_EQ(raw[0].inputs[0].size, 1U);
+    EXPECT_EQ(raw[0].inputs[1].size, 1U);
+    ASSERT_TRUE(raw[1].output.has_value());
+    EXPECT_EQ(raw[1].output->size, 1U);
+    ASSERT_EQ(raw[1].inputs.size(), 1U);
+    EXPECT_EQ(raw[1].inputs[0].size, 1U);
+    expect_function_body_contains(result, "pcode_byte_increment", "value");
+    expect_function_body_contains(result, "pcode_byte_increment", "return");
+    report::verify_function_report("DirectLowPcodeByteIncrement",
+                                   "A direct one-byte unsigned addition retains modulo-256 result width.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
+
+/// Places a scalar into the declared generic return register and terminates the current Low P-Code path.
+/// @param program Program receiving the return-value copy and RETURN operation.
+/// @param value Value whose width and bits become the function result.
+/// @return No value; the function appends its result-register copy and terminal operation to `program`.
+static void advanced_return(AdvancedLowPcodeProgram& program, StorageLocation value) {
+    program.add(low_pcode::COPY(Storage{"registers", 0, value.size}, value));
+    program.add(low_pcode::RETURN(low_pcode::constant(0, 8)));
+}
+
+/// Tests an irreducible component that can be entered at A, B or C and exits only after its budget runs out.
+TEST(DecompilerLowPcode, AdvancedIrreducibleThreeEntryStateMachine) {
+    constexpr std::uint64_t entry = 0x8000;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage state = r(0x80, 4), left = r(0x88, 4), start = r(0x90, 4), bit = r(0x98, 4);
+    const Storage condition = r(0xa0, 1);
+    p.label("entry");
+    p.add(low_pcode::COPY(state, r(0x10, 4)));
+    p.add(low_pcode::COPY(left, r(0x18, 4)));
+    p.add(low_pcode::INT_AND(start, r(0x20, 4), k(3, 4)));
+    p.add(low_pcode::INT_EQUAL(condition, start, k(0, 4)));
+    p.cbranch("A", condition);
+    p.add(low_pcode::INT_EQUAL(condition, start, k(1, 4)));
+    p.cbranch("B", condition);
+    p.branch("C");
+    p.label("A");
+    p.add(low_pcode::INT_EQUAL(condition, left, k(0, 4)));
+    p.cbranch("done", condition);
+    p.add(low_pcode::INT_SUB(left, left, k(1, 4)));
+    p.add(low_pcode::INT_XOR(state, state, k(1, 4)));
+    p.add(low_pcode::INT_AND(bit, state, k(1, 4)));
+    p.add(low_pcode::INT_NOTEQUAL(condition, bit, k(0, 4)));
+    p.cbranch("B", condition);
+    p.branch("C");
+    p.label("B");
+    p.add(low_pcode::INT_EQUAL(condition, left, k(0, 4)));
+    p.cbranch("done", condition);
+    p.add(low_pcode::INT_SUB(left, left, k(1, 4)));
+    p.add(low_pcode::INT_ADD(state, state, k(3, 4)));
+    p.add(low_pcode::INT_AND(bit, state, k(3, 4)));
+    p.add(low_pcode::INT_EQUAL(condition, bit, k(0, 4)));
+    p.cbranch("C", condition);
+    p.branch("A");
+    p.label("C");
+    p.add(low_pcode::INT_EQUAL(condition, left, k(0, 4)));
+    p.cbranch("done", condition);
+    p.add(low_pcode::INT_SUB(left, left, k(1, 4)));
+    p.add(low_pcode::INT_MULT(state, state, k(5, 4)));
+    p.add(low_pcode::INT_ADD(state, state, k(7, 4)));
+    p.add(low_pcode::INT_AND(bit, state, k(0x80000000, 4)));
+    p.add(low_pcode::INT_NOTEQUAL(condition, bit, k(0, 4)));
+    p.cbranch("A", condition);
+    p.branch("B");
+    p.label("done");
+    p.add(low_pcode::COPY(r(0, 4), state));
+    p.add(low_pcode::RETURN(k(0, 8)));
+
+    auto metadata = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"seed", "uint32", 0x10, 4}, {"budget", "uint32", 0x18, 4},
+                             {"selector", "uint32", 0x20, 4}}),
+        advanced_common_types());
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "irreducible_state_machine", std::move(metadata));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedIrreducibleThreeEntryStateMachine",
+                                     "irreducible_state_machine",
+                                     "A three-entry irreducible Low P-Code loop with a wrapping state and bounded exit.",
+                                     {"irreducible_state_machine", "return"});
+    expect_raw_opcode(run->result, PcodeOpcode::cbranch, 8);
+    expect_raw_opcode(run->result, PcodeOpcode::int_mult, 1);
+}
+
+/// Verifies cyclic three-value heritage across two distinct loop latches.
+TEST(DecompilerLowPcode, AdvancedCyclicPhiPermutationWithTwoLatches) {
+    constexpr std::uint64_t entry = 0x8200;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage a = r(0x80, 4), b = r(0x88, 4), d = r(0x90, 4), old = advanced_unique(0, 4);
+    const Storage count = r(0x98, 4), condition = r(0xa0, 1), bit = r(0xa8, 4);
+    p.label("entry");
+    p.add(low_pcode::COPY(a, r(0x10, 4)));
+    p.add(low_pcode::COPY(b, r(0x18, 4)));
+    p.add(low_pcode::COPY(d, r(0x20, 4)));
+    p.add(low_pcode::COPY(count, r(0x28, 4)));
+    p.branch("head");
+    p.label("head");
+    p.add(low_pcode::INT_EQUAL(condition, count, k(0, 4)));
+    p.cbranch("done", condition);
+    p.add(low_pcode::COPY(old, a));
+    p.add(low_pcode::COPY(a, b));
+    p.add(low_pcode::COPY(b, d));
+    p.add(low_pcode::COPY(d, old));
+    p.add(low_pcode::INT_SUB(count, count, k(1, 4)));
+    p.add(low_pcode::INT_AND(bit, a, k(1, 4)));
+    p.add(low_pcode::INT_NOTEQUAL(condition, bit, k(0, 4)));
+    p.cbranch("odd_latch", condition);
+    p.label("even_latch");
+    p.add(low_pcode::INT_ADD(d, d, b));
+    p.branch("head");
+    p.label("odd_latch");
+    p.add(low_pcode::INT_XOR(b, b, a));
+    p.branch("head");
+    p.label("done");
+    const Storage out = r(0x30), address = advanced_unique(0x20, 8);
+    p.add(low_pcode::COPY(address, out));
+    p.add(low_pcode::STORE(address, a, "data"));
+    p.add(low_pcode::INT_ADD(address, address, k(4)));
+    p.add(low_pcode::STORE(address, b, "data"));
+    p.add(low_pcode::INT_ADD(address, address, k(4)));
+    p.add(low_pcode::STORE(address, d, "data"));
+    advanced_return(p, a);
+    TypeDescription triple;
+    triple.name = "Triple";
+    triple.size = 12;
+    triple.declaration = "struct Triple { uint32_t a; uint32_t b; uint32_t d; };";
+    triple.kind = TypeKind::structure;
+    triple.signed_value = false;
+    triple.fields = {{"a", "uint32", 0}, {"b", "uint32", 4}, {"d", "uint32", 8}};
+    auto types = advanced_common_types();
+    types.push_back(triple);
+    types.push_back(pointer_type("Triple *", "Triple"));
+    auto metadata = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"a", "uint32", 0x10, 4}, {"b", "uint32", 0x18, 4},
+                             {"d", "uint32", 0x20, 4}, {"count", "uint32", 0x28, 4},
+                             {"out", "Triple *", 0x30, 8}}),
+        std::move(types));
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "cyclic_permutation", std::move(metadata));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedCyclicPhiPermutationWithTwoLatches",
+                                     "cyclic_permutation",
+                                     "A cyclic register permutation with two distinct loop-back edges.", {"while"});
+    expect_raw_opcode(run->result, PcodeOpcode::int_xor, 1);
+    expect_raw_opcode(run->result, PcodeOpcode::int_add, 1);
+}
+
+/// Verifies that two branches overwrite intersecting byte ranges of one register before a loop-carried whole read.
+TEST(DecompilerLowPcode, AdvancedOverlappingSubregisterWritesThroughLoopJoins) {
+    constexpr std::uint64_t entry = 0x8400;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage whole = r(0x80), count = r(0x88, 4), condition = r(0x90, 1);
+    const Storage before = r(0x98), bits = r(0xa0);
+    p.label("entry");
+    p.add(low_pcode::COPY(whole, r(0x10)));
+    p.add(low_pcode::COPY(count, r(0x28, 4)));
+    p.branch("head");
+    p.label("head");
+    p.add(low_pcode::INT_EQUAL(condition, count, k(0, 4)));
+    p.cbranch("done", condition);
+    p.add(low_pcode::COPY(before, whole));
+    p.add(low_pcode::INT_AND(bits, count, k(1, 4)));
+    p.add(low_pcode::INT_NOTEQUAL(condition, bits, k(0, 4)));
+    p.cbranch("narrow", condition);
+    p.label("wide");
+    p.add(low_pcode::COPY(r(0x82, 4), r(0x20, 4)));
+    p.branch("join");
+    p.label("narrow");
+    p.add(low_pcode::COPY(r(0x81, 2), r(0x18, 2)));
+    p.label("join");
+    p.add(low_pcode::INT_RIGHT(bits, whole, k(1, 4)));
+    p.add(low_pcode::INT_XOR(whole, bits, before));
+    p.add(low_pcode::INT_SUB(count, count, k(1, 4)));
+    p.branch("head");
+    p.label("done");
+    const Storage slice = advanced_unique(0x20, 5);
+    p.add(low_pcode::SUBPIECE(slice, whole, k(1, 4)));
+    p.add(low_pcode::INT_ZEXT(r(0, 8), slice));
+    p.add(low_pcode::RETURN(k(0, 8)));
+    auto metadata = advanced_metadata(
+        entry, "uint64_t", Storage{"registers", 0, 8},
+        advanced_parameters({{"initial", "uint64_t", 0x10, 8}, {"patch16", "uint16_t", 0x18, 2},
+                             {"patch32", "uint32", 0x20, 4}, {"count", "uint32", 0x28, 4}}),
+        advanced_common_types());
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "partial_register_feedback", std::move(metadata));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedOverlappingSubregisterWritesThroughLoopJoins",
+                                     "partial_register_feedback",
+                                     "Overlapping two-byte and four-byte register writes feed a five-byte extraction.",
+                                     {"partial_register_feedback", "return"});
+    expect_raw_opcode(run->result, PcodeOpcode::subpiece, 1);
+    expect_raw_opcode(run->result, PcodeOpcode::int_right, 1);
+}
+
+/// Exercises carry and borrow across four independent 64-bit limbs.
+TEST(DecompilerLowPcode, AdvancedFourLimbCarryBorrowChain) {
+    constexpr std::uint64_t entry = 0x8600;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage index = r(0x80, 4), carry = r(0x88, 1), condition = r(0x90, 1);
+    const Storage addr_a = r(0x98), addr_b = r(0xa0), addr_out = r(0xa8);
+    const Storage a = r(0xb0), b = r(0xb8), temp = r(0xc0), result = r(0xc8);
+    const Storage flag_a = r(0xd0, 1), flag_b = r(0xd8, 1), ci = r(0xe0), word_index = r(0xe8);
+    p.label("entry");
+    p.add(low_pcode::INT_AND(carry, r(0x28, 1), k(1, 1)));
+    p.add(low_pcode::COPY(index, k(0, 4)));
+    p.branch("head");
+    p.label("head");
+    p.add(low_pcode::INT_LESS(condition, index, k(4, 4)));
+    p.cbranch("body", condition);
+    p.branch("done");
+    p.label("body");
+    p.add(low_pcode::INT_ZEXT(word_index, index));
+    p.add(low_pcode::INT_LEFT(word_index, word_index, k(3, 4)));
+    p.add(low_pcode::INT_ADD(addr_a, r(0x10), word_index));
+    p.add(low_pcode::INT_ADD(addr_b, r(0x18), word_index));
+    p.add(low_pcode::INT_ADD(addr_out, r(0x20), word_index));
+    p.add(low_pcode::LOAD(a, addr_a, "data"));
+    p.add(low_pcode::LOAD(b, addr_b, "data"));
+    p.add(low_pcode::INT_NOTEQUAL(condition, r(0x30, 1), k(0, 1)));
+    p.cbranch("subtract", condition);
+    p.label("add");
+    p.add(low_pcode::INT_ZEXT(ci, carry));
+    p.add(low_pcode::INT_ADD(temp, a, b));
+    p.add(advanced_operation(PcodeOpcode::int_carry, flag_a, {a, b}));
+    p.add(low_pcode::INT_ADD(result, temp, ci));
+    p.add(advanced_operation(PcodeOpcode::int_carry, flag_b, {temp, ci}));
+    p.add(low_pcode::BOOL_OR(carry, flag_a, flag_b));
+    p.add(low_pcode::STORE(addr_out, result, "data"));
+    p.branch("advance");
+    p.label("subtract");
+    p.add(low_pcode::INT_ZEXT(ci, carry));
+    p.add(low_pcode::INT_SUB(temp, a, b));
+    p.add(low_pcode::INT_LESS(flag_a, a, b));
+    p.add(low_pcode::INT_SUB(result, temp, ci));
+    p.add(low_pcode::INT_LESS(flag_b, temp, ci));
+    p.add(low_pcode::BOOL_OR(carry, flag_a, flag_b));
+    p.add(low_pcode::STORE(addr_out, result, "data"));
+    p.label("advance");
+    p.add(low_pcode::INT_ADD(index, index, k(1, 4)));
+    p.branch("head");
+    p.label("done");
+    const Storage wide_flag = r(0xf0);
+    p.add(low_pcode::INT_ZEXT(wide_flag, carry));
+    advanced_return(p, wide_flag);
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "arithmetic_256",
+        advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8},
+            advanced_parameters({{"a", "uint64_t *", 0x10, 8}, {"b", "uint64_t *", 0x18, 8},
+                                 {"out", "uint64_t *", 0x20, 8}, {"incoming", "uint8_t", 0x28, 1},
+                                 {"subtract", "uint8_t", 0x30, 1}}), advanced_common_types()));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedFourLimbCarryBorrowChain", "arithmetic_256",
+                                     "Four-limb unsigned addition or subtraction carries one boundary flag per limb.",
+                                     {"arithmetic_256", "return"});
+    expect_raw_opcode(run->result, PcodeOpcode::int_carry, 2);
+    expect_raw_opcode(run->result, PcodeOpcode::int_less, 3);
+}
+
+/// Exercises a bounded 128-step unsigned restoring division whose trial remainder has a 65th bit.
+TEST(DecompilerLowPcode, AdvancedRestoringDivision128By64With65BitTrial) {
+    constexpr std::uint64_t entry = 0x8800;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage nh = r(0x80), nl = r(0x88), qh = r(0x90), ql = r(0x98), rem = r(0xa0);
+    const Storage left = r(0xa8, 4), bit = r(0xb0), bridge = r(0xb8), carry = r(0xc0);
+    const Storage trial = r(0xc8), take = r(0xd0, 1), cond = r(0xd8, 1), addr = r(0xe0);
+    p.label("entry");
+    p.add(low_pcode::INT_EQUAL(cond, r(0x20), k(0)));
+    p.cbranch("invalid", cond);
+    p.add(low_pcode::COPY(nh, r(0x10)));
+    p.add(low_pcode::COPY(nl, r(0x18)));
+    p.add(low_pcode::COPY(qh, k(0)));
+    p.add(low_pcode::COPY(ql, k(0)));
+    p.add(low_pcode::COPY(rem, k(0)));
+    p.add(low_pcode::COPY(left, k(128, 4)));
+    p.branch("head");
+    p.label("head");
+    p.add(low_pcode::INT_RIGHT(bit, nh, k(63, 4)));
+    p.add(low_pcode::INT_RIGHT(bridge, nl, k(63, 4)));
+    p.add(low_pcode::INT_LEFT(nh, nh, k(1, 4)));
+    p.add(low_pcode::INT_OR(nh, nh, bridge));
+    p.add(low_pcode::INT_LEFT(nl, nl, k(1, 4)));
+    p.add(low_pcode::INT_RIGHT(carry, rem, k(63, 4)));
+    p.add(low_pcode::INT_LEFT(trial, rem, k(1, 4)));
+    p.add(low_pcode::INT_OR(trial, trial, bit));
+    p.add(low_pcode::INT_NOTEQUAL(cond, carry, k(0)));
+    p.add(low_pcode::INT_LESSEQUAL(take, r(0x20), trial));
+    p.add(low_pcode::BOOL_OR(take, cond, take));
+    p.add(low_pcode::COPY(rem, trial));
+    p.cbranch("subtract_trial", take);
+    p.branch("append");
+    p.label("subtract_trial");
+    p.add(low_pcode::INT_SUB(rem, trial, r(0x20)));
+    p.label("append");
+    p.add(low_pcode::INT_RIGHT(bridge, ql, k(63, 4)));
+    p.add(low_pcode::INT_LEFT(qh, qh, k(1, 4)));
+    p.add(low_pcode::INT_OR(qh, qh, bridge));
+    p.add(low_pcode::INT_LEFT(ql, ql, k(1, 4)));
+    p.add(low_pcode::INT_ZEXT(bridge, take));
+    p.add(low_pcode::INT_OR(ql, ql, bridge));
+    p.add(low_pcode::INT_SUB(left, left, k(1, 4)));
+    p.add(low_pcode::INT_NOTEQUAL(cond, left, k(0, 4)));
+    p.cbranch("head", cond);
+    p.add(low_pcode::COPY(addr, r(0x28)));
+    p.add(low_pcode::STORE(addr, qh, "data"));
+    p.add(low_pcode::INT_ADD(addr, addr, k(8)));
+    p.add(low_pcode::STORE(addr, ql, "data"));
+    p.add(low_pcode::INT_ADD(addr, addr, k(8)));
+    p.add(low_pcode::STORE(addr, rem, "data"));
+    p.add(low_pcode::COPY(r(0, 1), k(1, 1)));
+    p.add(low_pcode::RETURN(k(0, 8)));
+    p.label("invalid");
+    p.add(low_pcode::COPY(addr, r(0x28)));
+    p.add(low_pcode::STORE(addr, k(0), "data"));
+    p.add(low_pcode::INT_ADD(addr, addr, k(8)));
+    p.add(low_pcode::STORE(addr, k(0), "data"));
+    p.add(low_pcode::INT_ADD(addr, addr, k(8)));
+    p.add(low_pcode::STORE(addr, k(0), "data"));
+    p.add(low_pcode::COPY(r(0, 1), k(0, 1)));
+    p.add(low_pcode::RETURN(k(0, 8)));
+    TypeDescription div;
+    div.name = "Div128";
+    div.size = 24;
+    div.declaration = "struct Div128 { uint64_t quotient_hi; uint64_t quotient_lo; uint64_t remainder; };";
+    div.kind = TypeKind::structure;
+    div.signed_value = false;
+    div.fields = {{"quotient_hi", "uint64_t", 0}, {"quotient_lo", "uint64_t", 8}, {"remainder", "uint64_t", 16}};
+    auto types = advanced_common_types();
+    types.push_back(div);
+    types.push_back(pointer_type("Div128 *", "Div128"));
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "divide_128_by_64",
+        advanced_metadata(entry, "uint8_t", Storage{"registers", 0, 1},
+            advanced_parameters({{"numerator_hi", "uint64_t", 0x10, 8}, {"numerator_lo", "uint64_t", 0x18, 8},
+                                 {"divisor", "uint64_t", 0x20, 8}, {"out", "Div128 *", 0x28, 8}}), std::move(types)));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedRestoringDivision128By64With65BitTrial",
+                                     "divide_128_by_64", "A 128-step restoring division preserves the high trial bit.",
+                                     {"divide_128_by_64", "return"});
+    expect_raw_opcode(run->result, PcodeOpcode::int_less_equal, 1);
+    expect_raw_opcode(run->result, PcodeOpcode::int_left, 3);
+}
+
+
+/// Verifies that signed-add and signed-subtract overflow each clamp before a narrower output clamp.
+TEST(DecompilerLowPcode, AdvancedSignedFlagSaturationBeforeNarrowing) {
+    constexpr std::uint64_t entry = 0x8a00;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage sum = r(0x80, 4), value = r(0x88, 4), flag = r(0x90, 1), negative = r(0x98, 1);
+    p.label("entry");
+    p.add(advanced_operation(PcodeOpcode::int_add, sum, {r(0x10, 4), r(0x18, 4)}));
+    p.add(advanced_operation(PcodeOpcode::int_scarry, flag, {r(0x10, 4), r(0x18, 4)}));
+    p.cbranch("add_overflow", flag);
+    p.branch("subtract");
+    p.label("add_overflow");
+    p.add(low_pcode::INT_SLESS(negative, r(0x10, 4), k(0, 4)));
+    p.cbranch("add_min", negative);
+    p.add(low_pcode::COPY(sum, k(0x7fffffff, 4)));
+    p.branch("subtract");
+    p.label("add_min");
+    p.add(low_pcode::COPY(sum, k(0x80000000, 4)));
+    p.label("subtract");
+    p.add(advanced_operation(PcodeOpcode::int_sub, value, {sum, r(0x20, 4)}));
+    p.add(advanced_operation(PcodeOpcode::int_sborrow, flag, {sum, r(0x20, 4)}));
+    p.cbranch("sub_overflow", flag);
+    p.branch("clamp_byte");
+    p.label("sub_overflow");
+    p.add(low_pcode::INT_SLESS(negative, sum, k(0, 4)));
+    p.cbranch("sub_min", negative);
+    p.add(low_pcode::COPY(value, k(0x7fffffff, 4)));
+    p.branch("clamp_byte");
+    p.label("sub_min");
+    p.add(low_pcode::COPY(value, k(0x80000000, 4)));
+    p.label("clamp_byte");
+    p.add(low_pcode::STORE(r(0x28), value, "data"));
+    p.add(low_pcode::INT_SLESS(negative, value, k(0xffffff80, 4)));
+    p.cbranch("byte_min", negative);
+    p.add(low_pcode::INT_SLESS(flag, k(127, 4), value));
+    p.cbranch("byte_max", flag);
+    p.add(low_pcode::SUBPIECE(r(0xe0, 1), value, k(0, 4)));
+    advanced_return(p, r(0xe0, 1));
+    p.label("byte_min");
+    p.add(low_pcode::COPY(r(0, 1), k(0x80, 1)));
+    p.add(low_pcode::RETURN(k(0, 8)));
+    p.label("byte_max");
+    p.add(low_pcode::COPY(r(0, 1), k(0x7f, 1)));
+    p.add(low_pcode::RETURN(k(0, 8)));
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "saturating_chain",
+        advanced_metadata(entry, "int8_t", Storage{"registers", 0, 1},
+            advanced_parameters({{"a", "int32", 0x10, 4}, {"b", "int32", 0x18, 4},
+                                 {"c", "int32", 0x20, 4}, {"wide_out", "int32_t *", 0x28, 8}}),
+            advanced_common_types()));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedSignedFlagSaturationBeforeNarrowing",
+                                     "saturating_chain", "Two signed overflow flags select 32-bit clamps before a signed-byte clamp.",
+                                     {"saturating_chain", "return"});
+    expect_raw_opcode(run->result, PcodeOpcode::int_scarry, 1);
+    expect_raw_opcode(run->result, PcodeOpcode::int_sborrow, 1);
+}
+
+/// Verifies zero, half-word and cross-limb routes of a variable rotate over 128 bits.
+TEST(DecompilerLowPcode, AdvancedRotate128WithWordBoundaryCounts) {
+    constexpr std::uint64_t entry = 0x8c00;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage hi = r(0x80), lo = r(0x88), count = r(0x90), reduced = r(0x98);
+    const Storage condition = r(0xa0, 1), other = r(0xa8);
+    const Storage shift_hi = r(0xb0), shift_lo = r(0xb8), cross_hi = r(0xc0), cross_lo = r(0xc8);
+    const Storage out = r(0x20), address = r(0xd0);
+    p.label("entry");
+    p.add(low_pcode::COPY(hi, r(0x10)));
+    p.add(low_pcode::COPY(lo, r(0x18)));
+    p.add(low_pcode::INT_AND(reduced, r(0x20), k(127)));
+    p.add(low_pcode::INT_EQUAL(condition, reduced, k(0)));
+    p.cbranch("store", condition);
+    p.add(low_pcode::INT_LESSEQUAL(condition, k(64), reduced));
+    p.cbranch("swap", condition);
+    p.branch("cross");
+    p.label("swap");
+    p.add(low_pcode::COPY(other, hi));
+    p.add(low_pcode::COPY(hi, lo));
+    p.add(low_pcode::COPY(lo, other));
+    p.add(low_pcode::INT_SUB(reduced, reduced, k(64)));
+    p.add(low_pcode::INT_EQUAL(condition, reduced, k(0)));
+    p.cbranch("store", condition);
+    p.label("cross");
+    p.add(low_pcode::INT_SUB(other, k(64), reduced));
+    p.add(low_pcode::INT_LEFT(shift_hi, hi, reduced));
+    p.add(low_pcode::INT_RIGHT(cross_hi, lo, other));
+    p.add(low_pcode::INT_OR(shift_hi, shift_hi, cross_hi));
+    p.add(low_pcode::INT_LEFT(shift_lo, lo, reduced));
+    p.add(low_pcode::INT_RIGHT(cross_lo, hi, other));
+    p.add(low_pcode::INT_OR(shift_lo, shift_lo, cross_lo));
+    p.add(low_pcode::COPY(hi, shift_hi));
+    p.add(low_pcode::COPY(lo, shift_lo));
+    p.label("store");
+    p.add(low_pcode::COPY(address, r(0x28)));
+    p.add(low_pcode::STORE(address, hi, "data"));
+    p.add(low_pcode::INT_ADD(address, address, k(8)));
+    p.add(low_pcode::STORE(address, lo, "data"));
+    p.add(low_pcode::PIECE(advanced_unique(0x10, 16), hi, lo));
+    advanced_return(p, hi);
+    TypeDescription pair;
+    pair.name = "U128";
+    pair.size = 16;
+    pair.declaration = "struct U128 { uint64_t hi; uint64_t lo; };";
+    pair.kind = TypeKind::structure;
+    pair.signed_value = false;
+    pair.fields = {{"hi", "uint64_t", 0}, {"lo", "uint64_t", 8}};
+    auto types = advanced_common_types();
+    types.push_back(pair);
+    types.push_back(pointer_type("U128 *", "U128"));
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "rotate_128",
+        advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8},
+            advanced_parameters({{"hi", "uint64_t", 0x10, 8}, {"lo", "uint64_t", 0x18, 8},
+                                 {"count", "uint64_t", 0x20, 8}, {"out", "U128 *", 0x28, 8}}),
+            std::move(types)));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedRotate128WithWordBoundaryCounts",
+                                     "rotate_128", "A masked variable rotate crosses both 64-bit limbs.", {"rotate_128"});
+    expect_raw_opcode(run->result, PcodeOpcode::int_right, 2);
+    expect_raw_opcode(run->result, PcodeOpcode::int_left, 2);
+}
+
+/// Verifies that null, divisor and shift guards dominate the operations that can trap or become undefined.
+TEST(DecompilerLowPcode, AdvancedGuardedSignedDivisionRemainderAndShift) {
+    constexpr std::uint64_t entry = 0x8e00;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage condition = r(0x80, 1), value = r(0x88, 4), quotient = r(0x90, 4);
+    const Storage remainder = r(0x98, 4), shifted = r(0xa0, 4), answer = r(0xa8, 4);
+    p.label("entry");
+    p.add(low_pcode::STORE(r(0x28), k(0, 1), "data"));
+    p.add(low_pcode::INT_EQUAL(condition, r(0x10), k(0)));
+    p.cbranch("null_error", condition);
+    p.add(low_pcode::LOAD(value, r(0x10), "data"));
+    p.add(low_pcode::INT_EQUAL(condition, r(0x18, 4), k(0, 4)));
+    p.cbranch("divide_error", condition);
+    p.add(low_pcode::INT_EQUAL(r(0xb0, 1), value, k(0x80000000, 4)));
+    p.add(low_pcode::INT_EQUAL(r(0xb8, 1), r(0x18, 4), k(0xffffffff, 4)));
+    p.add(low_pcode::BOOL_AND(condition, r(0xb0, 1), r(0xb8, 1)));
+    p.cbranch("overflow_error", condition);
+    p.add(low_pcode::INT_LESSEQUAL(condition, k(32, 4), r(0x20, 4)));
+    p.cbranch("shift_error", condition);
+    p.add(low_pcode::INT_SDIV(quotient, value, r(0x18, 4)));
+    p.add(low_pcode::INT_SREM(remainder, value, r(0x18, 4)));
+    p.add(low_pcode::INT_LEFT(shifted, quotient, r(0x20, 4)));
+    p.add(low_pcode::INT_XOR(answer, shifted, remainder));
+    advanced_return(p, answer);
+    p.label("null_error");
+    p.add(low_pcode::STORE(r(0x28), k(1, 1), "data"));
+    p.add(low_pcode::COPY(r(0, 4), k(0, 4)));
+    p.add(low_pcode::RETURN(k(0)));
+    p.label("divide_error");
+    p.add(low_pcode::STORE(r(0x28), k(2, 1), "data"));
+    p.add(low_pcode::COPY(r(0, 4), k(0, 4)));
+    p.add(low_pcode::RETURN(k(0)));
+    p.label("overflow_error");
+    p.add(low_pcode::STORE(r(0x28), k(3, 1), "data"));
+    p.add(low_pcode::COPY(r(0, 4), k(0, 4)));
+    p.add(low_pcode::RETURN(k(0)));
+    p.label("shift_error");
+    p.add(low_pcode::STORE(r(0x28), k(4, 1), "data"));
+    p.add(low_pcode::COPY(r(0, 4), k(0, 4)));
+    p.add(low_pcode::RETURN(k(0)));
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "guarded_arithmetic",
+        advanced_metadata(entry, "uint32", Storage{"registers", 0, 4},
+            advanced_parameters({{"input", "int32_t *", 0x10, 8}, {"divisor", "int32", 0x18, 4},
+                                 {"shift", "uint32", 0x20, 4}, {"status", "uint8_t *", 0x28, 8}}),
+            advanced_common_types()));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedGuardedSignedDivisionRemainderAndShift",
+                                     "guarded_arithmetic", "Ordered guards protect signed division, remainder and shift.",
+                                     {"guarded_arithmetic", "/"});
+    expect_raw_opcode(run->result, PcodeOpcode::int_sdiv, 1);
+    expect_raw_opcode(run->result, PcodeOpcode::int_srem, 1);
+}
+
+/// Preserves forward or backward copy direction when movement overlaps and the checksum exposes iteration order.
+TEST(DecompilerLowPcode, AdvancedOverlapSensitiveMoveWithOrderedChecksum) {
+    constexpr std::uint64_t entry = 0x9000;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage hash = r(0x80, 4), index = r(0x88), condition = r(0x90, 1);
+    const Storage distance = r(0x98), address = r(0xa0), byte = r(0xa8, 1), wide_byte = r(0xb0);
+    p.label("entry");
+    p.add(low_pcode::COPY(hash, k(0, 4)));
+    p.add(low_pcode::INT_LESS(condition, r(0x20), r(0x18)));
+    p.cbranch("check_overlap", condition);
+    p.branch("forward_init");
+    p.label("check_overlap");
+    p.add(low_pcode::INT_SUB(distance, r(0x18), r(0x20)));
+    p.add(low_pcode::INT_LESS(condition, distance, r(0x28)));
+    p.cbranch("backward_init", condition);
+    p.label("forward_init");
+    p.add(low_pcode::COPY(index, k(0)));
+    p.branch("forward_head");
+    p.label("forward_head");
+    p.add(low_pcode::INT_LESS(condition, index, r(0x28)));
+    p.cbranch("forward_body", condition);
+    p.branch("done");
+    p.label("forward_body");
+    p.add(low_pcode::INT_ADD(address, r(0x20), index));
+    p.add(low_pcode::INT_ADD(address, r(0x10), address));
+    p.add(low_pcode::LOAD(byte, address, "data"));
+    p.add(low_pcode::INT_ADD(address, r(0x18), index));
+    p.add(low_pcode::INT_ADD(address, r(0x10), address));
+    p.add(low_pcode::STORE(address, byte, "data"));
+    p.add(low_pcode::INT_ZEXT(wide_byte, byte));
+    p.add(low_pcode::INT_MULT(hash, hash, k(33, 4)));
+    p.add(low_pcode::INT_ADD(hash, hash, wide_byte));
+    p.add(low_pcode::INT_ADD(index, index, k(1)));
+    p.branch("forward_head");
+    p.label("backward_init");
+    p.add(low_pcode::COPY(index, r(0x28)));
+    p.label("backward_head");
+    p.add(low_pcode::INT_EQUAL(condition, index, k(0)));
+    p.cbranch("done", condition);
+    p.add(low_pcode::INT_SUB(index, index, k(1)));
+    p.add(low_pcode::INT_ADD(address, r(0x20), index));
+    p.add(low_pcode::INT_ADD(address, r(0x10), address));
+    p.add(low_pcode::LOAD(byte, address, "data"));
+    p.add(low_pcode::INT_ADD(address, r(0x18), index));
+    p.add(low_pcode::INT_ADD(address, r(0x10), address));
+    p.add(low_pcode::STORE(address, byte, "data"));
+    p.add(low_pcode::INT_ZEXT(wide_byte, byte));
+    p.add(low_pcode::INT_MULT(hash, hash, k(33, 4)));
+    p.add(low_pcode::INT_ADD(hash, hash, wide_byte));
+    p.branch("backward_head");
+    p.label("done");
+    advanced_return(p, hash);
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "overlap_move_hash",
+        advanced_metadata(entry, "uint32", Storage{"registers", 0, 4},
+            advanced_parameters({{"arena", "uint8_t *", 0x10, 8}, {"dst", "uint64_t", 0x18, 8},
+                                 {"src", "uint64_t", 0x20, 8}, {"count", "uint64_t", 0x28, 8}}),
+            advanced_common_types()));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedOverlapSensitiveMoveWithOrderedChecksum",
+                                     "overlap_move_hash", "Overlapping byte copies preserve direction and order-sensitive hash.",
+                                     {"overlap_move_hash", "while"});
+    expect_raw_opcode(run->result, PcodeOpcode::load, 2);
+    expect_raw_opcode(run->result, PcodeOpcode::store, 2);
+}
+
+/// Runs one signed-field replacement in little-endian and big-endian data spaces.
+TEST(DecompilerLowPcode, AdvancedEndianAwareUnalignedSignedFieldRmw) {
+    const auto make_run = [](std::uint64_t entry, bool big_endian) -> std::optional<AdvancedLowPcodeRun> {
+        const auto r = advanced_reg;
+        const auto k = advanced_const;
+        AdvancedLowPcodeProgram p(entry);
+        const Storage first = r(0x80), last = r(0x88), word = r(0x90, 4);
+        const Storage raw = r(0x98, 4), sign = r(0xa0, 4), bits = r(0xa8, 4);
+        const Storage kept = r(0xb0, 4), updated = r(0xb8, 4), low = r(0xc0, 2), high = r(0xc8, 2);
+        const Storage condition = r(0xd0, 1), shifted = r(0xd8, 4), result = r(0xe0, 4);
+        p.label("entry");
+        p.add(low_pcode::INT_ADD(first, r(0x10), k(1)));
+        p.add(low_pcode::INT_ADD(last, r(0x10), k(3)));
+        p.add(low_pcode::LOAD(low, first, "data"));
+        p.add(low_pcode::LOAD(high, last, "data"));
+        if (big_endian) {
+            p.add(low_pcode::PIECE(word, low, high));
+        } else {
+            p.add(low_pcode::PIECE(word, high, low));
+        }
+        p.add(low_pcode::INT_RIGHT(raw, word, k(7, 4)));
+        p.add(low_pcode::INT_AND(raw, raw, k(0x1fff, 4)));
+        p.add(low_pcode::INT_LEFT(sign, raw, k(19, 4)));
+        p.add(low_pcode::INT_SRIGHT(sign, sign, k(19, 4)));
+        p.add(low_pcode::INT_AND(bits, r(0x18, 4), k(0x1fff, 4)));
+        p.add(low_pcode::INT_LEFT(bits, bits, k(7, 4)));
+        p.add(low_pcode::INT_AND(kept, word, k(0xfff0007f, 4)));
+        p.add(low_pcode::INT_OR(updated, kept, bits));
+        p.add(low_pcode::SUBPIECE(low, updated, k(0, 4)));
+        p.add(low_pcode::SUBPIECE(high, updated, k(2, 4)));
+        if (big_endian) {
+            p.add(low_pcode::STORE(first, high, "data"));
+            p.add(low_pcode::STORE(last, low, "data"));
+        } else {
+            p.add(low_pcode::STORE(first, low, "data"));
+            p.add(low_pcode::STORE(last, high, "data"));
+        }
+        advanced_return(p, sign);
+        auto run = run_advanced_low_pcode(entry, std::move(p), "replace_signed13",
+            advanced_metadata(entry, "int32", Storage{"registers", 0, 4},
+                advanced_parameters({{"base", "uint8_t *", 0x10, 8}, {"replacement", "int32", 0x18, 4}}),
+                advanced_common_types()), big_endian);
+        return run;
+    };
+    const auto little = make_run(0x9200, false);
+    ASSERT_TRUE(little);
+    expect_advanced_low_pcode_report(*little, "DirectLowPcodeAdvancedEndianAwareUnalignedSignedFieldRmwLittle",
+                                     "replace_signed13", "Little-endian unaligned signed 13-bit field replacement.",
+                                     {"replace_signed13", "return"});
+    const auto big = make_run(0x9300, true);
+    ASSERT_TRUE(big);
+    expect_advanced_low_pcode_report(*big, "DirectLowPcodeAdvancedEndianAwareUnalignedSignedFieldRmwBig",
+                                     "replace_signed13", "Big-endian unaligned signed 13-bit field replacement.",
+                                     {"replace_signed13", "return"});
+    expect_raw_opcode(little->result, PcodeOpcode::piece, 1);
+    expect_raw_opcode(big->result, PcodeOpcode::piece, 1);
+}
+
+/// Carries an escaped stack object through a partial write performed by an opaque direct call.
+/// The interior pointer aliases two adjacent words in a frame reserved by Low P-Code, and the caller reloads both
+/// words after CALL because the provider call contract invalidates memory. The old first word is separately saved
+/// in frame storage so no undocumented scratch-register preservation becomes part of the test's semantics.
+TEST(DecompilerLowPcode, AdvancedEscapedStackObjectPartialWriteAcrossOpaqueCall) {
+    constexpr std::uint64_t entry = 0x9400;
+    constexpr std::uint64_t mutate_address = 0xa400;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage address = r(0x80), local = r(0x88), low_after = r(0x90), high_after = r(0x98);
+    const Storage saved = r(0xa0), result = r(0xa8), interior = r(0xb0), mode = r(0xb8, 4);
+    p.label("entry");
+    p.add(low_pcode::INT_SUB(r(8), r(8), k(32)));
+    p.add(low_pcode::COPY(local, r(8)));
+    p.add(low_pcode::STORE(local, r(0x18), "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(8)));
+    p.add(low_pcode::STORE(address, r(0x20), "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(16)));
+    p.add(low_pcode::STORE(address, r(0x18), "data"));
+    p.add(low_pcode::INT_ADD(interior, local, k(3)));
+    p.add(low_pcode::COPY(r(0x10), interior));
+    p.add(low_pcode::COPY(mode, r(0x28, 4)));
+    p.add(low_pcode::COPY(r(0x18, 4), mode));
+    p.add(advanced_effect(PcodeOpcode::call, {Storage{"program", mutate_address, 8}}));
+    p.add(low_pcode::COPY(local, r(8)));
+    p.add(low_pcode::LOAD(low_after, local, "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(8)));
+    p.add(low_pcode::LOAD(high_after, address, "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(16)));
+    p.add(low_pcode::LOAD(saved, address, "data"));
+    p.add(low_pcode::INT_XOR(result, low_after, saved));
+    p.add(low_pcode::INT_XOR(result, result, high_after));
+    p.add(low_pcode::INT_ADD(r(8), r(8), k(32)));
+    advanced_return(p, result);
+
+    auto mutate = make_prototype(
+        "generic_lowpcode_cc", "void", std::nullopt,
+        advanced_parameters({{"bytes", "uint8_t *", 0x10, 8}, {"mode", "uint32", 0x18, 4}}));
+    const SymbolDescription mutate_symbol{mutate_address, "mutate_escaped_bytes", "", SymbolKind::function};
+    const auto run = run_advanced_low_pcode(
+        entry, std::move(p), "escaped_stack_object",
+        advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8},
+                          advanced_parameters({{"low", "uint64_t", 0x18, 8}, {"high", "uint64_t", 0x20, 8},
+                                               {"mode", "uint32", 0x28, 4}}),
+                          advanced_common_types(), {{mutate_address, std::move(mutate)}}, {mutate_symbol}));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedEscapedStackObjectPartialWriteAcrossOpaqueCall",
+                                     "escaped_stack_object",
+                                     "An interior stack pointer escapes through a call that invalidates overlapping bytes.",
+                                     {"escaped_stack_object", "mutate_escaped_bytes", "return"});
+    expect_raw_opcode(run->result, PcodeOpcode::call, 1);
+    expect_raw_opcode(run->result, PcodeOpcode::load, 3);
+    expect_raw_opcode(run->result, PcodeOpcode::store, 3);
+}
+
+/// Preserves repeated device reads and the acknowledgment write in a bounded volatile polling loop.
+/// The status loads intentionally use the same address twice so volatile memory metadata makes both observations
+/// externally visible to analysis. This case verifies provider attributes and generated control flow; it does not
+/// claim a simulated hardware event trace because the integration harness has no Low P-Code execution oracle.
+TEST(DecompilerLowPcode, AdvancedVolatilePollingReadReadAckReadOrdering) {
+    constexpr std::uint64_t entry = 0x9600;
+    constexpr std::uint64_t status_address = 0x2000;
+    constexpr std::uint64_t data_address = 0x2010;
+    constexpr std::uint64_t ack_address = 0x2014;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage budget = r(0x80, 4), first = r(0x90, 4), second = r(0x98, 4);
+    const Storage first_mask = r(0xa0, 4), second_mask = r(0xa8, 4), first_ready = r(0xb0, 1);
+    const Storage second_ready = r(0xb8, 1), ready = r(0xc0, 1), value = r(0xc8, 4);
+    const Storage token = r(0xd0, 4), final_status = r(0xd8, 4), result = r(0xe0, 4);
+    p.label("entry");
+    p.add(low_pcode::COPY(budget, r(0x10, 4)));
+    p.label("poll_head");
+    p.add(low_pcode::INT_EQUAL(ready, budget, k(0, 4)));
+    p.cbranch("timeout", ready);
+    p.add(low_pcode::INT_SUB(budget, budget, k(1, 4)));
+    p.add(low_pcode::LOAD(first, k(status_address), "data"));
+    p.add(low_pcode::LOAD(second, k(status_address), "data"));
+    p.add(low_pcode::INT_AND(first_mask, first, k(1, 4)));
+    p.add(low_pcode::INT_AND(second_mask, second, k(2, 4)));
+    p.add(low_pcode::INT_NOTEQUAL(first_ready, first_mask, k(0, 4)));
+    p.add(low_pcode::INT_NOTEQUAL(second_ready, second_mask, k(0, 4)));
+    p.add(low_pcode::BOOL_AND(ready, first_ready, second_ready));
+    p.cbranch("success", ready);
+    p.branch("poll_head");
+    p.label("success");
+    p.add(low_pcode::LOAD(value, k(data_address), "data"));
+    p.add(low_pcode::INT_XOR(token, first, second));
+    p.add(low_pcode::STORE(k(ack_address), token, "data"));
+    p.add(low_pcode::LOAD(final_status, k(status_address), "data"));
+    p.add(low_pcode::INT_XOR(result, value, final_status));
+    advanced_return(p, result);
+    p.label("timeout");
+    advanced_return(p, k(0, 4));
+
+    auto types = advanced_common_types();
+    std::vector<SymbolDescription> symbols;
+    for (const auto& [address, name] :
+         std::array<std::pair<std::uint64_t, std::string_view>, 3>{{{status_address, "status"},
+                                                                   {data_address, "data_register"},
+                                                                   {ack_address, "ack"}}}) {
+        symbols.push_back(SymbolDescription{address, std::string(name), "", SymbolKind::data, 4, "uint32",
+                                            false, DisplayFormat::none, "data"});
+    }
+    auto providers = advanced_metadata(entry, "uint32", Storage{"registers", 0, 4},
+                                       advanced_parameters({{"budget", "uint32", 0x10, 4}}), std::move(types), {},
+                                       std::move(symbols));
+    providers.memory = std::make_shared<SparseMemory>(
+        0, std::vector<std::uint8_t>(0x4000),
+        std::vector<MemoryRangeDescription>{{"data", status_address, 4}, {"data", data_address, 4},
+                                            {"data", ack_address, 4}});
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "poll_device", std::move(providers));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedVolatilePollingReadReadAckReadOrdering",
+                                     "poll_device", "Volatile polling retains duplicate status reads and acknowledgment order.",
+                                     {"poll_device", "status", "ack", "while"});
+    expect_raw_opcode(run->result, PcodeOpcode::load, 4);
+    expect_raw_opcode(run->result, PcodeOpcode::store, 1);
+}
+
+/// Distinguishes quiet NaNs, signed zero and differences erased by a float32 rounding step.
+/// Same-width COPY exposes IEEE sign bits only after both values compare as zero; every normal difference is
+/// narrowed and widened before any reciprocal, so transformations must preserve both conversion width and guards.
+TEST(DecompilerLowPcode, AdvancedIeeeNaNSignedZeroAndNarrowedDifference) {
+    constexpr std::uint64_t entry = 0x9800;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage nan_x = r(0x80, 1), nan_y = r(0x88, 1), nan_any = r(0x90, 1);
+    const Storage zero_x = r(0x98, 1), zero_y = r(0xa0, 1), both_zero = r(0xa8, 1);
+    const Storage diff = r(0xb0), narrow = r(0xb8, 4), wide = r(0xc0);
+    const Storage zero = r(0xc8, 1), reciprocal = r(0xd0), negative = r(0xd8, 1);
+    const Storage bits_x = r(0xe0), bits_y = r(0xe8), sign_x = r(0xf0), sign_y = r(0xf8);
+    const Storage tag = r(0x100), result = r(0x108, 4);
+    p.label("entry");
+    p.add(advanced_operation(PcodeOpcode::float_nan, nan_x, {r(0x10)}));
+    p.add(advanced_operation(PcodeOpcode::float_nan, nan_y, {r(0x18)}));
+    p.add(low_pcode::BOOL_OR(nan_any, nan_x, nan_y));
+    p.cbranch("input_nan", nan_any);
+    p.add(low_pcode::FLOAT_EQUAL(zero_x, r(0x10), k(0, 8)));
+    p.add(low_pcode::FLOAT_EQUAL(zero_y, r(0x18), k(0, 8)));
+    p.add(low_pcode::BOOL_AND(both_zero, zero_x, zero_y));
+    p.cbranch("zeros", both_zero);
+    p.add(low_pcode::FLOAT_SUB(diff, r(0x10), r(0x18)));
+    p.add(low_pcode::FLOAT2FLOAT(narrow, diff));
+    p.add(low_pcode::FLOAT2FLOAT(wide, narrow));
+    p.add(advanced_operation(PcodeOpcode::float_nan, nan_any, {wide}));
+    p.cbranch("derived_nan", nan_any);
+    p.add(low_pcode::FLOAT_EQUAL(zero, wide, k(0, 8)));
+    p.cbranch("rounded_zero", zero);
+    p.add(low_pcode::FLOAT_DIV(reciprocal, k(0x3ff0000000000000ULL, 8), wide));
+    p.add(low_pcode::FLOAT_LESS(negative, reciprocal, k(0, 8)));
+    p.cbranch("negative_result", negative);
+    advanced_return(p, k(4, 4));
+    p.label("negative_result");
+    advanced_return(p, k(5, 4));
+    p.label("zeros");
+    p.add(low_pcode::COPY(bits_x, r(0x10)));
+    p.add(low_pcode::COPY(bits_y, r(0x18)));
+    p.add(low_pcode::INT_RIGHT(sign_x, bits_x, k(63, 4)));
+    p.add(low_pcode::INT_RIGHT(sign_y, bits_y, k(63, 4)));
+    p.add(low_pcode::INT_LEFT(tag, sign_x, k(1, 4)));
+    p.add(low_pcode::INT_ADD(tag, tag, sign_y));
+    p.add(low_pcode::INT_ADD(tag, tag, k(10, 8)));
+    p.add(low_pcode::SUBPIECE(result, tag, k(0, 4)));
+    advanced_return(p, result);
+    p.label("input_nan");
+    advanced_return(p, k(3, 4));
+    p.label("rounded_zero");
+    advanced_return(p, k(6, 4));
+    p.label("derived_nan");
+    advanced_return(p, k(7, 4));
+
+    auto types = advanced_common_types();
+    types.push_back(floating_type("float32", 4));
+    const auto run = run_advanced_low_pcode(
+        entry, std::move(p), "classify_difference",
+        advanced_metadata(entry, "uint32", Storage{"registers", 0, 4},
+                          advanced_parameters({{"x", "float64", 0x10, 8}, {"y", "float64", 0x18, 8}}),
+                          std::move(types)));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedIeeeNaNSignedZeroAndNarrowedDifference",
+                                     "classify_difference",
+                                     "IEEE classification preserves NaN guards, zero signs and binary32 narrowing.",
+                                     {"classify_difference", "return"});
+    expect_raw_opcode(run->result, PcodeOpcode::float_nan, 3);
+    expect_raw_opcode(run->result, PcodeOpcode::float_float_to_float, 2);
+    expect_raw_opcode(run->result, PcodeOpcode::float_div, 1);
+}
+
+/// Recovers an eight-way signed sparse switch from a read-only table, including shared fallthrough and loop exits.
+/// The table stores actual code-space addresses for keys -3 through 4, while an unsigned normalized-index guard
+/// excludes every negative outlier and every positive outlier before the indirect branch can read a table entry.
+TEST(DecompilerLowPcode, AdvancedSignedSparseSwitchFallthroughInsideLoop) {
+    constexpr std::uint64_t entry = 0x9a00;
+    constexpr std::uint64_t table_address = 0x2100;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage index = r(0x80), acc = r(0x88, 4), condition = r(0x90, 1);
+    const Storage pointer = r(0x98), code = r(0xa0, 1), key = r(0xa8, 4), normalized = r(0xb0, 4);
+    const Storage outside = r(0xb8, 1), wide_index = r(0xc0), offset = r(0xc8), target = r(0xd0);
+    const Storage word = r(0xd8, 4);
+    p.label("entry");
+    p.add(low_pcode::COPY(index, k(0)));
+    p.add(low_pcode::COPY(acc, r(0x20, 4)));
+    p.branch("loop_head");
+    p.label("loop_head");
+    p.add(low_pcode::INT_LESS(condition, index, r(0x18)));
+    p.cbranch("loop_body", condition);
+    p.branch("done");
+    p.label("loop_body");
+    p.add(low_pcode::INT_ADD(pointer, r(0x10), index));
+    p.add(low_pcode::LOAD(code, pointer, "data"));
+    p.add(low_pcode::INT_SEXT(key, code));
+    p.add(low_pcode::INT_ADD(normalized, key, k(3, 4)));
+    p.add(low_pcode::INT_LESS(outside, k(7, 4), normalized));
+    p.cbranch("default_case", outside);
+    p.add(low_pcode::INT_ZEXT(wide_index, normalized));
+    p.add(low_pcode::INT_LEFT(offset, wide_index, k(3, 4)));
+    p.add(low_pcode::INT_ADD(pointer, k(table_address), offset));
+    p.add(low_pcode::LOAD(target, pointer, "data"));
+    p.add(advanced_effect(PcodeOpcode::branch_ind, {target}));
+    p.label("case_a");
+    p.add(low_pcode::INT_ADD(acc, acc, k(10, 4)));
+    p.branch("case_b");
+    p.label("case_b");
+    p.add(low_pcode::INT_XOR(acc, acc, k(5, 4)));
+    p.branch("post_switch");
+    p.label("case_c");
+    p.branch("increment");
+    p.label("case_d");
+    p.branch("done");
+    p.label("case_e");
+    p.add(low_pcode::INT_SUB(acc, acc, k(7, 4)));
+    p.branch("case_f");
+    p.label("case_f");
+    p.add(low_pcode::SUBPIECE(word, index, k(0, 4)));
+    p.add(low_pcode::INT_ADD(acc, acc, word));
+    p.branch("post_switch");
+    p.label("default_case");
+    p.add(low_pcode::INT_XOR(acc, acc, k(255, 4)));
+    p.label("post_switch");
+    p.add(low_pcode::INT_MULT(acc, acc, k(3, 4)));
+    p.add(low_pcode::INT_ADD(acc, acc, k(1, 4)));
+    p.label("increment");
+    p.add(low_pcode::INT_ADD(index, index, k(1, 8)));
+    p.branch("loop_head");
+    p.label("done");
+    advanced_return(p, acc);
+
+    const std::array<std::uint64_t, 8> targets{p.address_for_label("case_a"), p.address_for_label("case_a"),
+                                               p.address_for_label("case_b"), p.address_for_label("case_c"),
+                                               p.address_for_label("case_c"), p.address_for_label("case_d"),
+                                               p.address_for_label("case_e"), p.address_for_label("case_f")};
+    std::vector<std::uint8_t> image(0x4000);
+    for (std::size_t index_value = 0; index_value < targets.size(); ++index_value) {
+        // Generic data space is little-endian here, so the table bytes encode the exact eight-byte code addresses.
+        for (std::size_t byte = 0; byte < sizeof(std::uint64_t); ++byte) {
+            image[table_address + index_value * sizeof(std::uint64_t) + byte] =
+                static_cast<std::uint8_t>(targets[index_value] >> (byte * 8U));
+        }
+    }
+    auto jump_array = array_type("SwitchTargets", "uint64_t", 8, 8);
+    auto types = advanced_common_types();
+    types.push_back(jump_array);
+    SymbolDescription table_symbol{table_address, "switch_targets", "", SymbolKind::data, 64, "SwitchTargets",
+                                   true, DisplayFormat::none, "data"};
+    auto providers = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"codes", "int8_t *", 0x10, 8}, {"count", "uint64_t", 0x18, 8},
+                             {"seed", "uint32", 0x20, 4}}),
+        std::move(types), {}, {table_symbol});
+    providers.memory = std::make_shared<SparseMemory>(0, std::move(image));
+    const auto run = run_advanced_low_pcode(entry, std::move(p), "dispatch_codes", std::move(providers));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedSignedSparseSwitchFallthroughInsideLoop",
+                                     "dispatch_codes",
+                                     "A signed sparse indirect switch shares destinations and exits an enclosing loop.",
+                                     {"dispatch_codes", "switch", "case -3"});
+    expect_raw_opcode(run->result, PcodeOpcode::branch_ind, 1);
+    expect_raw_opcode(run->result, PcodeOpcode::int_sext, 1);
+}
+
+/// Joins two hidden-structure-return calls, preserves frame state across them, and terminates one route via no-return.
+/// Both factories write the same 24-byte stack buffer and receive an alias to mutable input; the caller reloads its
+/// pre-call scalar and pointer from frame slots, then combines the returned fields with the post-call input value.
+/// The fatal branch is followed by an intentionally unreachable write so the no-return edge is observable.
+TEST(DecompilerLowPcode, AdvancedHiddenStructureReturnJoinWithNoReturnExit) {
+    constexpr std::uint64_t entry = 0x9c00;
+    constexpr std::uint64_t make_zero_address = 0xa500;
+    constexpr std::uint64_t make_one_address = 0xa600;
+    constexpr std::uint64_t fatal_address = 0xa700;
+    constexpr std::uint64_t forbidden_address = 0x3300;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+    AdvancedLowPcodeProgram p(entry);
+    const Storage local = r(0x80), address = r(0x88), input_saved = r(0x90), before = r(0x98);
+    const Storage condition = r(0xa0, 1), status = r(0xa8, 4), lo = r(0xb0), hi = r(0xb8);
+    const Storage returned_tag = r(0xc0, 1), signed_tag = r(0xc8), after = r(0xd0);
+    const Storage result = r(0xd8), tag_argument = r(0xe0), tag_byte = r(0xe8, 1);
+    p.label("entry");
+    p.add(low_pcode::INT_SUB(r(8), r(8), k(48)));
+    p.add(low_pcode::COPY(local, r(8)));
+    p.add(low_pcode::INT_ADD(address, local, k(32)));
+    p.add(low_pcode::STORE(address, r(0x10), "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(24)));
+    p.add(low_pcode::STORE(address, r(0x18, 1), "data"));
+    p.add(low_pcode::LOAD(before, r(0x10), "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(40)));
+    p.add(low_pcode::STORE(address, before, "data"));
+    p.add(low_pcode::INT_NOTEQUAL(condition, r(0x20, 1), k(0, 1)));
+    p.cbranch("factory_one", condition);
+    p.label("factory_zero");
+    p.add(low_pcode::COPY(local, r(8)));
+    p.add(low_pcode::COPY(r(0x10), local));
+    p.add(low_pcode::INT_ADD(address, local, k(32)));
+    p.add(low_pcode::LOAD(input_saved, address, "data"));
+    p.add(low_pcode::COPY(r(0x18), input_saved));
+    p.add(low_pcode::INT_ADD(address, local, k(40)));
+    p.add(low_pcode::LOAD(before, address, "data"));
+    p.add(low_pcode::COPY(r(0x20), before));
+    p.add(low_pcode::INT_ADD(address, local, k(24)));
+    p.add(low_pcode::LOAD(tag_byte, address, "data"));
+    p.add(low_pcode::INT_SEXT(tag_argument, tag_byte));
+    p.add(low_pcode::COPY(r(0x28, 4), tag_argument));
+    p.add(advanced_effect(PcodeOpcode::call, {Storage{"program", make_zero_address, 8}}));
+    p.branch("joined");
+    p.label("factory_one");
+    p.add(low_pcode::COPY(local, r(8)));
+    p.add(low_pcode::COPY(r(0x10), local));
+    p.add(low_pcode::INT_ADD(address, local, k(32)));
+    p.add(low_pcode::LOAD(input_saved, address, "data"));
+    p.add(low_pcode::COPY(r(0x18), input_saved));
+    p.add(low_pcode::INT_ADD(address, local, k(40)));
+    p.add(low_pcode::LOAD(before, address, "data"));
+    p.add(low_pcode::COPY(r(0x20), before));
+    p.add(low_pcode::INT_ADD(address, local, k(24)));
+    p.add(low_pcode::LOAD(tag_byte, address, "data"));
+    p.add(low_pcode::INT_SEXT(tag_argument, tag_byte));
+    p.add(low_pcode::COPY(r(0x28, 4), tag_argument));
+    p.add(advanced_effect(PcodeOpcode::call, {Storage{"program", make_one_address, 8}}));
+    p.label("joined");
+    p.add(low_pcode::COPY(local, r(8)));
+    p.add(low_pcode::INT_ADD(address, local, k(32)));
+    p.add(low_pcode::LOAD(input_saved, address, "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(40)));
+    p.add(low_pcode::LOAD(before, address, "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(16)));
+    p.add(low_pcode::LOAD(status, address, "data"));
+    p.add(low_pcode::INT_EQUAL(condition, status, k(255, 4)));
+    p.cbranch("failure", condition);
+    p.add(low_pcode::LOAD(lo, local, "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(8)));
+    p.add(low_pcode::LOAD(hi, address, "data"));
+    p.add(low_pcode::INT_ADD(address, local, k(20)));
+    p.add(low_pcode::LOAD(returned_tag, address, "data"));
+    p.add(low_pcode::INT_SEXT(signed_tag, returned_tag));
+    p.add(low_pcode::LOAD(after, input_saved, "data"));
+    p.add(low_pcode::INT_XOR(result, before, after));
+    p.add(low_pcode::INT_XOR(result, result, lo));
+    p.add(low_pcode::INT_XOR(result, result, hi));
+    p.add(low_pcode::INT_XOR(result, result, signed_tag));
+    p.add(low_pcode::INT_ADD(r(8), r(8), k(48)));
+    advanced_return(p, result);
+    p.label("failure");
+    p.add(advanced_effect(PcodeOpcode::call, {Storage{"program", fatal_address, 8}}));
+    p.add(low_pcode::STORE(k(forbidden_address), k(1, 1), "data"));
+    p.add(low_pcode::RETURN(k(0, 8)));
+
+    TypeDescription record;
+    record.name = "FactoryRecord";
+    record.size = 24;
+    record.declaration = "struct FactoryRecord { uint64_t lo; uint64_t hi; uint32_t status; int8_t tag; };";
+    record.kind = TypeKind::structure;
+    record.signed_value = false;
+    record.fields = {{"lo", "uint64_t", 0}, {"hi", "uint64_t", 8}, {"status", "uint32", 16},
+                     {"tag", "int8_t", 20}};
+    auto types = advanced_common_types();
+    types.push_back(record);
+    types.push_back(pointer_type("FactoryRecord *", "FactoryRecord"));
+
+    // Both factories share one hidden-return ABI while retaining independently addressable direct-call metadata.
+    const auto factory_prototype = [&]() {
+        auto prototype = make_prototype(
+            "generic_lowpcode_cc", "FactoryRecord", std::nullopt,
+            advanced_parameters({{"input", "FactoryRecord *", 0x18, 8}, {"before", "uint64_t", 0x20, 8},
+                                 {"tag", "int32", 0x28, 4}}));
+        prototype.hidden_return_storage = Storage{"registers", 0x10, 8};
+        return prototype;
+    };
+    auto fatal = make_prototype("generic_lowpcode_cc", "void", std::nullopt, {});
+    fatal.no_return = true;
+    const std::vector<std::pair<std::uint64_t, PrototypeDescription>> callees{
+        {make_zero_address, factory_prototype()}, {make_one_address, factory_prototype()}, {fatal_address, fatal}};
+    const std::vector<SymbolDescription> symbols{
+        SymbolDescription{make_zero_address, "make_zero", "", SymbolKind::function},
+        SymbolDescription{make_one_address, "make_one", "", SymbolKind::function},
+        SymbolDescription{fatal_address, "fatal", "", SymbolKind::function},
+        SymbolDescription{forbidden_address, "forbidden_sink", "", SymbolKind::data, 1, "uint8_t"}};
+    const auto run = run_advanced_low_pcode(
+        entry, std::move(p), "joined_return",
+        advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8},
+                          advanced_parameters({{"input", "FactoryRecord *", 0x10, 8}, {"tag", "int8_t", 0x18, 1},
+                                               {"choose", "uint8_t", 0x20, 1}}),
+                          std::move(types), callees, symbols));
+    ASSERT_TRUE(run);
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedHiddenStructureReturnJoinWithNoReturnExit",
+                                     "joined_return",
+                                     "Conditional hidden structure returns share a join while fatal exits remain terminal.",
+                                     {"joined_return", "make_zero", "make_one", "fatal", "return"});
+    EXPECT_EQ(run->result.c_source.find("forbidden_sink"), std::string::npos);
+    expect_raw_opcode(run->result, PcodeOpcode::call, 3);
+    expect_raw_opcode(run->result, PcodeOpcode::int_sext, 2);
 }
 
 /// Verifies the entire provider contract and the native engine's raw-flow path.

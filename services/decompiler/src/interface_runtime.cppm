@@ -27132,6 +27132,8 @@ void PrintC::push_integer(uintb val, int4 sz, bool sign, tagtype tag, const Varn
     }
     if (sign && displayFormat != Symbol::force_char) { // Print the constant as signed
         uintb mask = calc_mask(sz);
+        // Case labels can be recovered through wider sign extensions; interpret only the typed value's bits.
+        val &= mask;
         uintb flip = val ^ mask;
         print_negsign = (flip < val);
         if (print_negsign)
