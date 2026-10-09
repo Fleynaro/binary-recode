@@ -294,12 +294,13 @@ render_struct_field_query_section(std::string_view title, const core::StructFiel
     return report;
 }
 
-/// Compares a complete generated semantic report against its checked-in baseline.
+/// Loads a reviewed semantic report for comparison without preserving checkout-specific newline bytes.
 /// @param report_name Relative report filename under the runtime test reports directory.
-/// @return Exact UTF-8 bytes from the baseline, or no value after a file-open failure.
+/// @return UTF-8 Markdown text with platform newline conversion applied, or no value after a file-open failure.
 [[nodiscard]] std::optional<std::string> read_hypothesis_report(std::string_view report_name) {
     const auto path = std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / report_name;
-    std::ifstream input(path, std::ios::binary);
+    // Text mode maps Git's Windows CRLF checkout form back to the LF form emitted by report renderers.
+    std::ifstream input(path);
     if (!input)
         return std::nullopt;
     return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};

@@ -102,7 +102,7 @@ namespace {
 
 /// Writes a generated report and reads its checked-in baseline without replacing either contract.
 /// @param text Complete Markdown report generated from the canonical route fixture.
-/// @return Generated and baseline bytes, or a diagnostic when directory or report access fails.
+/// @return Generated and baseline Markdown text, or a diagnostic when directory or report access fails.
 [[nodiscard]] std::expected<std::pair<std::string, std::string>, std::string>
 write_and_read_condition_report(std::string text) {
     const auto generated_path = std::filesystem::path{RECODE_HYPOTHESIS_CORE_REPORT_DIR} / "condition-dag.md";
@@ -119,7 +119,8 @@ write_and_read_condition_report(std::string text) {
         return std::unexpected("Unable to finish generated condition DAG report.");
 
     const auto baseline_path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "condition-dag.md";
-    std::ifstream baseline(baseline_path, std::ios::binary);
+    // Text mode removes checkout-only CRLF conversion so the golden compares canonical report content.
+    std::ifstream baseline(baseline_path);
     if (!baseline)
         return std::unexpected("Reviewed condition DAG golden is missing: " + baseline_path.string());
     return std::pair{std::move(text),

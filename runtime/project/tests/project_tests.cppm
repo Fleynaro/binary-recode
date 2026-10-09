@@ -1532,6 +1532,9 @@ TEST(ProjectRuntimeTest, NativeIndependentEntryFieldsLiftToOneNominatedSubject) 
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered native analysis must quiesce before the complete profile starts";
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -2019,6 +2022,9 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered native analysis must quiesce before the explicit no-prototype profile starts";
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -2943,6 +2949,9 @@ TEST(ProjectRuntimeTest, NativeF05ComposesCallContextsAcrossThreeFunctions) {
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered analysis must finish before F05 pins its native graph and context evidence";
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -3424,6 +3433,9 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     revision_marker.alignment = 1;
     const auto marker_revision = (*facade)->upsert_data_type(revision_marker);
     ASSERT_TRUE(marker_revision) << (marker_revision ? "" : marker_revision.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered background analysis must settle before the real executable's explicit profile";
     core::Result<AnalysisSummary> analyzed;
     try {
         analyzed = (*facade)->analyze();
@@ -3438,6 +3450,9 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         ADD_FAILURE() << analyzed.error().message;
         return;
     }
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The full hypothesis profile may enqueue a native delta wave; settle it before capturing repeatability";
     // Capture only function-candidate assertions so a repeat analysis can detect support churn independently
     // of the analysis-run lifecycle events that are expected to advance the project revision.
     const auto capture_candidate_support = [](const auto& view) {
@@ -3463,6 +3478,9 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     const auto candidate_support_before_repeat = capture_candidate_support((*facade)->query()->hypothesis_query());
     const auto repeated_analysis = (*facade)->analyze();
     ASSERT_TRUE(repeated_analysis) << (repeated_analysis ? "" : repeated_analysis.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The repeated full profile's hypothesis publications must quiesce before support equality is measured";
     const auto candidate_support_after_repeat = capture_candidate_support((*facade)->query()->hypothesis_query());
     EXPECT_FALSE(candidate_support_before_repeat.empty());
     EXPECT_EQ(candidate_support_after_repeat, candidate_support_before_repeat);
@@ -3541,11 +3559,17 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(selected_real_body) << (selected_real_body ? "" : selected_real_body.error().message);
     EXPECT_EQ((*facade)->query()->semantic_authority(candidate_resource, core::contracts::SemanticKind::function_body),
               core::contracts::SemanticAuthority::hypothesis);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Selection-triggered hypothesis work must settle before the post-cut full analysis begins";
     const auto support_before_post_cut_analysis = capture_candidate_support((*facade)->query()->hypothesis_query());
     const auto post_cut_analysis_first_sequence = (*facade)->state().revision;
     const auto post_cut_analysis = (*facade)->analyze();
     ASSERT_TRUE(post_cut_analysis) << (post_cut_analysis ? "" : post_cut_analysis.error().message);
     const auto post_cut_analysis_last_sequence = (*facade)->state().revision;
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The post-cut hypothesis publication must quiesce before replay and support assertions";
     EXPECT_GT(post_cut_analysis_last_sequence, post_cut_analysis_first_sequence);
     EXPECT_EQ(capture_candidate_support((*facade)->query()->hypothesis_query()), support_before_post_cut_analysis);
     const auto selected_body_after_analysis = (*facade)->query()->function_at(functions.front().key.entry);
@@ -4089,9 +4113,15 @@ TEST(ProjectRuntimeTest, UserSelectionAndRenameAreOwnedAndReplayed) {
         core::contracts::CreateFunction{unresolved_function}};
     const auto unresolved_created = facade->execute(create_unresolved_function);
     ASSERT_TRUE(unresolved_created) << (unresolved_created ? "" : unresolved_created.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Function creation may trigger background candidate publication; seed preferences only after it settles";
     const auto initial_view = facade->query()->hypothesis_query();
     const auto seeded = facade->publish_hypothesis_events(seeded_events, initial_view->revision());
     ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Automatic reactions to seeded hypothesis events must settle before the BEFORE snapshot is reported";
     const auto conflicting_view = facade->query()->hypothesis_query();
     EXPECT_EQ(facade->query()->semantic_authority(config.primary_artifact.sha256,
                                                   core::contracts::SemanticKind::function_body),
@@ -4460,7 +4490,8 @@ TEST(ProjectRuntimeTest, UserSelectionAndRenameAreOwnedAndReplayed) {
     ASSERT_TRUE(generated_report) << "Could not finish generated report " << generated_report_path.string();
     const auto golden_report_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / "function-selection-rename.md";
-    std::ifstream golden_report(golden_report_path, std::ios::binary);
+    // This report is text: normalize Git's Windows checkout line endings before comparing it with renderer output.
+    std::ifstream golden_report(golden_report_path);
     ASSERT_TRUE(golden_report) << "Reviewed Markdown baseline is missing: " << golden_report_path.string()
                                << "; generated report: " << generated_report_path.string();
     const std::string expected_report{std::istreambuf_iterator<char>{golden_report}, std::istreambuf_iterator<char>{}};
@@ -6974,7 +7005,8 @@ TEST(ProjectRuntimeTest, CandidateHighPcodeGraphsAreOwnedAndReplayedWithExactPhi
     ASSERT_TRUE(generated_report) << "Could not finish generated report " << generated_report_path.string();
     const auto golden_report_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / "candidate-high-pcode-graph-replay.md";
-    std::ifstream golden_report(golden_report_path, std::ios::binary);
+    // Text mode normalizes the checked-in Windows line endings before the complete report comparison.
+    std::ifstream golden_report(golden_report_path);
     ASSERT_TRUE(golden_report) << "Reviewed Markdown baseline is missing: " << golden_report_path.string()
                                << "; generated report: " << generated_report_path.string();
     const std::string expected_report{std::istreambuf_iterator<char>{golden_report}, std::istreambuf_iterator<char>{}};

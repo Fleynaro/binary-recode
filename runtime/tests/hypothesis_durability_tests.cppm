@@ -182,7 +182,7 @@ make_durable_hypothesis_batch(const core::ProjectId& project, const core::Correl
     return {0U, "No differing line."};
 }
 
-/// Writes one generated durability report below the build tree and compares its complete bytes with a fixed golden.
+/// Writes one generated durability report below the build tree and compares its complete text with a fixed golden.
 /// @param report_name Safe fixed filename under the runtime durability report directory.
 /// @param report Complete deterministic Markdown output from the scenario.
 void expect_durability_report(std::string_view report_name, std::string_view report) {
@@ -199,7 +199,8 @@ void expect_durability_report(std::string_view report_name, std::string_view rep
         output.flush();
         ASSERT_TRUE(output) << "Unable to write generated durability report: " << generated_path.string();
     }
-    std::ifstream input(source_path, std::ios::binary);
+    // Text mode removes checkout-only CRLF conversion while preserving every semantic report character.
+    std::ifstream input(source_path);
     ASSERT_TRUE(input) << "Missing reviewed durability report baseline: " << source_path.string()
                        << "; generated report: " << generated_path.string();
     const std::string expected{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
