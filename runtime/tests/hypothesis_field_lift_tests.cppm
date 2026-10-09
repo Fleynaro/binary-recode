@@ -54,10 +54,10 @@ add_lift_support(recode::runtime::hypotheses::HypothesisStore& store, const core
     return *derivation;
 }
 
-/// Writes one deterministic report and returns the reviewed repository baseline when it exists.
+/// Writes one deterministic report and returns the reviewed repository baseline as canonical Markdown text.
 /// @param filename Repository-relative report name, also used for the generated build-output copy.
 /// @param generated_report Exact stable Markdown text assembled by the test's checked behavior.
-/// @return Baseline bytes, or an I/O error when either report path cannot be accessed.
+/// @return Baseline UTF-8 text with platform newline conversion applied, or an I/O error when a path cannot be accessed.
 [[nodiscard]] core::Result<std::string> compare_lift_report(std::string_view filename,
                                                             std::string_view generated_report) {
     const auto generated_directory = std::filesystem::path{RECODE_HYPOTHESIS_TEST_REPORT_DIR};
@@ -74,7 +74,8 @@ add_lift_support(recode::runtime::hypotheses::HypothesisStore& store, const core
     generated.close();
 
     const auto baseline_path = std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / filename;
-    std::ifstream baseline(baseline_path, std::ios::binary);
+    // The renderer emits LF; text mode prevents Git's Windows checkout conversion from changing the golden contract.
+    std::ifstream baseline(baseline_path);
     if (!baseline)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "The reviewed field-lift report baseline is missing"));

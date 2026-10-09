@@ -183,7 +183,8 @@ void compare_report(std::string_view case_name, const std::string& report) {
 
     const auto golden_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / (std::string{case_name} + ".md");
-    std::ifstream golden(golden_path, std::ios::binary);
+    // Migration reports are text contracts; text mode removes Git's Windows CRLF checkout conversion.
+    std::ifstream golden(golden_path);
     ASSERT_TRUE(golden) << "Reviewed report baseline is missing: " << golden_path.string()
                         << "; generated report: " << generated_path.string();
     const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};

@@ -1,8 +1,29 @@
 # Runtime Tests
 
+The target and its C++ module files are registered in [`CMakeLists.txt`](CMakeLists.txt); MSVC compiles this consolidated
+test module with `/bigobj` because contract-growth rebuilds can exceed the default COFF section limit.
+
 [`call_target_currentness_tests.cppm`](call_target_currentness_tests.cppm) uses
 an adversarial mixed-scope query to verify the CallTarget currentness adapter
 keeps the exact scope filter when it requests page two.
+
+[`external_input_currentness_tests.cppm`](external_input_currentness_tests.cppm)
+checks that an analyzer's artifact-content token binds the exact resource SHA-256
+under a stable resource key and that a decoder token binds the loaded SLA
+identity plus language/compiler selection. It rejects changed artifact bytes,
+changed decoder rules, changed compiler specifications, digestless resources,
+and non-canonical partition keys without requiring a native decode fixture.
+
+[`analysis_input_tests.cppm`](analysis_input_tests.cppm) verifies that the
+scheduler passes owning, bounded collection pages through `AnalyzerInput`,
+derives a versioned WorkKey from the declared partitions and semantic version,
+reuses only an exact completed read-only empty result across a new trigger, and
+executes again when the declared collection changes. The concurrent
+`AnalysisSchedulerInputContract.CoalescesConcurrentIdenticalReadOnlyWork`
+case holds one result pending while a second run submits the same key and
+verifies that one analyzer invocation serves both schedulers. Companion cases
+verify failed work triggers a fresh follower execution and cancellation of one
+follower does not cancel the leader.
 
 The registry's `IHypothesisQuery::struct_fields` path is exercised with separately supported field propositions from multiple function evidence roots, a scoped SameType bridge, cross-function support withdrawal, out-of-scope exclusion, distinct guards, caller-context isolation, deterministic offset paging, and an exact graph-owned `NodeRef`. The complete generated report is compared with [`reports/cross-function-scoped-fields.md`](reports/cross-function-scoped-fields.md). This test seeds field and equality propositions to isolate query/provenance lifecycle; native endpoint inference and multi-caller behavior are exercised by the project F10 test.
 

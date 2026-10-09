@@ -146,6 +146,10 @@ TEST(HypothesisIdentity, CanonicalIdsDeduplicateEquivalentProposals) {
 TEST(HypothesisIdentity, Sha256DigestMatchesKnownVectors) {
     EXPECT_EQ(hypothesis_digest_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     EXPECT_EQ(hypothesis_digest_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    // Binary PE bytes use the span overload directly so large images do not need an intermediate string copy.
+    const std::array<std::uint8_t, 3U> binary_abc{'a', 'b', 'c'};
+    EXPECT_EQ(hypothesis_digest_hex(binary_abc),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
 /// Verifies that the shared decoder snapshot preserves native p-code metadata while using canonical storage values.

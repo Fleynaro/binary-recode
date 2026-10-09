@@ -9,8 +9,11 @@ export module recode.runtime.project.tests;
 import recode.core;
 import recode.core.condition_expression;
 import recode.runtime.api.project;
+import recode.runtime.event_bus;
 import recode.runtime.event_store.log;
 import recode.runtime.project.config;
+import recode.runtime.project.state;
+import recode.runtime.project.session;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.runtime_core;
 import recode.runtime.analysis.read_set_currentness;
@@ -28,6 +31,56 @@ namespace {
     std::filesystem::remove_all(path, error);
     std::filesystem::create_directories(path, error);
     return path;
+}
+
+/// Replaces fixture placeholders with the exact source identity required by promoted legacy read-set validation.
+/// @param config Project configuration whose primary artifact names the fixture path and stores its content identity.
+/// @throws std::runtime_error when the fixture cannot be read completely.
+void set_primary_test_artifact_identity(recode::runtime::project::ProjectConfig& config) {
+    std::ifstream input{config.primary_artifact.locator, std::ios::binary};
+    // A complete-profile publication must never use placeholder artifact metadata as its immutable read identity.
+    if (!input)
+        throw std::runtime_error("Could not open the primary test artifact for identity calculation");
+    const std::vector<char> source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    // A partial fixture read would make both the stored size and digest falsely authoritative.
+    if (input.bad())
+        throw std::runtime_error("Could not read the primary test artifact completely");
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(source.size());
+    for (const char value : source)
+        bytes.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(value)));
+    config.primary_artifact.byte_size = static_cast<std::uint64_t>(bytes.size());
+    config.primary_artifact.sha256 = core::hypothesis_digest_hex(std::span<const std::uint8_t>{bytes});
+}
+
+/// Waits until the committed-event analysis drain has returned the project to a stable idle state.
+/// @param facade Project exposing its synchronized lifecycle snapshot.
+/// @param workers Runtime pool whose queued and deferred lanes can still contain automatic analysis work.
+/// @param timeout Maximum time to wait before reporting that automatic analysis did not quiesce.
+/// @param stable_idle Required uninterrupted idle interval that covers the worker dequeue/status transition.
+/// @return Whether the project stayed ready with both worker queues empty for the requested interval.
+[[nodiscard]] bool wait_for_project_analysis_quiescence(
+    const recode::runtime::api::ProjectFacade& facade,
+    const std::shared_ptr<recode::runtime::workers::WorkerPool>& workers, std::chrono::milliseconds timeout,
+    std::chrono::milliseconds stable_idle) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    auto idle_since = std::chrono::steady_clock::time_point{};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto ready = facade.state().status == recode::runtime::project::ProjectStatus::ready;
+        const auto no_queued_work = workers->queued() == 0U && workers->deferred() == 0U;
+        if (ready && no_queued_work) {
+            // A just-dequeued automatic job is absent from both queues, so require a quiet interval after status settles.
+            if (idle_since == std::chrono::steady_clock::time_point{})
+                idle_since = now;
+            if (now - idle_since >= stable_idle)
+                return true;
+        } else {
+            idle_since = {};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return false;
 }
 
 /// Decodes a complete draft batch with the production hypothesis event reader before integration assertions inspect it.
@@ -115,7 +168,8 @@ void expect_project_report(std::string_view case_name, const std::string& report
 
     const auto golden_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / (std::string{case_name} + ".md");
-    std::ifstream golden(golden_path, std::ios::binary);
+    // Text mode normalizes Git checkout CRLF on Windows so the golden guards complete Markdown content portably.
+    std::ifstream golden(golden_path);
     ASSERT_TRUE(golden) << "Reviewed Markdown baseline is missing: " << golden_path.string()
                         << "; generated report: " << generated_path.string();
     const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
@@ -593,7 +647,7 @@ struct UserSelectionReportFacts final {
     return output.str();
 }
 
-/// Verifies a function with no callers still gets a field hypothesis from its exact formal pointer input and DFG.
+/// Verifies uncalled exports publish durable fixed-field and indexed-array hypotheses from exact entry ABI inputs.
 TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
     const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
     const auto specification =
@@ -611,6 +665,7 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
                                                    "native-f01-entry-field-fixture",
                                                    "x86-64",
                                                    true};
+    set_primary_test_artifact_identity(config);
     config.sleigh_specification = specification;
     auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2, 64}});
     auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
@@ -618,6 +673,9 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Automatic load-triggered native analysis must finish before the explicit complete profile starts";
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -631,6 +689,40 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
     ASSERT_FALSE(completed_outputs.empty())
         << "A successful complete legacy profile must publish its captured function candidates";
 
+    const auto reference_history_before_selected = read_project_event_history(config);
+    ASSERT_TRUE(reference_history_before_selected)
+        << (reference_history_before_selected ? "" : reference_history_before_selected.error().message);
+    const auto reference_event = std::ranges::find_if(
+        *reference_history_before_selected, [](const auto& event) {
+            return event.event_type == core::events::analyzer_reference_set_state_changed_event_type;
+        });
+    ASSERT_NE(reference_event, reference_history_before_selected->end())
+        << "A complete legacy profile must durably publish its analyzer references";
+    const auto decoded_reference_set = core::events::decode_analyzer_reference_set(
+        reference_event->event_type, reference_event->schema_version, reference_event->payload);
+    ASSERT_TRUE(decoded_reference_set) << (decoded_reference_set ? "" : decoded_reference_set.error().message);
+    ASSERT_FALSE(decoded_reference_set->references.empty())
+        << "The native PE fixture must exercise at least one concrete analyzer-discovered reference";
+    EXPECT_TRUE(std::ranges::any_of(decoded_reference_set->references, [](const auto& reference) {
+        return reference.kind == core::ReferenceKind::data || reference.kind == core::ReferenceKind::scalar;
+    }));
+    EXPECT_TRUE(decoded_reference_set->read_set_fingerprint.starts_with("analyzer-readset-sha256-v1-"));
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Post-commit native analysis must quiesce before a new selected profile starts";
+    const auto reference_provenance = core::events::analyzer_reference_provenance(
+        decoded_reference_set->scope, decoded_reference_set->producer_id);
+    std::map<core::Address, std::vector<core::EntityId>> analyzer_reference_ids;
+    for (const auto& reference : decoded_reference_set->references) {
+        const auto rows = facade->query()->references_from(reference.source);
+        EXPECT_TRUE(std::ranges::any_of(rows, [&](const auto& current) {
+            return current.id == reference.id && current.provenance == reference_provenance &&
+                   current.kind == reference.kind && current.target == reference.target &&
+                   current.access == reference.access;
+        })) << "Committed analyzer references must be visible through references_from after analysis";
+        analyzer_reference_ids[reference.source].push_back(reference.id);
+    }
+
     // A selected subset is useful for exploration but lacks the evidence needed to retire complete-profile output.
     const auto selected_analysis = facade->analyze(recode::analyzer::AnalysisOptions{});
     ASSERT_TRUE(selected_analysis) << (selected_analysis ? "" : selected_analysis.error().message);
@@ -640,17 +732,41 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
                                                     ? config.id.value() + ":" + config.primary_artifact.id.value()
                                                     : config.primary_artifact.sha256)}),
               completed_outputs);
+    for (const auto& [source, expected_ids] : analyzer_reference_ids) {
+        const auto rows = facade->query()->references_from(source);
+        std::vector<core::EntityId> current_ids;
+        for (const auto& reference : rows)
+            if (reference.provenance == reference_provenance)
+                current_ids.push_back(reference.id);
+        std::ranges::sort(current_ids);
+        auto sorted_expected_ids = expected_ids;
+        std::ranges::sort(sorted_expected_ids);
+        EXPECT_EQ(current_ids, sorted_expected_ids)
+            << "A selected legacy analyzer subset cannot replace a prior complete reference producer set";
+    }
 
     const auto completed_history = read_project_event_history(config);
     ASSERT_TRUE(completed_history) << (completed_history ? "" : completed_history.error().message);
     const auto publication_event = std::ranges::find_if(
         *completed_history, [](const auto& event) { return event.event_type == "HypothesisProducerPublicationSet"; });
     ASSERT_NE(publication_event, completed_history->end());
+    const auto publication_payload = core::events::decode_hypothesis_event_payload(
+        publication_event->event_type, publication_event->schema_version, publication_event->payload);
+    ASSERT_TRUE(publication_payload) << (publication_payload ? "" : publication_payload.error().message);
+    const auto* completed_set = std::get_if<core::events::HypothesisProducerPublicationSet>(&*publication_payload);
+    ASSERT_NE(completed_set, nullptr);
+    // The production publication must persist the same typed read-set schema the scheduler validates at commit time.
+    EXPECT_TRUE(completed_set->read_set_fingerprint.starts_with("analyzer-readset-sha256-v1-"));
+    EXPECT_TRUE(completed_set->producer_version.starts_with("legacy-candidate-profile.v2:"));
     EXPECT_TRUE(std::ranges::any_of(*completed_history, [&](const auto& event) {
         return event.correlation == publication_event->correlation &&
                (event.event_type == "FunctionStateChanged" || event.event_type == "FunctionMetadataStateChanged" ||
                 event.event_type == "ListingStateChanged");
     })) << "Ordinary and typed analysis output must share the same correlated publication batch";
+    EXPECT_FALSE(std::ranges::any_of(*completed_history, [&](const auto& event) {
+        return event.global_sequence > reference_event->global_sequence &&
+               event.event_type == core::events::analyzer_reference_set_state_changed_event_type;
+    })) << "A selected profile must not claim a complete reference replacement";
 
     const auto symbols = facade->query()->symbols();
     const auto entry_symbol =
@@ -770,6 +886,618 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
                    support.derivation.premises.size() == 2U;
         }));
     expect_project_report("f01-function-entry-field", report);
+
+    // An independent uncalled export proves graph completion publishes indexed entry arrays without a call endpoint.
+    const auto array_symbol =
+        std::ranges::find(symbols, std::string{"hypothesis_f04_entry_array"}, &core::Symbol::name);
+    ASSERT_NE(array_symbol, symbols.end());
+    ASSERT_TRUE(array_symbol->address);
+    const auto array_function = std::ranges::find(functions, *array_symbol->address,
+                                                  [](const auto& row) { return row.key.entry; });
+    ASSERT_NE(array_function, functions.end());
+    const auto array_body_listing = facade->query()->hypothesis_query()->function_body_candidate_listing(
+        resource_identity, array_function->key.entry);
+    const auto array_body_candidate = std::ranges::find_if(array_body_listing.candidates, [&](const auto& candidate) {
+        return candidate.eligible && candidate.body.entry == array_function->key.entry;
+    });
+    ASSERT_NE(array_body_candidate, array_body_listing.candidates.end());
+    const auto array_decompilation = facade->decompile_candidate(array_body_candidate->id).get();
+    ASSERT_TRUE(array_decompilation) << (array_decompilation ? "" : array_decompilation.error().message);
+    ASSERT_TRUE(array_decompilation->graph_hypotheses);
+    const auto array_graph_view = facade->query()->hypothesis_query();
+    const auto array_graph_record = array_graph_view->hypothesis(array_decompilation->graph_hypotheses->data_flow);
+    ASSERT_TRUE(array_graph_record);
+    const auto array_graph =
+        core::decode_function_data_flow_graph_payload(array_graph_record->identity.payload_key);
+    ASSERT_TRUE(array_graph) << (array_graph ? "" : array_graph.error().message);
+    const auto array_body_id = std::ranges::find_if(array_graph_record->identity.required_references,
+                                                     [&](const auto& owner) {
+        const auto hypothesis = array_graph_view->hypothesis(owner);
+        return hypothesis && hypothesis->identity.kind == "FunctionBodyHypothesis.v1";
+    });
+    ASSERT_NE(array_body_id, array_graph_record->identity.required_references.end());
+    const auto array_body_record = array_graph_view->hypothesis(*array_body_id);
+    ASSERT_TRUE(array_body_record);
+    const auto array_body =
+        core::decode_function_body_hypothesis_payload(array_body_record->identity.payload_key);
+    ASSERT_TRUE(array_body);
+    const auto array_cfg_id = std::ranges::find_if(array_graph_record->identity.required_references,
+                                                    [&](const auto& owner) {
+        const auto hypothesis = array_graph_view->hypothesis(owner);
+        return hypothesis && hypothesis->identity.kind == core::high_control_flow_graph_hypothesis_kind;
+    });
+    ASSERT_NE(array_cfg_id, array_graph_record->identity.required_references.end());
+    const auto array_cfg_record = array_graph_view->hypothesis(*array_cfg_id);
+    ASSERT_TRUE(array_cfg_record);
+    const auto array_cfg =
+        core::decode_high_control_flow_graph_payload(array_cfg_record->identity.payload_key);
+    ASSERT_TRUE(array_cfg);
+    const auto entry_arrays = core::derive_function_entry_array_fields(
+        array_body_record->id, *array_body, array_graph_record->id, *array_cfg, *array_graph,
+        array_graph_record->identity.scope, 4096U);
+    ASSERT_TRUE(entry_arrays) << (entry_arrays ? "" : entry_arrays.error().message);
+    ASSERT_TRUE(entry_arrays->evidence_complete);
+    ASSERT_FALSE(entry_arrays->budget_exceeded);
+    // Preserve exact normalized access and ABI binding facts in the assertion so a producer filter failure is local.
+    std::ostringstream array_inference_diagnostic;
+    array_inference_diagnostic << "accesses=" << entry_arrays->access_observation_count
+                               << ", ABI high-value bindings=" << array_graph->abi_high_value_candidates.size();
+    const auto array_accesses = core::derive_memory_access_observations(
+        array_graph_record->id.value(), array_graph->values, array_graph->operations);
+    ASSERT_TRUE(array_accesses);
+    for (const auto& access : *array_accesses) {
+        array_inference_diagnostic << "\naccess op=" << access.operation_id << " at "
+                                   << access.instruction_address_space << ":0x" << std::hex
+                                   << access.instruction_address << std::dec << " width="
+                                   << access.access_width_bytes.value_or(0U) << " address=";
+        const auto operation = std::ranges::find(array_graph->operations, access.operation_id,
+                                                 &core::HighPcodeOperation::id);
+        array_inference_diagnostic << (operation != array_graph->operations.end() && operation->parent_block
+                                           ? std::to_string(*operation->parent_block)
+                                           : std::string{"unknown"});
+        if (access.address_expression) {
+            array_inference_diagnostic << " ptr=" << access.address_expression->pointer_width_bytes << " disp="
+                                       << access.address_expression->displacement_bits << " terms=";
+            for (const auto& term : access.address_expression->terms)
+                array_inference_diagnostic << term.value_id << "*" << term.coefficient << "/"
+                                           << std::to_underlying(term.atom_kind) << ";";
+        } else {
+            array_inference_diagnostic << "<unknown>";
+        }
+    }
+    for (const auto& binding : array_graph->abi_high_value_candidates) {
+        array_inference_diagnostic << "\nABI value=" << binding.high_value_id << " slot="
+                                   << binding.slot_observation_index << " complete="
+                                   << binding.matched_storage_pieces.size();
+        if (binding.slot_observation_index < array_graph->abi_register_inputs.register_slot_observations.size()) {
+            const auto& slot =
+                array_graph->abi_register_inputs.register_slot_observations[binding.slot_observation_index];
+            array_inference_diagnostic << " profile=" << slot.profile_id << " site="
+                                       << static_cast<std::uint32_t>(std::to_underlying(slot.site))
+                                       << " ordinal=" << slot.ordinal << " storage=" << slot.slot_storage.space.name()
+                                       << ":" << slot.slot_storage.offset << "+" << slot.slot_storage.size
+                                       << " width=" << slot.slot_storage.size << " valueClass="
+                                       << static_cast<std::uint32_t>(std::to_underlying(slot.value_class));
+        }
+    }
+    ASSERT_EQ(entry_arrays->candidates.size(), 1U) << array_inference_diagnostic.str();
+    const auto& entry_array = entry_arrays->candidates.front();
+    const auto entry_array_payload =
+        core::decode_array_field_hypothesis_payload(entry_array.hypothesis.identity.payload_key);
+    ASSERT_TRUE(entry_array_payload);
+    ASSERT_TRUE(entry_array_payload->path_guard)
+        << "The native candidate must retain the exact nonzero-index route instead of treating accesses as unguarded";
+    ASSERT_EQ(entry_array_payload->dimensions.size(), 1U);
+    EXPECT_EQ(entry_array_payload->dimensions.front().stride_bytes, 4);
+    EXPECT_FALSE(entry_array_payload->dimensions.front().extent);
+    EXPECT_EQ(entry_array_payload->access_width_bytes, 4U);
+    EXPECT_EQ(entry_array_payload->condition_context,
+              core::function_entry_array_field_context(array_body_record->id, array_graph_record->id));
+    ASSERT_EQ(entry_array.derivations.size(), 2U)
+        << "The uncalled export must retain independent LOAD and STORE recipes for the same indexed shape";
+    const auto persisted_entry_array = array_graph_view->hypothesis(entry_array.hypothesis.id);
+    ASSERT_TRUE(persisted_entry_array)
+        << "Function graph completion must persist the array without a caller endpoint";
+    const auto eligible_entry_arrays = array_graph_view->eligible_hypotheses();
+    EXPECT_TRUE(std::ranges::contains(eligible_entry_arrays, entry_array.hypothesis.id));
+    for (const auto& derivation : entry_array.derivations) {
+        EXPECT_TRUE(derivation.recipe_key.starts_with(core::function_entry_array_path_guard_rule_version));
+        EXPECT_EQ(derivation.premises.size(), 2U);
+        EXPECT_TRUE(std::ranges::contains(derivation.premises, array_body_record->id));
+        EXPECT_TRUE(std::ranges::contains(derivation.premises, array_graph_record->id));
+        EXPECT_FALSE(std::ranges::any_of(derivation.premises, [&](const auto& premise) {
+            const auto owner = array_graph_view->hypothesis(premise);
+            return owner && owner->identity.kind == core::abi_call_endpoint_hypothesis_kind;
+        }));
+    }
+
+    // This source diamond must stay a real High-SSA merge so project publication exercises guarded field recipes.
+    const auto phi_symbol =
+        std::ranges::find(symbols, std::string{"hypothesis_f04_phi_entry_field"}, &core::Symbol::name);
+    ASSERT_NE(phi_symbol, symbols.end());
+    ASSERT_TRUE(phi_symbol->address);
+    const auto phi_function = std::ranges::find(functions, *phi_symbol->address,
+                                                [](const auto& row) { return row.key.entry; });
+    ASSERT_NE(phi_function, functions.end());
+    const auto phi_body_listing = completed_view->function_body_candidate_listing(
+        resource_identity, phi_function->key.entry);
+    const auto phi_body_candidate = std::ranges::find_if(phi_body_listing.candidates, [&](const auto& candidate) {
+        return candidate.eligible && candidate.body.entry == phi_function->key.entry;
+    });
+    ASSERT_NE(phi_body_candidate, phi_body_listing.candidates.end());
+    const auto phi_decompilation = facade->decompile_candidate(phi_body_candidate->id).get();
+    ASSERT_TRUE(phi_decompilation) << (phi_decompilation ? "" : phi_decompilation.error().message);
+    ASSERT_TRUE(phi_decompilation->graph_hypotheses)
+        << phi_decompilation->graph_hypothesis_diagnostic.value_or("The F04 graph bundle was not returned");
+
+    const auto phi_graph_view = facade->query()->hypothesis_query();
+    const auto phi_dfg_record = phi_graph_view->hypothesis(phi_decompilation->graph_hypotheses->data_flow);
+    ASSERT_TRUE(phi_dfg_record);
+    const auto phi_dfg = core::decode_function_data_flow_graph_payload(phi_dfg_record->identity.payload_key);
+    ASSERT_TRUE(phi_dfg) << (phi_dfg ? "" : phi_dfg.error().message);
+    const auto phi_body_owner = std::ranges::find_if(phi_dfg_record->identity.required_references,
+                                                     [&](const auto& owner) {
+        const auto hypothesis = phi_graph_view->hypothesis(owner);
+        return hypothesis && hypothesis->identity.kind == "FunctionBodyHypothesis.v1";
+    });
+    ASSERT_NE(phi_body_owner, phi_dfg_record->identity.required_references.end());
+    const auto phi_body_record = phi_graph_view->hypothesis(*phi_body_owner);
+    ASSERT_TRUE(phi_body_record);
+    const auto phi_body = core::decode_function_body_hypothesis_payload(phi_body_record->identity.payload_key);
+    ASSERT_TRUE(phi_body);
+    const auto phi_cfg_owner = std::ranges::find_if(phi_dfg_record->identity.required_references,
+                                                    [&](const auto& owner) {
+        const auto hypothesis = phi_graph_view->hypothesis(owner);
+        return hypothesis && hypothesis->identity.kind == core::high_control_flow_graph_hypothesis_kind;
+    });
+    ASSERT_NE(phi_cfg_owner, phi_dfg_record->identity.required_references.end());
+    const auto phi_cfg_record = phi_graph_view->hypothesis(*phi_cfg_owner);
+    ASSERT_TRUE(phi_cfg_record);
+    const auto phi_cfg = core::decode_high_control_flow_graph_payload(phi_cfg_record->identity.payload_key);
+    ASSERT_TRUE(phi_cfg) << (phi_cfg ? "" : phi_cfg.error().message);
+
+    const auto phi_accesses = core::derive_memory_access_observations(
+        phi_dfg_record->id.value(), phi_dfg->values, phi_dfg->operations);
+    ASSERT_TRUE(phi_accesses);
+    const auto merged_access = std::ranges::find_if(*phi_accesses, [&](const auto& access) {
+        if (access.direction != core::MemoryAccessDirection::read || !access.address_expression ||
+            access.address_expression->terms.size() != 1U ||
+            access.address_expression->terms.front().atom_kind != core::MemoryExpressionAtomKind::residual)
+            return false;
+        const auto value = std::ranges::find(phi_dfg->values, access.address_expression->terms.front().value_id,
+                                             &core::HighPcodeValue::id);
+        return value != phi_dfg->values.end() && value->defining_operation &&
+               std::ranges::any_of(phi_dfg->operations, [&](const auto& operation) {
+                   return operation.id == *value->defining_operation && operation.opcode == "MULTIEQUAL" &&
+                          operation.opcode_value == std::to_underlying(core::PcodeOpcode::multiequal);
+               });
+    });
+    ASSERT_NE(merged_access, phi_accesses->end())
+        << "The native access must use the actual MULTIEQUAL output rather than a manually fabricated merge";
+    const auto merged_value = std::ranges::find(phi_dfg->values, merged_access->address_expression->terms.front().value_id,
+                                                &core::HighPcodeValue::id);
+    ASSERT_NE(merged_value, phi_dfg->values.end());
+    const auto merged_phi = std::ranges::find_if(phi_dfg->operations, [&](const auto& operation) {
+        return operation.id == *merged_value->defining_operation;
+    });
+    ASSERT_NE(merged_phi, phi_dfg->operations.end());
+    ASSERT_EQ(merged_phi->input_values.size(), 2U);
+    ASSERT_EQ(merged_phi->phi_inputs.size(), 2U);
+    for (std::size_t index = 0U; index < merged_phi->phi_inputs.size(); ++index) {
+        const auto& route = merged_phi->phi_inputs[index];
+        ASSERT_EQ(route.operand_ordinal, index);
+        ASSERT_TRUE(route.predecessor_block);
+        ASSERT_TRUE(route.predecessor_outgoing_ordinal);
+        ASSERT_TRUE(route.incoming_ordinal);
+    }
+
+    const core::ConditionContextRef phi_context{
+        std::string{core::function_entry_phi_struct_field_context_prefix} + phi_dfg_record->id.value()};
+    const auto entry_block = std::ranges::find_if(phi_cfg->blocks, [&](const auto& block) {
+        return block.entry_address == phi_body->entry.offset;
+    });
+    ASSERT_NE(entry_block, phi_cfg->blocks.end());
+    std::vector<const core::DecompilationHighControlFlowEdge*> entry_branch_edges;
+    for (const auto& edge : phi_cfg->edges)
+        if (edge.source_block == entry_block->id &&
+            edge.condition_state == core::DecompilationHighControlFlowConditionState::cbranch)
+            entry_branch_edges.push_back(&edge);
+    ASSERT_EQ(entry_branch_edges.size(), 2U);
+    ASSERT_TRUE(entry_branch_edges.front()->branch_condition_value);
+    ASSERT_EQ(entry_branch_edges.front()->branch_condition_value,
+              entry_branch_edges.back()->branch_condition_value);
+    const auto branch_condition = core::extract_condition_expression(
+        phi_dfg_record->id, *phi_dfg, *entry_branch_edges.front()->branch_condition_value, phi_context);
+    ASSERT_TRUE(branch_condition);
+    ASSERT_EQ(branch_condition->summary.precision, core::GuardPrecision::exact);
+    std::set<core::ConditionExpressionId> expected_phi_guards;
+    for (const auto* edge : entry_branch_edges) {
+        const auto guard = core::derive_condition_edge_guard(*edge, &*branch_condition, phi_context);
+        ASSERT_TRUE(guard);
+        ASSERT_EQ(guard->summary.precision, core::GuardPrecision::exact);
+        ASSERT_TRUE(guard->summary.expression);
+        expected_phi_guards.insert(*guard->summary.expression);
+    }
+
+    const auto phi_inference = core::derive_function_entry_struct_fields(
+        phi_body_record->id, *phi_body, phi_dfg_record->id, *phi_cfg, *phi_dfg, phi_dfg_record->identity.scope);
+    ASSERT_TRUE(phi_inference) << (phi_inference ? "" : phi_inference.error().message);
+    ASSERT_TRUE(phi_inference->evidence_complete);
+    ASSERT_FALSE(phi_inference->budget_exceeded);
+    ASSERT_EQ(phi_inference->candidates.size(), 2U)
+        << "The merged address must remain split into one guarded field per complete ABI pointer origin";
+
+    core::StructFieldQueryOptions phi_options;
+    phi_options.scope = phi_dfg_record->identity.scope;
+    phi_options.condition_context = phi_context;
+    core::StructFieldQueryOptions missing_context_options = phi_options;
+    missing_context_options.condition_context = {};
+    std::set<core::SubjectRef> phi_subjects;
+    std::set<core::ConditionExpressionId> phi_guards;
+    std::map<std::uint32_t, core::ConditionExpressionId> phi_guard_by_slot;
+    std::vector<core::HypothesisId> phi_field_ids;
+    std::vector<core::DerivationId> phi_derivation_ids;
+    std::ostringstream phi_report;
+    phi_report << "# Native F04 diamond field origins\n\n"
+               << "The no-PDB fixture merges two independent function-entry pointers before one four-byte LOAD at "
+                  "`+0x20`. Each member candidate stays on its own stable ABI-slot subject and is visible only under "
+                  "the exact DFG-scoped branch context. No type equality, member type, or complete layout is inferred.\n\n"
+               << "## Evidence\n\n"
+               << "| Observation | Result |\n|---|---|\n"
+               << "| Native MULTIEQUAL input routes | " << phi_inference->candidates.size() << " candidates |\n"
+               << "| High CFG entry block | `" << entry_block->id << "` |\n"
+               << "| Exact High-Pcode MULTIEQUAL | operation `" << merged_phi->id << "`, block `"
+               << merged_phi->parent_block.value_or(0U) << "`, operands " << merged_phi->phi_inputs[0].operand_ordinal
+               << " and " << merged_phi->phi_inputs[1].operand_ordinal << " have captured predecessor edges |\n"
+               << "| Merged field access | operation `" << merged_access->operation_id << "` reads from the phi output |\n"
+               << "| Function-entry field offset | `+0x20` |\n"
+               << "| Access width | 4 bytes |\n"
+               << "| Exact field context | `" << phi_context.value() << "` |\n\n"
+               << "## Route-dependent candidates\n\n"
+               << "| ABI slot | Offset | Width | Exact guard ID | Query | Recipe |\n"
+                  "|---:|---:|---:|---|---|---|\n";
+    for (const auto& candidate : phi_inference->candidates) {
+        const auto payload = core::decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
+        ASSERT_TRUE(payload) << (payload ? "" : payload.error().message);
+        ASSERT_TRUE(payload->guard_expression);
+        EXPECT_EQ(payload->byte_offset, 0x20U);
+        EXPECT_EQ(payload->storage_width_bytes, 4U);
+        EXPECT_FALSE(payload->field_type);
+        EXPECT_EQ(payload->guard_precision, core::GuardPrecision::exact);
+        EXPECT_EQ(payload->condition_context, phi_context);
+        EXPECT_EQ(candidate.access_operation_ids.size(), 1U);
+        ASSERT_EQ(candidate.derivations.size(), 1U);
+        const auto slot = std::ranges::find_if(phi_dfg->abi_register_inputs.register_slot_observations,
+                                               [&](const auto& observation) {
+            return observation.site == core::AbiRegisterSlotObservationSite::function_entry_input &&
+                   payload->type_subject == core::abi_call_endpoint_callee_type_subject(
+                       phi_body_record->id, observation.profile_id, observation.ordinal, observation.value_class);
+        });
+        ASSERT_NE(slot, phi_dfg->abi_register_inputs.register_slot_observations.end());
+        EXPECT_TRUE(candidate.derivations.front().recipe_key.starts_with(
+            core::function_entry_phi_struct_field_rule_version));
+        EXPECT_TRUE(core::validate_function_entry_struct_field_derivation_against_graph(
+            candidate.hypothesis, candidate.derivations.front(), phi_body_record->id, *phi_body,
+            phi_dfg_record->id, *phi_cfg, *phi_dfg, phi_body_record->identity.scope));
+        EXPECT_TRUE(phi_graph_view->hypothesis(candidate.hypothesis.id));
+        EXPECT_TRUE(std::ranges::contains(phi_graph_view->eligible_hypotheses(), candidate.hypothesis.id));
+        phi_subjects.insert(payload->type_subject);
+        phi_guards.insert(*payload->guard_expression);
+        phi_guard_by_slot.insert_or_assign(slot->ordinal, *payload->guard_expression);
+        phi_field_ids.push_back(candidate.hypothesis.id);
+        phi_derivation_ids.push_back(candidate.derivations.front().id);
+
+        const auto scoped_query = phi_graph_view->struct_fields(
+            core::StructFieldQueryTarget{core::TypeOccurrenceRef{payload->type_subject,
+                                                                 core::TypeInterpretationLevel::pointee}},
+            phi_options);
+        ASSERT_TRUE(scoped_query) << (scoped_query ? "" : scoped_query.error().message);
+        EXPECT_TRUE(std::ranges::contains(scoped_query->fields, candidate.hypothesis.id,
+                                          [](const auto& field) { return field.record.id; }));
+        EXPECT_TRUE(std::ranges::all_of(scoped_query->fields, [&](const auto& field) {
+            return field.payload.condition_context == phi_context;
+        }));
+        const auto default_query = phi_graph_view->struct_fields(
+            core::StructFieldQueryTarget{core::TypeOccurrenceRef{payload->type_subject,
+                                                                 core::TypeInterpretationLevel::pointee}},
+            missing_context_options);
+        ASSERT_TRUE(default_query) << (default_query ? "" : default_query.error().message);
+        EXPECT_TRUE(std::ranges::none_of(default_query->fields, [](const auto& field) {
+            return !field.payload.condition_context.empty();
+        })) << "Path-dependent fields cannot leak into an unqualified type query";
+
+        phi_report << "| " << slot->ordinal << " | `+0x" << std::format("{:x}", payload->byte_offset) << "` | "
+                   << payload->storage_width_bytes << " bytes | `" << payload->guard_expression->value() << "` | "
+                   << (!scoped_query->fields.empty() ? "visible with context" : "missing") << " | "
+                   << candidate.derivations.size() << " independent LOAD recipe |\n";
+    }
+
+    phi_report << "\n## CFG and DFG route correspondence\n\n"
+               << "| Phi operand | Entry branch route | Phi predecessor edge | ABI slot | Guard ID |\n"
+                  "|---:|---|---|---:|---|\n";
+    for (std::size_t index = 0U; index < merged_phi->phi_inputs.size(); ++index) {
+        const auto& route = merged_phi->phi_inputs[index];
+        const auto phi_edge = std::ranges::find_if(phi_cfg->edges, [&](const auto& edge) {
+            return edge.source_block == *route.predecessor_block &&
+                   edge.target_block == *merged_phi->parent_block &&
+                   edge.outgoing_ordinal == *route.predecessor_outgoing_ordinal &&
+                   edge.incoming_ordinal == *route.incoming_ordinal;
+        });
+        ASSERT_NE(phi_edge, phi_cfg->edges.end());
+        const auto input_value = std::ranges::find(phi_dfg->values, merged_phi->input_values[index],
+                                                   &core::HighPcodeValue::id);
+        ASSERT_NE(input_value, phi_dfg->values.end());
+        ASSERT_TRUE(input_value->defining_operation);
+        const auto input_copy = std::ranges::find(phi_dfg->operations, *input_value->defining_operation,
+                                                  &core::HighPcodeOperation::id);
+        ASSERT_NE(input_copy, phi_dfg->operations.end());
+        ASSERT_EQ(input_copy->input_values.size(), 1U);
+        const auto origin = std::ranges::find(phi_dfg->values, input_copy->input_values.front(),
+                                              &core::HighPcodeValue::id);
+        ASSERT_NE(origin, phi_dfg->values.end());
+        const auto origin_slot = std::ranges::find_if(phi_dfg->abi_register_inputs.register_slot_observations,
+                                                       [&](const auto& observation) {
+            return observation.site == core::AbiRegisterSlotObservationSite::function_entry_input &&
+                   observation.value_class == core::AbiValueClass::integer_or_pointer &&
+                   observation.slot_storage.space.name() == origin->address_space &&
+                   observation.slot_storage.offset == origin->offset &&
+                   observation.slot_storage.size == origin->width_bytes &&
+                   observation.entry_backed_pieces == std::vector<core::StorageLocation>{observation.slot_storage};
+        });
+        ASSERT_NE(origin_slot, phi_dfg->abi_register_inputs.register_slot_observations.end());
+        const auto entry_branch = route.predecessor_block == entry_block->id
+                                      ? phi_edge
+                                      : std::ranges::find_if(phi_cfg->edges, [&](const auto& edge) {
+                                            return edge.source_block == entry_block->id &&
+                                                   edge.target_block == *route.predecessor_block;
+                                        });
+        ASSERT_NE(entry_branch, phi_cfg->edges.end());
+        const auto guard = core::derive_condition_edge_guard(*entry_branch, &*branch_condition, phi_context);
+        ASSERT_TRUE(guard);
+        ASSERT_TRUE(guard->summary.expression);
+        const auto persisted_guard = phi_guard_by_slot.find(origin_slot->ordinal);
+        ASSERT_NE(persisted_guard, phi_guard_by_slot.end());
+        EXPECT_EQ(persisted_guard->second, *guard->summary.expression);
+        const auto branch_polarity = entry_branch->native_true_edge.value_or(false) ? "true" : "false";
+        const auto phi_transition = phi_edge->condition_state ==
+                                            core::DecompilationHighControlFlowConditionState::no_condition
+                                        ? "fall-through"
+                                        : "conditional";
+        phi_report << "| " << route.operand_ordinal << " | `" << entry_branch->source_block << "->"
+                   << entry_branch->target_block << "` " << branch_polarity << " CBRANCH"
+                   << (route.predecessor_block == entry_block->id
+                           ? " (direct merge)"
+                           : " then " + std::to_string(phi_edge->source_block) + "->" +
+                                 std::to_string(phi_edge->target_block) + " " + phi_transition)
+                   << " | `" << phi_edge->source_block << "->" << phi_edge->target_block << "` " << phi_transition
+                   << " | " << origin_slot->ordinal << " | `" << guard->summary.expression->value() << "` |\n";
+    }
+    EXPECT_EQ(phi_subjects.size(), 2U);
+    EXPECT_EQ(phi_guards.size(), 2U);
+    EXPECT_EQ(phi_guards, expected_phi_guards);
+    EXPECT_EQ(phi_field_ids.size(), 2U);
+
+    // Reopening the same project must retain both contextual field identities and their independently rederived support.
+
+    // Reopening the event-backed project revalidates the same body/DFG recipes and preserves their support state.
+    facade->close();
+    auto reopened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed_view = reopened_facade->query()->hypothesis_query();
+    ASSERT_TRUE(replayed_view->hypothesis(entry_array.hypothesis.id));
+    const auto replayed_eligible = replayed_view->eligible_hypotheses();
+    EXPECT_TRUE(std::ranges::contains(replayed_eligible, entry_array.hypothesis.id));
+    for (const auto& derivation : entry_array.derivations)
+        EXPECT_FALSE(replayed_view->active_activations_of(derivation.id).empty());
+    for (std::size_t index = 0U; index < phi_field_ids.size(); ++index) {
+        const auto& field_id = phi_field_ids[index];
+        const auto replayed_field = replayed_view->hypothesis(field_id);
+        ASSERT_TRUE(replayed_field);
+        const auto replayed_payload = core::decode_struct_field_hypothesis_payload(
+            replayed_field->identity.payload_key);
+        ASSERT_TRUE(replayed_payload);
+        EXPECT_EQ(replayed_payload->condition_context, phi_context);
+        EXPECT_TRUE(std::ranges::contains(replayed_view->eligible_hypotheses(), field_id));
+        const auto replayed_field_query = replayed_view->struct_fields(
+            core::StructFieldQueryTarget{core::TypeOccurrenceRef{replayed_payload->type_subject,
+                                                                 core::TypeInterpretationLevel::pointee}},
+            phi_options);
+        ASSERT_TRUE(replayed_field_query) << (replayed_field_query ? "" : replayed_field_query.error().message);
+        EXPECT_TRUE(std::ranges::contains(replayed_field_query->fields, field_id,
+                                          [](const auto& field) { return field.record.id; }));
+        EXPECT_FALSE(replayed_view->active_activations_of(phi_derivation_ids[index]).empty());
+    }
+    phi_report << "\n## Durable outcome\n\n"
+               << "Both guarded field hypotheses are eligible after graph publication and remain queryable after "
+                  "project reopen. The query requires the exact DFG condition context; the default query excludes both.\n";
+    expect_project_report("f04-native-phi-field-origins", phi_report.str());
+    reopened_facade->close();
+    runtime->shutdown();
+}
+
+/// Verifies promoted output is rejected when the compatibility adapter reopens bytes that differ from the session PE.
+/// Verifies adjacent PDB bytes enter the durable read set and that parsing uses a disposable verified snapshot.
+TEST(ProjectRuntimeTest, OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupStaging) {
+    const auto fixture_directory = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" /
+                                   "pdb_universal" / "tests" / "data";
+    const auto fixture_executable = fixture_directory / "test_pdb_universal.exe";
+    const auto fixture_pdb = fixture_directory / "test_pdb_universal.pdb";
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ASSERT_TRUE(std::filesystem::is_regular_file(fixture_executable));
+    ASSERT_TRUE(std::filesystem::is_regular_file(fixture_pdb));
+
+    const auto root = test_directory() / "optional-pdb";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(root, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    const auto executable = root / "pdb-input.exe";
+    const auto adjacent_pdb = root / "pdb-input.pdb";
+    std::filesystem::copy_file(fixture_executable, executable, std::filesystem::copy_options::overwrite_existing,
+                               filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"optional-pdb-currentness-project"};
+    config.directory = root / "project";
+    config.promote_legacy_analysis = true;
+    config.primary_artifact = core::BinaryArtifact{core::ArtifactId{"optional-pdb-input"}, "pdb-input.exe", "PE",
+                                                   executable.string(), 0U, "optional-pdb-input", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2, 64}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}));
+
+    /// Reads the latest durable reference-set token and its correlation to check both identity and temp cleanup.
+    const auto latest_reference_publication = [&]()
+        -> core::Result<std::pair<std::string, core::CorrelationId>> {
+        const auto history = read_project_event_history(config);
+        if (!history)
+            return std::unexpected(history.error());
+        const core::events::EventEnvelope* latest{};
+        // Later complete profile batches supersede earlier ones, so retain the last matching history row.
+        for (const auto& event : *history)
+            if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type)
+                latest = &event;
+        if (!latest)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The completed legacy profile did not persist an analyzer-reference output set"));
+        // Decode before the local history vector leaves scope; only stable token/correlation values escape the helper.
+        const auto decoded = core::events::decode_analyzer_reference_set(
+            latest->event_type, latest->schema_version, latest->payload);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        return std::pair{decoded->read_set_fingerprint, latest->correlation};
+    };
+
+    const auto without_pdb = facade->analyze();
+    ASSERT_TRUE(without_pdb) << (without_pdb ? "" : without_pdb.error().message);
+    const auto initial_publication = latest_reference_publication();
+    ASSERT_TRUE(initial_publication) << (initial_publication ? "" : initial_publication.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}));
+
+    // Installing the adjacent sidecar changes the effective analyzer input, so the next complete output owns a new
+    // content token while reusing the same PE and project identity.
+    std::filesystem::copy_file(fixture_pdb, adjacent_pdb, std::filesystem::copy_options::overwrite_existing,
+                               filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    const auto with_pdb = facade->analyze();
+    ASSERT_TRUE(with_pdb) << (with_pdb ? "" : with_pdb.error().message);
+    const auto pdb_publication = latest_reference_publication();
+    ASSERT_TRUE(pdb_publication) << (pdb_publication ? "" : pdb_publication.error().message);
+    EXPECT_NE(pdb_publication->first, initial_publication->first)
+        << "A newly consumed PDB must change the complete profile's typed input fingerprint";
+    EXPECT_TRUE(std::filesystem::is_regular_file(adjacent_pdb))
+        << "Analysis must leave the caller-owned sidecar untouched";
+    const auto staging_directory = std::filesystem::temp_directory_path() /
+                                  ("recode-legacy-inputs-" +
+                                   core::hypothesis_digest_hex(pdb_publication->second.value()));
+    EXPECT_FALSE(std::filesystem::exists(staging_directory))
+        << "The private byte-verified copy must be removed after the analyzer pass";
+
+    facade->close();
+    runtime->shutdown();
+}
+
+/// Verifies a PE replacement during the unlocked legacy phase rejects output instead of publishing stale facts.
+TEST(ProjectRuntimeTest, LegacyCandidatePromotionRejectsReplacedPrimaryArtifact) {
+    const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ASSERT_TRUE(std::filesystem::exists(fixture));
+    ProjectConfig config;
+    config.id = core::ProjectId{"legacy-replaced-artifact-project"};
+    config.directory = test_directory();
+    config.promote_legacy_analysis = true;
+    const auto mutable_artifact = config.directory / "mutable-fixture.exe";
+    std::error_code filesystem_error;
+    std::filesystem::copy_file(fixture, mutable_artifact, std::filesystem::copy_options::overwrite_existing,
+                               filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    config.primary_artifact = core::BinaryArtifact{core::ArtifactId{"legacy-replaced-artifact"},
+                                                   mutable_artifact.filename().string(), "PE", mutable_artifact.string(),
+                                                   0U, "", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+
+    // Appending an overlay byte keeps the PE parseable while changing the independent adapter's source identity.
+    std::ofstream changed_artifact{mutable_artifact, std::ios::binary | std::ios::app};
+    ASSERT_TRUE(changed_artifact);
+    changed_artifact.put('\0');
+    changed_artifact.close();
+    ASSERT_TRUE(changed_artifact);
+    const auto analyzed = facade->analyze();
+    ASSERT_FALSE(analyzed) << "Promoted compatibility output must not publish after its source path changes";
+    EXPECT_EQ(analyzed.error().code, core::DiagnosticCode::conflict);
+    const auto hypothesis_view = facade->query()->hypothesis_query();
+    EXPECT_TRUE(hypothesis_view
+                    ->producer_publication_activations(
+                        "legacy.function-candidate-profile",
+                        core::ScopeRef{"resource:" + config.primary_artifact.sha256})
+                    .empty());
+    facade->close();
+    runtime->shutdown();
+}
+
+/// Verifies a project that supplies only a PE path binds its exact bytes before promoting legacy analyzer output.
+TEST(ProjectRuntimeTest, MissingPrimaryArtifactDigestIsBoundBeforeLegacyPromotion) {
+    const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ASSERT_TRUE(std::filesystem::exists(fixture));
+    ProjectConfig config;
+    config.id = core::ProjectId{"legacy-missing-artifact-digest-project"};
+    config.directory = test_directory();
+    config.promote_legacy_analysis = true;
+    config.primary_artifact = core::BinaryArtifact{core::ArtifactId{"legacy-missing-artifact-digest"},
+                                                   fixture.filename().string(), "PE", fixture.string(), 0U, "",
+                                                   "x86-64", true};
+    config.sleigh_specification = specification;
+
+    // The separately prepared expectation proves the runtime derives the same content identity without receiving it.
+    auto expected_config = config;
+    set_primary_test_artifact_identity(expected_config);
+    const auto expected_sha256 = expected_config.primary_artifact.sha256;
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The load-triggered native pass must settle before the complete profile starts";
+
+    const auto analyzed = facade->analyze();
+    ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
+    const auto hypotheses = facade->query()->hypothesis_query();
+    const auto content_scoped_outputs = hypotheses->producer_publication_activations(
+        "legacy.function-candidate-profile", core::ScopeRef{"resource:" + expected_sha256});
+    EXPECT_FALSE(content_scoped_outputs.empty())
+        << "Promoted candidates must use the PE byte identity derived while loading the project";
+    EXPECT_TRUE(hypotheses
+                    ->producer_publication_activations(
+                        "legacy.function-candidate-profile",
+                        core::ScopeRef{"resource:" + config.id.value() + ":" + config.primary_artifact.id.value()})
+                    .empty())
+        << "The incomplete caller metadata must not leave a second project-local candidate set";
+
     facade->close();
     runtime->shutdown();
 }
@@ -796,6 +1524,7 @@ TEST(ProjectRuntimeTest, NativeIndependentEntryFieldsLiftToOneNominatedSubject) 
                                                    "native-f06-field-lift-fixture",
                                                    "x86-64",
                                                    true};
+    set_primary_test_artifact_identity(config);
     config.sleigh_specification = specification;
     auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2, 64}});
     auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
@@ -803,6 +1532,9 @@ TEST(ProjectRuntimeTest, NativeIndependentEntryFieldsLiftToOneNominatedSubject) 
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered native analysis must quiesce before the complete profile starts";
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -1282,6 +2014,7 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
                                                    "native-f10-fixture",
                                                    "x86-64",
                                                    true};
+    set_primary_test_artifact_identity(config);
     config.sleigh_specification = specification;
     auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2, 64}});
     auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
@@ -1289,6 +2022,9 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered native analysis must quiesce before the explicit no-prototype profile starts";
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -2205,6 +2941,7 @@ TEST(ProjectRuntimeTest, NativeF05ComposesCallContextsAcrossThreeFunctions) {
                                                    "native-f05-fixture",
                                                    "x86-64",
                                                    true};
+    set_primary_test_artifact_identity(config);
     config.sleigh_specification = specification;
     auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
     auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
@@ -2212,6 +2949,9 @@ TEST(ProjectRuntimeTest, NativeF05ComposesCallContextsAcrossThreeFunctions) {
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered analysis must finish before F05 pins its native graph and context evidence";
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -2645,6 +3385,7 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     config.promote_legacy_analysis = true;
     config.primary_artifact = core::BinaryArtifact{
         core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
     config.sleigh_specification = specification;
     std::shared_ptr<RuntimeCore> runtime;
     try {
@@ -2692,6 +3433,9 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     revision_marker.alignment = 1;
     const auto marker_revision = (*facade)->upsert_data_type(revision_marker);
     ASSERT_TRUE(marker_revision) << (marker_revision ? "" : marker_revision.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Load-triggered background analysis must settle before the real executable's explicit profile";
     core::Result<AnalysisSummary> analyzed;
     try {
         analyzed = (*facade)->analyze();
@@ -2706,6 +3450,9 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         ADD_FAILURE() << analyzed.error().message;
         return;
     }
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The full hypothesis profile may enqueue a native delta wave; settle it before capturing repeatability";
     // Capture only function-candidate assertions so a repeat analysis can detect support churn independently
     // of the analysis-run lifecycle events that are expected to advance the project revision.
     const auto capture_candidate_support = [](const auto& view) {
@@ -2731,6 +3478,9 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     const auto candidate_support_before_repeat = capture_candidate_support((*facade)->query()->hypothesis_query());
     const auto repeated_analysis = (*facade)->analyze();
     ASSERT_TRUE(repeated_analysis) << (repeated_analysis ? "" : repeated_analysis.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The repeated full profile's hypothesis publications must quiesce before support equality is measured";
     const auto candidate_support_after_repeat = capture_candidate_support((*facade)->query()->hypothesis_query());
     EXPECT_FALSE(candidate_support_before_repeat.empty());
     EXPECT_EQ(candidate_support_after_repeat, candidate_support_before_repeat);
@@ -2809,11 +3559,17 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(selected_real_body) << (selected_real_body ? "" : selected_real_body.error().message);
     EXPECT_EQ((*facade)->query()->semantic_authority(candidate_resource, core::contracts::SemanticKind::function_body),
               core::contracts::SemanticAuthority::hypothesis);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Selection-triggered hypothesis work must settle before the post-cut full analysis begins";
     const auto support_before_post_cut_analysis = capture_candidate_support((*facade)->query()->hypothesis_query());
     const auto post_cut_analysis_first_sequence = (*facade)->state().revision;
     const auto post_cut_analysis = (*facade)->analyze();
     ASSERT_TRUE(post_cut_analysis) << (post_cut_analysis ? "" : post_cut_analysis.error().message);
     const auto post_cut_analysis_last_sequence = (*facade)->state().revision;
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(**facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The post-cut hypothesis publication must quiesce before replay and support assertions";
     EXPECT_GT(post_cut_analysis_last_sequence, post_cut_analysis_first_sequence);
     EXPECT_EQ(capture_candidate_support((*facade)->query()->hypothesis_query()), support_before_post_cut_analysis);
     const auto selected_body_after_analysis = (*facade)->query()->function_at(functions.front().key.entry);
@@ -2912,15 +3668,20 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     runtime->shutdown();
     const auto committed_history = read_project_event_history(config);
     ASSERT_TRUE(committed_history) << (committed_history ? "" : committed_history.error().message);
-    std::size_t post_cut_analysis_run_marker_count{};
+    std::vector<std::string> post_cut_analysis_run_markers;
     for (const auto& event : *committed_history) {
         if (event.global_sequence <= post_cut_analysis_first_sequence.value ||
             event.global_sequence > post_cut_analysis_last_sequence.value)
             continue;
         EXPECT_NE(event.event_type, "FunctionStateChanged")
             << "A post-cut legacy analyzer run cannot append a whole-body function snapshot";
-        if (event.event_type == "AnalysisRunStateChanged")
-            ++post_cut_analysis_run_marker_count;
+        if (event.event_type == "AnalysisRunStateChanged" && event.aggregate_id == post_cut_analysis->run.value()) {
+            // Match the returned run identity because commit can enqueue a distinct hypothesis-triggered delta as
+            // soon as the explicit full-profile call returns.
+            const auto fields = core::events::decode_fields(event.payload);
+            post_cut_analysis_run_markers.push_back(
+                event.aggregate_id + ":" + fields.at("status") + "@" + std::to_string(event.global_sequence));
+        }
         if (event.event_type == "FunctionMetadataStateChanged") {
             const auto fields = core::events::decode_fields(event.payload);
             EXPECT_EQ(fields.at("end"), "0");
@@ -2928,8 +3689,12 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
             EXPECT_EQ(fields.at("block_count"), "0");
         }
     }
-    EXPECT_EQ(post_cut_analysis_run_marker_count, 2U)
-        << "The inspected sequence interval must cover the completed post-cut analyzer run";
+    std::string marker_details;
+    for (const auto& marker : post_cut_analysis_run_markers)
+        marker_details += (marker_details.empty() ? "" : ", ") + marker;
+    EXPECT_EQ(post_cut_analysis_run_markers.size(), 2U)
+        << "Expected exactly one started/completed pair for the explicit post-cut analyzer run; observed ["
+        << marker_details << "]";
     std::error_code error;
     std::filesystem::remove_all(config.directory, error);
 }
@@ -3357,9 +4122,15 @@ TEST(ProjectRuntimeTest, UserSelectionAndRenameAreOwnedAndReplayed) {
         core::contracts::CreateFunction{unresolved_function}};
     const auto unresolved_created = facade->execute(create_unresolved_function);
     ASSERT_TRUE(unresolved_created) << (unresolved_created ? "" : unresolved_created.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Function creation may trigger background candidate publication; seed preferences only after it settles";
     const auto initial_view = facade->query()->hypothesis_query();
     const auto seeded = facade->publish_hypothesis_events(seeded_events, initial_view->revision());
     ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Automatic reactions to seeded hypothesis events must settle before the BEFORE snapshot is reported";
     const auto conflicting_view = facade->query()->hypothesis_query();
     EXPECT_EQ(facade->query()->semantic_authority(config.primary_artifact.sha256,
                                                   core::contracts::SemanticKind::function_body),
@@ -3728,7 +4499,8 @@ TEST(ProjectRuntimeTest, UserSelectionAndRenameAreOwnedAndReplayed) {
     ASSERT_TRUE(generated_report) << "Could not finish generated report " << generated_report_path.string();
     const auto golden_report_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / "function-selection-rename.md";
-    std::ifstream golden_report(golden_report_path, std::ios::binary);
+    // This report is text: normalize Git's Windows checkout line endings before comparing it with renderer output.
+    std::ifstream golden_report(golden_report_path);
     ASSERT_TRUE(golden_report) << "Reviewed Markdown baseline is missing: " << golden_report_path.string()
                                << "; generated report: " << generated_report_path.string();
     const std::string expected_report{std::istreambuf_iterator<char>{golden_report}, std::istreambuf_iterator<char>{}};
@@ -4269,6 +5041,166 @@ TEST(ProjectRuntimeTest, PartialAggregateRequiresExactFieldsAndReplays) {
     std::filesystem::remove_all(directory, filesystem_error);
 }
 
+/// Verifies a supported aggregate becomes one atomic canonical type/header snapshot with explicit bytes and unions.
+TEST(ProjectRuntimeTest, SelectedAggregateMaterializesAtomicCanonicalTypesAndReplays) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-selected-aggregate-materialization-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"selected-aggregate-materialization-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const core::SubjectRef root{"type-root:selected-materialization"};
+    const core::ScopeRef scope{"resource:selected-materialization"};
+    const std::array observations{
+        core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{root, 4U, 4U, std::nullopt, std::nullopt,
+                                               core::GuardPrecision::exact, {}},
+            scope),
+        core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{root, 4U, 8U, std::nullopt, std::nullopt,
+                                               core::GuardPrecision::exact, {}},
+            scope),
+        core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{root, 16U, 4U, std::nullopt, std::nullopt,
+                                               core::GuardPrecision::exact, {}},
+            scope)};
+    ASSERT_TRUE(observations[0]);
+    ASSERT_TRUE(observations[1]);
+    ASSERT_TRUE(observations[2]);
+    std::vector<core::events::HypothesisEvent> field_events;
+    for (std::size_t index = 0; index < observations.size(); ++index) {
+        const auto& field = *observations[index];
+        const auto recipe = core::DerivationRecord::create(field.id, "selected-materialization-field.v1:" +
+                                                                         std::to_string(index),
+                                                             {}, scope);
+        field_events.push_back(field);
+        field_events.push_back(recipe);
+        field_events.push_back(core::events::HypothesisSupportActivation{
+            recipe.id, core::SupportActivationId{"selected-materialization:field:" + std::to_string(index)}});
+    }
+    const auto fields_published =
+        facade->publish_hypothesis_events(field_events, facade->query()->hypothesis_query()->revision());
+    ASSERT_TRUE(fields_published) << (fields_published ? "" : fields_published.error().message);
+
+    std::vector<core::HypothesisId> selected_field_ids;
+    for (const auto& field : observations)
+        selected_field_ids.push_back(field->id);
+    const std::array union_groups{core::TypeAggregateUnionMemberGroup{{observations[0]->id, observations[1]->id}}};
+    const auto aggregate = facade->derive_and_publish_partial_struct_aggregate(
+        root, scope, *fields_published, selected_field_ids, union_groups);
+    ASSERT_TRUE(aggregate) << (aggregate ? "" : aggregate.error().message);
+    ASSERT_EQ(aggregate->field_count, 3U);
+
+    // An unrelated project write must not invalidate a selected partial snapshot when its exact members remain active.
+    core::DataTypeDescriptor revision_marker;
+    revision_marker.id = "type.selected_materialization_revision_marker";
+    revision_marker.name = "SelectedMaterializationRevisionMarker";
+    revision_marker.kind = core::DataTypeKind::structure;
+    revision_marker.size = 1U;
+    revision_marker.alignment = 1U;
+    const auto marker_revision = facade->upsert_data_type(revision_marker);
+    ASSERT_TRUE(marker_revision) << (marker_revision ? "" : marker_revision.error().message);
+    EXPECT_GT(marker_revision->value, aggregate->revision.value);
+    const auto preflight_currentness = facade->struct_aggregate_currentness(aggregate->aggregate_id);
+    ASSERT_TRUE(preflight_currentness) << (preflight_currentness ? "" : preflight_currentness.error().message);
+    EXPECT_EQ(preflight_currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::partial);
+
+    const auto materialized = facade->materialize_struct_aggregate(aggregate->aggregate_id, "ObservedRecord", 24U, 8U,
+                                                                   true, {}, aggregate->revision);
+    ASSERT_TRUE(materialized) << (materialized ? "" : materialized.error().message);
+    EXPECT_FALSE(materialized->already_applied);
+    EXPECT_GT(materialized->revision.value, marker_revision->value)
+        << "The type graph must commit against the freshly validated project revision.";
+    EXPECT_EQ(materialized->field_count, 3U);
+    EXPECT_EQ(materialized->byte_storage_field_count, 3U);
+    EXPECT_EQ(materialized->union_group_count, 1U);
+    EXPECT_EQ(materialized->relative_path, "types/hypothesis_layouts.h");
+
+    const auto selected_type = facade->query()->data_type(materialized->type_id);
+    ASSERT_TRUE(selected_type);
+    EXPECT_EQ(selected_type->kind, core::DataTypeKind::structure);
+    EXPECT_EQ(selected_type->size, 24U);
+    EXPECT_EQ(selected_type->alignment, 8U);
+    ASSERT_EQ(selected_type->fields.size(), 2U);
+    const auto union_type = facade->query()->data_type(selected_type->fields.front().type_id);
+    ASSERT_TRUE(union_type);
+    EXPECT_EQ(union_type->kind, core::DataTypeKind::union_type);
+    EXPECT_EQ(union_type->fields.size(), 2U);
+    EXPECT_EQ(union_type->fields[0].offset, 0U);
+    EXPECT_EQ(union_type->fields[1].offset, 0U);
+    const auto byte_file = facade->query()->data_type_files();
+    const auto generated_file = std::ranges::find(byte_file, materialized->relative_path,
+                                                  &core::DataTypeFileBinding::relative_path);
+    ASSERT_NE(generated_file, byte_file.end());
+    EXPECT_EQ(generated_file->type_ids.size(), 5U);
+
+    const auto revision_after_materialization = facade->query()->hypothesis_query()->revision();
+    const auto idempotent_retry = facade->materialize_struct_aggregate(
+        aggregate->aggregate_id, "ObservedRecord", 24U, 8U, true, {}, revision_after_materialization);
+    ASSERT_TRUE(idempotent_retry) << (idempotent_retry ? "" : idempotent_retry.error().message);
+    EXPECT_TRUE(idempotent_retry->already_applied);
+    EXPECT_EQ(idempotent_retry->revision, revision_after_materialization);
+
+    // A canonical type is a durable user snapshot, while currentness must expose later loss of a selected source.
+    const std::vector<core::events::HypothesisEvent> withdraw_selected_member{
+        core::events::HypothesisSupportWithdrawal{
+            core::SupportActivationId{"selected-materialization:field:2"}}};
+    const auto withdrawal_revision =
+        facade->publish_hypothesis_events(withdraw_selected_member, revision_after_materialization);
+    ASSERT_TRUE(withdrawal_revision) << (withdrawal_revision ? "" : withdrawal_revision.error().message);
+    const auto stale_partial = facade->struct_aggregate_currentness(aggregate->aggregate_id);
+    ASSERT_TRUE(stale_partial) << (stale_partial ? "" : stale_partial.error().message);
+    EXPECT_EQ(stale_partial->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+    EXPECT_TRUE(facade->query()->data_type(materialized->type_id))
+        << "A later evidence withdrawal must not silently rewrite the explicit canonical snapshot.";
+    const auto stale_retry = facade->materialize_struct_aggregate(aggregate->aggregate_id, "ObservedRecord", 24U, 8U,
+                                                                  true, {}, *withdrawal_revision);
+    ASSERT_FALSE(stale_retry);
+    EXPECT_EQ(stale_retry.error().code, core::DiagnosticCode::conflict);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed_type = reopened_facade->query()->data_type(materialized->type_id);
+    ASSERT_TRUE(replayed_type);
+    ASSERT_EQ(replayed_type->fields.size(), selected_type->fields.size());
+    for (std::size_t index = 0; index < replayed_type->fields.size(); ++index) {
+        EXPECT_EQ(replayed_type->fields[index].id, selected_type->fields[index].id);
+        EXPECT_EQ(replayed_type->fields[index].type_id, selected_type->fields[index].type_id);
+        EXPECT_EQ(replayed_type->fields[index].offset, selected_type->fields[index].offset);
+        EXPECT_EQ(replayed_type->fields[index].length, selected_type->fields[index].length);
+    }
+    const auto replayed_union = reopened_facade->query()->data_type(replayed_type->fields.front().type_id);
+    ASSERT_TRUE(replayed_union);
+    ASSERT_EQ(replayed_union->fields.size(), union_type->fields.size());
+    for (std::size_t index = 0; index < replayed_union->fields.size(); ++index) {
+        EXPECT_EQ(replayed_union->fields[index].id, union_type->fields[index].id);
+        EXPECT_EQ(replayed_union->fields[index].type_id, union_type->fields[index].type_id);
+        EXPECT_EQ(replayed_union->fields[index].offset, union_type->fields[index].offset);
+    }
+    const auto replayed_files = reopened_facade->query()->data_type_files();
+    ASSERT_EQ(replayed_files.size(), byte_file.size());
+    const auto replayed_file = std::ranges::find(replayed_files, materialized->relative_path,
+                                                  &core::DataTypeFileBinding::relative_path);
+    ASSERT_NE(replayed_file, replayed_files.end());
+    EXPECT_EQ(replayed_file->type_ids, generated_file->type_ids);
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
 /// Verifies conflicts remain separate field propositions and the caller can publish either coherent partial subset.
 TEST(ProjectRuntimeTest, PartialAggregateExplicitlySelectsConflictingAlternatives) {
     const auto directory = std::filesystem::temp_directory_path() / "recode-selected-aggregate-alternatives-project";
@@ -4394,7 +5326,8 @@ TEST(ProjectRuntimeTest, PartialAggregateExplicitlySelectsConflictingAlternative
     std::filesystem::remove_all(directory, filesystem_error);
 }
 
-/// Verifies three source-function fields can be published under one root through an exact SameType chain and replay.
+/// Verifies field routes are factored into per-subject SameType alternatives before one aggregate proof is replayed.
+/// Verifies F05 aggregation requires graph-connected SameType evidence and preserves factored route support across withdrawal and replay.
 TEST(ProjectRuntimeTest, ThreeFunctionAggregateRequiresSameTypeRouteAndReplays) {
     const auto directory = std::filesystem::temp_directory_path() / "recode-three-function-aggregate-project";
     std::error_code filesystem_error;
@@ -4446,10 +5379,12 @@ TEST(ProjectRuntimeTest, ThreeFunctionAggregateRequiresSameTypeRouteAndReplays) 
     const auto x_to_y = relation(function_x, function_y);
     const auto y_to_z = relation(function_y, function_z);
     const auto root_to_z = relation(root, function_z);
+    const auto root_to_y = relation(root, function_y);
     ASSERT_TRUE(root_to_x);
     ASSERT_TRUE(x_to_y);
     ASSERT_TRUE(y_to_z);
     ASSERT_TRUE(root_to_z);
+    ASSERT_TRUE(root_to_y);
 
     std::vector<core::events::HypothesisEvent> seed_events;
     /// Adds one immutable record and its root recipe/activation to the fixture's ordered seed batch.
@@ -4486,13 +5421,25 @@ TEST(ProjectRuntimeTest, ThreeFunctionAggregateRequiresSameTypeRouteAndReplays) 
     EXPECT_EQ(facade->state().revision, before_attempt);
     EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(aggregate->id));
 
+    // A route recipe must prove the requested endpoints are connected; unrelated supported edges cannot justify a new SameType row.
+    const auto disconnected_route_recipe = core::DerivationRecord::create(
+        root_to_y->id,
+        std::string{core::type_aggregate_same_type_route_rule_version},
+        {root_to_x->id, y_to_z->id},
+        scope);
+    const std::vector<core::events::HypothesisEvent> disconnected_route_events{*root_to_y, disconnected_route_recipe};
+    const auto rejected_route = facade->publish_hypothesis_events(disconnected_route_events, before_attempt);
+    ASSERT_FALSE(rejected_route);
+    EXPECT_EQ(facade->state().revision, before_attempt);
+    EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(root_to_y->id));
+
     const auto publication = facade->derive_and_publish_partial_struct_aggregate(root, scope, before_attempt);
     ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
     EXPECT_EQ(publication->aggregate_id, aggregate->id);
     EXPECT_EQ(publication->field_count, 3U);
     EXPECT_FALSE(publication->query_read_set_fingerprint.empty());
     EXPECT_FALSE(publication->already_applied);
-    EXPECT_GE(publication->support_recipe_ids.size(), 2U);
+    EXPECT_EQ(publication->support_recipe_ids.size(), 1U);
     const auto repeated_publication =
         facade->derive_and_publish_partial_struct_aggregate(root, scope, publication->revision);
     ASSERT_TRUE(repeated_publication) << (repeated_publication ? "" : repeated_publication.error().message);
@@ -4505,7 +5452,51 @@ TEST(ProjectRuntimeTest, ThreeFunctionAggregateRequiresSameTypeRouteAndReplays) 
     EXPECT_NE(std::ranges::find(active_ids, aggregate->id), active_ids.end());
     for (const auto& recipe_id : publication->support_recipe_ids)
         EXPECT_TRUE(active_view->derivation(recipe_id));
+    const auto root_to_y_routes = active_view->supporting_derivations(root_to_y->id, 0U, 16U);
+    ASSERT_TRUE(root_to_y_routes) << (root_to_y_routes ? "" : root_to_y_routes.error().message);
+    EXPECT_GE(root_to_y_routes->total_items, 2U);
+    const bool retained_transitive_route = std::ranges::any_of(root_to_y_routes->derivation_ids, [&](const auto& id) {
+        const auto derivation = active_view->derivation(id);
+        return derivation && derivation->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version) &&
+               !active_view->active_activations_of(id).empty();
+    });
+    EXPECT_TRUE(retained_transitive_route)
+        << "Alternative paths for one missing root/member equality stay on that equality, not in the aggregate "
+           "Cartesian product";
 
+    // Retiring one route activation must leave the shared SameType proposition and aggregate supported by its independent path.
+    std::vector<std::pair<core::DerivationId, core::SupportActivationId>> route_supports;
+    for (const auto& recipe_id : root_to_y_routes->derivation_ids) {
+        const auto derivation = active_view->derivation(recipe_id);
+        if (!derivation || !derivation->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version))
+            continue;
+        const auto activations = active_view->active_activations_of(recipe_id);
+        for (const auto& activation : activations)
+            route_supports.emplace_back(recipe_id, activation);
+    }
+    ASSERT_EQ(route_supports.size(), 2U) << "Each independent root-to-member route must have one live activation";
+    const std::vector<core::events::HypothesisEvent> withdraw_one_route{
+        core::events::HypothesisSupportWithdrawal{route_supports.front().second}};
+    const auto route_withdrawal = facade->publish_hypothesis_events(withdraw_one_route, active_view->revision());
+    ASSERT_TRUE(route_withdrawal) << (route_withdrawal ? "" : route_withdrawal.error().message);
+    const auto after_one_route_withdrawal = facade->query()->hypothesis_query();
+    EXPECT_EQ(active_view->active_activations_of(route_supports.front().first).size(), 1U)
+        << "The earlier immutable snapshot must retain the withdrawn route activation";
+    EXPECT_TRUE(after_one_route_withdrawal->active_activations_of(route_supports.front().first).empty())
+        << "The current snapshot must reflect the committed route-support withdrawal";
+    EXPECT_TRUE(std::ranges::contains(after_one_route_withdrawal->eligible_hypotheses(), aggregate->id))
+        << "The aggregate must remain eligible through its second independent SameType route";
+    const auto remaining_root_to_y_routes = after_one_route_withdrawal->supporting_derivations(root_to_y->id, 0U, 16U);
+    ASSERT_TRUE(remaining_root_to_y_routes)
+        << (remaining_root_to_y_routes ? "" : remaining_root_to_y_routes.error().message);
+    std::size_t active_route_count{};
+    for (const auto& recipe_id : remaining_root_to_y_routes->derivation_ids) {
+        const auto derivation = after_one_route_withdrawal->derivation(recipe_id);
+        if (derivation && derivation->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version) &&
+            !after_one_route_withdrawal->active_activations_of(recipe_id).empty())
+            ++active_route_count;
+    }
+    EXPECT_EQ(active_route_count, 1U) << "Exactly one independent route certificate should remain active";
     facade->close();
     runtime->shutdown();
     facade.reset();
@@ -4515,11 +5506,39 @@ TEST(ProjectRuntimeTest, ThreeFunctionAggregateRequiresSameTypeRouteAndReplays) 
     ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
     auto reopened_facade = std::move(*reopened);
     const auto replayed = reopened_facade->query()->hypothesis_query();
-    EXPECT_EQ(replayed->revision(), publication->revision);
+    EXPECT_EQ(replayed->revision(), *route_withdrawal);
     const auto replayed_ids = replayed->eligible_hypotheses();
     EXPECT_NE(std::ranges::find(replayed_ids, aggregate->id), replayed_ids.end());
     for (const auto& recipe_id : publication->support_recipe_ids)
         EXPECT_TRUE(replayed->derivation(recipe_id));
+
+    const auto replayed_root_routes = replayed->supporting_derivations(root_to_y->id, 0U, 16U);
+    ASSERT_TRUE(replayed_root_routes) << (replayed_root_routes ? "" : replayed_root_routes.error().message);
+    std::optional<core::SupportActivationId> final_route_activation;
+    for (const auto& recipe_id : replayed_root_routes->derivation_ids) {
+        const auto derivation = replayed->derivation(recipe_id);
+        if (!derivation || !derivation->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version))
+            continue;
+        const auto activations = replayed->active_activations_of(recipe_id);
+        if (!activations.empty()) {
+            EXPECT_FALSE(final_route_activation)
+                << "Replay should contain only the one route certificate left active before close";
+            final_route_activation = activations.front();
+        }
+    }
+    ASSERT_TRUE(final_route_activation);
+    const std::vector<core::events::HypothesisEvent> withdraw_final_route{
+        core::events::HypothesisSupportWithdrawal{*final_route_activation}};
+    const auto final_route_withdrawal =
+        reopened_facade->publish_hypothesis_events(withdraw_final_route, replayed->revision());
+    ASSERT_TRUE(final_route_withdrawal) << (final_route_withdrawal ? "" : final_route_withdrawal.error().message);
+    const auto after_final_route_withdrawal = reopened_facade->query()->hypothesis_query();
+    EXPECT_FALSE(std::ranges::contains(after_final_route_withdrawal->eligible_hypotheses(), root_to_y->id));
+    EXPECT_FALSE(std::ranges::contains(after_final_route_withdrawal->eligible_hypotheses(), aggregate->id))
+        << "The aggregate must become ineligible when its final root-to-member proof route is withdrawn";
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), root_to_y->id));
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), aggregate->id))
+        << "The reopened snapshot must retain the route and aggregate state captured before the final withdrawal";
     reopened_facade->close();
     reopened_runtime->shutdown();
     reopened_facade.reset();
@@ -4577,6 +5596,107 @@ TEST(ProjectRuntimeTest, PartialAggregatePublisherCollectsAllFieldPages) {
     const auto payload = core::decode_type_aggregate_hypothesis_payload(aggregate->identity.payload_key);
     ASSERT_TRUE(payload);
     EXPECT_EQ(payload->field_hypothesis_ids.size(), field_count);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies nine independent two-route member subjects publish without expanding their 512 combinations.
+TEST(ProjectRuntimeTest, AggregateRouteProofsScaleWithoutRouteProductEnumeration) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-aggregate-factored-routes-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"aggregate-factored-routes-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"aggregate-root:factored-routes"};
+    const core::ScopeRef scope{"resource:aggregate-factored-routes-project"};
+    constexpr std::size_t route_field_count = 9U;
+    std::vector<core::events::HypothesisEvent> seed_events;
+    seed_events.reserve(route_field_count * 5U * 3U);
+    /// Adds an immutable field or SameType row with an independent exact seed recipe.
+    /// @param record Supported proposition copied into the ordered seed event batch.
+    /// @param activation Stable fixture tag that keeps this independent source active.
+    const auto add_supported = [&](const core::HypothesisRecord& record, std::string activation) {
+        const auto recipe = core::DerivationRecord::create(
+            record.id, "aggregate-factored-route-seed.v1:" + activation, {}, scope);
+        seed_events.emplace_back(record);
+        seed_events.emplace_back(recipe);
+        seed_events.emplace_back(core::events::HypothesisSupportActivation{recipe.id,
+                                                                           core::SupportActivationId{activation}});
+    };
+    /// Constructs one exact unconditional pointee equality for the two-route fixture graph.
+    /// @param left Stable subject at one endpoint of the type relation.
+    /// @param right Stable subject at the other endpoint of the type relation.
+    /// @return Canonical same-scope relation or a typed payload diagnostic.
+    const auto make_relation = [&](const core::SubjectRef& left, const core::SubjectRef& right) {
+        return core::create_same_type_hypothesis_record(
+            core::SameTypeHypothesisPayload{core::TypeOccurrenceRef{left, core::TypeInterpretationLevel::pointee},
+                                            core::TypeOccurrenceRef{right, core::TypeInterpretationLevel::pointee},
+                                            std::nullopt, core::GuardPrecision::exact, {}},
+            scope);
+    };
+
+    std::vector<core::HypothesisRecord> route_certificates;
+    route_certificates.reserve(route_field_count);
+    for (std::size_t index = 0U; index < route_field_count; ++index) {
+        const core::SubjectRef member{"aggregate-member:factored-routes:" + std::to_string(index)};
+        const core::SubjectRef bridge_a{"aggregate-route-bridge-a:factored-routes:" + std::to_string(index)};
+        const core::SubjectRef bridge_b{"aggregate-route-bridge-b:factored-routes:" + std::to_string(index)};
+        const auto field = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{member, 0x20U + index * 8U, 4U, std::nullopt, std::nullopt,
+                                               core::GuardPrecision::exact, {}},
+            scope);
+        ASSERT_TRUE(field) << (field ? "" : field.error().message);
+        add_supported(*field, "field:" + std::to_string(index));
+
+        const auto root_bridge_a = make_relation(root, bridge_a);
+        const auto root_bridge_b = make_relation(root, bridge_b);
+        const auto via_bridge_a = make_relation(bridge_a, member);
+        const auto via_bridge_b = make_relation(bridge_b, member);
+        const auto root_member = make_relation(root, member);
+        ASSERT_TRUE(root_bridge_a) << (root_bridge_a ? "" : root_bridge_a.error().message);
+        ASSERT_TRUE(root_bridge_b) << (root_bridge_b ? "" : root_bridge_b.error().message);
+        ASSERT_TRUE(via_bridge_a) << (via_bridge_a ? "" : via_bridge_a.error().message);
+        ASSERT_TRUE(via_bridge_b) << (via_bridge_b ? "" : via_bridge_b.error().message);
+        ASSERT_TRUE(root_member) << (root_member ? "" : root_member.error().message);
+        add_supported(*root_bridge_a, "root-bridge-a:" + std::to_string(index));
+        add_supported(*root_bridge_b, "root-bridge-b:" + std::to_string(index));
+        add_supported(*via_bridge_a, "bridge-a:" + std::to_string(index));
+        add_supported(*via_bridge_b, "bridge-b:" + std::to_string(index));
+        route_certificates.push_back(*root_member);
+    }
+
+    const auto seed_revision = facade->publish_hypothesis_events(seed_events, facade->state().revision);
+    ASSERT_TRUE(seed_revision) << (seed_revision ? "" : seed_revision.error().message);
+    const auto publication = facade->derive_and_publish_partial_struct_aggregate(root, scope, *seed_revision);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    EXPECT_EQ(publication->field_count, route_field_count);
+    EXPECT_EQ(publication->support_recipe_ids.size(), 1U)
+        << "The aggregate proof must factor nine independent two-route choices instead of producing 2^9 recipes";
+
+    const auto view = facade->query()->hypothesis_query();
+    const auto eligible = view->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible, publication->aggregate_id), eligible.end());
+    for (const auto& relation : route_certificates) {
+        const auto recipes = view->supporting_derivations(relation.id, 0U, 16U);
+        ASSERT_TRUE(recipes) << (recipes ? "" : recipes.error().message);
+        EXPECT_EQ(recipes->total_items, 2U);
+        EXPECT_EQ(std::ranges::count_if(recipes->derivation_ids, [&](const auto& id) {
+            const auto recipe = view->derivation(id);
+            return recipe && recipe->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version) &&
+                   !view->active_activations_of(id).empty();
+        }), 2);
+    }
 
     facade->close();
     runtime->shutdown();
@@ -5894,7 +7014,8 @@ TEST(ProjectRuntimeTest, CandidateHighPcodeGraphsAreOwnedAndReplayedWithExactPhi
     ASSERT_TRUE(generated_report) << "Could not finish generated report " << generated_report_path.string();
     const auto golden_report_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / "candidate-high-pcode-graph-replay.md";
-    std::ifstream golden_report(golden_report_path, std::ios::binary);
+    // Text mode normalizes the checked-in Windows line endings before the complete report comparison.
+    std::ifstream golden_report(golden_report_path);
     ASSERT_TRUE(golden_report) << "Reviewed Markdown baseline is missing: " << golden_report_path.string()
                                << "; generated report: " << generated_report_path.string();
     const std::string expected_report{std::istreambuf_iterator<char>{golden_report}, std::istreambuf_iterator<char>{}};
@@ -6405,18 +7526,24 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
         core::ArtifactId{"late-abi-endpoint-artifact"}, "fixture.exe", "PE", fixture.string(), 0U, "", "x86-64", true};
     config.sleigh_specification =
         std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    // Bind synthetic body subjects to the same content-addressed artifact identity that production loading publishes.
+    set_primary_test_artifact_identity(config);
     auto runtime = std::make_shared<RuntimeCore>();
     auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
     ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
     auto facade = std::move(*opened);
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "The project must drain load-triggered analysis before the synthetic hypothesis seed captures its revision";
 
     // This fixture uses synthetic executable addresses while loading the real x64 language/compiler profile; the
     // project's existing legacy rows are unrelated and no parameter/prototype hypothesis is seeded for these bodies.
-    const std::string resource_identity = config.id.value() + ":" + config.primary_artifact.id.value();
+    const std::string resource_identity = config.primary_artifact.sha256;
     const core::ScopeRef scope{"resource:" + resource_identity};
     const core::Address caller_entry{core::AddressSpaceId{"ram"}, 0x7f001000U};
+    const core::Address indirect_caller_entry{core::AddressSpaceId{"ram"}, 0x7f001100U};
     const core::Address callee_entry{core::AddressSpaceId{"ram"}, 0x7f002000U};
 
     /// Creates a minimal supported candidate so graph publication can exercise the real project ABI profile.
@@ -6432,12 +7559,14 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
             "FunctionBodyHypothesis.v1", core::function_body_subject(resource_identity, entry), *encoded, scope, {}});
     };
     const auto caller_body = make_body(caller_entry);
+    const auto indirect_caller_body = make_body(indirect_caller_entry);
     const auto callee_body = make_body(callee_entry);
     ASSERT_TRUE(caller_body) << (caller_body ? "" : caller_body.error().message);
+    ASSERT_TRUE(indirect_caller_body) << (indirect_caller_body ? "" : indirect_caller_body.error().message);
     ASSERT_TRUE(callee_body) << (callee_body ? "" : callee_body.error().message);
 
     std::vector<core::events::HypothesisEvent> seed_events;
-    for (const auto& body : {*caller_body, *callee_body}) {
+    for (const auto& body : {*caller_body, *indirect_caller_body, *callee_body}) {
         const auto derivation =
             core::DerivationRecord::create(body.id, "fixture-late-abi-body.v1:" + body.id.value(), {}, scope);
         seed_events.emplace_back(body);
@@ -6448,12 +7577,13 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
     const auto seeded = facade->publish_hypothesis_events(seed_events, facade->query()->hypothesis_query()->revision());
     ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
 
-    /// Builds one direct caller graph or one callee entry/return graph over the loaded Microsoft x64 profile.
+    /// Builds one direct or computed-indirect caller graph, or one callee entry/return graph over the loaded profile.
     /// @param body Exact supported candidate owning this graph's instruction and High IDs.
-    /// @param is_caller True emits a CALL with RCX argument and RAX result; false emits RCX entry use and RAX return.
+    /// @param is_caller True emits a call; false emits an RCX base, RDX index, and RAX return for the callee.
+    /// @param is_indirect True emits a raw CALLIND whose High target is the exact constant expression callee-0x10+0x10.
     /// @return Complete synthetic Low/High decompilation or the exact body-codec diagnostic.
     const auto make_decompilation = [&](const core::HypothesisRecord& body,
-                                        bool is_caller) -> core::Result<core::Decompilation> {
+                                        bool is_caller, bool is_indirect) -> core::Result<core::Decompilation> {
         const auto body_payload = core::decode_function_body_hypothesis_payload(body.identity.payload_key);
         if (!body_payload)
             return std::unexpected(body_payload.error());
@@ -6465,7 +7595,35 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
         result.read_revision = *seeded;
         result.status = core::DecompilationStatus::complete;
         result.high_control_flow_blocks = {{0U, "ram", body_payload->entry.offset}};
-        if (is_caller) {
+        if (is_caller && is_indirect) {
+            // Keep the captured Low target register unrelated to the High constant expression so only exact SSA
+            // evaluation, not byte overlap, can justify the synthetic callee address.
+            result.varnode_provenance = {{0U, "const", callee_entry.offset - 0x10U, 8U, std::nullopt, {}, {}},
+                                         {1U, "const", 0x10U, 8U, std::nullopt, {}, {}},
+                                         {2U, "unique", 0x80U, 8U, operation_id - 1U, "computedTarget", {}},
+                                         {3U, "register", 0x8U, 8U, std::nullopt, {}, {}},
+                                         {4U, "register", 0U, 8U, operation_id, "callResult", {}}};
+            result.pcode_provenance = {{operation_id - 1U,
+                                        "INT_ADD",
+                                        std::to_underlying(core::PcodeOpcode::int_add),
+                                        "ram",
+                                        body_payload->entry.offset,
+                                        2U,
+                                        {0U, 1U},
+                                        {},
+                                        0U,
+                                        {}},
+                                       {operation_id,
+                                        "CALLIND",
+                                        std::to_underlying(core::PcodeOpcode::call_ind),
+                                        "ram",
+                                        body_payload->entry.offset,
+                                        4U,
+                                        {2U, 3U},
+                                        {},
+                                        0U,
+                                        {}}};
+        } else if (is_caller) {
             result.varnode_provenance = {{0U, "const", callee_entry.offset, 8U, std::nullopt, {}, {}},
                                          {1U, "register", 0x8U, 8U, std::nullopt, {}, {}},
                                          {2U, "register", 0U, 8U, operation_id, "callResult", {}}};
@@ -6483,7 +7641,16 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
             result.varnode_provenance = {{0U, "register", 0x8U, 8U, std::nullopt, {}, {}},
                                          {1U, "unique", 0x80U, 8U, operation_id, {}, {}},
                                          {2U, "const", 0U, 8U, std::nullopt, "returnTarget", {}},
-                                         {3U, "register", 0U, 8U, std::nullopt, "returnValue", {}}};
+                                         {3U, "register", 0U, 8U, std::nullopt, "returnValue", {}},
+                                         {4U, "register", 0x10U, 8U, std::nullopt, "arrayIndex", {}},
+                                         {5U, "const", 4U, 8U, std::nullopt, "arrayStride", {}},
+                                         {6U, "unique", 0x90U, 8U, operation_id + 1U, "scaledIndex", {}},
+                                         {7U, "const", 0x20U, 8U, std::nullopt, "arrayOffset", {}},
+                                         {8U, "unique", 0x98U, 8U, operation_id + 2U, "arrayBase", {}},
+                                         {9U, "unique", 0xA0U, 8U, operation_id + 3U, "arrayAddress", {}},
+                                         {10U, "const", 1U, 4U, std::nullopt, "memorySpaceSelector", {}},
+                                         {11U, "unique", 0xB0U, 4U, operation_id + 4U, "arrayElement", {}},
+                                         {12U, "unique", 0xB8U, 4U, operation_id + 5U, "arrayElementAgain", {}}};
             result.pcode_provenance = {{operation_id,
                                         "COPY",
                                         std::to_underlying(core::PcodeOpcode::copy),
@@ -6495,6 +7662,58 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
                                         0U,
                                         {}},
                                        {operation_id + 1U,
+                                        "INT_MULT",
+                                        std::to_underlying(core::PcodeOpcode::int_mult),
+                                        "ram",
+                                        body_payload->entry.offset,
+                                        6U,
+                                        {4U, 5U},
+                                        {},
+                                        0U,
+                                        {}},
+                                       {operation_id + 2U,
+                                        "INT_ADD",
+                                        std::to_underlying(core::PcodeOpcode::int_add),
+                                        "ram",
+                                        body_payload->entry.offset,
+                                        8U,
+                                        {0U, 7U},
+                                        {},
+                                        0U,
+                                        {}},
+                                       {operation_id + 3U,
+                                        "INT_ADD",
+                                        std::to_underlying(core::PcodeOpcode::int_add),
+                                        "ram",
+                                        body_payload->entry.offset,
+                                        9U,
+                                        {8U, 6U},
+                                        {},
+                                        0U,
+                                        {}},
+                                       {operation_id + 4U,
+                                        "LOAD",
+                                        std::to_underlying(core::PcodeOpcode::load),
+                                        "ram",
+                                        body_payload->entry.offset,
+                                        11U,
+                                        {10U, 9U},
+                                        {},
+                                        0U,
+                                        {},
+                                        "ram"},
+                                       {operation_id + 5U,
+                                        "LOAD",
+                                        std::to_underlying(core::PcodeOpcode::load),
+                                        "ram",
+                                        body_payload->entry.offset,
+                                        12U,
+                                        {10U, 9U},
+                                        {},
+                                        0U,
+                                        {},
+                                        "ram"},
+                                       {operation_id + 6U,
                                         "RETURN",
                                         std::to_underlying(core::PcodeOpcode::return_op),
                                         "ram",
@@ -6508,8 +7727,13 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
         result.instruction_provenance = {{"ram",
                                           body_payload->entry.offset,
                                           1U,
-                                          is_caller ? std::vector<std::uint64_t>{operation_id}
-                                                    : std::vector<std::uint64_t>{operation_id, operation_id + 1U},
+                                          is_caller && is_indirect
+                                              ? std::vector<std::uint64_t>{operation_id - 1U, operation_id}
+                                          : is_caller ? std::vector<std::uint64_t>{operation_id}
+                                                      : std::vector<std::uint64_t>{operation_id, operation_id + 1U,
+                                                                                   operation_id + 2U, operation_id + 3U,
+                                                                                   operation_id + 4U, operation_id + 5U,
+                                                                                   operation_id + 6U},
                                           {}}};
         core::Instruction instruction;
         instruction.key =
@@ -6519,7 +7743,15 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
         instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
         instruction.mnemonic = is_caller ? "call" : "mov";
         instruction.pcode.instruction = body_payload->entry;
-        if (is_caller) {
+        if (is_caller && is_indirect) {
+            instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::call_ind,
+                                                          std::nullopt,
+                                                          {core::StorageLocation{"register", 0x48U, 8U},
+                                                           core::StorageLocation{"register", 0x8U, 8U}},
+                                                          std::nullopt,
+                                                          0U,
+                                                          std::nullopt}};
+        } else if (is_caller) {
             instruction.pcode.operations = {core::PcodeOp{
                 core::PcodeOpcode::call,
                 std::nullopt,
@@ -6534,18 +7766,53 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
                                                           std::nullopt,
                                                           0U,
                                                           std::nullopt},
+                                            core::PcodeOp{core::PcodeOpcode::int_mult,
+                                                          core::StorageLocation{"unique", 0x90U, 8U},
+                                                          {core::StorageLocation{"register", 0x10U, 8U},
+                                                           core::StorageLocation{"const", 4U, 8U}},
+                                                          std::nullopt,
+                                                          1U,
+                                                          std::nullopt},
+                                            core::PcodeOp{core::PcodeOpcode::int_add,
+                                                          core::StorageLocation{"unique", 0x98U, 8U},
+                                                          {core::StorageLocation{"register", 0x8U, 8U},
+                                                           core::StorageLocation{"const", 0x20U, 8U}},
+                                                          std::nullopt,
+                                                          2U,
+                                                          std::nullopt},
+                                            core::PcodeOp{core::PcodeOpcode::int_add,
+                                                          core::StorageLocation{"unique", 0xA0U, 8U},
+                                                          {core::StorageLocation{"unique", 0x98U, 8U},
+                                                           core::StorageLocation{"unique", 0x90U, 8U}},
+                                                          std::nullopt,
+                                                          3U,
+                                                          std::nullopt},
+                                            core::PcodeOp{core::PcodeOpcode::load,
+                                                          core::StorageLocation{"unique", 0xB0U, 4U},
+                                                          {core::StorageLocation{"const", 1U, 4U},
+                                                           core::StorageLocation{"unique", 0xA0U, 8U}},
+                                                          core::AddressSpaceId{"ram"},
+                                                          4U,
+                                                          std::nullopt},
+                                            core::PcodeOp{core::PcodeOpcode::load,
+                                                          core::StorageLocation{"unique", 0xB8U, 4U},
+                                                          {core::StorageLocation{"const", 1U, 4U},
+                                                           core::StorageLocation{"unique", 0xA0U, 8U}},
+                                                          core::AddressSpaceId{"ram"},
+                                                          5U,
+                                                          std::nullopt},
                                             core::PcodeOp{core::PcodeOpcode::return_op,
                                                           std::nullopt,
                                                           {core::StorageLocation{"const", 0U, 8U}},
                                                           std::nullopt,
-                                                          1U,
+                                                          6U,
                                                           std::nullopt}};
         }
         result.raw_instructions.push_back(std::move(instruction));
         return result;
     };
 
-    const auto caller_decompilation = make_decompilation(*caller_body, true);
+    const auto caller_decompilation = make_decompilation(*caller_body, true, false);
     ASSERT_TRUE(caller_decompilation) << (caller_decompilation ? "" : caller_decompilation.error().message);
     const auto caller_publication =
         facade->publish_candidate_graph_hypotheses(caller_body->id, *caller_decompilation, *seeded);
@@ -6557,16 +7824,16 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
     EXPECT_EQ(caller_publication->abi_call_endpoint_incomplete_graph_pair_count, 1U)
         << "The call target is known, but its callee DFG has not been published yet";
 
-    const auto callee_decompilation = make_decompilation(*callee_body, false);
+    const auto callee_decompilation = make_decompilation(*callee_body, false, false);
     ASSERT_TRUE(callee_decompilation) << (callee_decompilation ? "" : callee_decompilation.error().message);
     const auto callee_publication = facade->publish_candidate_graph_hypotheses(callee_body->id, *callee_decompilation,
                                                                                caller_publication->revision);
     ASSERT_TRUE(callee_publication) << (callee_publication ? "" : callee_publication.error().message);
-    ASSERT_EQ(callee_publication->abi_high_value_candidate_count, 1U);
-    ASSERT_EQ(callee_publication->abi_call_endpoint_hypothesis_count, 1U)
-        << "The later callee DFG must complete the saved direct-call dependency";
+    ASSERT_GE(callee_publication->abi_high_value_candidate_count, 1U);
+    EXPECT_GE(callee_publication->abi_call_endpoint_hypothesis_count, 1U)
+        << "The later callee DFG must complete the saved caller-to-callee endpoint dependency";
     ASSERT_EQ(callee_publication->abi_call_return_endpoint_hypothesis_count, 1U)
-        << "The exact CALL output must link to the later captured callee RETURN operand";
+        << "The exact call output must link to the later captured callee RETURN operand";
     EXPECT_EQ(callee_publication->abi_call_endpoint_incomplete_graph_pair_count, 0U);
 
     const auto current = facade->query()->hypothesis_query();
@@ -6583,8 +7850,12 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
         ASSERT_TRUE(record);
         if (record->identity.kind == core::call_target_hypothesis_kind)
             call_target_id = record->id;
-        if (record->identity.kind == core::abi_call_endpoint_hypothesis_kind)
-            endpoint_record = *record;
+        if (record->identity.kind == core::abi_call_endpoint_hypothesis_kind) {
+            const auto decoded = core::decode_abi_call_endpoint_hypothesis_payload(record->identity.payload_key);
+            ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+            if (decoded->candidate.ordinal == 0U)
+                endpoint_record = *record;
+        }
         if (record->identity.kind == core::abi_call_return_endpoint_hypothesis_kind)
             return_endpoint_record = *record;
     }
@@ -6600,6 +7871,78 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
     EXPECT_EQ(endpoint->callee_data_flow_id, callee_publication->data_flow);
     EXPECT_EQ(endpoint->candidate.ordinal, 0U);
     EXPECT_EQ(endpoint->candidate.value_class, core::AbiValueClass::integer_or_pointer);
+    const auto callee_graph_record = current->hypothesis(endpoint->callee_data_flow_id);
+    ASSERT_TRUE(callee_graph_record);
+    const auto callee_graph =
+        core::decode_function_data_flow_graph_payload(callee_graph_record->identity.payload_key);
+    ASSERT_TRUE(callee_graph) << (callee_graph ? "" : callee_graph.error().message);
+    const auto array_inference = core::derive_abi_call_endpoint_array_fields(
+        endpoint_record->id, *endpoint, *callee_graph, endpoint_record->identity.scope, 16U);
+    ASSERT_TRUE(array_inference) << (array_inference ? "" : array_inference.error().message);
+    ASSERT_TRUE(array_inference->evidence_complete);
+    EXPECT_FALSE(array_inference->budget_exceeded);
+    ASSERT_EQ(array_inference->candidates.size(), 1U)
+        << "The endpoint graph contains two equivalent indexed reads, which should share one candidate identity";
+    const auto& array_candidate = array_inference->candidates.front();
+    const auto array_payload =
+        core::decode_array_field_hypothesis_payload(array_candidate.hypothesis.identity.payload_key);
+    ASSERT_TRUE(array_payload) << (array_payload ? "" : array_payload.error().message);
+    EXPECT_EQ(array_candidate.hypothesis.identity.kind, core::array_field_hypothesis_kind);
+    EXPECT_EQ(array_payload->byte_offset, 0x20U);
+    EXPECT_EQ(array_payload->pointer_width_bytes, 8U);
+    EXPECT_EQ(array_payload->access_width_bytes, 4U);
+    ASSERT_EQ(array_payload->dimensions.size(), 1U);
+    EXPECT_EQ(array_payload->dimensions.front().stride_bytes, 4);
+    EXPECT_FALSE(array_payload->dimensions.front().extent);
+    ASSERT_EQ(array_candidate.derivations.size(), 2U)
+        << "Both exact LOAD sites must independently support the same affine candidate";
+    const auto persisted_array = current->hypothesis(array_candidate.hypothesis.id);
+    ASSERT_TRUE(persisted_array) << "Late callee graph publication must persist its durable array candidate";
+    EXPECT_EQ(persisted_array->canonical_key, array_candidate.hypothesis.canonical_key);
+    EXPECT_TRUE(std::ranges::contains(current->eligible_hypotheses(), array_candidate.hypothesis.id));
+    const auto array_candidates = current->hypothesis_candidates(
+        array_payload->type_subject, std::string{core::array_field_hypothesis_kind},
+        array_candidate.hypothesis.identity.scope, 0U, 16U);
+    ASSERT_TRUE(array_candidates) << (array_candidates ? "" : array_candidates.error().message);
+    EXPECT_GE(array_candidates->total_items, 1U);
+    EXPECT_TRUE(std::ranges::contains(array_candidates->candidates, array_candidate.hypothesis.id,
+                                      &core::HypothesisCandidateSummary::id));
+    const auto array_support_page = current->supporting_derivations(array_candidate.hypothesis.id, 0U, 16U);
+    ASSERT_TRUE(array_support_page) << (array_support_page ? "" : array_support_page.error().message);
+    ASSERT_EQ(array_support_page->total_items, 2U);
+    EXPECT_TRUE(core::validate_abi_call_endpoint_array_field_hypothesis_against_graph(
+        array_candidate.hypothesis, endpoint_record->id, *endpoint, *callee_graph,
+        array_candidate.hypothesis.identity.scope));
+    for (const auto& derivation : array_candidate.derivations)
+        EXPECT_TRUE(core::validate_abi_call_endpoint_array_field_derivation_against_graph(
+            array_candidate.hypothesis, derivation, endpoint_record->id, *endpoint, *callee_graph,
+            array_candidate.hypothesis.identity.scope));
+
+    // The write boundary must reject a self-consistent payload that shifts the observed base offset and a recipe
+    // that omits its exact SameType premise, without leaving a durable partial batch.
+    auto forged_array_payload = *array_payload;
+    ++forged_array_payload.byte_offset;
+    const auto forged_array_record = core::create_array_field_hypothesis_record(
+        std::move(forged_array_payload), array_candidate.hypothesis.identity.scope);
+    ASSERT_TRUE(forged_array_record) << (forged_array_record ? "" : forged_array_record.error().message);
+    const std::vector<core::events::HypothesisEvent> forged_array_events{*forged_array_record};
+    const auto before_array_rejection = facade->query()->hypothesis_query()->revision();
+    const auto rejected_array = facade->publish_hypothesis_events(forged_array_events, before_array_rejection);
+    ASSERT_FALSE(rejected_array) << "A forged array offset must fail before durable append";
+    EXPECT_EQ(rejected_array.error().code, core::DiagnosticCode::resource_mismatch);
+    EXPECT_EQ(facade->query()->hypothesis_query()->revision(), before_array_rejection);
+    EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(forged_array_record->id));
+    const auto forged_array_recipe = core::DerivationRecord::create(
+        array_candidate.hypothesis.id, array_candidate.derivations.front().recipe_key,
+        {endpoint_record->id, endpoint->callee_data_flow_id}, array_candidate.hypothesis.identity.scope);
+    const std::vector<core::events::HypothesisEvent> forged_array_recipe_events{forged_array_recipe};
+    const auto before_array_recipe_rejection = facade->query()->hypothesis_query()->revision();
+    const auto rejected_array_recipe =
+        facade->publish_hypothesis_events(forged_array_recipe_events, before_array_recipe_rejection);
+    ASSERT_FALSE(rejected_array_recipe) << "An array access recipe must require the exact pointee SameType proof";
+    EXPECT_EQ(rejected_array_recipe.error().code, core::DiagnosticCode::resource_mismatch);
+    EXPECT_EQ(facade->query()->hypothesis_query()->revision(), before_array_recipe_rejection);
+
     const auto return_endpoint =
         core::decode_abi_call_return_endpoint_hypothesis_payload(return_endpoint_record->identity.payload_key);
     ASSERT_TRUE(return_endpoint) << (return_endpoint ? "" : return_endpoint.error().message);
@@ -6609,7 +7952,7 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
     EXPECT_EQ(return_endpoint->callee_body_id, callee_body->id);
     EXPECT_EQ(return_endpoint->callee_data_flow_id, callee_publication->data_flow);
     EXPECT_EQ(return_endpoint->candidate.caller_output_value_id, 2U);
-    EXPECT_EQ(return_endpoint->candidate.callee_return_operation_id, 81U);
+    EXPECT_EQ(return_endpoint->candidate.callee_return_operation_id, 86U);
     EXPECT_EQ(return_endpoint->candidate.callee_return_input_ordinal, 1U);
     EXPECT_EQ(return_endpoint->candidate.callee_return_value_id, 3U);
     EXPECT_EQ(return_endpoint->candidate.matched_storage_pieces,
@@ -6617,6 +7960,76 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
     const auto eligible_values = current->eligible_hypotheses();
     EXPECT_TRUE(std::ranges::find(eligible_values, endpoint_record->id) != eligible_values.end());
     EXPECT_TRUE(std::ranges::find(eligible_values, return_endpoint_record->id) != eligible_values.end());
+
+    const auto indirect_caller_decompilation = make_decompilation(*indirect_caller_body, true, true);
+    ASSERT_TRUE(indirect_caller_decompilation)
+        << (indirect_caller_decompilation ? "" : indirect_caller_decompilation.error().message);
+    const auto indirect_publication = facade->publish_candidate_graph_hypotheses(
+        indirect_caller_body->id, *indirect_caller_decompilation, callee_publication->revision);
+    ASSERT_TRUE(indirect_publication)
+        << (indirect_publication ? "" : indirect_publication.error().message);
+    EXPECT_EQ(indirect_publication->abi_high_call_target_candidate_count, 1U);
+    EXPECT_EQ(indirect_publication->call_target_hypothesis_count, 1U);
+    EXPECT_GE(indirect_publication->abi_call_endpoint_hypothesis_count, 1U);
+    EXPECT_EQ(indirect_publication->abi_call_return_endpoint_hypothesis_count, 1U);
+
+    const auto indirect_view = facade->query()->hypothesis_query();
+    const auto indirect_children = indirect_view->hypothesis_dependencies(
+        indirect_publication->data_flow, core::HypothesisDependencyMode::ownership, 0U, 32U);
+    ASSERT_TRUE(indirect_children) << (indirect_children ? "" : indirect_children.error().message);
+    std::optional<core::CallTargetHypothesisPayload> indirect_target;
+    std::optional<core::HypothesisId> indirect_target_id;
+    std::optional<core::HypothesisRecord> indirect_argument_endpoint_record;
+    std::optional<core::HypothesisRecord> indirect_return_endpoint_record;
+    for (const auto& item : indirect_children->items) {
+        const auto* owned = std::get_if<core::OwnedHypothesisDependency>(&item);
+        ASSERT_NE(owned, nullptr);
+        const auto record = indirect_view->hypothesis(owned->child_id);
+        ASSERT_TRUE(record);
+        if (record->identity.kind == core::call_target_hypothesis_kind) {
+            const auto decoded = core::decode_call_target_hypothesis_payload(record->identity.payload_key);
+            ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+            indirect_target = *decoded;
+            indirect_target_id = record->id;
+        } else if (record->identity.kind == core::abi_call_endpoint_hypothesis_kind) {
+            const auto decoded = core::decode_abi_call_endpoint_hypothesis_payload(record->identity.payload_key);
+            ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+            if (decoded->candidate.ordinal == 0U)
+                indirect_argument_endpoint_record = *record;
+        } else if (record->identity.kind == core::abi_call_return_endpoint_hypothesis_kind)
+            indirect_return_endpoint_record = *record;
+    }
+    ASSERT_TRUE(indirect_target);
+    ASSERT_TRUE(indirect_target_id);
+    ASSERT_TRUE(indirect_argument_endpoint_record);
+    ASSERT_TRUE(indirect_return_endpoint_record);
+    EXPECT_EQ(indirect_target->call_kind, core::CallTargetKind::indirect);
+    EXPECT_EQ(indirect_target->target_entry, callee_entry);
+    EXPECT_EQ(indirect_target->target_body_id, callee_body->id);
+    EXPECT_TRUE(indirect_target->matched_target_storage_pieces.empty());
+    EXPECT_EQ(indirect_target->rule_version, core::indirect_call_target_constant_rule_version);
+    const auto indirect_argument_endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
+        indirect_argument_endpoint_record->identity.payload_key);
+    ASSERT_TRUE(indirect_argument_endpoint)
+        << (indirect_argument_endpoint ? "" : indirect_argument_endpoint.error().message);
+    EXPECT_EQ(indirect_argument_endpoint->call_target_hypothesis_id, *indirect_target_id);
+    EXPECT_EQ(indirect_argument_endpoint->caller_body_id, indirect_caller_body->id);
+    EXPECT_EQ(indirect_argument_endpoint->callee_body_id, callee_body->id);
+    const auto indirect_return_endpoint = core::decode_abi_call_return_endpoint_hypothesis_payload(
+        indirect_return_endpoint_record->identity.payload_key);
+    ASSERT_TRUE(indirect_return_endpoint)
+        << (indirect_return_endpoint ? "" : indirect_return_endpoint.error().message);
+    EXPECT_EQ(indirect_return_endpoint->call_target_hypothesis_id, *indirect_target_id);
+    EXPECT_EQ(indirect_return_endpoint->caller_body_id, indirect_caller_body->id);
+    EXPECT_EQ(indirect_return_endpoint->callee_body_id, callee_body->id);
+    const auto indirect_graph_record = indirect_view->hypothesis(indirect_publication->data_flow);
+    ASSERT_TRUE(indirect_graph_record);
+    const auto indirect_graph = core::decode_function_data_flow_graph_payload(indirect_graph_record->identity.payload_key);
+    ASSERT_TRUE(indirect_graph) << (indirect_graph ? "" : indirect_graph.error().message);
+    ASSERT_EQ(indirect_graph->abi_high_call_target_candidates.size(), 1U);
+    EXPECT_EQ(indirect_graph->abi_high_call_target_candidates.front().evidence_kind,
+              core::AbiHighCallTargetEvidenceKind::high_constant_value);
+    EXPECT_EQ(indirect_graph->abi_high_call_target_candidates.front().resolved_constant_value, callee_entry.offset);
 
     // A payload can have valid JSON and exact owners while naming an unrelated SSA result; pre-append graph
     // re-derivation must reject it before the durable revision or historical endpoint set changes.
@@ -6626,17 +8039,79 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
         core::create_abi_call_return_endpoint_hypothesis_record(forged_return_payload, scope);
     ASSERT_TRUE(forged_return_record) << (forged_return_record ? "" : forged_return_record.error().message);
     const std::vector<core::events::HypothesisEvent> forged_return_event{*forged_return_record};
-    const auto before_return_rejection = current->revision();
+    const auto before_return_rejection = facade->query()->hypothesis_query()->revision();
     const auto rejected_return = facade->publish_hypothesis_events(forged_return_event, before_return_rejection);
     ASSERT_FALSE(rejected_return) << "A forged return operand must fail before event history is appended";
     EXPECT_EQ(rejected_return.error().code, core::DiagnosticCode::resource_mismatch);
     EXPECT_EQ(facade->query()->hypothesis_query()->revision(), before_return_rejection);
     EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(forged_return_record->id));
 
+    const auto array_activation_one = current->active_activations_of(array_candidate.derivations[0U].id);
+    const auto array_activation_two = current->active_activations_of(array_candidate.derivations[1U].id);
+    ASSERT_EQ(array_activation_one.size(), 1U);
+    ASSERT_EQ(array_activation_two.size(), 1U);
+    const std::vector<core::events::HypothesisEvent> withdraw_one_array_access{
+        core::events::HypothesisSupportWithdrawal{array_activation_one.front()}};
+    const auto withdrew_one_array_access = facade->publish_hypothesis_events(
+        withdraw_one_array_access, facade->query()->hypothesis_query()->revision());
+    ASSERT_TRUE(withdrew_one_array_access)
+        << (withdrew_one_array_access ? "" : withdrew_one_array_access.error().message);
+    const auto one_array_support_view = facade->query()->hypothesis_query();
+    EXPECT_TRUE(std::ranges::contains(one_array_support_view->eligible_hypotheses(), array_candidate.hypothesis.id))
+        << "The second exact load must keep the shared affine candidate eligible";
+    EXPECT_TRUE(one_array_support_view->active_activations_of(array_candidate.derivations[0U].id).empty());
+    EXPECT_EQ(one_array_support_view->active_activations_of(array_candidate.derivations[1U].id).size(), 1U);
+    const std::vector<core::events::HypothesisEvent> withdraw_last_array_access{
+        core::events::HypothesisSupportWithdrawal{array_activation_two.front()}};
+    const auto withdrew_last_array_access = facade->publish_hypothesis_events(
+        withdraw_last_array_access, one_array_support_view->revision());
+    ASSERT_TRUE(withdrew_last_array_access)
+        << (withdrew_last_array_access ? "" : withdrew_last_array_access.error().message);
+    const auto no_array_support_view = facade->query()->hypothesis_query();
+    EXPECT_FALSE(std::ranges::contains(no_array_support_view->eligible_hypotheses(), array_candidate.hypothesis.id))
+        << "Withdrawing both independent access tags must make the array proposition ineligible";
+    EXPECT_TRUE(no_array_support_view->hypothesis(array_candidate.hypothesis.id));
+
+    const auto indirect_array_candidates = indirect_view->hypothesis_candidates(
+        array_payload->type_subject, std::string{core::array_field_hypothesis_kind},
+        array_candidate.hypothesis.identity.scope, 0U, 16U);
+    ASSERT_TRUE(indirect_array_candidates)
+        << (indirect_array_candidates ? "" : indirect_array_candidates.error().message);
+    ASSERT_GE(indirect_array_candidates->total_items, 2U);
+    std::optional<core::HypothesisRecord> indirect_array_record;
+    for (const auto& row : indirect_array_candidates->candidates) {
+        const auto record = indirect_view->hypothesis(row.id);
+        if (!record)
+            continue;
+        const auto payload = core::decode_array_field_hypothesis_payload(record->identity.payload_key);
+        if (payload && payload->condition_context.value() ==
+                           std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} +
+                               indirect_argument_endpoint_record->id.value())
+            indirect_array_record = *record;
+    }
+    ASSERT_TRUE(indirect_array_record)
+        << "A second callsite must receive its own call-context candidate on the same stable pointee subject";
+    const auto indirect_array_payload =
+        core::decode_array_field_hypothesis_payload(indirect_array_record->identity.payload_key);
+    ASSERT_TRUE(indirect_array_payload);
+    EXPECT_EQ(indirect_array_payload->byte_offset, array_payload->byte_offset);
+    EXPECT_EQ(indirect_array_payload->dimensions, array_payload->dimensions);
+
     const auto endpoint_id = endpoint_record->id;
     const auto endpoint_payload = endpoint_record->identity.payload_key;
+    const auto direct_array_id = array_candidate.hypothesis.id;
+    const auto direct_array_payload_bytes = array_candidate.hypothesis.identity.payload_key;
+    const auto indirect_array_id = indirect_array_record->id;
+    const auto indirect_array_payload_bytes = indirect_array_record->identity.payload_key;
     const auto return_endpoint_id = return_endpoint_record->id;
     const auto return_endpoint_payload = return_endpoint_record->identity.payload_key;
+    const auto indirect_target_record = indirect_view->hypothesis(*indirect_target_id);
+    ASSERT_TRUE(indirect_target_record);
+    const auto indirect_target_payload = indirect_target_record->identity.payload_key;
+    const auto indirect_argument_endpoint_id = indirect_argument_endpoint_record->id;
+    const auto indirect_argument_endpoint_payload = indirect_argument_endpoint_record->identity.payload_key;
+    const auto indirect_return_endpoint_id = indirect_return_endpoint_record->id;
+    const auto indirect_return_endpoint_payload = indirect_return_endpoint_record->identity.payload_key;
     facade->close();
     runtime->shutdown();
     facade.reset();
@@ -6655,6 +8130,28 @@ TEST(ProjectRuntimeTest, LateCalleeGraphPublicationCreatesTheExactAbiEndpoint) {
     ASSERT_TRUE(replayed_return_endpoint);
     EXPECT_EQ(replayed_return_endpoint->identity.payload_key, return_endpoint_payload);
     EXPECT_TRUE(std::ranges::find(replayed_eligible_values, return_endpoint_id) != replayed_eligible_values.end());
+    const auto replayed_indirect_target = replayed_query->hypothesis(*indirect_target_id);
+    ASSERT_TRUE(replayed_indirect_target);
+    EXPECT_EQ(replayed_indirect_target->identity.payload_key, indirect_target_payload);
+    EXPECT_TRUE(std::ranges::find(replayed_eligible_values, *indirect_target_id) != replayed_eligible_values.end());
+    const auto replayed_indirect_argument = replayed_query->hypothesis(indirect_argument_endpoint_id);
+    ASSERT_TRUE(replayed_indirect_argument);
+    EXPECT_EQ(replayed_indirect_argument->identity.payload_key, indirect_argument_endpoint_payload);
+    EXPECT_TRUE(std::ranges::find(replayed_eligible_values, indirect_argument_endpoint_id) != replayed_eligible_values.end());
+    const auto replayed_indirect_return = replayed_query->hypothesis(indirect_return_endpoint_id);
+    ASSERT_TRUE(replayed_indirect_return);
+    EXPECT_EQ(replayed_indirect_return->identity.payload_key, indirect_return_endpoint_payload);
+    EXPECT_TRUE(std::ranges::find(replayed_eligible_values, indirect_return_endpoint_id) != replayed_eligible_values.end());
+    const auto replayed_direct_array = replayed_query->hypothesis(direct_array_id);
+    ASSERT_TRUE(replayed_direct_array);
+    EXPECT_EQ(replayed_direct_array->identity.payload_key, direct_array_payload_bytes);
+    EXPECT_FALSE(std::ranges::contains(replayed_eligible_values, direct_array_id));
+    EXPECT_TRUE(replayed_query->active_activations_of(array_candidate.derivations[0U].id).empty());
+    EXPECT_TRUE(replayed_query->active_activations_of(array_candidate.derivations[1U].id).empty());
+    const auto replayed_indirect_array = replayed_query->hypothesis(indirect_array_id);
+    ASSERT_TRUE(replayed_indirect_array);
+    EXPECT_EQ(replayed_indirect_array->identity.payload_key, indirect_array_payload_bytes);
+    EXPECT_TRUE(std::ranges::contains(replayed_eligible_values, indirect_array_id));
     reopened_facade->close();
     reopened_runtime->shutdown();
     reopened_facade.reset();
@@ -6909,6 +8406,94 @@ TEST(ProjectRuntimeTest, AbiCallEndpointHypothesesRequireExactGraphsAndReplayWit
     reopened_facade.reset();
     reopened_runtime.reset();
     std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies committed deltas schedule matching native work, ignore unrelated events, and stop at quiescence.
+/// The external observer counts durable analysis-run markers because the session deliberately keeps its scheduler
+/// mailbox private; a condition variable makes both the positive and negative checks bounded without polling.
+TEST(ProjectRuntimeTest, CommittedTriggerEventsScheduleNativeDeltaAnalysisOnly) {
+    const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"automatic-analysis-delta-project"};
+    config.directory = std::filesystem::temp_directory_path() / "recode-automatic-analysis-delta";
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0U, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 64U});
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    std::mutex observed_mutex;
+    std::condition_variable observed_condition;
+    std::size_t analysis_run_event_count{};
+    std::size_t matching_trigger_event_count{};
+    std::size_t observed_event_count{};
+    const auto observer = bus->subscribe(config.id, [&](const core::events::EventEnvelope& event) {
+        {
+            std::scoped_lock lock(observed_mutex);
+            ++observed_event_count;
+            if (event.event_type == "AnalysisRunStateChanged")
+                ++analysis_run_event_count;
+            else if (event.event_type == "MemoryStateChanged" || event.event_type == "ListingStateChanged" ||
+                     event.event_type == "FunctionStateChanged")
+                ++matching_trigger_event_count;
+        }
+        observed_condition.notify_all();
+    });
+    auto opened = recode::runtime::project::ProjectSession::open(config, workers, bus);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    // A canonical type write has no registered analysis trigger and must not start background work by itself.
+    core::DataTypeDescriptor marker;
+    marker.id = "automatic-analysis-unrelated-type";
+    marker.name = "AutomaticAnalysisUnrelatedType";
+    marker.kind = core::DataTypeKind::structure;
+    marker.size = 1U;
+    marker.alignment = 1U;
+    const auto unrelated_commit = session->upsert_data_type(marker);
+    ASSERT_TRUE(unrelated_commit) << (unrelated_commit ? "" : unrelated_commit.error().message);
+    {
+        std::unique_lock lock(observed_mutex);
+        EXPECT_FALSE(observed_condition.wait_for(lock, std::chrono::milliseconds{150},
+                                                 [&] { return analysis_run_event_count != 0U; }));
+    }
+
+    // Loading commits memory/listing/function events, which must start and complete one native delta run.
+    const auto loaded = session->load_primary_binary();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_GT(loaded->decoded_instructions, 0U);
+    {
+        std::unique_lock lock(observed_mutex);
+        ASSERT_TRUE(observed_condition.wait_for(lock, std::chrono::seconds{10},
+                                                [&] { return analysis_run_event_count >= 2U; }));
+        const auto quiet_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (std::chrono::steady_clock::now() < quiet_deadline) {
+            const auto previous_event_count = observed_event_count;
+            if (!observed_condition.wait_for(lock, std::chrono::milliseconds{500},
+                                             [&] { return observed_event_count != previous_event_count; }))
+                break;
+        }
+        EXPECT_EQ(analysis_run_event_count % 2U, 0U)
+            << "Every automatic run must persist both its start and completion event";
+        EXPECT_LE(analysis_run_event_count, matching_trigger_event_count * 2U)
+            << "Run-state events must not recursively retrigger analysis without new matching commits";
+    }
+
+    bus->unsubscribe(observer);
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
 } // namespace

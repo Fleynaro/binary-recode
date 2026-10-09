@@ -24,7 +24,11 @@ if(BUILD_TESTING)
         target_compile_options(recode_project_tests PRIVATE /bigobj)
     endif()
     target_sources(recode_project_tests PRIVATE
-        FILE_SET cxx_modules TYPE CXX_MODULES FILES project_tests.cppm project_migration_tests.cppm
+        FILE_SET cxx_modules TYPE CXX_MODULES FILES
+            analysis_coordinator_retry_tests.cppm
+            project_tests.cppm
+            project_migration_tests.cppm
+            software_model_reference_tests.cppm
     )
     target_link_libraries(recode_project_tests PRIVATE ReCode::RuntimeProject GTest::gtest_main)
     target_compile_features(recode_project_tests PRIVATE cxx_std_23)

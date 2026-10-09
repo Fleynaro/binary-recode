@@ -8,6 +8,7 @@ import std;
 import recode.core.address_range;
 import recode.core.events.event;
 import recode.core.function;
+import recode.core.hypothesis;
 import recode.core.identifiers;
 
 export namespace recode::core::events {
@@ -58,12 +59,12 @@ export namespace recode::core::events {
     return std::to_string(hash);
 }
 
-/// Creates a function snapshot upsert event with either stable snapshot or command-scoped deduplication.
+/// Creates a function snapshot upsert event with either complete-content snapshot or command-scoped deduplication.
 /// @param project Project that owns the function snapshot.
 /// @param function Current function state serialized into the event payload.
 /// @param correlation Trace identifier associated with the command or analysis operation.
 /// @param source Name of the producer responsible for the snapshot.
-/// @param idempotency_key Optional unique command ID; an empty value uses the stable snapshot key.
+/// @param idempotency_key Optional unique command ID; an empty value uses a stable key derived from the serialized snapshot.
 /// @return Durable function-state event draft for append-only event storage.
 [[nodiscard]] inline EventDraft function_state_changed(const ProjectId& project, const FunctionSnapshot& function,
                                                        const CorrelationId& correlation,
@@ -159,14 +160,16 @@ export namespace recode::core::events {
             }
         }
     }
+    auto payload = encode_fields(fields);
     if (idempotency_key.empty()) {
         // Changed termination or CFG facts must not be deduplicated against an older function snapshot.
         const bool no_return = function.no_return || (function.signature && function.signature->no_return);
         idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source +
-                          "-noreturn-" + (no_return ? "1" : "0") + "-cfg-" + function_cfg_fingerprint(function);
+                          "-noreturn-" + (no_return ? "1" : "0") + "-cfg-" + function_cfg_fingerprint(function) +
+                          "-snapshot-sha256-v1-" + hypothesis_digest_hex(payload);
     }
     return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged", 1, correlation,
-                      std::nullopt, source,     std::move(idempotency_key),  encode_fields(fields)};
+                      std::nullopt, source,     std::move(idempotency_key),  std::move(payload)};
 }
 
 /// Creates a legacy-owned function-metadata event without serializing body or CFG facts.

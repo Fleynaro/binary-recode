@@ -25,6 +25,9 @@ inline constexpr std::string_view type_aggregate_complete_enumeration_rule_versi
 /// Versioned rule family for complete aggregates whose members require explicit SameType route premises.
 inline constexpr std::string_view type_aggregate_complete_same_type_rule_version{
     "type-aggregate-complete-same-type-enumeration.v1"};
+/// Versioned rule that preserves one complete route as an alternative support for a transitive SameType proposition.
+inline constexpr std::string_view type_aggregate_same_type_route_rule_version{
+    "type-aggregate-same-type-route.v1"};
 /// Versioned rule that records an explicitly requested overlap group on an observed partial structure candidate.
 inline constexpr std::string_view type_aggregate_explicit_union_group_rule_version{
     "type-aggregate-explicit-union-member-group.v1"};
@@ -121,6 +124,14 @@ struct TypeAggregateSupportInput final {
     std::span<const HypothesisRecord> relation_records;
 };
 
+/// Supplies one canonical transitive SameType conclusion and the exact relation rows for one sufficient route.
+struct TypeAggregateSameTypeRouteInput final {
+    /// Root-to-member pointee SameType proposition whose support is being factored from aggregate routes.
+    const HypothesisRecord& route_relation;
+    /// Exact unconditional SameType edges forming one connected proof route; borrowed only during validation.
+    std::span<const HypothesisRecord> relation_records;
+};
+
 /// Encodes one aggregate proposal as bounded canonical JSON.
 /// @param payload Aggregate kind, field membership, completeness claim, and optional complete-query token to serialize.
 /// @return Canonical JSON bytes, or a diagnostic when membership, explicit groups, or the completeness token is
@@ -157,5 +168,11 @@ create_complete_type_aggregate_hypothesis_record(const TypeAggregateCreationInpu
 /// @param input Aggregate, exact member records, and relation premises from one selected proof route.
 /// @return Deterministic AND-recipe; cross-subject members require complete unconditional SameType reachability.
 [[nodiscard]] Result<DerivationRecord> create_type_aggregate_support_derivation(const TypeAggregateSupportInput& input);
+
+/// Creates one OR-alternative recipe for an exact transitive SameType relation without multiplying field routes.
+/// @param input Root-to-member relation and exact SameType route edges from one immutable query result.
+/// @return A deterministic route-specific derivation, or a diagnostic for a malformed/disconnected proof path.
+[[nodiscard]] Result<DerivationRecord>
+create_type_aggregate_same_type_route_derivation(const TypeAggregateSameTypeRouteInput& input);
 
 } // namespace recode::core

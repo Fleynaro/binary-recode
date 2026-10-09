@@ -1,7 +1,7 @@
 // Module purpose: This module coordinates native and legacy analysis, provider repair, and optional fact promotion
 // while the project session retains commit serialization. It reads the resource's body-authority state so analyzer body
 // proposals remain hypothesis-owned after cutover even while other legacy metadata continues through compatibility
-// events.
+// events, and restarts the full profile when unlocked compatibility work observes stale inputs.
 export module recode.runtime.project.analysis.coordinator;
 
 import analyzer;
@@ -18,6 +18,86 @@ import recode.service.pe_loader;
 import recode.service.sleigh;
 import std;
 
+namespace recode::runtime::project::analysis {
+namespace {
+
+/// Persists a terminal outcome if any path exits after an analysis run has durably started.
+/// @tparam Commit Session callback that serializes one lifecycle event and advances project revision.
+template <typename Commit> class AnalysisRunTerminalGuard final {
+public:
+    /// Retains the run identity and commit lane until the coordinator confirms a terminal marker.
+    /// @param state Mutable project state updated by the supplied commit callback.
+    /// @param project Project identity that scopes the analysis run.
+    /// @param run Durable run identity whose started state must be closed.
+    /// @param correlation Correlation identity shared with the run's other lifecycle events.
+    /// @param commit Session callback used to commit the fallback terminal state.
+    AnalysisRunTerminalGuard(recode::runtime::project::ProjectState& state, const recode::core::ProjectId& project,
+                             const recode::core::AnalysisRunId& run, const recode::core::CorrelationId& correlation,
+                             Commit& commit)
+        : state_(state), project_(project), run_(run), correlation_(correlation), commit_(commit) {}
+
+    /// Attempts to persist failed/cancelled status without throwing during scope unwinding.
+    ~AnalysisRunTerminalGuard() noexcept {
+        if (terminal_committed_)
+            return;
+        const bool project_stopping = state_.status == recode::runtime::project::ProjectStatus::closed ||
+                                      state_.status == recode::runtime::project::ProjectStatus::closing;
+        if (!project_stopping)
+            state_.status = recode::runtime::project::ProjectStatus::ready;
+        try {
+            std::string terminal_status{failure_status_};
+            if (project_stopping)
+                terminal_status = "cancelled";
+            const auto terminal = recode::core::events::analysis_run_state_changed(
+                project_, run_, std::move(terminal_status), correlation_);
+            const auto result = commit_(std::span{&terminal, 1}, state_.revision);
+            if (!result)
+                recode::runtime::telemetry::log(
+                    recode::runtime::telemetry::Severity::error, "analysis",
+                    "Could not persist the terminal status for an incomplete analysis run",
+                    std::array{recode::runtime::telemetry::Field{"recode.program.id", project_.value()},
+                               recode::runtime::telemetry::Field{"recode.analysis.run_id", run_.value()},
+                               recode::runtime::telemetry::Field{"recode.error.code",
+                                                                 static_cast<std::int64_t>(result.error().code)}});
+        } catch (...) {
+            recode::runtime::telemetry::log(
+                recode::runtime::telemetry::Severity::error, "analysis",
+                "Could not construct or commit the terminal status for an incomplete analysis run",
+                std::array{recode::runtime::telemetry::Field{"recode.program.id", project_.value()},
+                           recode::runtime::telemetry::Field{"recode.analysis.run_id", run_.value()}});
+        }
+    }
+
+    /// Selects cancelled as the fallback terminal outcome for cooperative stop requests.
+    void mark_cancelled() noexcept {
+        failure_status_ = "cancelled";
+    }
+
+    /// Records that completed or superseded was already committed for this run.
+    void mark_terminal_committed() noexcept {
+        terminal_committed_ = true;
+    }
+
+private:
+    /// Mutable project lifecycle state shared by the enclosing coordinator call.
+    recode::runtime::project::ProjectState& state_;
+    /// Project identity written into the fallback lifecycle event.
+    recode::core::ProjectId project_;
+    /// Run identity written into the fallback lifecycle event.
+    recode::core::AnalysisRunId run_;
+    /// Correlation identity retained across a failed or cancelled run.
+    recode::core::CorrelationId correlation_;
+    /// Commit callback owned by the enclosing coordinator invocation.
+    Commit& commit_;
+    /// Fallback terminal category used unless the project has already closed.
+    std::string_view failure_status_{"failed"};
+    /// Whether a normal terminal event is already durable and needs no fallback marker.
+    bool terminal_committed_{};
+};
+
+} // namespace
+} // namespace recode::runtime::project::analysis
+
 export namespace recode::runtime::project::analysis {
 
 namespace core = recode::core;
@@ -28,7 +108,8 @@ namespace telemetry = recode::runtime::telemetry;
 namespace pe_service = recode::services::pe_loader;
 namespace sleigh_service = recode::services::sleigh;
 
-/// Coordinates native and compatibility analysis while borrowing the session's lifecycle and commit lane.
+/// Coordinates full native/compatibility analysis and native post-commit delta waves while borrowing the session's
+/// lifecycle and commit lane.
 /// The caller holds the project mutation lock and owns the log, scheduler, providers, and span for this call.
 class AnalysisCoordinator final {
 public:
@@ -47,8 +128,12 @@ public:
     /// @param span Active project analysis span receiving errors, bounded attributes, and result state.
     /// @param commit Session callback that serializes durable event commits and advances project revision.
     /// @param publish Session callback that atomically commits ordinary results with typed hypothesis publications.
+    /// @param trigger_batch Optional post-commit delta used instead of the full historical trigger stream.
+    /// @param include_legacy_profile Whether to run the compatibility profile after native scheduling.
+    /// @param stale_profile_retry_attempt Number of full-profile restarts already used for stale compatibility inputs.
+    /// @param operation_control Optional session-owned cancellation state shared with project close.
     /// @return Completed run/revision information or the first lifecycle, scheduler, adapter, or commit diagnostic.
-    template <typename Commit, typename Publish>
+    template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit, typename Publish>
     [[nodiscard]] static core::Result<AnalysisSummary>
     run(const ProjectConfig& config, ProjectState& state, std::uint64_t& next_operation,
         event_store::AppendOnlyLog& log, recode::runtime::analysis::AnalysisScheduler& scheduler,
@@ -57,7 +142,11 @@ public:
         const std::shared_ptr<pe_service::PeImage>& image,
         const std::shared_ptr<sleigh_service::SleighService>& decoder,
         std::optional<legacy::AnalysisOptions> selected_options, const core::OperationId& operation_id,
-        telemetry::Span& span, Commit&& commit, Publish&& publish) {
+        telemetry::Span& span, UnlockCommitLane&& unlock_commit_lane, RelockCommitLane&& relock_commit_lane,
+        Commit&& commit, Publish&& publish,
+        std::optional<core::events::EventBatch> trigger_batch = std::nullopt, bool include_legacy_profile = true,
+        std::size_t stale_profile_retry_attempt = 0U,
+        std::shared_ptr<core::contracts::OperationControl> operation_control = {}) {
         span.attribute("recode.program.id", config.id.value());
         span.attribute("recode.project.revision", static_cast<std::int64_t>(state.revision.value));
         span.attribute("recode.analysis.primary_artifact.id", config.primary_artifact.id.value());
@@ -67,6 +156,8 @@ public:
                        config.primary_artifact.format.empty() ? "unknown" : config.primary_artifact.format);
         span.attribute("recode.analysis.primary_artifact.byte_size_bytes",
                        static_cast<std::int64_t>(config.primary_artifact.byte_size));
+        span.attribute("recode.analysis.trigger_mode", trigger_batch ? "post_commit_delta" : "full_history");
+        span.attribute("recode.analysis.compatibility_profile_enabled", include_legacy_profile);
         span.attribute("recode.analysis.processor.language_id",
                        architecture ? architecture->language_id : "unavailable");
         span.attribute("recode.analysis.processor.compiler_spec_id",
@@ -78,8 +169,11 @@ public:
         span.attribute("recode.analysis.processor.big_endian", architecture && architecture->big_endian);
         const auto sla_filename = config.sleigh_specification.filename().string();
         span.attribute("recode.analysis.decoder.sla_filename", sla_filename.empty() ? "unavailable" : sla_filename);
-        if (state.status == ProjectStatus::closed) {
-            span.fail("Project is closed");
+        const auto project_stopping = [&state] {
+            return state.status == ProjectStatus::closed || state.status == ProjectStatus::closing;
+        };
+        if (project_stopping()) {
+            span.fail("Project is closed or closing");
             const auto error = core::Error::make(core::DiagnosticCode::project_closed, "Project is closed");
             telemetry::log(
                 telemetry::Severity::warning, "analysis", "Analysis was rejected for a closed project",
@@ -138,6 +232,8 @@ public:
             log_failure("run_start_commit", committed.error());
             return std::unexpected(committed.error());
         }
+        // Once `started` is durable, every later exit must write a terminal outcome or report that write failure.
+        AnalysisRunTerminalGuard terminal_guard{state, config.id, run_id, correlation, commit};
         telemetry::log(
             telemetry::Severity::info, "analysis", "Project analysis run started",
             std::array{telemetry::Field{"recode.program.id", config.id.value()},
@@ -145,27 +241,39 @@ public:
                        telemetry::Field{"recode.correlation.id", correlation.value()},
                        telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state.revision.value)},
                        telemetry::Field{"recode.analysis.profile_selected", selected_options.has_value()}});
-        const auto history_read_started = std::chrono::steady_clock::now();
-        auto history = log.read(config.id, core::Revision{1});
-        if (!history) {
+        core::Result<core::contracts::EventStream> history = core::contracts::EventStream{};
+        if (!trigger_batch) {
+            const auto history_read_started = std::chrono::steady_clock::now();
+            history = log.read(config.id, core::Revision{1});
             span.attribute("recode.analysis.history_read_duration_ms",
                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - history_read_started)
                                .count());
-            span.fail("Project event history could not be read");
-            log_failure("history_read", history.error());
-            return std::unexpected(history.error());
+            if (!history) {
+                span.fail("Project event history could not be read");
+                log_failure("history_read", history.error());
+                return std::unexpected(history.error());
+            }
+            span.attribute("recode.analysis.history_read_status", "loaded_for_full_profile");
+        } else {
+            // A post-commit delta already owns its causal envelopes; reading the entire log would turn scheduling back
+            // into history replay and make every incremental update grow with project age.
+            span.attribute("recode.analysis.history_read_duration_ms", 0.0);
+            span.attribute("recode.analysis.history_read_status", "skipped_for_post_commit_delta");
         }
         core::contracts::AnalysisSnapshot snapshot;
         snapshot.project = config.id;
         // One query object supplies every projected input and the matching hypothesis epoch for this run.
         const auto snapshot_pin_started = std::chrono::steady_clock::now();
-        const auto pinned_query = projection->pinned_snapshot();
+        auto pinned_query = projection->pinned_snapshot();
         const auto pinned_revision = pinned_query->current_revision();
         span.attribute("recode.analysis.snapshot_pin_duration_ms",
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapshot_pin_started)
                            .count());
         span.attribute("recode.analysis.snapshot_revision", static_cast<std::int64_t>(pinned_revision.value));
-        span.attribute("recode.analysis.history_event_count", static_cast<std::int64_t>(history->events.size()));
+        span.attribute("recode.analysis.history_event_count",
+                       static_cast<std::int64_t>(trigger_batch ? 0U : history->events.size()));
+        span.attribute("recode.analysis.trigger_event_count",
+                       static_cast<std::int64_t>(trigger_batch ? trigger_batch->events.size() : history->events.size()));
         if (pinned_revision != state.revision) {
             // A mismatched source means lifecycle state and projected inputs cannot be treated as one snapshot.
             span.attribute("recode.analysis.snapshot_status", "revision_mismatch");
@@ -179,34 +287,263 @@ public:
         }
         snapshot.revision = pinned_revision;
         snapshot.scope = core::contracts::AnalysisScope::project;
-        snapshot.resources = core::ResourceSetIdentity{
-            config.primary_artifact.sha256,
-            {core::ResourceIdentity{"primary", config.primary_artifact.id.value(), config.primary_artifact.sha256, 0,
-                                    "PE", "", true, config.primary_artifact.locator}}};
+        const auto capture_analysis_resources = [&]() -> core::Result<core::ResourceSetIdentity> {
+            std::vector<core::ResourceIdentity> analysis_resources{
+                core::ResourceIdentity{"primary", config.primary_artifact.id.value(), config.primary_artifact.sha256,
+                                       config.primary_artifact.byte_size, "PE", "", true,
+                                       config.primary_artifact.locator}};
+            const auto capture_external_resource = [&](std::string_view kind, std::string logical_id,
+                                                       const std::filesystem::path& path,
+                                                       std::string_view format) -> core::Result<void> {
+                auto resource =
+                    recode::runtime::analysis::capture_external_file_resource(kind, logical_id, path, format);
+                if (!resource)
+                    return std::unexpected(resource.error());
+                analysis_resources.push_back(std::move(*resource));
+                return {};
+            };
+            std::optional<std::filesystem::path> pdb_input_path;
+            if (selected_options) {
+                // Selected PDB analyzers consume only their caller-provided path; the complete profile resolves its
+                // sibling sidecar separately to keep the established user-selection contract.
+                if ((selected_options->pdb_universal || selected_options->pdb_msdia) &&
+                    !selected_options->pdb_path.empty())
+                    pdb_input_path = selected_options->pdb_path;
+            } else {
+                auto sibling_pdb = std::filesystem::path{config.primary_artifact.locator};
+                sibling_pdb.replace_extension(".pdb");
+                std::error_code pdb_status_error;
+                if (std::filesystem::is_regular_file(sibling_pdb, pdb_status_error))
+                    pdb_input_path = std::move(sibling_pdb);
+            }
+            if (pdb_input_path) {
+                const auto logical_id = config.primary_artifact.id.value() + ":pdb";
+                if (const auto captured = capture_external_resource("pdb", logical_id, *pdb_input_path, "PDB.v1");
+                    !captured)
+                    return std::unexpected(captured.error());
+            }
+            if (selected_options && selected_options->apply_data_archives) {
+                for (std::size_t index{}; index < selected_options->data_archive_paths.size(); ++index) {
+                    const auto& archive_path = selected_options->data_archive_paths[index];
+                    if (archive_path.empty())
+                        continue;
+                    const auto logical_id = config.primary_artifact.id.value() + ":data-archive:" +
+                                            std::to_string(index);
+                    if (const auto captured = capture_external_resource(
+                            "data_archive", logical_id, archive_path, "GDT.v1"); !captured)
+                        return std::unexpected(captured.error());
+                }
+            }
+            return core::ResourceSetIdentity{config.primary_artifact.sha256, std::move(analysis_resources)};
+        };
+        auto analysis_resources = capture_analysis_resources();
+        if (!analysis_resources) {
+            state.status = ProjectStatus::ready;
+            span.fail(analysis_resources.error(), "legacy_external_input_capture");
+            log_failure("legacy_external_input_capture", analysis_resources.error());
+            return std::unexpected(analysis_resources.error());
+        }
+        snapshot.resources = std::move(*analysis_resources);
         snapshot.architecture = architecture;
         snapshot.query = pinned_query;
         snapshot.memory = image;
         snapshot.decoder = decoder;
-        auto operation = std::make_shared<core::contracts::OperationControl>();
-        telemetry::log(
-            telemetry::Severity::debug, "analysis", "Dispatching dependency-aware analyzers",
-            std::array{telemetry::Field{"recode.program.id", config.id.value()},
-                       telemetry::Field{"recode.analysis.run_id", run_id.value()},
-                       telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(snapshot.revision.value)},
-                       telemetry::Field{"recode.analysis.history_event_count",
-                                        static_cast<std::int64_t>(history->events.size())}});
+        // The session shares this handle with close() so a closing project can stop queued analysis cooperatively.
+        auto operation = operation_control ? std::move(operation_control)
+                                           : std::make_shared<core::contracts::OperationControl>();
+        constexpr std::size_t maximum_stale_retries{2U};
+        std::size_t stale_retry_count{};
+        std::size_t failed_read_set_index{};
+        std::uint64_t trigger_sequence_watermark{};
+        if (trigger_batch)
+            for (const auto& event : trigger_batch->events)
+                trigger_sequence_watermark = std::max(trigger_sequence_watermark, event.global_sequence);
+        core::Result<recode::runtime::analysis::SchedulerReport> report = std::unexpected(
+            core::Error::make(core::DiagnosticCode::unknown, "Dependency-aware analysis did not start"));
         const auto scheduler_started = std::chrono::steady_clock::now();
-        auto report = scheduler.run(snapshot, core::events::EventBatch{history->events},
-                                    core::contracts::OperationContext{
-                                        config.id, state.revision, operation->cancellation(), operation, operation_id});
+        std::chrono::duration<double, std::milli> currentness_duration{};
+        for (std::size_t attempt{}; attempt <= maximum_stale_retries; ++attempt) {
+            if (attempt != 0U) {
+                // Refresh the projection and history, but preserve a delta run's original causes while adding only
+                // events committed after those causes; historical events must not become fresh work on retry.
+                pinned_query = projection->pinned_snapshot();
+                if (!pinned_query || pinned_query->current_revision() != state.revision) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Project query snapshot did not catch up to the durable revision before analyzer retry",
+                        "Rebuild the projection from durable history before retrying analysis.");
+                    span.attribute("recode.analysis.read_set_status", "retry_snapshot_unavailable");
+                    span.fail("A current project snapshot could not be captured for analyzer retry");
+                    log_failure("stale_retry_snapshot", error);
+                    return std::unexpected(error);
+                }
+                snapshot.revision = pinned_query->current_revision();
+                snapshot.query = pinned_query;
+                // Saturation avoids wrapping to sequence zero if a valid future format ever reaches UINT64_MAX.
+                const auto retry_from_sequence = trigger_batch && trigger_sequence_watermark > 0U
+                                                     ? (trigger_sequence_watermark ==
+                                                                std::numeric_limits<std::uint64_t>::max()
+                                                            ? trigger_sequence_watermark
+                                                            : trigger_sequence_watermark + 1U)
+                                                     : std::uint64_t{1U};
+                history = log.read(config.id, core::Revision{retry_from_sequence});
+                if (!history) {
+                    span.attribute("recode.analysis.read_set_status", "retry_history_unavailable");
+                    span.fail("Committed event changes could not be refreshed for analyzer retry");
+                    log_failure("stale_retry_history", history.error());
+                    return std::unexpected(history.error());
+                }
+                span.attribute("recode.analysis.retry_event_count", static_cast<std::int64_t>(history->events.size()));
+                telemetry::log(
+                    telemetry::Severity::info, "analysis", "Retrying analyzers after a stale declared input",
+                    std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                               telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                               telemetry::Field{"recode.analysis.retry_count",
+                                                static_cast<std::int64_t>(stale_retry_count)},
+                               telemetry::Field{"recode.project.revision",
+                                                static_cast<std::int64_t>(snapshot.revision.value)}});
+            }
+            telemetry::log(
+                telemetry::Severity::debug, "analysis", "Dispatching dependency-aware analyzers",
+                std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                           telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                           telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(snapshot.revision.value)},
+                           telemetry::Field{"recode.analysis.history_event_count",
+                                            static_cast<std::int64_t>(history->events.size())}});
+            std::vector<core::events::EventEnvelope> attempt_events;
+            if (trigger_batch) {
+                attempt_events = trigger_batch->events;
+                if (attempt != 0U)
+                    for (const auto& event : history->events)
+                        if (event.global_sequence > trigger_sequence_watermark)
+                            attempt_events.push_back(event);
+            } else {
+                attempt_events = history->events;
+            }
+            const auto event_batch = core::events::EventBatch{std::move(attempt_events)};
+            // Analyzer work sees immutable shared providers while unrelated project operations may commit.
+            unlock_commit_lane();
+            try {
+                report = scheduler.run(
+                    snapshot, event_batch,
+                    core::contracts::OperationContext{config.id, snapshot.revision, operation->cancellation(),
+                                                      operation, operation_id});
+            } catch (const std::exception& error) {
+                report = std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unknown, "Dependency-aware analyzer scheduler raised an exception",
+                    std::string{error.what()}.substr(0U, 512U)));
+            } catch (...) {
+                report = std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unknown,
+                    "Dependency-aware analyzer scheduler raised a non-standard exception"));
+            }
+            // Relock after both success and contained exceptions before touching session-owned state again.
+            relock_commit_lane();
+            if (!report) {
+                span.attribute("recode.analysis.scheduler_duration_ms",
+                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scheduler_started)
+                                   .count());
+                span.fail("Dependency-aware analysis scheduler failed");
+                log_failure("analyzer_scheduler", report.error());
+                if (report.error().code == core::DiagnosticCode::cancelled)
+                    terminal_guard.mark_cancelled();
+                return std::unexpected(report.error());
+            }
+            if (project_stopping()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::project_closed,
+                    "Project closed while dependency-aware analyzers were running",
+                    "Open the project again before starting analysis.");
+                span.fail("Project closed while analyzer work was in flight");
+                log_failure("analyzer_project_closed", error);
+                terminal_guard.mark_cancelled();
+                return std::unexpected(error);
+            }
+            state.status = ProjectStatus::analyzing;
+            const auto currentness_attempt_started = std::chrono::steady_clock::now();
+            pinned_query = projection->pinned_snapshot();
+            if (!pinned_query || pinned_query->current_revision() != state.revision) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Current project query does not match the durable revision after analyzer work",
+                    "Rebuild the projection from durable history before publishing analysis output.");
+                span.attribute("recode.analysis.read_set_status", "current_snapshot_unavailable");
+                span.fail("A consistent current project query could not be captured after analyzer work");
+                log_failure("read_set_revision_revalidation", error);
+                return std::unexpected(error);
+            }
+            bool stale_input{};
+            if (!report->output_read_sets.empty()) {
+                for (std::size_t index{}; index < report->output_read_sets.size(); ++index) {
+                    const auto& declaration = report->output_read_sets[index];
+                    const auto current = recode::runtime::analysis::validate_analyzer_read_set_currentness(
+                        declaration.read_set, *pinned_query, snapshot);
+                    if (!current) {
+                        if (current.error().code == core::DiagnosticCode::conflict) {
+                            stale_input = true;
+                            failed_read_set_index = index;
+                            telemetry::log(
+                                telemetry::Severity::warning, "analysis",
+                                "Analyzer input changed while its project lock was released",
+                                std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                                           telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                                           telemetry::Field{"recode.analysis.analyzer_id", declaration.analyzer_id},
+                                           telemetry::Field{"recode.analysis.read_set_index",
+                                                            static_cast<std::int64_t>(index)},
+                                           telemetry::Field{"recode.project.revision",
+                                                            static_cast<std::int64_t>(state.revision.value)}});
+                            break;
+                        }
+                        span.attribute("recode.analysis.read_set_status", "rejected");
+                        span.attribute("recode.analysis.read_set_failure_index", static_cast<std::int64_t>(index));
+                        span.fail("Analyzer output read set could not be validated before publication");
+                        telemetry::log(
+                            telemetry::Severity::error, "analysis",
+                            "Analyzer output read set failed publication-time validation",
+                            std::array{
+                                telemetry::Field{"recode.program.id", config.id.value()},
+                                telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                                telemetry::Field{"recode.analysis.analyzer_id", declaration.analyzer_id},
+                                telemetry::Field{"recode.analysis.read_set_index", static_cast<std::int64_t>(index)},
+                                telemetry::Field{"recode.error.code", static_cast<std::int64_t>(current.error().code)},
+                                telemetry::Field{"recode.error.message", current.error().message.substr(0U, 512U)},
+                                telemetry::Field{"recode.error.remediation",
+                                                 current.error().remediation.substr(0U, 512U)}});
+                        return std::unexpected(current.error());
+                    }
+                    if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
+                        telemetry::log(telemetry::Severity::trace, "hypothesis",
+                                       "Analyzer read set remained current at publication time",
+                                       std::array{telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                                                  telemetry::Field{"recode.analysis.analyzer_id", declaration.analyzer_id},
+                                                  telemetry::Field{"recode.analysis.read_set_index",
+                                                                   static_cast<std::int64_t>(index)}});
+                }
+            }
+            currentness_duration += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - currentness_attempt_started);
+            if (!stale_input)
+                break;
+            ++stale_retry_count;
+            if (attempt == maximum_stale_retries) {
+                span.attribute("recode.analysis.read_set_status", "retry_exhausted");
+                span.attribute("recode.analysis.read_set_failure_index",
+                               static_cast<std::int64_t>(failed_read_set_index));
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Analyzer inputs changed during every bounded retry attempt",
+                    "Retry analysis after concurrent project updates have settled.");
+                span.fail("Analyzer stale-input retry limit was exhausted");
+                log_failure("stale_input_retry_exhausted", error);
+                return std::unexpected(error);
+            }
+        }
         span.attribute("recode.analysis.scheduler_duration_ms",
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scheduler_started)
                            .count());
-        if (!report) {
-            span.fail("Dependency-aware analysis scheduler failed");
-            log_failure("analyzer_scheduler", report.error());
-            return std::unexpected(report.error());
-        }
+        span.attribute("recode.analysis.currentness_validation_duration_ms", currentness_duration.count());
+        span.attribute("recode.analysis.stale_retry_count", static_cast<std::int64_t>(stale_retry_count));
+        span.attribute("recode.analysis.read_set_status", "current");
         telemetry::log(telemetry::Severity::info, "analysis", "Dependency-aware analyzer pass completed",
                        std::array{telemetry::Field{"recode.program.id", config.id.value()},
                                   telemetry::Field{"recode.analysis.run_id", run_id.value()},
@@ -218,71 +555,10 @@ public:
                                                    static_cast<std::int64_t>(report->hypothesis_events.size())},
                                   telemetry::Field{"recode.analysis.read_set_count",
                                                    static_cast<std::int64_t>(report->output_read_sets.size())},
+                                  telemetry::Field{"recode.analysis.stale_retry_count",
+                                                   static_cast<std::int64_t>(stale_retry_count)},
                                   telemetry::Field{"recode.analysis.diagnostic_count",
                                                    static_cast<std::int64_t>(report->diagnostics.size())}});
-        if (!report->output_read_sets.empty()) {
-            // Re-capture model rows and hypothesis state together; the session lock keeps the commit lane serialized
-            // until every external provider also has snapshot and currentness semantics.
-            const auto current_project_query = projection->pinned_snapshot();
-            const auto currentness_started = std::chrono::steady_clock::now();
-            if (!current_project_query || current_project_query->current_revision() != snapshot.revision) {
-                span.attribute("recode.analysis.currentness_validation_duration_ms",
-                               std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - currentness_started)
-                                   .count());
-                span.attribute("recode.analysis.read_set_status", "project_revision_changed");
-                span.fail("Project revision changed before analyzer output validation");
-                const auto error = core::Error::make(core::DiagnosticCode::conflict,
-                                                     "Project state changed before analyzer output could be published",
-                                                     "Rerun analysis against a current pinned project snapshot.");
-                log_failure("read_set_revision_revalidation", error);
-                return std::unexpected(error);
-            }
-            for (std::size_t index = 0U; index < report->output_read_sets.size(); ++index) {
-                const auto& declaration = report->output_read_sets[index];
-                if (const auto current = recode::runtime::analysis::validate_analyzer_read_set_currentness(
-                        declaration.read_set, *current_project_query);
-                    !current) {
-                    span.attribute("recode.analysis.currentness_validation_duration_ms",
-                                   std::chrono::duration<double, std::milli>(
-                                       std::chrono::steady_clock::now() - currentness_started)
-                                       .count());
-                    span.attribute("recode.analysis.read_set_status", "rejected");
-                    span.fail("Analyzer output read set was not current at publication");
-                    span.attribute("recode.analysis.read_set_failure_index", static_cast<std::int64_t>(index));
-                    telemetry::log(
-                        telemetry::Severity::error, "analysis",
-                        "Analyzer output read set failed publication-time currentness validation",
-                        std::array{
-                            telemetry::Field{"recode.program.id", config.id.value()},
-                            telemetry::Field{"recode.analysis.run_id", run_id.value()},
-                            telemetry::Field{"recode.analysis.analyzer_id", declaration.analyzer_id},
-                            telemetry::Field{"recode.analysis.read_set_index", static_cast<std::int64_t>(index)},
-                            telemetry::Field{"recode.error.code", static_cast<std::int64_t>(current.error().code)},
-                            telemetry::Field{"recode.error.message", current.error().message.substr(0U, 512U)},
-                            telemetry::Field{"recode.error.remediation",
-                                             current.error().remediation.substr(0U, 512U)}});
-                    return std::unexpected(current.error());
-                }
-                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-                    telemetry::log(telemetry::Severity::trace, "hypothesis",
-                                   "Analyzer read set remained current at publication time",
-                                   std::array{telemetry::Field{"recode.analysis.run_id", run_id.value()},
-                                              telemetry::Field{"recode.analysis.analyzer_id", declaration.analyzer_id},
-                                              telemetry::Field{"recode.analysis.read_set_index",
-                                                               static_cast<std::int64_t>(index)}});
-            }
-            span.attribute("recode.analysis.currentness_validation_duration_ms",
-                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - currentness_started)
-                               .count());
-            span.attribute("recode.analysis.read_set_status", "current");
-            telemetry::log(telemetry::Severity::debug, "analysis",
-                           "All analyzer read sets were current at publication time",
-                           std::array{telemetry::Field{"recode.program.id", config.id.value()},
-                                      telemetry::Field{"recode.analysis.run_id", run_id.value()},
-                                      telemetry::Field{"recode.analysis.read_set_count",
-                                                       static_cast<std::int64_t>(report->output_read_sets.size())}});
-        }
         const auto artifact_key = config.primary_artifact.sha256.empty()
                                       ? config.id.value() + ":" + config.primary_artifact.id.value()
                                       : config.primary_artifact.sha256;
@@ -299,25 +575,170 @@ public:
         telemetry::Span legacy_span{"analysis.legacy_profile", operation_id, telemetry::SpanKind::internal, "analyzer"};
         legacy_span.attribute("recode.program.id", config.id.value());
         legacy_span.attribute("recode.analysis.run_id", run_id.value());
+        const auto legacy_input_revision = state.revision;
+        span.attribute("recode.analysis.legacy_input_revision",
+                       static_cast<std::int64_t>(legacy_input_revision.value));
         const auto legacy_started = std::chrono::steady_clock::now();
-        auto legacy_analysis = LegacyAnalysisAdapter::run(config, std::move(selected_options), correlation, legacy_span,
-                                                          *hypothesis_view, hypothesis_body_authority);
+        const auto expected_primary_sha256 =
+            image ? core::hypothesis_digest_hex(image->parsed_image().file_bytes()) : std::string{};
+        const auto expected_primary_byte_size = image
+                                                    ? static_cast<std::uint64_t>(
+                                                          image->parsed_image().file_bytes().size())
+                                                    : std::uint64_t{};
+        const auto expected_sla_fingerprint = decoder ? decoder->specification_fingerprint() : std::string{};
+        core::Result<LegacyAnalysisOutput> legacy_analysis = LegacyAnalysisOutput{};
+        constexpr std::size_t maximum_stale_profile_restarts{2U};
+        // Restart the complete native-plus-compatibility operation so a changed event trigger cannot leave native
+        // work from the abandoned revision combined with fresh legacy output. The superseded marker closes the old run
+        // in the durable lifecycle stream before a fresh snapshot and trigger history are captured.
+        const auto restart_stale_profile = [&](std::string_view stale_reason) -> core::Result<AnalysisSummary> {
+            state.status = ProjectStatus::ready;
+            const auto superseded =
+                core::events::analysis_run_state_changed(config.id, run_id, "superseded", correlation);
+            if (const auto committed = commit(std::span{&superseded, 1}, state.revision); !committed) {
+                span.fail("Stale analysis run could not be marked superseded");
+                log_failure("stale_profile_supersede_commit", committed.error());
+                return std::unexpected(committed.error());
+            }
+            terminal_guard.mark_terminal_committed();
+            legacy_span.attribute("recode.analysis.retry_reason", std::string{stale_reason});
+            legacy_span.result("stale_retry");
+            span.attribute("recode.analysis.stale_profile_retry_count",
+                           static_cast<std::int64_t>(stale_profile_retry_attempt + 1U));
+            telemetry::log(
+                telemetry::Severity::warning, "analysis",
+                stale_profile_retry_attempt < maximum_stale_profile_restarts
+                    ? "Restarting the complete profile after compatibility inputs changed"
+                    : "Compatibility inputs remained stale after bounded full-profile restarts",
+                std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                           telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                           telemetry::Field{"recode.analysis.retry_reason", std::string{stale_reason}},
+                           telemetry::Field{"recode.analysis.retry_attempt",
+                                            static_cast<std::int64_t>(stale_profile_retry_attempt + 1U)},
+                           telemetry::Field{"recode.analysis.retry_limit",
+                                            static_cast<std::int64_t>(maximum_stale_profile_restarts)},
+                           telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state.revision.value)}});
+            if (stale_profile_retry_attempt >= maximum_stale_profile_restarts) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Compatibility inputs kept changing during every bounded full-profile restart",
+                    "Retry analysis after project and external artifact updates have settled.");
+                span.fail("Stale compatibility input restart limit was exhausted");
+                log_failure("stale_profile_retry_exhausted", error);
+                return std::unexpected(error);
+            }
+            // A retry starts from full durable history even when the abandoned call was a delta, ensuring all native
+            // trigger work and legacy inputs are rebuilt against the same latest project snapshot.
+            return run(config, state, next_operation, log, scheduler, architecture, projection, image, decoder,
+                       selected_options, operation_id, span, unlock_commit_lane, relock_commit_lane, commit, publish,
+                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation);
+        };
+        if (include_legacy_profile) {
+            // Compatibility analyzers have no general typed reads yet, so only full/manual runs invoke them and retain
+            // the conservative revision fence. Automatic delta waves stay on the native typed-input path.
+            unlock_commit_lane();
+            try {
+                legacy_analysis = LegacyAnalysisAdapter::run(config, selected_options, correlation,
+                                                             legacy_span, *hypothesis_view,
+                                                             hypothesis_body_authority, snapshot,
+                                                             expected_primary_sha256, expected_primary_byte_size,
+                                                             expected_sla_fingerprint);
+            } catch (const std::exception& error) {
+                legacy_analysis = std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unknown, "Compatibility analyzer adapter raised an exception",
+                    std::string{error.what()}.substr(0U, 512U)));
+            } catch (...) {
+                legacy_analysis = std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unknown, "Compatibility analyzer adapter raised a non-standard exception"));
+            }
+            relock_commit_lane();
+        } else {
+            legacy_span.attribute("recode.analysis.legacy_profile_status", "skipped_for_native_delta");
+            legacy_span.result("skipped");
+        }
         const auto legacy_duration_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - legacy_started).count();
         legacy_span.attribute("recode.analysis.legacy_profile_duration_ms", legacy_duration_ms);
         span.attribute("recode.analysis.legacy_profile_duration_ms", legacy_duration_ms);
+        if (project_stopping()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::project_closed,
+                "Project closed before analysis output could be prepared",
+                "Open the project again before starting analysis.");
+            if (include_legacy_profile)
+                legacy_span.fail(error, "legacy_project_closed");
+            span.fail("Project closed before analysis output preparation completed");
+            log_failure("analysis_project_closed", error);
+            terminal_guard.mark_cancelled();
+            return std::unexpected(error);
+        }
+        if (include_legacy_profile && state.revision != legacy_input_revision) {
+            span.attribute("recode.analysis.legacy_read_set_status", "stale_project_revision");
+            return restart_stale_profile("project_revision_changed");
+        }
+        if (operation->cancellation().stop_requested()) {
+            state.status = ProjectStatus::ready;
+            terminal_guard.mark_cancelled();
+            const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                                 "Analysis was cancelled while output preparation was in progress");
+            if (include_legacy_profile)
+                legacy_span.fail(error, "legacy_analysis_cancelled");
+            span.fail("Analysis output was discarded after cancellation");
+            log_failure("analysis_cancelled", error);
+            return std::unexpected(error);
+        }
         if (!legacy_analysis) {
+            if (include_legacy_profile && legacy_analysis.error().code == core::DiagnosticCode::conflict)
+                return restart_stale_profile("legacy_adapter_conflict");
             legacy_span.fail(legacy_analysis.error(), "legacy_analysis_adapter");
             span.attribute("recode.analysis.failure_stage", "legacy_analysis_adapter");
             log_failure("legacy_analysis_adapter", legacy_analysis.error());
             return std::unexpected(legacy_analysis.error());
         }
-        legacy_span.result("completed");
+        const auto& legacy_input_read_set = legacy_analysis->input_read_set;
+        // Compatibility analysis runs without the project lane; validate its typed external inputs against both a
+        // fresh query and the immutable providers before merging any promoted result into the commit batch.
+        if (!legacy_input_read_set.hypotheses.empty() || !legacy_input_read_set.partitions.empty()) {
+            const auto current_query = projection->pinned_snapshot();
+            if (!current_query || current_query->current_revision() != state.revision) {
+                // A read set cannot establish freshness unless its project query is pinned to the durable revision.
+                state.status = ProjectStatus::ready;
+                span.attribute("recode.analysis.legacy_read_set_status", "current_snapshot_unavailable");
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Project query changed before compatibility output read-set validation",
+                    "Rebuild the projection from durable history before retrying analysis.");
+                legacy_span.fail(error, "legacy_read_set_snapshot");
+                log_failure("legacy_read_set_snapshot", error);
+                return std::unexpected(error);
+            }
+            const auto current = recode::runtime::analysis::validate_analyzer_read_set_currentness(
+                legacy_input_read_set, *current_query, snapshot);
+            if (!current) {
+                // Conflicts are retryable stale evidence; malformed or unsupported contracts indicate rejected output.
+                const auto stale = current.error().code == core::DiagnosticCode::conflict;
+                if (stale)
+                    return restart_stale_profile("legacy_typed_read_set_changed");
+                state.status = ProjectStatus::ready;
+                span.attribute("recode.analysis.legacy_read_set_status", stale ? "stale" : "rejected");
+                legacy_span.fail(current.error(), stale ? "legacy_read_set_stale" : "legacy_read_set_rejected");
+                span.fail("Compatibility analyzer output failed typed read-set validation");
+                log_failure(stale ? "legacy_read_set_stale" : "legacy_read_set_rejected", current.error());
+                return std::unexpected(current.error());
+            }
+            span.attribute("recode.analysis.legacy_read_set_status", "current");
+            span.attribute("recode.analysis.legacy_read_partition_count",
+                           static_cast<std::int64_t>(legacy_input_read_set.partitions.size()));
+        }
+        if (include_legacy_profile)
+            legacy_span.result("completed");
         const auto merge_started = std::chrono::steady_clock::now();
         auto legacy_output = std::move(*legacy_analysis);
-        telemetry::log(telemetry::Severity::info, "analysis", "Compatibility analyzer pass completed",
+        telemetry::log(telemetry::Severity::info, "analysis", "Compatibility contribution prepared",
                        std::array{telemetry::Field{"recode.program.id", config.id.value()},
                                   telemetry::Field{"recode.analysis.run_id", run_id.value()},
+                                  telemetry::Field{"recode.analysis.legacy_profile_status",
+                                                   std::string{include_legacy_profile ? "completed" : "skipped_delta"}},
                                   telemetry::Field{"recode.analysis.unique_legacy_analyzer_count",
                                                    static_cast<std::int64_t>(legacy_output.unique_analyzer_count)},
                                   telemetry::Field{"recode.analysis.promoted_mutation_count",
@@ -410,6 +831,7 @@ public:
             log_failure("run_completion_commit", committed.error());
             return std::unexpected(committed.error());
         }
+        terminal_guard.mark_terminal_committed();
         span.attribute("recode.analysis.completion_commit_duration_ms",
                        std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - completion_commit_started)

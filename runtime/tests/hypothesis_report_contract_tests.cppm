@@ -407,7 +407,7 @@ struct ReportModel {
 
 /// Compares a generated report to its fixed source baseline and retains the generated artifact under the build tree.
 /// @param report_name Safe fixed filename in the report-contracts directory.
-/// @param actual Complete generated report to write and compare byte-for-byte.
+/// @param actual Complete generated report to write and compare as canonical Markdown text.
 void expect_fixed_report(std::string_view report_name, std::string_view actual) {
     const auto source_path =
         std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / "report-contracts" / report_name;
@@ -423,7 +423,8 @@ void expect_fixed_report(std::string_view report_name, std::string_view actual) 
         output.flush();
         ASSERT_TRUE(output) << "Unable to write generated report: " << generated_path.string();
     }
-    std::ifstream input(source_path, std::ios::binary);
+    // Text mode removes checkout-only CRLF conversion so the golden protects report content across platforms.
+    std::ifstream input(source_path);
     ASSERT_TRUE(input) << "Missing reviewed report baseline: " << source_path.string()
                        << "; generated output is available under the build report directory.";
     const std::string expected{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
@@ -437,11 +438,11 @@ void expect_fixed_report(std::string_view report_name, std::string_view actual) 
 
 /// Reads one existing baseline for mutation checks without regenerating or replacing it.
 /// @param report_name Safe fixed filename in the report-contracts directory.
-/// @return Exact fixed report bytes, or an empty optional when the baseline is unavailable.
+/// @return Fixed report text with platform newline conversion applied, or an empty optional when unavailable.
 [[nodiscard]] std::optional<std::string> fixed_report(std::string_view report_name) {
     const auto path =
         std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / "report-contracts" / report_name;
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(path);
     if (!input)
         return std::nullopt;
     return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};

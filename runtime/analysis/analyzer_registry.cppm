@@ -37,6 +37,43 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
                 "Analyzer producer namespace and semantic version must either both be set or both be empty"));
+        if (descriptor.target_scope_key.size() > 4096U || descriptor.semantic_version.size() > 4096U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Analyzer semantic version or target scope key exceeds the stable identity limit"));
+        // Reuse is opt-in because an incomplete read declaration or event-dependent result could hide a changed input.
+        if (descriptor.reusable_read_only &&
+            (descriptor.mutates_project || descriptor.execution_class != core::contracts::ExecutionClass::read_only ||
+             descriptor.input_partitions.empty() || descriptor.semantic_version.empty() ||
+             !descriptor.prerequisites.empty() ||
+             (descriptor.scope != core::contracts::AnalysisScope::project && descriptor.target_scope_key.empty())))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Reusable analyzer work requires a versioned, prerequisite-free read-only analyzer with complete "
+                "declared inputs and an exact non-project scope key"));
+        std::set<std::pair<core::contracts::AnalyzerPartitionKind, std::string>> declared_partitions;
+        for (const auto& partition : descriptor.input_partitions) {
+            const bool known_kind = [&] {
+                switch (partition.kind) {
+                    case core::contracts::AnalyzerPartitionKind::project_model:
+                    case core::contracts::AnalyzerPartitionKind::hypothesis_subject:
+                    case core::contracts::AnalyzerPartitionKind::function_candidate_set:
+                    case core::contracts::AnalyzerPartitionKind::struct_field_enumeration:
+                    case core::contracts::AnalyzerPartitionKind::struct_field_query:
+                    case core::contracts::AnalyzerPartitionKind::same_type_component:
+                    case core::contracts::AnalyzerPartitionKind::call_target_set:
+                    case core::contracts::AnalyzerPartitionKind::artifact_content:
+                    case core::contracts::AnalyzerPartitionKind::decoder_configuration:
+                        return true;
+                }
+                return false;
+            }();
+            if (!known_kind || partition.stable_key.empty() || partition.stable_key.size() > 4096U ||
+                !declared_partitions.emplace(partition.kind, partition.stable_key).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Analyzer input declarations contain an unknown kind, empty/oversized key, or duplicate partition"));
+        }
         if (analyzers_.contains(descriptor.stable_id))
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::conflict, "Analyzer stable ID is already registered"));

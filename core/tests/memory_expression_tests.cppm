@@ -79,7 +79,7 @@ HighPcodeOperation make_memory_flow_operation(std::uint64_t id, std::string opco
 
 /// Writes and compares the complete deterministic memory-expression report against its reviewed source baseline.
 /// @param actual Complete generated report text for the affine fixture.
-/// @return No value when the fixed report is readable; otherwise a filesystem diagnostic.
+/// @return No value when canonical report text matches; otherwise a filesystem or comparison diagnostic.
 std::optional<std::string> verify_memory_expression_report(std::string_view actual) {
     const auto generated_path =
         std::filesystem::path{RECODE_HYPOTHESIS_CORE_REPORT_DIR} / "memory-expression-inventory.md";
@@ -96,7 +96,8 @@ std::optional<std::string> verify_memory_expression_report(std::string_view actu
         return "unable to write generated memory-expression report";
     const auto baseline_path =
         std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "memory-expression-inventory.md";
-    std::ifstream baseline(baseline_path, std::ios::binary);
+    // Report content is text; text mode normalizes CRLF checkouts before preserving the full-content comparison.
+    std::ifstream baseline(baseline_path);
     if (!baseline)
         return "reviewed memory-expression report baseline is missing";
     const std::string expected{std::istreambuf_iterator<char>{baseline}, std::istreambuf_iterator<char>{}};
@@ -107,7 +108,7 @@ std::optional<std::string> verify_memory_expression_report(std::string_view actu
 
 /// Writes and compares the complete deterministic reaching-write report with its reviewed source baseline.
 /// @param actual Complete generated report text for the same-block memory-flow fixture.
-/// @return No value when the fixed report is readable; otherwise a filesystem diagnostic.
+/// @return No value when canonical report text matches; otherwise a filesystem or comparison diagnostic.
 std::optional<std::string> verify_memory_flow_report(std::string_view actual) {
     const auto generated_path = std::filesystem::path{RECODE_HYPOTHESIS_CORE_REPORT_DIR} / "memory-flow.md";
     std::error_code error;
@@ -122,7 +123,8 @@ std::optional<std::string> verify_memory_flow_report(std::string_view actual) {
     if (!generated)
         return "unable to write generated memory-flow report";
     const auto baseline_path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "memory-flow.md";
-    std::ifstream baseline(baseline_path, std::ios::binary);
+    // Report content is text; text mode normalizes CRLF checkouts before preserving the full-content comparison.
+    std::ifstream baseline(baseline_path);
     if (!baseline)
         return "reviewed memory-flow report baseline is missing";
     const std::string expected{std::istreambuf_iterator<char>{baseline}, std::istreambuf_iterator<char>{}};

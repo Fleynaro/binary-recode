@@ -112,8 +112,57 @@ The real candidate graph integration checks both `memoryAccesses` and `memoryFlo
 
 The real function/decompiler facts case also requests `abiHighValueCandidates`, checks its count against both `candidateGet.graphHypotheses` and the serialized DFG summary, and validates every row's source slot and exact High-use fields. Core tests exercise ambiguity, exact split-byte intersections, call-target exclusion, malformed candidate rejection, legacy absence, no-match uncertainty, and budget rollback. `RuntimeRpcHighPcode.AbiHighValueCandidateSerializerPreservesExactUseIdentity` covers decimal-safe operation IDs and byte-piece serialization.
 
-The same real PE case requests `abiHighCallTargets` and cross-checks its rows against the DFG and CandidateGet summary. `RuntimeRpcHighPcode.AbiHighCallTargetSerializerPreservesTargetOperandIdentity` verifies raw operation indices, decimal-safe High operation IDs, target value IDs, and exact storage pieces; the core target-binding tests verify direct/indirect call-kind separation, exact target operand zero, legacy compatibility, mutation rejection, no-match status, and all-or-nothing budgets.
+The shared real-PE facts profile omits `pdb-msdia` because it depends on machine-level DIA COM registration; dedicated `PdbMsdia` provider cases exercise that boundary and skip only when registration is unavailable. The same PE case requests `abiHighCallTargets` and cross-checks its rows against the DFG and CandidateGet summary. `RuntimeRpcHighPcode.AbiHighCallTargetSerializerPreservesTargetOperandIdentity` verifies raw operation indices, decimal-safe High operation IDs, target value IDs, exact storage pieces, no-prototype fspec rows, and decimal-safe resolved constants for computed `CALLIND` rows. The integration assertion checks the disjoint payload required by each evidence kind; the core target-binding tests verify direct/indirect call-kind separation, exact target operand zero, legacy compatibility, mutation rejection, no-match status, and all-or-nothing budgets.
 
 Endpoint-rooted field-access transport has a focused serializer case in [`rpc_tests.cppm`](rpc_tests.cppm) and invalid-identity, malformed-cursor, and page-bound route checks in the real `FunctionAndDecompilerQueriesExposeNativeFacts` service integration. The project F10 test supplies the positive no-PDB query result. DTO serialization keeps 64-bit IDs and signed displacements as decimal text and preserves ambiguous affine terms without labeling them as source fields or types; the VS Code contract and malformed-response tests live in [`../../../re-vscode/contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts) and [`../../../re-vscode/extension/tests/backendClient.test.ts`](../../../re-vscode/extension/tests/backendClient.test.ts).
 
 The same real service integration now starts `hypothesis/graph/neighborhood` from a durable DFG hypothesis, verifies the bundled supports/dependents/ownership pages share one snapshot, distinguishes derivation vertices and conclusion/premise edge direction, explicitly expands one derivation into premises, and rejects a cursor reused with another focus. The read-only method classification is covered by `RuntimeRpcServer.ClassifiesAllWriteMethods`.
+
+The service integration rejects invalid `hypothesis/endpoint/array-fields`
+identities and page bounds, and `BackendServiceHypothesisListIntegrationTest.FunctionScopeIncludesUnownedFieldAndSupportsUserNomination`
+also reads a positive page containing the persisted array candidate produced
+from a source-built no-PDB caller/callee pair. It checks two exact endpoint
+LOAD/STORE observations, a residual SSA index scaled by four, the persisted
+candidate's pointer/access widths, unknown extent, support count, and exact
+candidate identity. Core and project tests additionally cover forged-record
+rejection, support withdrawal, context separation, and replay. Frontend
+navigation/viewer tests cover same-snapshot paging, candidate rendering,
+truncation, and exact support-graph navigation.
+
+The same positive service case decompiles the uncalled F04 entry-array export
+and pages its exact function-body hypothesis scope. It requires one eligible
+entry-context `ArrayFieldHypothesis.v1` row with stride four, unknown extent,
+and separate LOAD/STORE support recipes, proving function-list visibility does
+not depend on a caller endpoint. Frontend focused tests verify the payload
+summary and graph links recovered from the exact body/DFG support recipes.
+
+The same RPC case now decompiles the uncalled F04 phi-field export and pages
+the function-scoped `hypothesis/list` response. It checks both `+0x20`,
+four-byte, type-unknown `StructFieldHypothesis.v1` rows retain distinct ABI
+subjects, exact guard IDs, and the exact DFG-scoped context, with no mandatory
+owner reference. The project report [`../project/tests/reports/f04-native-phi-field-origins.md`](../../project/tests/reports/f04-native-phi-field-origins.md)
+records the exact CFG/DFG route correspondence; the Hypothesis List renders the
+guard and context IDs and labels their applicability as an exact branch path.
+
+The same native case also calls `hypothesis/struct-fields` against each exact
+type occurrence and the list's snapshot lease. It proves contextual reads
+return the field with its active recipe and route, while omitting the context
+excludes that guarded identity. Frontend contract tests validate nested active
+support and route alignment, and the viewer exposes an explicit paged query
+for fields on the selected stable type subject.
+
+The same production integration now proves opt-in context composition across
+the F05 root→middle→leaf chain. Starting from the exact root-to-middle ABI
+endpoint, strict mode omits the leaf's field; `allowContextComposition=true`
+returns it on the same snapshot with four ordered relation IDs and two
+distinct static-call contexts. The fixture search follows published native
+endpoint edges because the workspace projection currently labels two exported
+F05 bodies as `FUN_*` rather than their PE export names.
+
+That query is also paged with pageSize=1 over its persisted candidates. The
+test requires every offset to retain the same snapshot ID, read-set
+fingerprint, and enumeration fingerprint, with no duplicate field IDs. A
+separate `RuntimeRpcHypothesis.StructFieldPageRejectsEncodedResponseAboveOneMiB`
+test seeds 256 supported persisted rows with a valid near-bound type subject
+and verifies the production handler rejects the encoded response with code
+`-32002` before returning an oversized page.

@@ -1,3 +1,4 @@
+// Module purpose: This module verifies end-to-end native project behavior against checked-in PE fixtures.
 module;
 
 #include <gtest/gtest.h>
@@ -38,14 +39,16 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     recode::runtime::project::ProjectConfig config;
     config.id = recode::core::ProjectId{"bitfield-fixture-integration"};
     config.directory = project_directory;
-    config.primary_artifact = recode::core::BinaryArtifact{recode::core::ArtifactId{"integration-input"},
-                                                           "test_analyzers_integration_core.exe",
-                                                           "PE",
-                                                           fixture.string(),
-                                                           0,
-                                                           "fixture",
-                                                           "x86-64",
-                                                           true};
+    // Leave the content digest unpinned so the loader can bind identity to the checked-in fixture bytes.
+    config.primary_artifact = recode::core::BinaryArtifact{
+        .id = recode::core::ArtifactId{"integration-input"},
+        .display_name = "test_analyzers_integration_core.exe",
+        .format = "PE",
+        .locator = fixture.string(),
+        .byte_size = 0U,
+        .sha256 = {},
+        .architecture_hint = "x86-64",
+        .primary = true};
     config.sleigh_specification = specification;
     config.promote_legacy_analysis = true;
     auto runtime = std::make_shared<recode::runtime::project::RuntimeCore>();
@@ -55,6 +58,8 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
 
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_TRUE(report::wait_for_project_analysis_quiescence(*facade, runtime->workers()))
+        << "Loading-triggered analysis did not return to a stable idle state";
     const auto initially_loaded_functions = facade->query()->functions();
     const auto initially_loaded_symbols = facade->query()->symbols();
     /// Finds an exported function by its PE symbol address, independent of generated labels and linker layout.
@@ -88,6 +93,8 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     ASSERT_EQ(initial_conditional_function->blocks[0].successors.size(), 2U);
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
+    ASSERT_TRUE(report::wait_for_project_analysis_quiescence(*facade, runtime->workers()))
+        << "Analysis-triggered hypothesis deltas did not return to a stable idle state";
 
     const auto functions = facade->query()->functions();
     const auto symbols = facade->query()->symbols();

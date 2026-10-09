@@ -352,6 +352,28 @@ TEST(CoreEventTest, FunctionStateEventPreservesNoReturnFact) {
     EXPECT_NE(event.idempotency_key, returning_event.idempotency_key);
 }
 
+/// Verifies a stable snapshot key changes with prototype payload but remains repeatable across request correlations.
+TEST(CoreEventTest, FunctionStateEventIdempotencyTracksSerializedPrototype) {
+    FunctionSnapshot function;
+    function.key = FunctionKey{EntityId{"function-prototype-idempotency"}, Address{AddressSpaceId{"ram"}, 0x1440}};
+    function.name = "decode_value";
+
+    const auto without_signature =
+        events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"profile-one"});
+    FunctionSignature signature;
+    signature.return_type = DataTypeId{"type.uint32"};
+    signature.source = "imported";
+    function.signature = signature;
+    const auto with_signature =
+        events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"profile-two"});
+    const auto retried_signature =
+        events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"profile-three"});
+
+    EXPECT_NE(with_signature.payload, without_signature.payload);
+    EXPECT_NE(with_signature.idempotency_key, without_signature.idempotency_key);
+    EXPECT_EQ(with_signature.idempotency_key, retried_signature.idempotency_key);
+}
+
 /// Verifies a metadata-only event retains name/prototype fields while refusing to carry body or CFG state.
 TEST(CoreEventTest, FunctionMetadataEventOmitsHypothesisOwnedBodyAndGraph) {
     const AddressSpaceId ram{"ram"};

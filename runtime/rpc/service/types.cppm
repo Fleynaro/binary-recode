@@ -508,7 +508,15 @@ public:
         if (context_.facade && context_.facade->query()->data_type(candidate_type_id) &&
             context_.invalidate_type_dependents)
             context_.invalidate_type_dependents(candidate_type_id);
-        const auto tree = context_.source_tree();
+        JsonValue tree;
+        try {
+            tree = context_.source_tree();
+        } catch (const std::exception& error) {
+            throw RpcError{-32001, "Could not regenerate generated sources after the type mutation: " +
+                                       std::string{error.what()}};
+        } catch (...) {
+            throw RpcError{-32001, "Could not regenerate generated sources after the type mutation"};
+        }
         std::vector<std::string> changed;
         std::vector<std::string> invalidated;
         std::set<std::string> affected_paths;

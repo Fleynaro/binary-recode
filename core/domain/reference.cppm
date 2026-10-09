@@ -25,6 +25,18 @@ enum class ReferenceKind : std::uint8_t {
     external,
 };
 
+/// Records the direction of a memory access when an analyzer can establish it.
+enum class ReferenceAccess : std::uint8_t {
+    /// Access direction was not retained by the producer.
+    unspecified,
+    /// The source reads from the target location.
+    read,
+    /// The source writes to the target location.
+    write,
+    /// The source both reads from and writes to the target location.
+    read_write,
+};
+
 /// Stores one stable source-target relation and its provenance.
 struct Reference {
     /// Stable identity of the project entity.
@@ -53,6 +65,8 @@ struct Reference {
     bool entry_point{};
     /// Source addresses and operations that explain how this value was derived.
     std::string provenance;
+    /// Memory access direction retained when this relation represents a data access.
+    ReferenceAccess access{ReferenceAccess::unspecified};
 };
 
 } // namespace recode::core

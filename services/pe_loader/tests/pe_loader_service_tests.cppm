@@ -1,6 +1,6 @@
-// Module purpose: This module verifies architecture metadata at the PE service boundary, where human-readable parser
-// labels must become canonical language identifiers before project loading configures Sleigh or compiler-specific
-// ABI processing.
+// Module purpose: This module verifies PE service identities and architecture metadata at the parser boundary. It
+// protects exact loaded-byte/memory-view fingerprints as well as human-readable machine labels that become canonical
+// language identifiers before project loading configures Sleigh or compiler-specific ABI processing.
 module;
 
 #include <gtest/gtest.h>
@@ -33,6 +33,50 @@ TEST(PeLoaderServiceArchitecture, UsesCoffMachineForCanonicalX64Language) {
     EXPECT_FALSE(result->architecture.big_endian);
 }
 
+/// Verifies omitted artifact identity is filled from the exact immutable bytes retained by PE parsing.
+TEST(PeLoaderServiceIdentity, DerivesMissingSourceIdentityFromExactPeBytes) {
+    recode::services::pe_loader::PeLoaderService service;
+    const auto image = service.open(PE_LOADER_TEST_FIXTURE);
+    ASSERT_TRUE(image) << (image ? "" : image.error().message);
+    const auto& source_bytes = (*image)->parsed_image().file_bytes();
+    const auto expected_sha256 =
+        recode::core::hypothesis_digest_hex(std::span<const std::uint8_t>{source_bytes});
+
+    recode::core::BinaryArtifact artifact;
+    artifact.id = recode::core::ArtifactId{"pe-loader-identity-fixture"};
+    artifact.display_name = "PE loader identity fixture";
+    artifact.format = "pe";
+    artifact.locator = PE_LOADER_TEST_FIXTURE;
+    artifact.primary = true;
+    const auto result = service.load(artifact, {});
+
+    ASSERT_TRUE(result) << (result ? "" : result.error().message);
+    EXPECT_EQ(result->artifact.sha256, expected_sha256);
+    EXPECT_EQ(result->artifact.byte_size, source_bytes.size());
+}
+
+/// Ensures an asserted artifact digest or byte count cannot silently describe different parsed PE bytes.
+TEST(PeLoaderServiceIdentity, RejectsMismatchedCallerSuppliedSourceIdentity) {
+    recode::core::BinaryArtifact artifact;
+    artifact.id = recode::core::ArtifactId{"pe-loader-mismatched-identity-fixture"};
+    artifact.display_name = "PE loader mismatched identity fixture";
+    artifact.format = "pe";
+    artifact.locator = PE_LOADER_TEST_FIXTURE;
+    artifact.primary = true;
+
+    recode::services::pe_loader::PeLoaderService service;
+    artifact.sha256 = "caller-supplied-digest-does-not-match";
+    const auto digest_mismatch = service.load(artifact, {});
+    ASSERT_FALSE(digest_mismatch);
+    EXPECT_EQ(digest_mismatch.error().code, recode::core::DiagnosticCode::conflict);
+
+    artifact.sha256.clear();
+    artifact.byte_size = 1U;
+    const auto size_mismatch = service.load(artifact, {});
+    ASSERT_FALSE(size_mismatch);
+    EXPECT_EQ(size_mismatch.error().code, recode::core::DiagnosticCode::conflict);
+}
+
 /// Confirms section permissions distinguish exported data from executable exports at the canonical-symbol boundary.
 TEST(PeLoaderServiceSymbols, MapsSectionPermissionsToFunctionAndDataSymbolKinds) {
     // The analyzer fixture exports both code and module data, allowing the loader contract to verify their kind
@@ -55,4 +99,28 @@ TEST(PeLoaderServiceSymbols, MapsSectionPermissionsToFunctionAndDataSymbolKinds)
     const auto function_symbol = std::ranges::find(symbols, "overloaded_sum", &recode::core::Symbol::name);
     ASSERT_NE(function_symbol, symbols.end());
     EXPECT_EQ(function_symbol->kind, recode::core::SymbolKind::function);
+}
+
+/// Verifies a PE memory fingerprint follows the exact loaded image and mapped-region view across opens.
+TEST(PeLoaderServiceMemoryIdentity, FingerprintsSourceBytesAndMappingDeterministically) {
+    recode::services::pe_loader::PeLoaderService service;
+    const auto first = service.open(PE_LOADER_TEST_FIXTURE);
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    const auto first_identity = (*first)->content_fingerprint();
+    ASSERT_TRUE(first_identity) << (first_identity ? "" : first_identity.error().message);
+    EXPECT_TRUE(first_identity->starts_with("pe-memory-view-sha256-v1-"));
+
+    // Reopening identical bytes with identical defaults must produce the same semantic memory-view token.
+    const auto repeated = service.open(PE_LOADER_TEST_FIXTURE);
+    ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
+    const auto repeated_identity = (*repeated)->content_fingerprint();
+    ASSERT_TRUE(repeated_identity) << (repeated_identity ? "" : repeated_identity.error().message);
+    EXPECT_EQ(*repeated_identity, *first_identity);
+
+    // A distinct valid binary must not reuse the first image's token even if both map the same architecture.
+    const auto second = service.open(PE_LOADER_ANALYZER_FIXTURE);
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    const auto second_identity = (*second)->content_fingerprint();
+    ASSERT_TRUE(second_identity) << (second_identity ? "" : second_identity.error().message);
+    EXPECT_NE(*second_identity, *first_identity);
 }

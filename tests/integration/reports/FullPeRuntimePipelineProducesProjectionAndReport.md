@@ -7,10 +7,10 @@
 - **Sampling seed:** `0x415243485f504531`
 - **Limits:** functions=50, decompilations=10, instructions=1000, sqlite_instructions=200, text_chars=100
 - **Load revision:** 649
-- **Analysis revision:** 651
+- **Analysis revision:** 655
 - **Analyzer profile:** full (35 registered)
 - **Entity profile:** missing references/data
-- **SQLite checkpoint:** 651
+- **SQLite checkpoint:** 655
 
 ## Pipeline
 
@@ -72,7 +72,7 @@
 
 ## In-Memory Projection
 
-- Revision: 651
+- Revision: 655
 - Functions: 34
 - Instructions: 550
 - Memory regions: 7
@@ -130,7 +130,7 @@
 
 | Event type | Rows |
 | --- | --- |
-| AnalysisRunStateChanged | 2 |
+| AnalysisRunStateChanged | 6 |
 | FunctionStateChanged | 34 |
 | ListingStateChanged | 550 |
 | MemoryStateChanged | 7 |
@@ -140,7 +140,7 @@
 
 ### SQLite Event Records
 
-- Total rows: 651
+- Total rows: 655
 - Rows shown: 100
 - Sampling: stable-random
 
@@ -148,9 +148,7 @@
 | --- | --- | --- | --- |
 | 8 | MemoryStateChanged | pe_loader | id=memory-5;space=ram;start=5368729600;end=5368730623;name=.rsrc;r=1;w=0;x=0; |
 | 12 | SymbolStateChanged | symbol | id=export-3;address=5368713408;name=?combine@overload_fixture@@YAMMM@Z;namespace=;priority=0; |
-| 13 | SymbolStateChanged | symbol | id=export-4;address=5368713360;name=?scale@Calculator@demangle_fixture@@SAHH@Z;namespace=;priorit... |
-| 15 | SymbolStateChanged | symbol | id=export-6;address=5368714176;name=abort_path_three;namespace=;priority=0; |
-| 17 | SymbolStateChanged | symbol | id=export-8;address=5368713440;name=callback_add;namespace=;priority=0; |
+| 16 | SymbolStateChanged | symbol | id=export-7;address=5368714128;name=abort_path_two;namespace=;priority=0; |
 | 18 | SymbolStateChanged | symbol | id=export-9;address=5368713472;name=callback_mask;namespace=;priority=0; |
 | 28 | SymbolStateChanged | symbol | id=export-19;address=5368721456;name=engine_global_ticks;namespace=;priority=0; |
 | 31 | SymbolStateChanged | symbol | id=export-22;address=5368717856;name=engine_png;namespace=;priority=0; |
@@ -158,94 +156,96 @@
 | 38 | SymbolStateChanged | symbol | id=export-29;address=5368717448;name=engine_unterminated;namespace=;priority=0; |
 | 53 | SymbolStateChanged | symbol | id=export-44;address=5368714016;name=snapshot_damage;namespace=;priority=0; |
 | 54 | SymbolStateChanged | symbol | id=export-45;address=5368715248;name=snapshot_eight_argument_callee;namespace=;priority=0; |
-| 60 | SymbolStateChanged | symbol | id=export-51;address=5368713984;name=update_entity_pointer;namespace=;priority=0; |
+| 58 | SymbolStateChanged | symbol | id=export-49;address=5368714352;name=system_calls;namespace=;priority=0; |
 | 68 | ListingStateChanged | sleigh | id=instruction-ram-5368715350;space=ram;address=5368715350;length=4;mnemonic=SUB;assembly=RSP,0x6... |
 | 81 | ListingStateChanged | sleigh | id=instruction-ram-5368715415;space=ram;address=5368715415;length=5;mnemonic=CALL;assembly=0x1400... |
-| 89 | ListingStateChanged | sleigh | id=instruction-ram-5368715453;space=ram;address=5368715453;length=6;mnemonic=MOV;assembly=ECX,dwo... |
-| 94 | ListingStateChanged | sleigh | id=instruction-ram-5368715472;space=ram;address=5368715472;length=2;mnemonic=JC;assembly=0x140001... |
+| 90 | ListingStateChanged | sleigh | id=instruction-ram-5368715459;space=ram;address=5368715459;length=2;mnemonic=INC;assembly=EBX;byt... |
+| 95 | ListingStateChanged | sleigh | id=instruction-ram-5368715474;space=ram;address=5368715474;length=5;mnemonic=MOV;assembly=EDX,0x2... |
 | 108 | ListingStateChanged | sleigh | id=instruction-ram-5368715544;space=ram;address=5368715544;length=5;mnemonic=LEA;assembly=RCX,[RS... |
 | 116 | ListingStateChanged | sleigh | id=instruction-ram-5368715585;space=ram;address=5368715585;length=5;mnemonic=MOV;assembly=EDX,0x7... |
 | 119 | ListingStateChanged | sleigh | id=instruction-ram-5368715594;space=ram;address=5368715594;length=6;mnemonic=MOV;assembly=dword p... |
+| 120 | ListingStateChanged | sleigh | id=instruction-ram-5368715600;space=ram;address=5368715600;length=5;mnemonic=CALL;assembly=0x1400... |
 | 131 | ListingStateChanged | sleigh | id=instruction-ram-5368715661;space=ram;address=5368715661;length=7;mnemonic=MOV;assembly=qword p... |
 | 139 | ListingStateChanged | sleigh | id=instruction-ram-5368713332;space=ram;address=5368713332;length=6;mnemonic=MOV;assembly=dword p... |
-| 141 | ListingStateChanged | sleigh | id=instruction-ram-5368713344;space=ram;address=5368713344;length=1;mnemonic=RET;assembly=;bytes=... |
-| 156 | FunctionStateChanged | sleigh | block.0.id=function-5368713360.block.0;block.0.instruction.0=5368713360;block.0.instruction.1=536... |
+| 140 | ListingStateChanged | sleigh | id=instruction-ram-5368713338;space=ram;address=5368713338;length=6;mnemonic=MOV;assembly=EAX,dwo... |
+| 142 | FunctionStateChanged | sleigh | block.0.id=function-5368713328.block.0;block.0.instruction.0=5368713328;block.0.instruction.1=536... |
+| 157 | ListingStateChanged | sleigh | id=instruction-ram-5368714080;space=ram;address=5368714080;length=4;mnemonic=SUB;assembly=RSP,0x2... |
 | 161 | ListingStateChanged | sleigh | id=instruction-ram-5368714095;space=ram;address=5368714095;length=6;mnemonic=MOV;assembly=EAX,dwo... |
-| 163 | ListingStateChanged | sleigh | id=instruction-ram-5368714103;space=ram;address=5368714103;length=6;mnemonic=MOV;assembly=dword p... |
-| 182 | ListingStateChanged | sleigh | id=instruction-ram-5368714197;space=ram;address=5368714197;length=3;mnemonic=ADD;assembly=EAX,0x3... |
-| 184 | ListingStateChanged | sleigh | id=instruction-ram-5368714206;space=ram;address=5368714206;length=4;mnemonic=ADD;assembly=RSP,0x2... |
-| 189 | ListingStateChanged | sleigh | id=instruction-ram-5368714218;space=ram;address=5368714218;length=1;mnemonic=INT3;assembly=;bytes... |
-| 199 | ListingStateChanged | sleigh | id=instruction-ram-5368714141;space=ram;address=5368714141;length=2;mnemonic=JZ;assembly=0x140001... |
-| 217 | FunctionStateChanged | sleigh | block.0.id=function-5368713440.block.0;block.0.instruction.0=5368713440;block.0.instruction.1=536... |
-| 227 | ListingStateChanged | sleigh | id=instruction-ram-5368714048;space=ram;address=5368714048;length=2;mnemonic=NOP;assembly=;bytes=... |
+| 162 | ListingStateChanged | sleigh | id=instruction-ram-5368714101;space=ram;address=5368714101;length=2;mnemonic=INC;assembly=EAX;byt... |
+| 164 | ListingStateChanged | sleigh | id=instruction-ram-5368714109;space=ram;address=5368714109;length=4;mnemonic=ADD;assembly=RSP,0x2... |
+| 183 | ListingStateChanged | sleigh | id=instruction-ram-5368714200;space=ram;address=5368714200;length=6;mnemonic=MOV;assembly=dword p... |
+| 185 | ListingStateChanged | sleigh | id=instruction-ram-5368714210;space=ram;address=5368714210;length=1;mnemonic=RET;assembly=;bytes=... |
+| 190 | ListingStateChanged | sleigh | id=instruction-ram-5368714219;space=ram;address=5368714219;length=1;mnemonic=INT3;assembly=;bytes... |
+| 200 | ListingStateChanged | sleigh | id=instruction-ram-5368714143;space=ram;address=5368714143;length=6;mnemonic=MOV;assembly=EAX,dwo... |
+| 218 | ListingStateChanged | sleigh | id=instruction-ram-5368713472;space=ram;address=5368713472;length=6;mnemonic=XOR;assembly=ECX,0xf... |
 | 228 | ListingStateChanged | sleigh | id=instruction-ram-5368714050;space=ram;address=5368714050;length=6;mnemonic=MOV;assembly=EAX,dwo... |
-| 250 | ListingStateChanged | sleigh | id=instruction-ram-5368714513;space=ram;address=5368714513;length=2;mnemonic=MOV;assembly=EDI,ECX... |
-| 266 | ListingStateChanged | sleigh | id=instruction-ram-5368714595;space=ram;address=5368714595;length=6;mnemonic=MOV;assembly=R9D,0x2... |
-| 273 | ListingStateChanged | sleigh | id=instruction-ram-5368714630;space=ram;address=5368714630;length=6;mnemonic=MOV;assembly=R8D,0x1... |
-| 276 | ListingStateChanged | sleigh | id=instruction-ram-5368714643;space=ram;address=5368714643;length=5;mnemonic=LEA;assembly=RAX,[RS... |
-| 283 | ListingStateChanged | sleigh | id=instruction-ram-5368714676;space=ram;address=5368714676;length=5;mnemonic=CALL;assembly=0x1400... |
+| 230 | ListingStateChanged | sleigh | id=instruction-ram-5368714061;space=ram;address=5368714061;length=6;mnemonic=MOV;assembly=dword p... |
+| 251 | ListingStateChanged | sleigh | id=instruction-ram-5368714515;space=ram;address=5368714515;length=7;mnemonic=MOV;assembly=R8,qwor... |
+| 268 | ListingStateChanged | sleigh | id=instruction-ram-5368714606;space=ram;address=5368714606;length=5;mnemonic=MOV;assembly=EDX,0x7... |
+| 274 | ListingStateChanged | sleigh | id=instruction-ram-5368714636;space=ram;address=5368714636;length=5;mnemonic=CALL;assembly=0x1400... |
+| 278 | ListingStateChanged | sleigh | id=instruction-ram-5368714653;space=ram;address=5368714653;length=3;mnemonic=AND;assembly=ECX,0x1... |
 | 284 | ListingStateChanged | sleigh | id=instruction-ram-5368714681;space=ram;address=5368714681;length=5;mnemonic=MOV;assembly=EDX,0x5... |
 | 285 | ListingStateChanged | sleigh | id=instruction-ram-5368714686;space=ram;address=5368714686;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 297 | ListingStateChanged | sleigh | id=instruction-ram-5368714744;space=ram;address=5368714744;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 300 | ListingStateChanged | sleigh | id=instruction-ram-5368714759;space=ram;address=5368714759;length=3;mnemonic=MOV;assembly=R13D,EA... |
-| 301 | ListingStateChanged | sleigh | id=instruction-ram-5368714762;space=ram;address=5368714762;length=5;mnemonic=CALL;assembly=0x1400... |
-| 305 | ListingStateChanged | sleigh | id=instruction-ram-5368714780;space=ram;address=5368714780;length=7;mnemonic=MOV;assembly=EDX,dwo... |
-| 309 | ListingStateChanged | sleigh | id=instruction-ram-5368714797;space=ram;address=5368714797;length=6;mnemonic=MOV;assembly=R8D,0x5... |
-| 325 | ListingStateChanged | sleigh | id=instruction-ram-5368714866;space=ram;address=5368714866;length=5;mnemonic=CALL;assembly=0x1400... |
+| 286 | ListingStateChanged | sleigh | id=instruction-ram-5368714691;space=ram;address=5368714691;length=3;mnemonic=MOV;assembly=R12D,EA... |
+| 298 | ListingStateChanged | sleigh | id=instruction-ram-5368714749;space=ram;address=5368714749;length=5;mnemonic=CALL;assembly=0x1400... |
+| 302 | ListingStateChanged | sleigh | id=instruction-ram-5368714767;space=ram;address=5368714767;length=5;mnemonic=LEA;assembly=RCX,[RS... |
+| 303 | ListingStateChanged | sleigh | id=instruction-ram-5368714772;space=ram;address=5368714772;length=3;mnemonic=ADD;assembly=R13D,EA... |
+| 307 | ListingStateChanged | sleigh | id=instruction-ram-5368714789;space=ram;address=5368714789;length=3;mnemonic=ADD;assembly=R13D,EA... |
+| 311 | ListingStateChanged | sleigh | id=instruction-ram-5368714811;space=ram;address=5368714811;length=2;mnemonic=MOV;assembly=EDX,EDI... |
 | 327 | ListingStateChanged | sleigh | id=instruction-ram-5368714873;space=ram;address=5368714873;length=2;mnemonic=MOV;assembly=ESI,EAX... |
-| 331 | ListingStateChanged | sleigh | id=instruction-ram-5368714889;space=ram;address=5368714889;length=8;mnemonic=MOVSS;assembly=XMM1,... |
-| 336 | ListingStateChanged | sleigh | id=instruction-ram-5368714911;space=ram;address=5368714911;length=3;mnemonic=MOV;assembly=ECX,R12... |
-| 348 | ListingStateChanged | sleigh | id=instruction-ram-5368714958;space=ram;address=5368714958;length=2;mnemonic=ADD;assembly=EBX,ECX... |
+| 329 | ListingStateChanged | sleigh | id=instruction-ram-5368714880;space=ram;address=5368714880;length=7;mnemonic=MOV;assembly=EBP,dwo... |
+| 333 | ListingStateChanged | sleigh | id=instruction-ram-5368714901;space=ram;address=5368714901;length=3;mnemonic=CVTDQ2PS;assembly=XM... |
+| 338 | ListingStateChanged | sleigh | id=instruction-ram-5368714917;space=ram;address=5368714917;length=5;mnemonic=CALL;assembly=0x1400... |
 | 350 | ListingStateChanged | sleigh | id=instruction-ram-5368714966;space=ram;address=5368714966;length=2;mnemonic=ADD;assembly=EDI,EBX... |
-| 359 | ListingStateChanged | sleigh | id=instruction-ram-5368714996;space=ram;address=5368714996;length=3;mnemonic=ADD;assembly=RDX,RCX... |
-| 361 | ListingStateChanged | sleigh | id=instruction-ram-5368715004;space=ram;address=5368715004;length=7;mnemonic=MOV;assembly=qword p... |
+| 352 | ListingStateChanged | sleigh | id=instruction-ram-5368714970;space=ram;address=5368714970;length=3;mnemonic=ADD;assembly=EDI,R14... |
 | 362 | ListingStateChanged | sleigh | id=instruction-ram-5368715011;space=ram;address=5368715011;length=5;mnemonic=CALL;assembly=0x1400... |
-| 371 | ListingStateChanged | sleigh | id=instruction-ram-5368715059;space=ram;address=5368715059;length=8;mnemonic=MOVAPS;assembly=XMM6... |
-| 372 | ListingStateChanged | sleigh | id=instruction-ram-5368715067;space=ram;address=5368715067;length=7;mnemonic=ADD;assembly=RSP,0xd... |
-| 396 | FunctionStateChanged | sleigh | block.0.id=function-5368713280.block.0;block.0.instruction.0=5368713280;block.0.instruction.1=536... |
+| 363 | ListingStateChanged | sleigh | id=instruction-ram-5368715016;space=ram;address=5368715016;length=5;mnemonic=LEA;assembly=RCX,[RS... |
+| 364 | ListingStateChanged | sleigh | id=instruction-ram-5368715021;space=ram;address=5368715021;length=5;mnemonic=CALL;assembly=0x1400... |
+| 373 | ListingStateChanged | sleigh | id=instruction-ram-5368715074;space=ram;address=5368715074;length=2;mnemonic=POP;assembly=R15;byt... |
+| 374 | ListingStateChanged | sleigh | id=instruction-ram-5368715076;space=ram;address=5368715076;length=2;mnemonic=POP;assembly=R14;byt... |
 | 398 | ListingStateChanged | sleigh | id=instruction-ram-5368713318;space=ram;address=5368713318;length=3;mnemonic=ADD;assembly=EAX,0x4... |
-| 405 | ListingStateChanged | sleigh | id=instruction-ram-5368713884;space=ram;address=5368713884;length=4;mnemonic=MOV;assembly=RAX,qwo... |
-| 424 | ListingStateChanged | sleigh | id=instruction-ram-5368713656;space=ram;address=5368713656;length=5;mnemonic=MOV;assembly=EAX,0x3... |
-| 425 | ListingStateChanged | sleigh | id=instruction-ram-5368713661;space=ram;address=5368713661;length=4;mnemonic=ADD;assembly=RSP,0x2... |
+| 401 | FunctionStateChanged | sleigh | block.0.id=function-5368713312.block.0;block.0.instruction.0=5368713312;block.0.instruction.1=536... |
+| 407 | ListingStateChanged | sleigh | id=instruction-ram-5368713890;space=ram;address=5368713890;length=3;mnemonic=JMP;assembly=RAX;byt... |
 | 426 | ListingStateChanged | sleigh | id=instruction-ram-5368713665;space=ram;address=5368713665;length=1;mnemonic=RET;assembly=;bytes=... |
-| 446 | ListingStateChanged | sleigh | id=instruction-ram-5368713563;space=ram;address=5368713563;length=2;mnemonic=JG;assembly=0x140001... |
+| 427 | ListingStateChanged | sleigh | id=instruction-ram-5368713666;space=ram;address=5368713666;length=2;mnemonic=DEC;assembly=ECX;byt... |
+| 429 | ListingStateChanged | sleigh | id=instruction-ram-5368713673;space=ram;address=5368713673;length=3;mnemonic=ADD;assembly=EAX,0x2... |
 | 448 | ListingStateChanged | sleigh | id=instruction-ram-5368713570;space=ram;address=5368713570;length=4;mnemonic=ADD;assembly=RSP,0x2... |
-| 463 | ListingStateChanged | sleigh | id=instruction-ram-5368714247;space=ram;address=5368714247;length=6;mnemonic=MOV;assembly=R9D,0x4... |
-| 468 | ListingStateChanged | sleigh | id=instruction-ram-5368714267;space=ram;address=5368714267;length=4;mnemonic=MOVUPS;assembly=xmmw... |
-| 476 | ListingStateChanged | sleigh | id=instruction-ram-5368714304;space=ram;address=5368714304;length=2;mnemonic=XOR;assembly=ECX,ECX... |
-| 483 | ListingStateChanged | sleigh | id=instruction-ram-5368714336;space=ram;address=5368714336;length=7;mnemonic=ADD;assembly=RSP,0xa... |
-| 484 | ListingStateChanged | sleigh | id=instruction-ram-5368714343;space=ram;address=5368714343;length=1;mnemonic=RET;assembly=;bytes=... |
+| 451 | ListingStateChanged | sleigh | id=instruction-ram-5368713576;space=ram;address=5368713576;length=2;mnemonic=DEC;assembly=ECX;byt... |
+| 465 | ListingStateChanged | sleigh | id=instruction-ram-5368714255;space=ram;address=5368714255;length=4;mnemonic=MOVUPS;assembly=xmmw... |
+| 471 | ListingStateChanged | sleigh | id=instruction-ram-5368714279;space=ram;address=5368714279;length=4;mnemonic=MOVUPS;assembly=xmmw... |
+| 479 | ListingStateChanged | sleigh | id=instruction-ram-5368714316;space=ram;address=5368714316;length=6;mnemonic=CALL;assembly=qword ... |
 | 486 | ListingStateChanged | sleigh | id=instruction-ram-5368714416;space=ram;address=5368714416;length=4;mnemonic=SUB;assembly=RSP,0x2... |
-| 499 | ListingStateChanged | sleigh | id=instruction-ram-5368714442;space=ram;address=5368714442;length=1;mnemonic=INT3;assembly=;bytes... |
-| 501 | ListingStateChanged | sleigh | id=instruction-ram-5368714444;space=ram;address=5368714444;length=1;mnemonic=INT3;assembly=;bytes... |
-| 506 | ListingStateChanged | sleigh | id=instruction-ram-5368714016;space=ram;address=5368714016;length=3;mnemonic=TEST;assembly=RCX,RC... |
-| 510 | ListingStateChanged | sleigh | id=instruction-ram-5368714027;space=ram;address=5368714027;length=3;mnemonic=MOV;assembly=EAX,dwo... |
-| 517 | ListingStateChanged | sleigh | id=instruction-ram-5368715254;space=ram;address=5368715254;length=3;mnemonic=ADD;assembly=EAX,R9D... |
-| 518 | ListingStateChanged | sleigh | id=instruction-ram-5368715257;space=ram;address=5368715257;length=4;mnemonic=ADD;assembly=EAX,dwo... |
-| 534 | ListingStateChanged | sleigh | id=instruction-ram-5368715327;space=ram;address=5368715327;length=2;mnemonic=INC;assembly=EAX;byt... |
-| 542 | ListingStateChanged | sleigh | id=instruction-ram-5368713834;space=ram;address=5368713834;length=2;mnemonic=XOR;assembly=EDX,EDX... |
+| 487 | ListingStateChanged | sleigh | id=instruction-ram-5368714420;space=ram;address=5368714420;length=6;mnemonic=MOV;assembly=ECX,dwo... |
+| 489 | ListingStateChanged | sleigh | id=instruction-ram-5368714432;space=ram;address=5368714432;length=1;mnemonic=INT3;assembly=;bytes... |
+| 502 | ListingStateChanged | sleigh | id=instruction-ram-5368714445;space=ram;address=5368714445;length=1;mnemonic=INT3;assembly=;bytes... |
+| 504 | ListingStateChanged | sleigh | id=instruction-ram-5368714447;space=ram;address=5368714447;length=1;mnemonic=INT3;assembly=;bytes... |
+| 509 | ListingStateChanged | sleigh | id=instruction-ram-5368714026;space=ram;address=5368714026;length=1;mnemonic=RET;assembly=;bytes=... |
+| 513 | ListingStateChanged | sleigh | id=instruction-ram-5368714035;space=ram;address=5368714035;length=1;mnemonic=RET;assembly=;bytes=... |
+| 520 | ListingStateChanged | sleigh | id=instruction-ram-5368715265;space=ram;address=5368715265;length=4;mnemonic=ADD;assembly=EAX,dwo... |
+| 521 | ListingStateChanged | sleigh | id=instruction-ram-5368715269;space=ram;address=5368715269;length=4;mnemonic=ADD;assembly=EAX,dwo... |
+| 538 | ListingStateChanged | sleigh | id=instruction-ram-5368713824;space=ram;address=5368713824;length=3;mnemonic=CMP;assembly=ECX,-0x... |
 | 545 | ListingStateChanged | sleigh | id=instruction-ram-5368713847;space=ram;address=5368713847;length=3;mnemonic=CMOVNZ;assembly=EAX,... |
 | 549 | ListingStateChanged | sleigh | id=instruction-ram-5368713857;space=ram;address=5368713857;length=5;mnemonic=MOV;assembly=EAX,0x1... |
-| 555 | ListingStateChanged | sleigh | id=instruction-ram-5368713704;space=ram;address=5368713704;length=7;mnemonic=LEA;assembly=RDX,[0x... |
-| 558 | ListingStateChanged | sleigh | id=instruction-ram-5368713721;space=ram;address=5368713721;length=2;mnemonic=JMP;assembly=RCX;byt... |
-| 567 | ListingStateChanged | sleigh | id=instruction-ram-5368714382;space=ram;address=5368714382;length=2;mnemonic=MOV;assembly=EAX,EAX... |
-| 568 | ListingStateChanged | sleigh | id=instruction-ram-5368714384;space=ram;address=5368714384;length=3;mnemonic=ADD;assembly=RCX,RAX... |
-| 575 | ListingStateChanged | sleigh | id=instruction-ram-5368713910;space=ram;address=5368713910;length=4;mnemonic=SUB;assembly=RSP,0x2... |
-| 577 | ListingStateChanged | sleigh | id=instruction-ram-5368713917;space=ram;address=5368713917;length=3;mnemonic=MOV;assembly=RBX,RCX... |
-| 584 | ListingStateChanged | sleigh | id=instruction-ram-5368713939;space=ram;address=5368713939;length=5;mnemonic=MOV;assembly=RBX,qwo... |
-| 601 | ListingStateChanged | sleigh | id=instruction-ram-5368715107;space=ram;address=5368715107;length=3;mnemonic=TEST;assembly=RCX,RC... |
+| 552 | ListingStateChanged | sleigh | id=instruction-ram-5368713696;space=ram;address=5368713696;length=3;mnemonic=CMP;assembly=ECX,0x7... |
+| 559 | ListingStateChanged | sleigh | id=instruction-ram-5368713771;space=ram;address=5368713771;length=5;mnemonic=MOV;assembly=EAX,0xf... |
+| 562 | ListingStateChanged | sleigh | id=instruction-ram-5368714352;space=ram;address=5368714352;length=4;mnemonic=SUB;assembly=RSP,0x2... |
+| 570 | ListingStateChanged | sleigh | id=instruction-ram-5368714394;space=ram;address=5368714394;length=4;mnemonic=ADD;assembly=RSP,0x2... |
+| 571 | ListingStateChanged | sleigh | id=instruction-ram-5368714398;space=ram;address=5368714398;length=1;mnemonic=RET;assembly=;bytes=... |
+| 578 | ListingStateChanged | sleigh | id=instruction-ram-5368713920;space=ram;address=5368713920;length=2;mnemonic=CALL;assembly=qword ... |
+| 581 | ListingStateChanged | sleigh | id=instruction-ram-5368713928;space=ram;address=5368713928;length=2;mnemonic=MOV;assembly=EDI,EAX... |
+| 588 | ListingStateChanged | sleigh | id=instruction-ram-5368713951;space=ram;address=5368713951;length=6;mnemonic=MOV;assembly=dword p... |
 | 605 | ListingStateChanged | sleigh | id=instruction-ram-5368715115;space=ram;address=5368715115;length=3;mnemonic=MOV;assembly=R9D,dwo... |
 | 609 | ListingStateChanged | sleigh | id=instruction-ram-5368715126;space=ram;address=5368715126;length=3;mnemonic=AND;assembly=ECX,0xf... |
-| 613 | ListingStateChanged | sleigh | id=instruction-ram-5368715137;space=ram;address=5368715137;length=3;mnemonic=MOV;assembly=EAX,R9D... |
-| 617 | ListingStateChanged | sleigh | id=instruction-ram-5368715149;space=ram;address=5368715149;length=3;mnemonic=MOV;assembly=EAX,R9D... |
-| 625 | ListingStateChanged | sleigh | id=instruction-ram-5368715174;space=ram;address=5368715174;length=3;mnemonic=SHR;assembly=EAX,0x8... |
-| 628 | ListingStateChanged | sleigh | id=instruction-ram-5368715183;space=ram;address=5368715183;length=2;mnemonic=ADD;assembly=EDX,EAX... |
+| 612 | ListingStateChanged | sleigh | id=instruction-ram-5368715135;space=ram;address=5368715135;length=2;mnemonic=OR;assembly=ECX,EAX;... |
+| 616 | ListingStateChanged | sleigh | id=instruction-ram-5368715147;space=ram;address=5368715147;length=2;mnemonic=OR;assembly=ECX,EAX;... |
+| 621 | ListingStateChanged | sleigh | id=instruction-ram-5368715161;space=ram;address=5368715161;length=3;mnemonic=MOV;assembly=dword p... |
 | 629 | ListingStateChanged | sleigh | id=instruction-ram-5368715185;space=ram;address=5368715185;length=2;mnemonic=SHR;assembly=ECX,0x1... |
-| 635 | ListingStateChanged | sleigh | id=instruction-ram-5368715201;space=ram;address=5368715201;length=3;mnemonic=MOV;assembly=EAX,R9D... |
-| 641 | ListingStateChanged | sleigh | id=instruction-ram-5368715218;space=ram;address=5368715218;length=3;mnemonic=SHR;assembly=EAX,0x4... |
+| 631 | ListingStateChanged | sleigh | id=instruction-ram-5368715190;space=ram;address=5368715190;length=3;mnemonic=AND;assembly=ECX,0x7... |
+| 633 | ListingStateChanged | sleigh | id=instruction-ram-5368715196;space=ram;address=5368715196;length=3;mnemonic=AND;assembly=EAX,0xf... |
+| 638 | ListingStateChanged | sleigh | id=instruction-ram-5368715210;space=ram;address=5368715210;length=3;mnemonic=AND;assembly=EAX,0x7... |
 | 645 | ListingStateChanged | sleigh | id=instruction-ram-5368715230;space=ram;address=5368715230;length=2;mnemonic=ADD;assembly=EAX,ECX... |
-| 646 | ListingStateChanged | sleigh | id=instruction-ram-5368715232;space=ram;address=5368715232;length=3;mnemonic=ADD;assembly=EAX,R9D... |
-| 648 | ListingStateChanged | sleigh | id=instruction-ram-5368715238;space=ram;address=5368715238;length=1;mnemonic=RET;assembly=;bytes=... |
+| 649 | FunctionStateChanged | sleigh | block.0.id=function-5368715104.block.0;block.0.instruction.0=5368715104;block.0.instruction.1=536... |
+| 652 | AnalysisRunStateChanged | runtime.analysis | run=analysis-5;status=started; |
 
 ### SQLite Memory Regions
 
@@ -582,13 +582,15 @@
 
 ### SQLite Analysis Runs
 
-- Total rows: 1
-- Rows shown: 1
+- Total rows: 3
+- Rows shown: 3
 - Sampling: all
 
 | Run | Status | Sequence |
 | --- | --- | --- |
 | analysis-3 | completed | 651 |
+| analysis-5 | completed | 653 |
+| analysis-7 | completed | 655 |
 
 ### SQLite References
 
@@ -618,7 +620,7 @@
 ### `0x140001040` filler_engine_c
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: void filler_engine_c(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -660,7 +662,7 @@ void filler_engine_c(void)
 ### `0x1400010f0` callback_rotate
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: uint4 callback_rotate(uint4 param_1)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -701,7 +703,7 @@ uint4 callback_rotate(uint4 param_1)
 ### `0x140001100` callback_mask
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: uint4 callback_mask(uint4 param_1)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -742,7 +744,7 @@ uint4 callback_mask(uint4 param_1)
 ### `0x140001120` overloaded_sum
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: int4 overloaded_sum(int4 param_1,int4 param_2)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -783,7 +785,7 @@ int4 overloaded_sum(int4 param_1,int4 param_2)
 ### `0x140001180` mutual_alpha
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: int4 mutual_alpha(int4 param_1)`
 - Raw instructions: 11
 - Control-flow chars: 169
@@ -833,7 +835,7 @@ int4 mutual_alpha(int4 param_1)
 ### `0x140001260` sparse_mode
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: undefined8 sparse_mode(int4 param_1)`
 - Raw instructions: 13
 - Control-flow chars: 449
@@ -897,7 +899,7 @@ undefined8 sparse_mode(int4 param_1)
 ### `0x140001300` update_entity_pointer
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
 - Raw instructions: 6
 - Control-flow chars: 169
@@ -947,7 +949,7 @@ undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 ### `0x140001320` snapshot_damage
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: int4 snapshot_damage(int8 param_1,int4 param_2)`
 - Raw instructions: 8
 - Control-flow chars: 169
@@ -996,7 +998,7 @@ int4 snapshot_damage(int8 param_1,int4 param_2)
 ### `0x140001340` engine_abort
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: void engine_abort(void)`
 - Raw instructions: 5
 - Control-flow chars: 141
@@ -1042,7 +1044,7 @@ void engine_abort(void)
 ### `0x140001360` abort_path_one
 
 - Status: `complete`
-- Read revision: 651
+- Read revision: 655
 - Signature: `C source: void abort_path_one(void)`
 - Raw instructions: 19
 - Control-flow chars: 169

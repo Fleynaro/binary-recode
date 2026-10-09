@@ -55,6 +55,7 @@ set(RECODE_RUNTIME_MODULES
     event_store/replay.cppm
     storage/sqlite_connection.cppm
     storage/sqlite/statement.cppm
+    storage/reference_projection.cppm
     storage/sqlite_projection_store.cppm
     projections/software_model/query.cppm
     projections/software_model/model_fingerprint.cppm

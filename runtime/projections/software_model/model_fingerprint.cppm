@@ -378,6 +378,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
     if (reference.operand_index && !number_field(output, "reference.operand_index", *reference.operand_index))
         return false;
     if (!number_field(output, "reference.kind", std::to_underlying(reference.kind)) ||
+        !number_field(output, "reference.access", std::to_underlying(reference.access)) ||
         !field(output, "reference.primary", reference.primary ? "1" : "0") ||
         !field(output, "reference.source_reference", reference.source_reference ? "1" : "0") ||
         !field(output, "reference.flow_override.present", reference.flow_override ? "1" : "0"))

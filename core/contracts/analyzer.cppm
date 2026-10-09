@@ -36,36 +36,6 @@ enum class AnalyzerCompletionStatus : std::uint8_t {
     budget_incomplete
 };
 
-/// Describes registration, ordering, and dependency semantics for one analyzer.
-struct AnalyzerDescriptor {
-    /// Stable identifier used to distinguish this value from other registered values.
-    std::string stable_id;
-    /// Human-readable name shown for this value.
-    std::string display_name;
-    /// Ordering value used to schedule this analyzer relative to peers.
-    std::int32_t priority{};
-    /// Event kinds that cause this analyzer to be scheduled.
-    EventTriggerSet triggers;
-    /// Analyzer identifiers that must run before this analyzer.
-    std::vector<std::string> prerequisites;
-    /// Execution mode preferred by this analyzer.
-    ExecutionMode preferred_mode{ExecutionMode::queued};
-    /// Analysis or project scope covered by this value.
-    AnalysisScope scope{AnalysisScope::project};
-    /// Policy controlling when or how the operation runs.
-    RunPolicy policy{RunPolicy::incremental};
-    /// Resource class used to schedule this analyzer.
-    ExecutionClass execution_class{ExecutionClass::serial_mutating};
-    /// Whether this analyzer descriptor supports removals.
-    bool supports_removals{};
-    /// Whether this analyzer may change project state.
-    bool mutates_project{true};
-    /// Stable hypothesis producer namespace owned by this analyzer; empty means it emits no completed producer set.
-    std::string producer_namespace;
-    /// Semantic rule/build/config version used for every completed set emitted by this analyzer.
-    std::string producer_version;
-};
-
 /// Names stable semantic partition classes that may participate in analyzer currentness.
 enum class AnalyzerPartitionKind : std::uint8_t {
     /// A bounded slice of the canonical project model, keyed by exact query scope.
@@ -106,6 +76,52 @@ struct AnalyzerReadSet {
     std::vector<HypothesisId> hypotheses;
     /// Partition reads in arbitrary analyzer order; canonical hashing sorts them by kind and stable key.
     std::vector<AnalyzerPartitionRead> partitions;
+};
+
+/// Names one stable input partition that an analyzer requires before it can start reusable work.
+struct AnalyzerPartitionSpec {
+    /// Semantic index family that owns this declared dependency.
+    AnalyzerPartitionKind kind{AnalyzerPartitionKind::project_model};
+    /// Canonical stable key selecting the exact row, query scope, resource, or decoder configuration.
+    std::string stable_key;
+};
+
+/// Describes registration, ordering, and dependency semantics for one analyzer.
+struct AnalyzerDescriptor {
+    /// Stable identifier used to distinguish this value from other registered values.
+    std::string stable_id;
+    /// Human-readable name shown for this value.
+    std::string display_name;
+    /// Ordering value used to schedule this analyzer relative to peers.
+    std::int32_t priority{};
+    /// Event kinds that cause this analyzer to be scheduled.
+    EventTriggerSet triggers;
+    /// Analyzer identifiers that must run before this analyzer.
+    std::vector<std::string> prerequisites;
+    /// Execution mode preferred by this analyzer.
+    ExecutionMode preferred_mode{ExecutionMode::queued};
+    /// Analysis or project scope covered by this value.
+    AnalysisScope scope{AnalysisScope::project};
+    /// Policy controlling when or how the operation runs.
+    RunPolicy policy{RunPolicy::incremental};
+    /// Resource class used to schedule this analyzer.
+    ExecutionClass execution_class{ExecutionClass::serial_mutating};
+    /// Whether this analyzer descriptor supports removals.
+    bool supports_removals{};
+    /// Whether this analyzer may change project state.
+    bool mutates_project{true};
+    /// Stable hypothesis producer namespace owned by this analyzer; empty means it emits no completed producer set.
+    std::string producer_namespace;
+    /// Semantic rule/build/config version used for every completed set emitted by this analyzer.
+    std::string producer_version;
+    /// Complete stable partitions that define this analyzer's reusable indexed input slice.
+    std::vector<AnalyzerPartitionSpec> input_partitions;
+    /// Version of the analyzer's deterministic semantics, required for completed read-only work reuse.
+    std::string semantic_version;
+    /// Stable entity or range identity appended to the coarse scope enum in work keys.
+    std::string target_scope_key;
+    /// Opts into reuse only when the analyzer is pure/read-only and ignores trigger payloads and undeclared inputs.
+    bool reusable_read_only{};
 };
 
 /// Hashes a complete analyzer read set using stable, length-prefixed hypothesis and partition fields.
@@ -232,6 +248,46 @@ struct AnalysisSnapshot {
     std::shared_ptr<const IPCodeDecoder> decoder;
 };
 
+/// Owns one analyzer's fingerprinted input partition and any bounded project-model rows materialized for it.
+struct AnalyzerInputPartition {
+    /// Complete partition identity and content token captured before analyzer dispatch.
+    AnalyzerPartitionRead read;
+    /// Owned pages for a whole project-model collection; empty for non-enumeration partition families.
+    std::vector<ProjectModelEnumerationPage> project_model_enumeration_pages;
+};
+
+/// Carries one analyzer's pinned providers, dirty events, scope, and exact materialized input dependencies.
+struct AnalyzerInput {
+    /// Owning copy of the immutable snapshot and the provider handles it pins for this analyzer.
+    AnalysisSnapshot snapshot;
+    /// Shared owned event batch that explains why this analyzer was scheduled without duplicating full history.
+    std::shared_ptr<const events::EventBatch> events;
+    /// Descriptor scope assigned to this unit of work.
+    AnalysisScope scope{AnalysisScope::project};
+    /// Stable entity/range scope key copied from the descriptor, empty for project-wide work.
+    std::string target_scope_key;
+    /// Complete per-analyzer partition values materialized before the implementation is invoked.
+    std::vector<AnalyzerInputPartition> partitions;
+    /// Deterministic WorkKey derived from analyzer semantics, exact scope, and declared read partitions.
+    std::string work_key;
+
+    /// Finds the row count of a declared project-model collection in its validated owned pages.
+    /// @param kind Collection family requested by the analyzer.
+    /// @return Exact stable collection total when that input was declared, otherwise no value.
+    [[nodiscard]] std::optional<std::size_t>
+    project_model_collection_count(ProjectModelEnumerationKind kind) const {
+        for (const auto& partition : partitions) {
+            if (partition.read.kind != AnalyzerPartitionKind::project_model)
+                continue;
+            const auto enumeration = decode_project_model_enumeration_key(partition.read.stable_key);
+            if (!enumeration || enumeration->kind != kind || partition.project_model_enumeration_pages.empty())
+                continue;
+            return partition.project_model_enumeration_pages.front().total_count;
+        }
+        return std::nullopt;
+    }
+};
+
 /// Describes one mutation proposed after read-only analysis.
 struct MutationCommand {
     /// Stable event kind associated with the mutation.
@@ -279,6 +335,14 @@ public:
     /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] virtual Task<Result<AnalyzerResult>>
     analyze(const AnalysisSnapshot& snapshot, events::EventBatch event_batch, OperationContext context) = 0;
+
+    /// Adapts the owned per-analyzer input contract to implementations that still use the original snapshot API.
+    /// @param input Snapshot, dirty events, scope, and declared partition slice materialized for this analyzer.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
+    /// @return Analyzer task; the adapter preserves the legacy implementation's lifetime and result contract.
+    [[nodiscard]] virtual Task<Result<AnalyzerResult>> analyze(const AnalyzerInput& input, OperationContext context) {
+        return analyze(input.snapshot, input.events ? *input.events : events::EventBatch{}, std::move(context));
+    }
 };
 
 } // namespace recode::core::contracts

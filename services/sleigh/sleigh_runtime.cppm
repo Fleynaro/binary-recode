@@ -1,3 +1,6 @@
+// Module purpose: This module exposes the Sleigh decode boundary using canonical ReCode core values while hiding the
+// legacy parser's shared mutable runtime. Its content identity lets callers bind semantic work to the exact compiled
+// specification selected for that runtime, independent of a machine-local file path.
 // The standard library is imported through the C++23 module interface so this
 // public API does not depend on textual standard-header inclusion.
 export module sleigh_runtime;
@@ -58,6 +61,10 @@ public:
     /// @param name Processor register name as declared by the loaded SLA.
     /// @return Exact register address-space/offset/size storage, or no value for an unsupported name.
     [[nodiscard]] std::optional<Varnode> register_storage(std::string_view name);
+
+    /// Returns the exact compiled SLA identity selected for this decoder's loaded runtime.
+    /// @return Versioned SHA-256 fingerprint of the binary specification bytes, independent of filesystem path.
+    [[nodiscard]] std::string specification_fingerprint() const;
 
 private:
     class Implementation;

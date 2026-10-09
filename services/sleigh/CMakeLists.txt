@@ -23,10 +23,6 @@ add_executable(sleigh_runtime_decode cli/sleigh_runtime_decode.cppm)
 target_link_libraries(sleigh_runtime_decode PRIVATE ReCode::SleighRuntime)
 target_compile_features(sleigh_runtime_decode PRIVATE cxx_std_23)
 
-if(BUILD_TESTING)
-    add_subdirectory(tests)
-endif()
-
 add_library(recode_sleigh_service STATIC)
 target_sources(recode_sleigh_service PUBLIC
     FILE_SET cxx_modules TYPE CXX_MODULES FILES sleigh_service.cppm decoder_resource.cppm
@@ -36,3 +32,7 @@ target_link_libraries(recode_sleigh_service PUBLIC
     ReCode::Core ReCode::RuntimeWorkers ReCode::TranslationEngine ReCode::SleighRuntime
 )
 target_compile_features(recode_sleigh_service PUBLIC cxx_std_23)
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

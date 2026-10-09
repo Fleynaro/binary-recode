@@ -5,7 +5,10 @@ while the native scheduler and legacy analyzer implementations coexist. It
 owns the complete default analyzer profile, verifies its expected coverage,
 repairs provider-bounded PE function bodies before promotion, and translates
 legacy function and instruction facts plus pre-carving body/name proposals into
-canonical event drafts when the project configuration enables promotion.
+canonical event drafts when the project configuration enables promotion. A
+successful complete profile also publishes its complete analyzer-owned
+reference set with exact PE/Sleigh read-set provenance; partial profiles never
+retire rows from that completed set.
 
 ## Navigation
 
@@ -41,13 +44,25 @@ profile bypasses the complete-default-profile count check; the default profile
 must still execute 34 unique analyzers. Provider-bounded one-byte PE bodies are
 rebuilt only when canonical promotion is enabled. The event IDs, `ram` address
 space, block edge mapping, and `legacy-analyzer` provenance remain stable.
+Analyzer-discovered references use a separate typed event and stable
+producer/resource provenance so an empty successful full run withdraws only
+its own prior rows, never listing flow or another resource's results.
 Before scheduler execution, `AnalysisCoordinator` captures one immutable
 `IProjectQuery` snapshot and verifies its revision against the lifecycle
 revision. Native analyzers and the legacy adapter then read functions,
 instructions, semantic authority, and hypotheses from that same projected
-revision. Memory and decoder providers remain shared mutable service objects;
-the session mutation lock stays held until those providers have equivalent
-snapshot semantics.
+revision. The memory and decoder providers are retained through shared
+read-only interfaces while the project lane is released around analysis;
+typed read-set validation checks the current query plus loaded artifact and
+decoder identities before output can be merged.
+
+Enabled adjacent/configured PDB inputs and explicitly configured data archives
+are hashed into the compatibility read set. The adapter verifies a private
+staged copy against the captured digest before use and removes that copy on all
+exit paths. Publication-time validation rehashes the original runtime-only
+managed location; file paths are not included in durable resource tokens.
+Installed/default FID databases and other analyzer model/configuration files
+are not captured yet.
 When promotion is enabled, pre-carving proposals are published in the same
 commit batch as compatibility facts. Candidate body identity omits the
 discovered name and producer; separate name hypotheses require their exact body
@@ -120,3 +135,5 @@ span/logging, the legacy analyzer module, and its PE loader module. The project
 target already owns these implementation dependencies. Run
 `build.bat project --test` from the repository root to validate compilation,
 real executable analysis, durable promotion, and replay behavior.
+
+When compatibility analysis observes a project revision or typed legacy input change after releasing the project lane, `analysis_coordinator.cppm` durably marks the incomplete run superseded and restarts native plus legacy analysis from fresh full history. At most two restarts are allowed; a continued conflict remains fail-closed. This preserves one current trigger/input epoch across the combined publication batch.

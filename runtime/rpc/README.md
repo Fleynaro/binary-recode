@@ -30,7 +30,8 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   listing and durable selection, CFG and instruction queries, candidate-pinned
   and compatibility decompiler responses, High P-Code, bounded hypothesis
   payload and typed graph-section paging, endpoint-rooted access-only ABI
-  field observations, bounded snapshot-pinned hypothesis/derivation graph
+  field observations, durable endpoint-scoped indexed-member candidates,
+  bounded snapshot-pinned hypothesis/derivation graph
   neighborhoods, direct and depth-bounded recursive support explanations,
   filtered subject-candidate summaries, indexed
   ownership/premise/dependent pages, address resolution, and deletion
@@ -178,7 +179,7 @@ reconstruction remains part of event/history storage.
   connection regardless of whether stdio or HTTP initiated the write. The
   extension uses this event to refresh visible UI state and show the same native
   VS Code completion toast; generated source/type, function-prototype, and
-  function-body selection mutations additionally retain the detailed
+  function-body selection and hypothesis-aggregate materialization mutations additionally retain the detailed
   `source/changed` invalidation event.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
   sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching

@@ -200,12 +200,16 @@ public:
                        record.idempotency_key == draft.idempotency_key;
             });
             if (duplicate != records_.end()) {
-                if (!draft_matches_event(draft, *duplicate))
+                if (!draft_matches_event(draft, *duplicate)) {
+                    // Event type and aggregate kind identify the faulty producer key without exposing serialized data.
+                    const auto conflict_context = " for " + draft.event_type + " in " + draft.aggregate_kind;
                     return fail_append("idempotency_content_check",
                                        core::Error::make(
                                            core::DiagnosticCode::conflict,
-                                           "An event idempotency key was reused for different event content",
+                                           "An event idempotency key was reused for different event content" +
+                                               conflict_context,
                                            "Use a new command or producer-run identity for the distinct event."));
+                }
                 ++existing_duplicate_count;
                 result.batch.events.push_back(*duplicate);
                 committed_sequence = std::max(committed_sequence, duplicate->global_sequence);
@@ -215,12 +219,16 @@ public:
                 return !draft.idempotency_key.empty() && record.idempotency_key == draft.idempotency_key;
             });
             if (staged_duplicate != staged_events.end()) {
-                if (!draft_matches_event(draft, *staged_duplicate))
+                if (!draft_matches_event(draft, *staged_duplicate)) {
+                    // Batch conflicts need the same bounded identity context while keeping event payloads private.
+                    const auto conflict_context = " for " + draft.event_type + " in " + draft.aggregate_kind;
                     return fail_append("batch_idempotency_content_check",
                                        core::Error::make(
                                            core::DiagnosticCode::conflict,
-                                           "An event batch reused one idempotency key for different event content",
+                                           "An event batch reused one idempotency key for different event content" +
+                                               conflict_context,
                                            "Give each distinct event in the batch its own stable idempotency key."));
+                }
                 ++in_batch_duplicate_count;
                 result.batch.events.push_back(*staged_duplicate);
                 committed_sequence = std::max(committed_sequence, staged_duplicate->global_sequence);
@@ -447,7 +455,7 @@ public:
         return result;
     }
 
-    /// Returns events at or after a project revision.
+    /// Returns events at or after a global event sequence.
     /// @param project Project identity that scopes this operation.
     /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] core::Result<core::contracts::EventStream> read(const core::ProjectId& project,
@@ -460,9 +468,18 @@ public:
         core::contracts::EventStream stream;
         std::size_t inspected_count{};
         std::uint64_t copied_payload_bytes{};
-        for (const auto& event : records_) {
+        // Append and recovery retain strict global-sequence order, so tail reads should binary-search once rather than
+        // scan unrelated older project history on every incremental retry.
+        const auto first_candidate = std::lower_bound(
+            records_.begin(), records_.end(), from.value,
+            // Compare only the monotonic ordering key to find the first candidate sequence.
+            [](const core::events::EventEnvelope& event, std::uint64_t sequence) {
+                return event.global_sequence < sequence;
+            });
+        for (auto iterator = first_candidate; iterator != records_.end(); ++iterator) {
+            const auto& event = *iterator;
             ++inspected_count;
-            if (event.project == project && event.global_sequence >= from.value) {
+            if (event.project == project) {
                 stream.events.push_back(event);
                 copied_payload_bytes += event.payload.size();
             }

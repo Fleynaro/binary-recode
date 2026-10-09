@@ -28,9 +28,11 @@ set(RECODE_CORE_MODULES
     domain/condition_expression.cppm
     domain/call_target.cppm
     domain/abi_call_endpoints.cppm
+    domain/array_hypothesis.cppm
     domain/type_relations.cppm
     domain/struct_field.cppm
     domain/type_aggregate.cppm
+    domain/type_aggregate_materializer.cppm
     domain/function_candidates.cppm
     domain/abi_register_evidence.cppm
     domain/memory_expression.cppm
@@ -81,6 +83,7 @@ set(RECODE_CORE_MODULES
     events/project_events.cppm
     events/memory_events.cppm
     events/code_events.cppm
+    events/reference_events.cppm
     events/function_events.cppm
     events/symbol_events.cppm
     events/type_events.cppm
@@ -114,7 +117,12 @@ add_library(ReCode::Std ALIAS recode_std)
 target_compile_features(recode_std PUBLIC cxx_std_23)
 
 add_library(recode_core STATIC)
-target_sources(recode_core PRIVATE domain/struct_field_validation.cpp domain/type_aggregate_validation.cpp)
+target_sources(recode_core PRIVATE
+    domain/array_hypothesis_validation.cpp
+    domain/struct_field_validation.cpp
+    domain/type_aggregate_validation.cpp
+    events/reference_events_impl.cpp
+)
 set_property(TARGET recode_core PROPERTY CXX_SCAN_FOR_MODULES ON)
 target_sources(recode_core
     PUBLIC

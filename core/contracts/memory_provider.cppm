@@ -17,6 +17,15 @@ public:
     /// Releases a provider through its contract.
     virtual ~IMemoryProvider() = default;
 
+    /// Returns a stable fingerprint for the exact immutable bytes and mapped-memory view supplied by this provider.
+    /// @return Versioned content fingerprint, or `unsupported` when the provider cannot identify its read view.
+    [[nodiscard]] virtual Result<std::string> content_fingerprint() const {
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "Memory provider does not expose a stable content fingerprint",
+            "Provide a fingerprint for the exact immutable memory view before declaring artifact input currentness."));
+    }
+
     /// Reads exactly `size` bytes at an address or returns a checked error.
     /// @param address Starting address of the requested memory read.
     /// @param size Number of bytes to read.

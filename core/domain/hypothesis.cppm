@@ -204,6 +204,11 @@ struct HypothesisCandidatePage final {
 /// @return Exactly 64 lowercase hexadecimal characters; throws only if OpenSSL cannot provide SHA-256.
 [[nodiscard]] std::string hypothesis_digest_hex(std::string_view canonical_key);
 
+/// Computes the complete SHA-256 digest of a binary byte span without copying it into a text buffer.
+/// @param bytes Exact immutable bytes whose identity is required.
+/// @return Exactly 64 lowercase hexadecimal characters; throws only if OpenSSL cannot provide SHA-256.
+[[nodiscard]] std::string hypothesis_digest_hex(std::span<const std::uint8_t> bytes);
+
 /// Computes the stable 128-bit public ID from the leading 128 bits of the canonical SHA-256 digest.
 /// Stores retain the full canonical key and fail closed if two unequal keys share the truncated identifier.
 /// @param canonical_key Versioned, length-prefixed identity bytes.
@@ -268,6 +273,26 @@ void append_sorted_ids(std::string& destination, std::span<const HypothesisId> i
     return result;
 }
 
+/// Digests original binary input directly so large executable images do not need a temporary string copy.
+/// @param bytes Exact binary view whose full digest is requested.
+/// @return Full lowercase SHA-256 representation, or a runtime error if OpenSSL rejects the operation.
+[[nodiscard]] std::string digest_hex(std::span<const std::uint8_t> bytes) {
+    std::array<unsigned char, 32> digest{};
+    unsigned int digest_size{};
+    if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &digest_size, EVP_sha256(), nullptr) != 1 ||
+        digest_size != digest.size())
+        throw std::runtime_error("OpenSSL could not compute the required SHA-256 hypothesis digest");
+
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string result;
+    result.reserve(digest.size() * 2U);
+    for (const auto byte : digest) {
+        result.push_back(digits[byte >> 4U]);
+        result.push_back(digits[byte & 0x0fU]);
+    }
+    return result;
+}
+
 /// Removes duplicate evidence IDs and orders the remaining values by their stable serialized IDs.
 /// @param ids Caller-provided collection whose order and repetitions have no derivation semantics.
 void canonicalize_ids(std::vector<HypothesisId>& ids) {
@@ -295,6 +320,13 @@ std::string canonical_hypothesis_key(const HypothesisIdentity& identity) {
 /// @return Exactly 64 lowercase hexadecimal characters.
 std::string hypothesis_digest_hex(std::string_view canonical_key) {
     return hypothesis_detail::digest_hex(canonical_key);
+}
+
+/// Exposes the full SHA-256 value for raw immutable binary data without converting it to a string first.
+/// @param bytes Exact source bytes owned by the caller's immutable provider.
+/// @return Exactly 64 lowercase hexadecimal characters.
+std::string hypothesis_digest_hex(std::span<const std::uint8_t> bytes) {
+    return hypothesis_detail::digest_hex(bytes);
 }
 
 /// Truncates a full SHA-256 digest only after its canonical input has been versioned and framed.

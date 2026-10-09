@@ -8,6 +8,7 @@ export module analyzer_pdb_universal_tests;
 
 import analyzer_pdb_universal;
 import analyzer_test_support;
+import pe_loader;
 import std;
 
 namespace {
@@ -52,6 +53,74 @@ TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     EXPECT_EQ(global->kind, "data");
     EXPECT_EQ(global->section, 3U);
     EXPECT_EQ(global->offset, 0U);
+}
+
+/// Builds one validated debug-directory fixture so the public identity checker receives the same value shape as PE parsing.
+/// @param signature Four-byte CodeView record signature, such as `RSDS` or `NB10`.
+/// @param identifier Raw RSDS GUID bytes or NB10 timestamp-and-age bytes.
+/// @param age CodeView age paired with the selected identifier.
+/// @return Valid CodeView debug entry suitable for identity matching tests.
+[[nodiscard]] pe::DebugDirectoryEntry code_view_entry(std::string signature, std::vector<std::uint8_t> identifier,
+                                                       std::uint32_t age) {
+    pe::CodeViewInfo info;
+    info.signature = std::move(signature);
+    info.identifier = std::move(identifier);
+    info.age = age;
+    info.valid = true;
+    pe::DebugDirectoryEntry entry;
+    entry.type = pe::DebugType::code_view;
+    entry.code_view = std::move(info);
+    return entry;
+}
+
+/// Verifies RSDS GUID and age must both match and malformed/missing PE identity evidence fails closed.
+TEST(PdbUniversal, RequiresExactRsdsGuidAndAgeMatch) {
+    const auto parsed = recode::pdb::universal::PdbReader::parse(fixture_path());
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    std::vector<std::uint8_t> guid(parsed->identity.guid.begin(), parsed->identity.guid.end());
+    const auto matching = code_view_entry("RSDS", guid, parsed->identity.age);
+    ASSERT_TRUE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&matching, 1U}));
+
+    auto wrong_age = matching;
+    ++wrong_age.code_view->age;
+    EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&wrong_age, 1U}));
+    auto wrong_guid = matching;
+    wrong_guid.code_view->identifier.front() ^= 0x01U;
+    EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&wrong_guid, 1U}));
+    EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, {}));
+}
+
+/// Verifies the older NB10 format matches its little-endian timestamp signature and age pair exactly.
+TEST(PdbUniversal, RequiresExactNb10SignatureAndAgeMatch) {
+    recode::pdb::universal::PdbIdentity identity;
+    identity.signature = 0x78563412U;
+    identity.age = 7U;
+    const auto matching = code_view_entry("NB10", {0x12U, 0x34U, 0x56U, 0x78U, 0x07U, 0x00U, 0x00U, 0x00U}, 7U);
+    EXPECT_TRUE(recode::pdb::universal::validate_pe_code_view_identity(identity, std::span{&matching, 1U}));
+
+    auto wrong_signature = matching;
+    wrong_signature.code_view->identifier[0] ^= 0x01U;
+    EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(identity,
+                                                                        std::span{&wrong_signature, 1U}));
+}
+
+/// Verifies malformed, unsupported, or parser-invalid PE CodeView records cannot authorize PDB symbol application.
+TEST(PdbUniversal, RejectsMalformedAndUnsupportedCodeViewIdentity) {
+    const auto parsed = recode::pdb::universal::PdbReader::parse(fixture_path());
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    const std::vector<std::uint8_t> guid(parsed->identity.guid.begin(), parsed->identity.guid.end());
+
+    const auto truncated = code_view_entry("RSDS", std::vector<std::uint8_t>(guid.begin(), guid.end() - 1),
+                                           parsed->identity.age);
+    EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&truncated, 1U}));
+
+    const auto unsupported = code_view_entry("GUID", guid, parsed->identity.age);
+    EXPECT_FALSE(
+        recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&unsupported, 1U}));
+
+    auto invalid = code_view_entry("RSDS", guid, parsed->identity.age);
+    invalid.code_view->valid = false;
+    EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&invalid, 1U}));
 }
 
 /// Verifies that LF_MFUNCTION records retain class receiver identity and explicit arguments for snapshot ABI recovery.
@@ -120,6 +189,7 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     recode::analyzer::PdbUniversalAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
+    // The real PE/PDB fixture pair proves the analyzer admits records only after exact CodeView identity validation.
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "pdb_universal_compute");
@@ -132,6 +202,19 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_EQ(global->address, 0x140003000ULL);
     ASSERT_FALSE(context.bookmarks().empty());
     EXPECT_NE(context.bookmarks().back().comment.find("PDB Loaded: 4d1a0d5b"), std::string::npos);
+}
+
+/// Verifies a valid but unrelated PDB is rejected before it can contribute symbols or an identity bookmark.
+TEST(PdbUniversal, RejectsMismatchedPeCodeViewIdentityBeforeApplyingRecords) {
+    auto context = recode::analyzer::tests::load_fixture("pdb_msdia");
+    context.options().pdb_universal = true;
+    context.options().pdb_path = fixture_path();
+    recode::analyzer::PdbUniversalAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+
+    EXPECT_THROW(analyzer.analyze(context, {}, cancellation), std::runtime_error);
+    EXPECT_TRUE(context.pdb_symbols().empty());
+    EXPECT_TRUE(context.bookmarks().empty());
 }
 
 /// Verifies a focused procedure filter excludes unrelated code while preserving global PDB name records.
