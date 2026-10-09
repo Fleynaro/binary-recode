@@ -1,6 +1,7 @@
 export module analyzer_shared_return_calls;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the Shared Return Calls analyzer declaration and implementation.
@@ -16,6 +17,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Reports whether a reference is one of the jump categories considered by Ghidra.
@@ -136,27 +138,91 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
     // Ghidra/Features/Base/src/main/java/ghidra/app/cmd/analysis/SharedReturnAnalysisCmd.java
     // Relevant methods: added(), processFunctionJumpReferences(), getJumpRefsToFunction(),
     // getSingleFlowReferenceFrom(), and the contiguous-function scan.
+    telemetry::Span span{"analyzer.shared_return_calls", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().shared_return_calls);
+    span.attribute("recode.analyzer.assume_contiguous_functions_only",
+                   context.options().shared_return_assume_contiguous_functions_only);
+    span.attribute("recode.analyzer.allow_conditional_jumps",
+                   context.options().shared_return_allow_conditional_jumps);
+    span.attribute("recode.analyzer.reference_count", static_cast<std::int64_t>(context.references().size()));
+    span.attribute("recode.analyzer.function_count", static_cast<std::int64_t>(context.functions().size()));
+    const auto count_call_return_overrides = [&] {
+        return static_cast<std::size_t>(std::count_if(context.references().begin(), context.references().end(),
+                                                     [](const Reference& reference) {
+                                                         return reference.flow_override == FlowOverride::call_return;
+                                                     }));
+    };
+    const auto overrides_before = count_call_return_overrides();
+    const auto functions_before = context.functions().size();
+    std::size_t jumps_inspected{};
+    std::size_t direct_jumps{};
+    std::size_t conditional_jumps{};
+    std::size_t computed_jumps{};
+    std::size_t contiguous_passes{};
+    bool cancelled = false;
     if (!context.options().shared_return_calls) {
+        span.result("disabled");
         return;
     }
     std::vector<Reference> jumps;
     for (const auto& reference : context.references()) {
         if (is_jump_reference(reference.kind)) {
             jumps.push_back(reference);
+            ++jumps_inspected;
+            direct_jumps += reference.kind == ReferenceKind::unconditional_jump ? 1U : 0U;
+            conditional_jumps += reference.kind == ReferenceKind::conditional_jump ? 1U : 0U;
+            computed_jumps += reference.kind == ReferenceKind::computed_jump ? 1U : 0U;
         }
     }
     for (const auto& jump : jumps) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
         process_jump_to_function(context, jump, cancellation);
     }
     // The Java default assumes contiguous functions, but still requires a known
     // function boundary before it creates a missing target. This pass mirrors that
     // conservative above/below-function scan without inventing targets in gaps.
-    if (context.options().shared_return_assume_contiguous_functions_only) {
+    if (!cancelled && context.options().shared_return_assume_contiguous_functions_only) {
+        contiguous_passes = 1U;
         discover_contiguous_targets(context, cancellation);
+        cancelled = cancellation.is_cancelled();
     }
+    const auto overrides_after = count_call_return_overrides();
+    const auto functions_after = context.functions().size();
+    span.attribute("recode.analyzer.jump_references_inspected", static_cast<std::int64_t>(jumps_inspected));
+    span.attribute("recode.analyzer.direct_jump_count", static_cast<std::int64_t>(direct_jumps));
+    span.attribute("recode.analyzer.conditional_jump_count", static_cast<std::int64_t>(conditional_jumps));
+    span.attribute("recode.analyzer.computed_jump_count", static_cast<std::int64_t>(computed_jumps));
+    span.attribute("recode.analyzer.call_return_overrides_before", static_cast<std::int64_t>(overrides_before));
+    span.attribute("recode.analyzer.call_return_overrides_after", static_cast<std::int64_t>(overrides_after));
+    span.attribute("recode.analyzer.call_return_overrides_added",
+                   static_cast<std::int64_t>(overrides_after) - static_cast<std::int64_t>(overrides_before));
+    span.attribute("recode.analyzer.functions_before", static_cast<std::int64_t>(functions_before));
+    span.attribute("recode.analyzer.functions_after", static_cast<std::int64_t>(functions_after));
+    span.attribute("recode.analyzer.contiguous_discovery_passes", static_cast<std::int64_t>(contiguous_passes));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled"
+                         : overrides_after != overrides_before || functions_after != functions_before
+                             ? "shared_return_facts_added"
+                             : "no_eligible_jumps";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : overrides_after != overrides_before || functions_after != functions_before
+                                   ? telemetry::Severity::info
+                                   : telemetry::Severity::debug,
+                   "analyzer", "Shared-return analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.jump_references_inspected",
+                                               static_cast<std::int64_t>(jumps_inspected)},
+                              telemetry::Field{"recode.analyzer.call_return_overrides_added",
+                                               static_cast<std::int64_t>(overrides_after) -
+                                                   static_cast<std::int64_t>(overrides_before)},
+                              telemetry::Field{"recode.analyzer.functions_created",
+                                               static_cast<std::int64_t>(functions_after) -
+                                                   static_cast<std::int64_t>(functions_before)}});
 }
 
 } // namespace recode::analyzer

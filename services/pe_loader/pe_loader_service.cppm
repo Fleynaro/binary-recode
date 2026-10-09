@@ -126,6 +126,10 @@ public:
         span.attribute("recode.pe.import_count", static_cast<std::int64_t>(result->details.imports.size()));
         span.attribute("recode.pe.export_count", static_cast<std::int64_t>(result->exported_symbols.size()));
         span.attribute("recode.pe.relocation_count", static_cast<std::int64_t>(result->relocations.size()));
+        span.attribute("recode.pe.imported_symbol_count", static_cast<std::int64_t>(result->imported_symbols.size()));
+        span.attribute("recode.pe.parse_status",
+                       result->status == core::contracts::PeParseStatus::partial ? "partial" : "complete");
+        span.attribute("recode.pe.entry_point_rva", hex_value(result->details.entry_point_rva));
         span.result("ok");
         if (result->status == core::contracts::PeParseStatus::partial) {
             telemetry::log(telemetry::Severity::warning, "pe_loader", "PE image was loaded with partial metadata",
@@ -259,18 +263,36 @@ private:
 
     /// Converts PE memory blocks to address-space-aware core regions.
     [[nodiscard]] static std::vector<core::MemoryRegion> make_regions(const pe::LoadedPeImage& image) {
+        telemetry::Span span{"pe_loader.materialize_regions", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "pe_loader"};
         std::vector<core::MemoryRegion> regions;
         std::size_t ordinal{};
+        std::size_t skipped_empty{};
+        std::size_t initialized_regions{};
+        std::size_t executable_regions{};
+        std::uint64_t mapped_bytes{};
         for (const auto& source : image.memory_regions()) {
-            if (source.size == 0)
+            if (source.size == 0) {
+                ++skipped_empty;
                 continue;
+            }
             const core::Address start{core::AddressSpaceId{"ram"}, source.start};
             const core::Address end{core::AddressSpaceId{"ram"}, source.start + source.size - 1};
             regions.push_back(core::MemoryRegion{
                 core::EntityId{core::make_identifier("memory", ordinal++)}, core::AddressRange{start, end}, source.name,
                 core::MemoryPermissions{source.readable, source.writable, source.executable}, source.initialized,
                 source.headers, true, std::nullopt, "pe_loader"});
+            initialized_regions += source.initialized ? 1U : 0U;
+            executable_regions += source.executable ? 1U : 0U;
+            mapped_bytes += source.size;
         }
+        span.attribute("recode.pe.source_region_count", static_cast<std::int64_t>(image.memory_regions().size()));
+        span.attribute("recode.pe.materialized_region_count", static_cast<std::int64_t>(regions.size()));
+        span.attribute("recode.pe.skipped_empty_region_count", static_cast<std::int64_t>(skipped_empty));
+        span.attribute("recode.pe.initialized_region_count", static_cast<std::int64_t>(initialized_regions));
+        span.attribute("recode.pe.executable_region_count", static_cast<std::int64_t>(executable_regions));
+        span.attribute("recode.pe.mapped_region_bytes", static_cast<std::int64_t>(mapped_bytes));
+        span.result("materialized");
         return regions;
     }
 
@@ -280,22 +302,39 @@ private:
     /// @return Generic load facts with exact source SHA-256 and size, or a conflict for false caller metadata.
     [[nodiscard]] static core::Result<core::contracts::PeLoadResult> make_result(core::BinaryArtifact artifact,
                                                                                  const pe::LoadedPeImage& image) {
+        telemetry::Span span{"pe_loader.materialize_facts", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "pe_loader"};
         const auto& source_bytes = image.file_bytes();
         const auto source_size = static_cast<std::uint64_t>(source_bytes.size());
         const auto source_digest = core::hypothesis_digest_hex(std::span<const std::uint8_t>{source_bytes});
         // Caller-provided identity is a pinned assertion; reject it when the parsed bytes disagree instead of
         // silently replacing evidence that may identify an expected project input.
         if ((artifact.byte_size != 0U && artifact.byte_size != source_size) ||
-            (!artifact.sha256.empty() && artifact.sha256 != source_digest))
+            (!artifact.sha256.empty() && artifact.sha256 != source_digest)) {
+            span.attribute("recode.pe.source_byte_size", static_cast<std::int64_t>(source_size));
+            span.attribute("recode.pe.supplied_byte_size_present", artifact.byte_size != 0U);
+            span.attribute("recode.pe.supplied_sha256_present", !artifact.sha256.empty());
+            span.fail("PE source identity conflicts with supplied artifact metadata");
+            span.result("artifact_identity_conflict");
+            telemetry::log(telemetry::Severity::error, "pe_loader",
+                           "PE source identity conflicts with supplied artifact metadata",
+                           std::array{telemetry::Field{"recode.error.code", std::string{"conflict"}},
+                                      telemetry::Field{"recode.pe.source_byte_size",
+                                                       static_cast<std::int64_t>(source_size)},
+                                      telemetry::Field{"recode.pe.supplied_sha256_present",
+                                                       !artifact.sha256.empty()}});
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict,
                 "PE source bytes do not match the supplied primary-artifact identity",
                 "Restore the artifact bytes named by the project or update the project input before loading."));
+        }
 
         // A missing digest is completed from the same immutable byte owner used by this parser result, so promoted
         // analysis and all later hypotheses can bind to a content-addressed resource.
         artifact.byte_size = source_size;
         artifact.sha256 = source_digest;
+        span.attribute("recode.pe.source_byte_size", static_cast<std::int64_t>(source_size));
+        span.attribute("recode.pe.source_sha256_present", !artifact.sha256.empty());
         core::contracts::PeLoadResult result;
         result.artifact = std::move(artifact);
         result.memory_regions = make_regions(image);
@@ -303,49 +342,91 @@ private:
         result.details.image_base = image.optional_header().image_base;
         result.details.entry_point_rva = image.optional_header().address_of_entry_point;
         result.details.image_size = image.image_size();
-        for (const auto& descriptor : image.imports())
-            for (const auto& symbol : descriptor.symbols)
-                result.details.imports.push_back(descriptor.dll_name + "!" + symbol.name);
-        for (const auto& symbol : image.exported_symbols()) {
-            if (symbol.name) {
+        std::size_t forwarded_exports{};
+        {
+            telemetry::Span imports_span{"pe_loader.materialize_imports", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "pe_loader"};
+            std::size_t named_imports{};
+            std::size_t ordinal_imports{};
+            std::size_t import_ordinal{};
+            for (const auto& descriptor : image.imports()) {
+                for (const auto& symbol : descriptor.symbols) {
+                    result.details.imports.push_back(descriptor.dll_name + "!" + symbol.name);
+                    ordinal_imports += symbol.imported_by_ordinal ? 1U : 0U;
+                    named_imports += symbol.imported_by_ordinal ? 0U : 1U;
+                    const auto name =
+                        symbol.name.empty() ? "ordinal-" + std::to_string(symbol.ordinal.value_or(0)) : symbol.name;
+                    result.imported_symbols.push_back(
+                        core::Symbol{core::EntityId{core::make_identifier("import", import_ordinal++)},
+                                     core::Address{core::AddressSpaceId{"ram"}, symbol.iat_slot_va},
+                                     descriptor.dll_name + "!" + name, name, descriptor.dll_name,
+                                     core::SymbolKind::external, true, core::SymbolSource::import, 0, std::nullopt});
+                }
+            }
+            imports_span.attribute("recode.pe.import_module_count", static_cast<std::int64_t>(image.imports().size()));
+            imports_span.attribute("recode.pe.import_symbol_count", static_cast<std::int64_t>(result.imported_symbols.size()));
+            imports_span.attribute("recode.pe.import_named_symbol_count", static_cast<std::int64_t>(named_imports));
+            imports_span.attribute("recode.pe.import_ordinal_symbol_count", static_cast<std::int64_t>(ordinal_imports));
+            imports_span.result(result.imported_symbols.empty() ? "no_imports" : "materialized");
+        }
+        {
+            telemetry::Span exports_span{"pe_loader.materialize_exports", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "pe_loader"};
+            std::size_t named_exports{};
+            std::size_t executable_exports{};
+            std::size_t data_exports{};
+            std::size_t ordinal_only_exports{};
+            for (const auto& symbol : image.exported_symbols()) {
+                forwarded_exports += symbol.forwarded ? 1U : 0U;
+                if (!symbol.name) {
+                    ++ordinal_only_exports;
+                    continue;
+                }
+                ++named_exports;
                 result.details.exports.push_back(*symbol.name);
                 // PE export tables also contain data objects; the executable mapping identifies code while a
-                // forwarder remains a function even though its target RVA points into a string in the export table.
+                // forwarder remains a function even though its target RVA points into the export-table string.
                 const auto symbol_kind = symbol.forwarded || image.is_executable(symbol.address_va)
                                              ? core::SymbolKind::function
                                              : core::SymbolKind::data;
+                executable_exports += symbol_kind == core::SymbolKind::function ? 1U : 0U;
+                data_exports += symbol_kind == core::SymbolKind::data ? 1U : 0U;
                 result.exported_symbols.push_back(
                     core::Symbol{core::EntityId{core::make_identifier("export", symbol.ordinal)},
-                                 core::Address{core::AddressSpaceId{"ram"}, symbol.address_va},
-                                 {},
-                                 *symbol.name,
-                                 {},
-                                 symbol_kind,
-                                 true,
-                                 core::SymbolSource::default_name,
-                                 0,
-                                 std::nullopt});
+                                 core::Address{core::AddressSpaceId{"ram"}, symbol.address_va}, {}, *symbol.name, {},
+                                 symbol_kind, true, core::SymbolSource::default_name, 0, std::nullopt});
             }
+            exports_span.attribute("recode.pe.export_count", static_cast<std::int64_t>(image.exported_symbols().size()));
+            exports_span.attribute("recode.pe.export_named_count", static_cast<std::int64_t>(named_exports));
+            exports_span.attribute("recode.pe.export_ordinal_only_count", static_cast<std::int64_t>(ordinal_only_exports));
+            exports_span.attribute("recode.pe.export_forwarded_count", static_cast<std::int64_t>(forwarded_exports));
+            exports_span.attribute("recode.pe.export_function_count", static_cast<std::int64_t>(executable_exports));
+            exports_span.attribute("recode.pe.export_data_count", static_cast<std::int64_t>(data_exports));
+            exports_span.result(named_exports == 0U ? "no_named_exports" : "materialized");
         }
-        std::size_t import_ordinal{};
-        for (const auto& descriptor : image.imports())
-            for (const auto& symbol : descriptor.symbols) {
-                const auto name =
-                    symbol.name.empty() ? "ordinal-" + std::to_string(symbol.ordinal.value_or(0)) : symbol.name;
-                result.imported_symbols.push_back(
-                    core::Symbol{core::EntityId{core::make_identifier("import", import_ordinal++)},
-                                 core::Address{core::AddressSpaceId{"ram"}, symbol.iat_slot_va},
-                                 descriptor.dll_name + "!" + name, name, descriptor.dll_name,
-                                 core::SymbolKind::external, true, core::SymbolSource::import, 0, std::nullopt});
+        {
+            telemetry::Span relocation_span{"pe_loader.materialize_relocations", telemetry::current_operation_id(),
+                                            telemetry::SpanKind::internal, "pe_loader"};
+            const auto relocation_width = image.optional_header().pe32_plus ? 8U : 4U;
+            for (const auto& block : image.relocations()) {
+                for (const auto& entry : block.entries) {
+                    result.relocations.push_back(
+                        core::Relocation{core::Address{core::AddressSpaceId{"ram"}, entry.target_va}, relocation_width,
+                                         "IMAGE_REL_BASED_" + std::to_string(entry.type), 0, "pe_loader"});
+                }
             }
-        const auto relocation_width = image.optional_header().pe32_plus ? 8U : 4U;
-        for (const auto& block : image.relocations())
-            for (const auto& entry : block.entries)
-                result.relocations.push_back(
-                    core::Relocation{core::Address{core::AddressSpaceId{"ram"}, entry.target_va}, relocation_width,
-                                     "IMAGE_REL_BASED_" + std::to_string(entry.type), 0, "pe_loader"});
+            relocation_span.attribute("recode.pe.relocation_block_count",
+                                      static_cast<std::int64_t>(image.relocations().size()));
+            relocation_span.attribute("recode.pe.relocation_entry_count",
+                                      static_cast<std::int64_t>(result.relocations.size()));
+            relocation_span.attribute("recode.pe.relocation_pointer_width_bytes",
+                                      static_cast<std::int64_t>(relocation_width));
+            relocation_span.result(result.relocations.empty() ? "no_relocations" : "materialized");
+        }
         // The display label is intentionally human-readable (`AMD64 / x86-64`), so select the SLA language from
         // the stable COFF machine enum rather than comparing display text to a canonical architecture token.
+        telemetry::Span architecture_span{"pe_loader.materialize_architecture", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "pe_loader"};
         switch (image.coff_header().machine) {
             case pe::Machine::amd64:
                 // AMD64 PE images use the little-endian 64-bit x86 Sleigh language used by the loaded decoder.
@@ -369,9 +450,34 @@ private:
             core::AddressSpaceDescriptor{core::AddressSpaceId{"ram"}, core::AddressSpaceKind::ram,
                                          static_cast<std::uint32_t>(result.architecture.pointer_size * 8U), 1,
                                          result.architecture.pointer_size, false, false, true});
+        architecture_span.attribute("recode.pe.machine", result.details.machine);
+        architecture_span.attribute("recode.pe.sleigh_language", result.architecture.language_id);
+        architecture_span.attribute("recode.pe.compiler_spec", result.architecture.compiler_spec_id);
+        architecture_span.attribute("recode.pe.pointer_width_bytes", static_cast<std::int64_t>(result.architecture.pointer_size));
+        architecture_span.result(result.architecture.language_id.starts_with("unknown") ? "unsupported_machine"
+                                                                                         : "selected");
         result.status =
             image.is_partial() ? core::contracts::PeParseStatus::partial : core::contracts::PeParseStatus::complete;
+        span.attribute("recode.pe.machine", result.details.machine);
+        span.attribute("recode.pe.pointer_width_bytes", static_cast<std::int64_t>(result.architecture.pointer_size));
+        span.attribute("recode.pe.import_module_count", static_cast<std::int64_t>(image.imports().size()));
+        span.attribute("recode.pe.import_symbol_count", static_cast<std::int64_t>(result.imported_symbols.size()));
+        span.attribute("recode.pe.export_count", static_cast<std::int64_t>(image.exported_symbols().size()));
+        span.attribute("recode.pe.forwarded_export_count", static_cast<std::int64_t>(forwarded_exports));
+        span.attribute("recode.pe.relocation_count", static_cast<std::int64_t>(result.relocations.size()));
+        span.attribute("recode.pe.region_count", static_cast<std::int64_t>(result.memory_regions.size()));
+        span.attribute("recode.pe.entry_point_rva", hex_value(result.details.entry_point_rva));
+        span.result("materialized");
         return result;
+    }
+
+    /// Renders an address or relative virtual address in a readable stable form.
+    /// @param value Unsigned value to render without exposing any file path or payload bytes.
+    /// @return A lowercase `0x`-prefixed hexadecimal string.
+    [[nodiscard]] static std::string hex_value(std::uint64_t value) {
+        std::ostringstream stream;
+        stream << "0x" << std::hex << std::nouppercase << value;
+        return stream.str();
     }
 };
 

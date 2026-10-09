@@ -1,6 +1,7 @@
 export module analyzer_function_start_search;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the six delayed Function Start Search phase declarations and implementations.
@@ -52,7 +53,72 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
+
+/// Captures only aggregate listing state needed to describe Function Start phase effects.
+struct FunctionStartSnapshot {
+    /// Number of addresses retained for a later Function Start phase.
+    std::size_t pending_candidates{};
+    /// Number of addresses with candidate validity/action properties attached.
+    std::size_t candidate_properties{};
+    /// Number of known function bodies at snapshot time.
+    std::size_t functions{};
+    /// Number of decoded instructions at snapshot time.
+    std::size_t instructions{};
+    /// Number of reference records at snapshot time.
+    std::size_t references{};
+};
+
+/// Reads aggregate state without retaining references across analyzer mutations.
+/// @param context Current mutable analysis state whose candidate and listing totals are observed.
+/// @return A value snapshot that can be compared after one Function Start phase.
+[[nodiscard]] FunctionStartSnapshot capture_function_start_snapshot(const AnalysisContext& context) {
+    return {context.potential_function_starts().size(), context.potential_function_properties().size(),
+            context.functions().size(), context.instructions().size(), context.references().size()};
+}
+
+/// Records phase-level state deltas and a bounded lifecycle log for one Function Start phase.
+/// @param span Active phase span that receives aggregate inputs, outputs, cancellation, and outcome.
+/// @param phase Stable low-cardinality phase identifier used in the structured log.
+/// @param before State snapshot captured immediately before the phase runs.
+/// @param after State snapshot captured after normal completion or cooperative cancellation.
+/// @param cancelled Whether the analyzer's cancellation token was set at phase exit.
+void finish_function_start_phase(telemetry::Span& span, std::string_view phase,
+                                 const FunctionStartSnapshot& before, const FunctionStartSnapshot& after,
+                                 bool cancelled) {
+    span.attribute("recode.analyzer.pending_candidates_before", static_cast<std::int64_t>(before.pending_candidates));
+    span.attribute("recode.analyzer.pending_candidates_after", static_cast<std::int64_t>(after.pending_candidates));
+    span.attribute("recode.analyzer.candidate_properties_before",
+                   static_cast<std::int64_t>(before.candidate_properties));
+    span.attribute("recode.analyzer.candidate_properties_after",
+                   static_cast<std::int64_t>(after.candidate_properties));
+    span.attribute("recode.analyzer.functions_before", static_cast<std::int64_t>(before.functions));
+    span.attribute("recode.analyzer.functions_after", static_cast<std::int64_t>(after.functions));
+    span.attribute("recode.analyzer.instructions_before", static_cast<std::int64_t>(before.instructions));
+    span.attribute("recode.analyzer.instructions_after", static_cast<std::int64_t>(after.instructions));
+    span.attribute("recode.analyzer.references_before", static_cast<std::int64_t>(before.references));
+    span.attribute("recode.analyzer.references_after", static_cast<std::int64_t>(after.references));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled"
+                                   : (before.pending_candidates != after.pending_candidates ||
+                                      before.candidate_properties != after.candidate_properties ||
+                                      before.functions != after.functions || before.instructions != after.instructions ||
+                                      before.references != after.references)
+                                         ? "state_changed"
+                                         : "no_state_change";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : std::string_view{outcome} == "state_changed" ? telemetry::Severity::info
+                                                                             : telemetry::Severity::debug,
+                   "analyzer", "Function Start phase completed",
+                   std::array{telemetry::Field{"recode.analyzer.phase", std::string{phase}},
+                              telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.pending_candidates_after",
+                                               static_cast<std::int64_t>(after.pending_candidates)},
+                              telemetry::Field{"recode.analyzer.functions_after",
+                                               static_cast<std::int64_t>(after.functions)}});
+}
 
 /// Stores one masked byte from a Ghidra pattern rule.
 struct MaskedByte {
@@ -676,9 +742,16 @@ void FunctionStartPreAnalyzer::analyze(AnalysisContext& context, std::span<const
     // Ported from Ghidra:
     // Ghidra/Features/BytePatterns/src/main/java/ghidra/app/analyzers/FunctionStartPreFuncAnalyzer.java
     // Relevant method: added(). Candidate state mirrors the original property map.
+    telemetry::Span span{"analyzer.function_start.pre", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto before = capture_function_start_snapshot(context);
+    span.attribute("recode.analyzer.enabled", context.options().function_start_search);
+    span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
     if (context.options().function_start_search) {
         collect_candidates(context, events, cancellation, true);
     }
+    finish_function_start_phase(span, "pre_function", before, capture_function_start_snapshot(context),
+                                cancellation.is_cancelled());
 }
 
 /// Returns the ordinary Function Start Search analyzer contract.
@@ -692,13 +765,22 @@ void FunctionStartAnalyzer::analyze(AnalysisContext& context, std::span<const An
     // Ported from Ghidra:
     // Ghidra/Features/BytePatterns/src/main/java/ghidra/app/analyzers/FunctionStartAnalyzer.java
     // Relevant methods: added(), FunctionStartAction.applyActionToSet(), and checkPreRequisites().
+    telemetry::Span span{"analyzer.function_start.memory_search", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto before = capture_function_start_snapshot(context);
+    span.attribute("recode.analyzer.enabled", context.options().function_start_search);
+    span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
     if (!context.options().function_start_search) {
+        finish_function_start_phase(span, "memory_search", before, capture_function_start_snapshot(context),
+                                    cancellation.is_cancelled());
         return;
     }
     if (context.potential_function_starts().empty()) {
         collect_candidates(context, events, cancellation, false);
     }
     materialize_candidates(context, cancellation);
+    finish_function_start_phase(span, "memory_search", before, capture_function_start_snapshot(context),
+                                cancellation.is_cancelled());
 }
 
 /// Returns the function-constrained Function Start Search contract.
@@ -712,11 +794,17 @@ void FunctionStartFunctionAnalyzer::analyze(AnalysisContext& context, std::span<
     // Ported from Ghidra:
     // Ghidra/Features/BytePatterns/src/main/java/ghidra/app/analyzers/FunctionStartFuncAnalyzer.java
     // Relevant method: added().
+    telemetry::Span span{"analyzer.function_start.function_phase", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto before = capture_function_start_snapshot(context);
+    span.attribute("recode.analyzer.enabled", context.options().function_start_search);
     if (context.options().function_start_search) {
         // FunctionStartFuncAnalyzer intersects the pre-search property map
         // and only rechecks actions declared with validcode="function".
         materialize_candidates(context, cancellation, true, true);
     }
+    finish_function_start_phase(span, "function_added", before, capture_function_start_snapshot(context),
+                                cancellation.is_cancelled());
 }
 
 /// Returns the post-code Function Start Search contract.
@@ -730,9 +818,15 @@ void FunctionStartPostAnalyzer::analyze(AnalysisContext& context, std::span<cons
     // Ported from Ghidra:
     // Ghidra/Features/BytePatterns/src/main/java/ghidra/app/analyzers/FunctionStartPostAnalyzer.java
     // Relevant method: added().
+    telemetry::Span span{"analyzer.function_start.post_code", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto before = capture_function_start_snapshot(context);
+    span.attribute("recode.analyzer.enabled", context.options().function_start_after_code);
     if (context.options().function_start_after_code) {
         materialize_candidates(context, cancellation, true);
     }
+    finish_function_start_phase(span, "after_code", before, capture_function_start_snapshot(context),
+                                cancellation.is_cancelled());
 }
 
 /// Returns the post-data Function Start Search contract.
@@ -746,9 +840,15 @@ void FunctionStartDataPostAnalyzer::analyze(AnalysisContext& context, std::span<
     // Ported from Ghidra:
     // Ghidra/Features/BytePatterns/src/main/java/ghidra/app/analyzers/FunctionStartDataPostAnalyzer.java
     // Relevant method: added().
+    telemetry::Span span{"analyzer.function_start.post_data", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto before = capture_function_start_snapshot(context);
+    span.attribute("recode.analyzer.enabled", context.options().function_start_after_data);
     if (context.options().function_start_after_data) {
         materialize_candidates(context, cancellation, true);
     }
+    finish_function_start_phase(span, "after_data", before, capture_function_start_snapshot(context),
+                                cancellation.is_cancelled());
 }
 
 } // namespace recode::analyzer

@@ -164,6 +164,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::pdb::universal {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Reads little-endian integers from a bounded byte span.
@@ -884,30 +885,79 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
 
 /// Parses PDB identity, TPI declarations, DBI module symbols, and global symbols.
 [[nodiscard]] std::expected<PdbFile, PdbError> parse_pdb(const std::filesystem::path& path) {
-    auto bytes = read_file(path);
-    if (!bytes)
-        return std::unexpected(bytes.error());
-    auto msf = MsfFile::parse(std::move(*bytes));
-    if (!msf)
-        return std::unexpected(msf.error());
+    telemetry::Span reader_span{"analyzer.pdb.reader", telemetry::current_operation_id(),
+                                telemetry::SpanKind::internal, "analyzer"};
+    std::vector<std::uint8_t> bytes;
+    {
+        telemetry::Span file_span{"analyzer.pdb.reader.file_io", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "analyzer"};
+        auto input = read_file(path);
+        if (!input) {
+            file_span.attribute("recode.pdb.error_category", "file_io");
+            file_span.fail("PDB input could not be read");
+            reader_span.attribute("recode.pdb.failure_stage", "file_io");
+            reader_span.fail("PDB input could not be read");
+            return std::unexpected(input.error());
+        }
+        bytes = std::move(*input);
+        file_span.attribute("recode.pdb.input_bytes", static_cast<std::int64_t>(bytes.size()));
+        file_span.result("read");
+    }
+    const auto input_size = bytes.size();
+    std::expected<MsfFile, PdbError> msf = std::unexpected(error("MSF stage was not completed"));
+    {
+        telemetry::Span msf_span{"analyzer.pdb.reader.msf_directory", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "analyzer"};
+        msf = MsfFile::parse(std::move(bytes));
+        if (!msf) {
+            msf_span.attribute("recode.pdb.error_category", "msf_container");
+            msf_span.fail("PDB MSF container or stream directory is invalid");
+            reader_span.attribute("recode.pdb.failure_stage", "msf_directory");
+            reader_span.fail("PDB MSF container or stream directory is invalid");
+            return std::unexpected(msf.error());
+        }
+        msf_span.result("streams_materialized");
+    }
     const auto info = msf->stream(1U);
     const auto tpi = msf->stream(2U);
     const auto dbi = msf->stream(3U);
-    if (!info || info->size() < 28U || !tpi || !dbi)
+    if (!info || info->size() < 28U || !tpi || !dbi) {
+        reader_span.attribute("recode.pdb.failure_stage", "required_stream_validation");
+        reader_span.fail("PDB is missing a required metadata stream");
         return std::unexpected(error("PDB is missing the required PDB, TPI, or DBI stream"));
+    }
     ByteReader info_reader(*info);
     const auto version = info_reader.u32();
     const auto signature = info_reader.u32();
     const auto age = info_reader.u32();
     const auto guid_bytes = info_reader.bytes(16U);
-    if (!version || !signature || !age || !guid_bytes)
+    if (!version || !signature || !age || !guid_bytes) {
+        reader_span.attribute("recode.pdb.failure_stage", "identity_stream");
+        reader_span.fail("PDB identity stream is truncated");
         return std::unexpected(error("PDB identity stream is truncated"));
+    }
     PdbFile file;
     file.identity.version = *version;
     file.identity.signature = *signature;
     file.identity.age = *age;
     std::copy(guid_bytes->begin(), guid_bytes->end(), file.identity.guid.begin());
-    auto type_nodes = parse_types(*tpi);
+    std::expected<std::map<std::uint32_t, TypeNode>, PdbError> type_nodes =
+        std::unexpected(error("TPI stage was not completed"));
+    {
+        telemetry::Span tpi_span{"analyzer.pdb.reader.tpi", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "analyzer"};
+        tpi_span.attribute("recode.pdb.tpi_bytes", static_cast<std::int64_t>(tpi->size()));
+        type_nodes = parse_types(*tpi);
+        if (!type_nodes) {
+            tpi_span.attribute("recode.pdb.error_category", "tpi_records");
+            tpi_span.fail("PDB TPI records are invalid");
+            reader_span.attribute("recode.pdb.failure_stage", "tpi");
+            reader_span.fail("PDB TPI records are invalid");
+            return std::unexpected(type_nodes.error());
+        }
+        tpi_span.attribute("recode.pdb.type_record_count", static_cast<std::int64_t>(type_nodes->size()));
+        tpi_span.result("parsed");
+    }
     if (!type_nodes)
         return std::unexpected(type_nodes.error());
     std::set<std::uint32_t> visiting;
@@ -951,24 +1001,37 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
         }
         static_cast<void>(index);
     }
+    reader_span.attribute("recode.pdb.type_declaration_count", static_cast<std::int64_t>(file.types.size()));
     std::vector<PdbSymbol> symbols;
-    parse_module_symbols(*dbi, *msf, symbols);
-    if (dbi->size() >= 22U) {
-        const auto symbol_stream =
-            static_cast<std::uint16_t>((*dbi)[20U]) | (static_cast<std::uint16_t>((*dbi)[21U]) << 8U);
-        if (const auto stream = msf->stream(symbol_stream); stream && stream->size() >= 4U)
-            // DBI SymRecordStream is already a sequence of CodeView records; only module streams have a four-byte
-            // signature prefix. Skipping these bytes hid early global data symbols such as S_GDATA32.
-            parse_symbol_records(std::span<const std::uint8_t>(*stream), symbols);
+    {
+        telemetry::Span symbol_span{"analyzer.pdb.reader.symbol_records", telemetry::current_operation_id(),
+                                    telemetry::SpanKind::internal, "analyzer"};
+        symbol_span.attribute("recode.pdb.dbi_bytes", static_cast<std::int64_t>(dbi->size()));
+        parse_module_symbols(*dbi, *msf, symbols);
+        if (dbi->size() >= 22U) {
+            const auto symbol_stream =
+                static_cast<std::uint16_t>((*dbi)[20U]) | (static_cast<std::uint16_t>((*dbi)[21U]) << 8U);
+            if (const auto stream = msf->stream(symbol_stream); stream && stream->size() >= 4U)
+                // DBI SymRecordStream is already a sequence of CodeView records; only module streams have a four-byte
+                // signature prefix. Skipping these bytes hid early global data symbols such as S_GDATA32.
+                parse_symbol_records(std::span<const std::uint8_t>(*stream), symbols);
+        }
+        symbol_span.attribute("recode.pdb.symbol_records_decoded", static_cast<std::int64_t>(symbols.size()));
+        symbol_span.attribute("recode.pdb.function_records_decoded",
+                              static_cast<std::int64_t>(std::count_if(symbols.begin(), symbols.end(),
+                                                                     [](const auto& symbol) { return symbol.function; })));
+        symbol_span.attribute("recode.pdb.data_records_decoded",
+                              static_cast<std::int64_t>(std::count_if(symbols.begin(), symbols.end(),
+                                                                     [](const auto& symbol) { return !symbol.function; })));
+        symbol_span.result("decoded");
     }
+    const auto decoded_symbol_count = symbols.size();
     std::sort(symbols.begin(), symbols.end(), [](const PdbSymbol& left, const PdbSymbol& right) {
         return std::tie(left.section, left.offset, left.name) < std::tie(right.section, right.offset, right.name);
     });
-    symbols.erase(std::unique(symbols.begin(), symbols.end(),
-                              [](const PdbSymbol& left, const PdbSymbol& right) {
-                                  return left.section == right.section && left.offset == right.offset &&
-                                         left.name == right.name;
-                              }),
+    symbols.erase(std::unique(symbols.begin(), symbols.end(), [](const PdbSymbol& left, const PdbSymbol& right) {
+                      return left.section == right.section && left.offset == right.offset && left.name == right.name;
+                  }),
                   symbols.end());
     for (const auto& symbol : symbols)
         if (symbol.function)
@@ -983,6 +1046,19 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
             if (const auto member = member_function_from_nodes(*type_nodes, symbol.type_index))
                 file.member_function_signatures.emplace(symbol.type_index, *member);
     file.symbols = std::move(symbols);
+    reader_span.attribute("recode.pdb.input_bytes", static_cast<std::int64_t>(input_size));
+    reader_span.attribute("recode.pdb.identity_version", static_cast<std::int64_t>(file.identity.version));
+    reader_span.attribute("recode.pdb.identity_age", static_cast<std::int64_t>(file.identity.age));
+    reader_span.attribute("recode.pdb.symbol_count", static_cast<std::int64_t>(file.symbols.size()));
+    reader_span.attribute("recode.pdb.duplicate_symbol_records",
+                          static_cast<std::int64_t>(decoded_symbol_count - file.symbols.size()));
+    reader_span.attribute("recode.pdb.procedure_signature_count",
+                          static_cast<std::int64_t>(file.procedure_signatures.size()));
+    reader_span.attribute("recode.pdb.procedure_abi_signature_count",
+                          static_cast<std::int64_t>(file.procedure_abi_signatures.size()));
+    reader_span.attribute("recode.pdb.member_function_signature_count",
+                          static_cast<std::int64_t>(file.member_function_signatures.size()));
+    reader_span.result("parsed_identity_unverified");
     return file;
 }
 

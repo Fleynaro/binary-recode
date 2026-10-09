@@ -1,6 +1,7 @@
 export module analyzer_windows_pe_x86_propagate_external_parameters;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 // Original source:
@@ -19,6 +20,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Returns whether an instruction is the x86 stack-argument PUSH operation.
@@ -101,26 +103,95 @@ AnalyzerDescriptor WindowsPeX86PropagateExternalParametersAnalyzer::descriptor()
 /// Applies only signatures already represented in the public native function model.
 void WindowsPeX86PropagateExternalParametersAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                                               CancellationToken& cancellation) {
-    if (!context.options().windows_pe_x86_propagate_external_parameters ||
-        (context.image().coff_header().machine != pe::Machine::i386 &&
-         context.image().coff_header().machine != pe::Machine::amd64)) {
+    telemetry::Span span{"analyzer.windows_pe_x86_external_parameters", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto machine = context.image().coff_header().machine;
+    const bool supported_machine = machine == pe::Machine::i386 || machine == pe::Machine::amd64;
+    span.attribute("recode.analyzer.enabled", context.options().windows_pe_x86_propagate_external_parameters);
+    span.attribute("recode.analyzer.machine", pe::machine_name(machine));
+    span.attribute("recode.analyzer.machine_supported", supported_machine);
+    span.attribute("recode.analyzer.instruction_count", static_cast<std::int64_t>(context.instructions().size()));
+    std::size_t external_symbols_inspected{};
+    std::size_t external_functions_with_signatures{};
+    std::size_t matching_call_references{};
+    std::size_t calls_without_signature{};
+    std::size_t references_scanned{};
+    std::size_t evidence_symbols_added{};
+    std::size_t evidence_bookmarks_added{};
+    const auto symbols_before = static_cast<std::size_t>(std::count_if(
+        context.symbols().begin(), context.symbols().end(), [](const auto& symbol) {
+            return symbol.kind == "external_parameter";
+        }));
+    const auto bookmarks_before = static_cast<std::size_t>(std::count_if(
+        context.bookmarks().begin(), context.bookmarks().end(), [](const auto& bookmark) {
+            return bookmark.category == "External Parameter";
+        }));
+    bool cancelled = false;
+    if (!context.options().windows_pe_x86_propagate_external_parameters || !supported_machine) {
+        span.result(!context.options().windows_pe_x86_propagate_external_parameters ? "disabled" : "unsupported_machine");
         return;
     }
     const auto references = context.references();
     for (const auto& external : context.external_symbols()) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++external_symbols_inspected;
         const auto function = context.function_at(external.iat_address);
         if (!function || function->parameters.empty()) {
+            calls_without_signature += function == nullptr ? 0U : 1U;
             continue;
         }
+        ++external_functions_with_signatures;
         for (const auto& reference : references) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            ++references_scanned;
             if (reference.target == external.iat_address) {
+                matching_call_references += is_call_reference_kind(reference.kind) || reference.kind == ReferenceKind::external
+                                                ? 1U
+                                                : 0U;
                 process_reference(context, reference, external, *function);
             }
         }
+        if (cancelled)
+            break;
     }
+    const auto symbols_after = static_cast<std::size_t>(std::count_if(
+        context.symbols().begin(), context.symbols().end(), [](const auto& symbol) {
+            return symbol.kind == "external_parameter";
+        }));
+    const auto bookmarks_after = static_cast<std::size_t>(std::count_if(
+        context.bookmarks().begin(), context.bookmarks().end(), [](const auto& bookmark) {
+            return bookmark.category == "External Parameter";
+        }));
+    evidence_symbols_added = symbols_after - symbols_before;
+    evidence_bookmarks_added = bookmarks_after - bookmarks_before;
+    span.attribute("recode.analyzer.external_symbols_inspected", static_cast<std::int64_t>(external_symbols_inspected));
+    span.attribute("recode.analyzer.external_functions_with_signatures",
+                   static_cast<std::int64_t>(external_functions_with_signatures));
+    span.attribute("recode.analyzer.matching_call_references", static_cast<std::int64_t>(matching_call_references));
+    span.attribute("recode.analyzer.externals_without_signature", static_cast<std::int64_t>(calls_without_signature));
+    span.attribute("recode.analyzer.references_scanned", static_cast<std::int64_t>(references_scanned));
+    span.attribute("recode.analyzer.external_parameter_symbols_total",
+                   static_cast<std::int64_t>(evidence_symbols_added));
+    span.attribute("recode.analyzer.external_parameter_bookmarks_total",
+                   static_cast<std::int64_t>(evidence_bookmarks_added));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled" : evidence_symbols_added != 0U ? "parameter_evidence_available"
+                                                                                 : "no_parameter_evidence";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : evidence_symbols_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                   "analyzer", "External parameter recovery completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.matching_call_references",
+                                               static_cast<std::int64_t>(matching_call_references)},
+                              telemetry::Field{"recode.analyzer.external_parameter_symbols_total",
+                                               static_cast<std::int64_t>(evidence_symbols_added)}});
 }
 
 } // namespace recode::analyzer

@@ -4,6 +4,7 @@
 export module analyzer_windows_resource_reference;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 // Original sources:
@@ -23,6 +24,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Returns a case-insensitive copy of a symbol name.
@@ -440,43 +442,132 @@ AnalyzerDescriptor WindowsResourceReferenceAnalyzer::descriptor() const {
 /// Reproduces the script's resource-family and constant-ID lookup without a decompiler dependency.
 void WindowsResourceReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                                CancellationToken& cancellation) {
+    telemetry::Span span{"analyzer.windows_resource_reference", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().windows_resource_reference);
+    span.attribute("recode.analyzer.resource_tree_present", context.image().resources().has_value());
+    span.attribute("recode.analyzer.machine", pe::machine_name(context.image().coff_header().machine));
+    span.attribute("recode.analyzer.pointer_width_bytes",
+                   static_cast<std::int64_t>(context.image().optional_header().pe32_plus ? 8U : 4U));
+    std::size_t references_inspected{};
+    std::size_t external_calls{};
+    std::size_t external_targets_unresolved{};
+    std::size_t unrecognized_api_families{};
+    std::size_t recognized_resource_apis{};
+    std::size_t argument_recovery_attempts{};
+    std::size_t arguments_unavailable{};
+    std::size_t resource_lookup_attempts{};
+    std::size_t resource_lookup_hits{};
+    std::size_t resource_lookup_misses{};
+    std::size_t data_references_added{};
+    std::size_t symbols_added{};
+    std::size_t bookmarks_added{};
+    std::size_t sample_suppressed{};
+    std::vector<std::string> samples;
+    constexpr std::size_t maximum_samples = 12U;
+    bool cancelled = false;
     if (!context.options().windows_resource_reference || !context.image().resources()) {
+        span.result(!context.options().windows_resource_reference ? "disabled" : "resource_tree_missing");
         return;
     }
     const auto references = context.references();
     for (const auto& reference : references) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++references_inspected;
         if (reference.kind != ReferenceKind::external) {
             continue;
         }
+        ++external_calls;
         const auto* external = external_at(context, reference.target);
         if (!external) {
+            ++external_targets_unresolved;
             continue;
         }
         const auto routine = resource_routine(external->name);
         if (!routine) {
+            ++unrecognized_api_families;
             continue;
         }
+        ++recognized_resource_apis;
+        ++argument_recovery_attempts;
         const auto id = call_argument_constant(context, reference.source, routine->argument_index);
         if (!id) {
+            ++arguments_unavailable;
             continue;
         }
+        ++resource_lookup_attempts;
         const auto target = find_resource(context, routine->family, *id);
         if (!target) {
+            ++resource_lookup_misses;
             continue;
         }
-        static_cast<void>(context.add_reference(Reference{reference.source, *target, ReferenceKind::data, std::nullopt,
-                                                          std::nullopt, FlowOverride::none, true}));
+        ++resource_lookup_hits;
+        data_references_added += context.add_reference(Reference{reference.source, *target, ReferenceKind::data,
+                                                                 std::nullopt, std::nullopt, FlowOverride::none, true})
+                                     ? 1U
+                                     : 0U;
         const std::string symbol_name =
             "Rsrc_" + (routine->family.empty() ? std::string{"resource"} : std::string{routine->family});
-        static_cast<void>(
-            context.add_symbol(SymbolRecord{*target, {}, symbol_name, {}, "windows_resource", false, true}));
+        symbols_added += context.add_symbol(
+                             SymbolRecord{*target, {}, symbol_name, {}, "windows_resource", false, true})
+                             ? 1U
+                             : 0U;
         if (context.options().create_analysis_bookmarks) {
-            static_cast<void>(context.add_bookmark(
-                Bookmark{reference.source, "WindowsResourceReference", "Added Resource Reference"}));
+            bookmarks_added += context.add_bookmark(
+                                   Bookmark{reference.source, "WindowsResourceReference", "Added Resource Reference"})
+                                   ? 1U
+                                   : 0U;
         }
+        if (telemetry::enabled(telemetry::Severity::trace, "analyzer")) {
+            if (samples.size() < maximum_samples) {
+                std::ostringstream sample;
+                sample << "family=" << (routine->family.empty() ? "wildcard" : routine->family) << ";id=" << *id
+                       << ";call=0x" << std::hex << std::nouppercase << reference.source << ";target=0x" << *target;
+                samples.push_back(sample.str());
+            } else {
+                ++sample_suppressed;
+            }
+        }
+    }
+    span.attribute("recode.analyzer.references_inspected", static_cast<std::int64_t>(references_inspected));
+    span.attribute("recode.analyzer.external_calls", static_cast<std::int64_t>(external_calls));
+    span.attribute("recode.analyzer.external_targets_unresolved", static_cast<std::int64_t>(external_targets_unresolved));
+    span.attribute("recode.analyzer.unrecognized_api_families", static_cast<std::int64_t>(unrecognized_api_families));
+    span.attribute("recode.analyzer.recognized_resource_apis", static_cast<std::int64_t>(recognized_resource_apis));
+    span.attribute("recode.analyzer.argument_recovery_attempts", static_cast<std::int64_t>(argument_recovery_attempts));
+    span.attribute("recode.analyzer.arguments_unavailable", static_cast<std::int64_t>(arguments_unavailable));
+    span.attribute("recode.analyzer.resource_lookup_attempts", static_cast<std::int64_t>(resource_lookup_attempts));
+    span.attribute("recode.analyzer.resource_lookup_hits", static_cast<std::int64_t>(resource_lookup_hits));
+    span.attribute("recode.analyzer.resource_lookup_misses", static_cast<std::int64_t>(resource_lookup_misses));
+    span.attribute("recode.analyzer.data_references_added", static_cast<std::int64_t>(data_references_added));
+    span.attribute("recode.analyzer.symbols_added", static_cast<std::int64_t>(symbols_added));
+    span.attribute("recode.analyzer.bookmarks_added", static_cast<std::int64_t>(bookmarks_added));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled" : data_references_added != 0U ? "resources_linked" : "no_resource_matches";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : data_references_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                   "analyzer", "Windows resource reference analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.recognized_resource_apis",
+                                               static_cast<std::int64_t>(recognized_resource_apis)},
+                              telemetry::Field{"recode.analyzer.arguments_unavailable",
+                                               static_cast<std::int64_t>(arguments_unavailable)},
+                              telemetry::Field{"recode.analyzer.data_references_added",
+                                               static_cast<std::int64_t>(data_references_added)}});
+    if (!samples.empty() && telemetry::enabled(telemetry::Severity::trace, "analyzer")) {
+        std::string sample_list;
+        for (const auto& sample : samples) {
+            if (!sample_list.empty()) sample_list.push_back(',');
+            sample_list.append(sample);
+        }
+        telemetry::log(telemetry::Severity::trace, "analyzer", "Capped Windows resource resolution samples",
+                       std::array{telemetry::Field{"recode.analyzer.resource_samples", sample_list},
+                                  telemetry::Field{"recode.analyzer.samples_suppressed",
+                                                   static_cast<std::int64_t>(sample_suppressed)}});
     }
 }
 

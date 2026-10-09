@@ -26,6 +26,86 @@ class AutoAnalysisManager;
 /// independent from the Java database layer.
 export class GHIDRA_ANALYZER_MODULE_EXPORT AnalysisContext final {
 private:
+    /// Keeps aggregate counts for one canonical mutation family while excluding individual addresses and payloads.
+    struct MutationCounts {
+        /// Number of calls reaching this mutation boundary.
+        std::size_t attempted{};
+        /// Number of calls that changed the selected analysis state.
+        std::size_t applied{};
+        /// Number of calls that refined an existing relation without adding a second record.
+        std::size_t merged{};
+        /// Number of calls that found an identical or already-satisfied state.
+        std::size_t duplicate_noop{};
+        /// Number of calls blocked by a stronger source-priority fact.
+        std::size_t superseded_by_priority{};
+        /// Number of calls blocked by an existing code or data range.
+        std::size_t overlap_rejected{};
+        /// Number of calls rejected by validation or missing prerequisites.
+        std::size_t rejected{};
+    };
+
+    /// Commits exactly one bounded result category when a canonical mutation method exits.
+    class MutationScope final {
+    public:
+        /// Starts an aggregate mutation record for one stable artifact family.
+        /// @param context Analysis context whose aggregate counters receive this attempt.
+        /// @param family Stable low-cardinality mutation family name.
+        MutationScope(AnalysisContext& context, std::string_view family) noexcept : context_(context), family_(family) {}
+
+        /// Records the completed outcome without exposing the mutation's payload or address.
+        ~MutationScope() noexcept {
+            context_.record_mutation(family_, outcome_);
+        }
+
+        /// Prevents a mutation record from being counted twice through scope copying.
+        MutationScope(const MutationScope&) = delete;
+
+        /// Prevents a mutation record from being reassigned to another family.
+        MutationScope& operator=(const MutationScope&) = delete;
+
+        /// Selects the terminal result category reported when this mutation method returns.
+        /// @param outcome Stable result category such as applied, merged, duplicate_noop, or rejected.
+        void finish(std::string_view outcome) noexcept {
+            outcome_ = outcome;
+        }
+
+    private:
+        /// Analysis context that owns aggregate mutation totals.
+        AnalysisContext& context_;
+        /// Static family name identifying the canonical mutation boundary.
+        std::string_view family_;
+        /// Terminal result used when this scope leaves its mutation method.
+        std::string_view outcome_{"rejected"};
+    };
+
+    /// Increments aggregate mutation totals and contains allocation failures so telemetry cannot alter analysis.
+    /// @param family Stable low-cardinality artifact family name.
+    /// @param outcome Terminal result category selected by the mutation boundary.
+    void record_mutation(std::string_view family, std::string_view outcome) noexcept {
+        try {
+            auto& counts = mutation_counts_[std::string{family}];
+            ++counts.attempted;
+            if (outcome == "applied") {
+                ++counts.applied;
+            } else if (outcome == "merged") {
+                ++counts.merged;
+            } else if (outcome == "duplicate_noop") {
+                ++counts.duplicate_noop;
+            } else if (outcome == "superseded_by_priority") {
+                ++counts.superseded_by_priority;
+            } else if (outcome == "overlap_rejected") {
+                ++counts.overlap_rejected;
+            } else {
+                ++counts.rejected;
+            }
+        } catch (...) {
+            // Mutation accounting is best-effort and must never change program-analysis behavior.
+        }
+    }
+
+    /// Aggregate counts are differenced by the manager around each analyzer invocation.
+    std::map<std::string, MutationCounts, std::less<>> mutation_counts_;
+
     /// Builds path-independent provenance from the exact compiled decoder selected by the loaded runtime.
     /// @param decoder Already initialized decoder whose immutable compiled-byte identity produced instructions.
     /// @param machine PE machine value that selects the processor-context mode for this analysis.
@@ -656,6 +736,7 @@ public:
 
     /// Adds a decoded instruction supplied by a unit test or an adapter.
     [[nodiscard]] bool define_instruction(sleigh_runtime::Instruction instruction) {
+        MutationScope mutation{*this, "instruction"};
         if (instruction.length == 0 || !instruction_end(instruction.address, instruction.length)) {
             return false;
         }
@@ -663,10 +744,12 @@ public:
         for (const auto& [data_address, data] : data_) {
             const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
             if (data_end && !(instruction_end_address < data_address || instruction.address > *data_end)) {
+                mutation.finish("overlap_rejected");
                 return false;
             }
         }
         if (instructions_.contains(instruction.address)) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         const Address address = instruction.address;
@@ -690,6 +773,7 @@ public:
                 static_cast<void>(add_reference(std::move(fallthrough)));
             }
         }
+        mutation.finish("applied");
         return true;
     }
 
@@ -700,10 +784,12 @@ public:
     /// @return True when the legacy selected map accepts a new function; duplicate proposals are retained but return
     /// false.
     [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {}) {
+        MutationScope mutation{*this, "function"};
         // Ghidra retries thunk/function creation around overlapping-function
         // exceptions.  This guard supplies the equivalent circular-thunk
         // protection for the native recursive target-creation path.
         if (!function_creation_stack_.insert(entry).second) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         const auto cleanup_function = [this, entry](void*) { function_creation_stack_.erase(entry); };
@@ -715,6 +801,7 @@ public:
         // CreateFunctionCmd refuses an entry in the middle of an existing
         // instruction; accepting it would create an invalid offcut function body.
         if (is_instruction_offcut(*this, entry)) {
+            mutation.finish("overlap_rejected");
             return false;
         }
         // CreateFunctionCmd requires a code unit at the requested entry.  The
@@ -768,6 +855,7 @@ public:
             }
         }
         if (new_body.empty() || !new_body.contains(entry)) {
+            mutation.finish("rejected");
             return false;
         }
 
@@ -812,10 +900,12 @@ public:
             function_candidate_proposals_.push_back(FunctionCandidateProposal{
                 entry, proposal_name, proposal_ranges, proposal_instruction_starts, proposal_producer,
                 decoder_identity_, std::move(proposal_instruction_evidence)});
+            record_mutation("function_candidate_proposal", "applied");
         }
         // The second proposal at an occupied entry remains evidence, but changing the legacy selected row here would
         // violate existing clients' one-function-per-entry contract.
         if (entry_already_selected) {
+            mutation.finish("duplicate_noop");
             return false;
         }
 
@@ -876,6 +966,7 @@ public:
             for (auto& [original_entry, original] : original_functions) {
                 functions_.at(original_entry) = std::move(original);
             }
+            mutation.finish("overlap_rejected");
             return false;
         }
 
@@ -889,6 +980,7 @@ public:
             for (auto& [original_entry, original] : original_functions) {
                 functions_.at(original_entry) = std::move(original);
             }
+            mutation.finish("overlap_rejected");
             return false;
         }
 
@@ -911,11 +1003,13 @@ public:
             }
         }
         static_cast<void>(rebuild_function_body(entry));
+        mutation.finish("applied");
         return true;
     }
 
     /// Recomputes body blocks and CFG edges using SimpleBlockModel rules.
     [[nodiscard]] bool rebuild_function_body(Address entry) {
+        MutationScope mutation{*this, "function_body"};
         auto function = functions_.find(entry);
         if (function == functions_.end()) {
             return false;
@@ -1031,12 +1125,16 @@ public:
                              old_simple_blocks != function->second.simple_blocks;
         if (changed) {
             emit(EventKind::function_changed, entry);
+            mutation.finish("applied");
+        } else {
+            mutation.finish("duplicate_noop");
         }
         return changed;
     }
 
     /// Adds one reference unless an identical relation already exists.
     [[nodiscard]] bool add_reference(Reference reference) {
+        MutationScope mutation{*this, "reference"};
         // Ghidra's ReferenceManager keeps a stronger code or symbol reference
         // from being shadowed by a speculative operand result for the same source.
         if (reference.analysis_source) {
@@ -1053,8 +1151,10 @@ public:
                 if (merged_access != stronger->access) {
                     stronger->access = merged_access;
                     emit(EventKind::reference_added, stronger->source);
+                    mutation.finish("merged");
                     return true;
                 }
+                mutation.finish("superseded_by_priority");
                 return false;
             }
         }
@@ -1069,8 +1169,10 @@ public:
                 // A repeated p-code pass can refine the direction of an operand-only reference without duplicating it.
                 duplicate->access = merged_access;
                 emit(EventKind::reference_added, duplicate->source);
+                mutation.finish("merged");
                 return true;
             }
+            mutation.finish("duplicate_noop");
             return false;
         }
         const Address source = reference.source;
@@ -1080,11 +1182,13 @@ public:
             instruction->second.reference_indices.push_back(index);
         }
         emit(EventKind::reference_added, source);
+        mutation.finish("applied");
         return true;
     }
 
     /// Adds one data object unless its address and size already exist.
     [[nodiscard]] bool add_data(DataObject data) {
+        MutationScope mutation{*this, "data"};
         if (data.size == 0) {
             return false;
         }
@@ -1099,6 +1203,7 @@ public:
             const auto instruction_end_address = instruction_end(instruction_address, instruction.instruction.length);
             if (instruction_end_address &&
                 !(end.value() < instruction_address || data.address > *instruction_end_address)) {
+                mutation.finish("overlap_rejected");
                 return false;
             }
         }
@@ -1108,25 +1213,30 @@ public:
             }
             const auto existing_end = checked_add(address, static_cast<std::uint64_t>(existing.size - 1U));
             if (!existing_end || !(end.value() < address || data.address > *existing_end)) {
+                mutation.finish("overlap_rejected");
                 return false;
             }
         }
         if (auto existing = data_.find(data.address); existing != data_.end()) {
             if (existing->second.size >= data.size) {
+                mutation.finish("duplicate_noop");
                 return false;
             }
             existing->second = std::move(data);
             emit(EventKind::data_added, existing->first);
+            mutation.finish("applied");
             return true;
         }
         const Address address = data.address;
         data_.emplace(address, std::move(data));
         emit(EventKind::data_added, address);
+        mutation.finish("applied");
         return true;
     }
 
     /// Adds one recovered string and the corresponding listing data object.
     [[nodiscard]] bool add_string(StringRecord string) {
+        MutationScope mutation{*this, "string"};
         if (string.size == 0 || string.value.empty() || string.character_width == 0) {
             return false;
         }
@@ -1138,6 +1248,7 @@ public:
             return existing.address == string.address && existing.size >= string.size;
         });
         if (duplicate != strings_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         const Address address = string.address;
@@ -1148,6 +1259,7 @@ public:
             return false;
         }
         strings_.push_back(std::move(string));
+        mutation.finish("applied");
         return true;
     }
 
@@ -1155,12 +1267,14 @@ public:
     /// @param symbol Symbol name, namespace, kind, primary intent, and provenance to retain.
     /// @return True when a new symbol record is stored; false for a duplicate identity.
     [[nodiscard]] bool add_symbol(SymbolRecord symbol) {
+        MutationScope mutation{*this, "symbol"};
         const auto duplicate = std::find_if(symbols_.begin(), symbols_.end(), [&](const SymbolRecord& existing) {
             return existing.address == symbol.address && existing.demangled_name == symbol.demangled_name &&
                    existing.kind == symbol.kind;
         });
         if (duplicate != symbols_.end()) {
             if (symbol_source_priority(symbol.source) <= symbol_source_priority(duplicate->source)) {
+                mutation.finish("superseded_by_priority");
                 return false;
             }
             // A later reliable import can strengthen an existing record without creating a duplicate label.
@@ -1175,6 +1289,7 @@ public:
                 duplicate->primary = true;
             }
             emit(EventKind::symbol_added, duplicate->address);
+            mutation.finish("applied");
             return true;
         }
         if (symbol.primary) {
@@ -1195,11 +1310,13 @@ public:
         }
         symbols_.push_back(std::move(symbol));
         emit(EventKind::symbol_added, symbols_.back().address);
+        mutation.finish("applied");
         return true;
     }
 
     /// Records one discovered address table and emits the table's data event.
     [[nodiscard]] bool add_address_table(AddressTableRecord table) {
+        MutationScope mutation{*this, "address_table"};
         if (table.targets.empty() || table.entry_size == 0) {
             return false;
         }
@@ -1232,6 +1349,7 @@ public:
         const auto duplicate = std::find_if(address_tables_.begin(), address_tables_.end(),
                                             [&](const auto& existing) { return existing.address == table.address; });
         if (duplicate != address_tables_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         // AddressTable.makeTable clears conflicting undefined code units, but
@@ -1253,6 +1371,7 @@ public:
                     instruction_end(instruction_address, instruction.instruction.length);
                 if (cell_end && instruction_end_address &&
                     !(*cell_end < instruction_address || *cell > *instruction_end_address)) {
+                    mutation.finish("overlap_rejected");
                     return false;
                 }
             }
@@ -1261,6 +1380,7 @@ public:
                 if (data_end && cell_end && !(*cell_end < data_address || *cell > *data_end) &&
                     !(data_address == *cell && data.size == table.entry_size && data.type == "pointer") &&
                     !is_undefined_data_type(data.type)) {
+                    mutation.finish("overlap_rejected");
                     return false;
                 }
             }
@@ -1330,17 +1450,20 @@ public:
         }
         address_tables_.push_back(std::move(table));
         emit(EventKind::address_table_added, address_tables_.back().address);
+        mutation.finish("applied");
         return true;
     }
 
     /// Records one validated embedded media object and exposes it as listing data.
     [[nodiscard]] bool add_embedded_media(EmbeddedMediaRecord media) {
+        MutationScope mutation{*this, "embedded_media"};
         if (!media.validated || media.size == 0) {
             return false;
         }
         const auto duplicate = std::find_if(embedded_media_.begin(), embedded_media_.end(),
                                             [&](const auto& existing) { return existing.address == media.address; });
         if (duplicate != embedded_media_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         if (!add_data(DataObject{media.address, media.size, media.type})) {
@@ -1348,52 +1471,65 @@ public:
         }
         embedded_media_.push_back(std::move(media));
         emit(EventKind::embedded_media_added, embedded_media_.back().address);
+        mutation.finish("applied");
         return true;
     }
 
     /// Records a selected datatype archive and whether its application succeeded.
     [[nodiscard]] bool add_data_archive(DataArchiveRecord archive) {
+        MutationScope mutation{*this, "data_archive"};
         const auto duplicate = std::find_if(data_archives_.begin(), data_archives_.end(),
                                             [&](const auto& existing) { return existing.path == archive.path; });
         if (duplicate != data_archives_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         data_archives_.push_back(std::move(archive));
         emit(EventKind::data_archive_added, 0);
+        mutation.finish("applied");
         return true;
     }
 
     /// Stores one PDB symbol without duplicating a previously applied record.
     [[nodiscard]] bool add_pdb_symbol(PdbSymbolRecord symbol) {
+        MutationScope mutation{*this, "pdb_symbol"};
         const auto duplicate = std::find_if(pdb_symbols_.begin(), pdb_symbols_.end(), [&](const auto& existing) {
             return existing.address == symbol.address && existing.name == symbol.name;
         });
         if (duplicate != pdb_symbols_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         pdb_symbols_.push_back(std::move(symbol));
         emit(EventKind::pdb_symbol_added, pdb_symbols_.back().address);
+        mutation.finish("applied");
         return true;
     }
 
     /// Stores one PDB type without replacing an existing declaration.
     [[nodiscard]] bool add_pdb_type(PdbTypeRecord type) {
+        MutationScope mutation{*this, "pdb_type"};
         const auto duplicate = std::find_if(pdb_types_.begin(), pdb_types_.end(),
                                             [&](const auto& existing) { return existing.name == type.name; });
         if (duplicate != pdb_types_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         pdb_types_.push_back(std::move(type));
         emit(EventKind::pdb_type_added, 0);
+        mutation.finish("applied");
         return true;
     }
 
     /// Marks a local address as an external entry point.
     [[nodiscard]] bool add_external_entry(Address address) {
+        MutationScope mutation{*this, "external_entry"};
         if (!external_entries_.insert(address).second) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         emit(EventKind::external_entry_added, address);
+        mutation.finish("applied");
         return true;
     }
 
@@ -1411,9 +1547,13 @@ public:
                                               std::vector<FunctionParameter> parameters, bool variadic,
                                               bool committed = true, SymbolSource source = SymbolSource::analysis,
                                               bool complete_parameter_id = false) {
+        MutationScope mutation{*this, "function_signature"};
         auto function = functions_.find(entry);
-        if (function == functions_.end() ||
-            symbol_source_priority(source) < symbol_source_priority(function->second.signature_source)) {
+        if (function == functions_.end()) {
+            return false;
+        }
+        if (symbol_source_priority(source) < symbol_source_priority(function->second.signature_source)) {
+            mutation.finish("superseded_by_priority");
             return false;
         }
         const bool signature_changed =
@@ -1423,6 +1563,7 @@ public:
         const bool completion_changed = complete_parameter_id && !function->second.parameter_id_complete;
         const bool attempt_changed = complete_parameter_id && !function->second.parameter_id_attempted;
         if (!signature_changed && !completion_changed && !attempt_changed) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         if (signature_changed) {
@@ -1444,6 +1585,7 @@ public:
         if (signature_changed || completion_changed) {
             emit(EventKind::function_changed, entry);
         }
+        mutation.finish("applied");
         return true;
     }
 
@@ -1454,27 +1596,39 @@ public:
     /// @return True when the name or its source priority changes.
     [[nodiscard]] bool set_function_name(Address entry, std::string name,
                                          SymbolSource source = SymbolSource::analysis) {
+        MutationScope mutation{*this, "function_name"};
         auto function = functions_.find(entry);
-        if (function == functions_.end() || name.empty() ||
-            symbol_source_priority(source) < symbol_source_priority(function->second.name_source) ||
-            (function->second.name == name && function->second.name_source == source)) {
+        if (function == functions_.end() || name.empty()) {
+            return false;
+        }
+        if (symbol_source_priority(source) < symbol_source_priority(function->second.name_source)) {
+            mutation.finish("superseded_by_priority");
+            return false;
+        }
+        if (function->second.name == name && function->second.name_source == source) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         function->second.name = std::move(name);
         function->second.name_source = source;
         emit(EventKind::function_changed, entry);
+        mutation.finish("applied");
         return true;
     }
 
     /// Applies a demangled name to an imported symbol and emits a symbol event.
     [[nodiscard]] bool set_external_demangled_name(Address iat_address, std::string name) {
+        MutationScope mutation{*this, "external_symbol_name"};
         auto symbol = std::find_if(external_symbols_.begin(), external_symbols_.end(),
                                    [&](const ExternalSymbol& item) { return item.iat_address == iat_address; });
         if (symbol == external_symbols_.end() || name.empty() || symbol->demangled_name == name) {
+            mutation.finish(symbol != external_symbols_.end() && symbol->demangled_name == name ? "duplicate_noop"
+                                                                                               : "rejected");
             return false;
         }
         symbol->demangled_name = std::move(name);
         emit(EventKind::external_changed, iat_address);
+        mutation.finish("applied");
         return true;
     }
 
@@ -1483,6 +1637,7 @@ public:
     /// @param complete Whether structured recovery committed successfully; false clears completion and retry state.
     /// @return True when either cached state changed; only a completion change emits a function event.
     [[nodiscard]] bool set_parameter_id_complete(Address entry, bool complete = true) {
+        MutationScope mutation{*this, "parameter_id_state"};
         auto function = functions_.find(entry);
         if (function == functions_.end()) {
             return false;
@@ -1490,6 +1645,7 @@ public:
         const bool completion_changed = function->second.parameter_id_complete != complete;
         const bool attempt_changed = function->second.parameter_id_attempted != complete;
         if (!completion_changed && !attempt_changed) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         function->second.parameter_id_complete = complete;
@@ -1497,6 +1653,7 @@ public:
         if (completion_changed) {
             emit(EventKind::function_changed, entry);
         }
+        mutation.finish("applied");
         return true;
     }
 
@@ -1504,29 +1661,36 @@ public:
     /// @param entry Entry address of the function whose analysis attempt completed without a signature update.
     /// @return True when the transient retry guard changed; no program fact or event is emitted.
     [[nodiscard]] bool set_parameter_id_attempted(Address entry) {
+        MutationScope mutation{*this, "parameter_id_state"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || function->second.parameter_id_complete ||
             function->second.parameter_id_attempted) {
+            mutation.finish(function != functions_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
         // This cache prevents function_changed feedback from repeating an expensive no-op pass in the same analysis.
         function->second.parameter_id_attempted = true;
+        mutation.finish("applied");
         return true;
     }
 
     /// Marks a function as having an applied decompiler switch model.
     [[nodiscard]] bool set_switch_recovered(Address entry, bool recovered = true) {
+        MutationScope mutation{*this, "switch_recovery"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || function->second.switch_recovered == recovered) {
+            mutation.finish(function != functions_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
         function->second.switch_recovered = recovered;
         emit(EventKind::function_changed, entry);
+        mutation.finish("applied");
         return true;
     }
 
     /// Adds one stack variable to a function unless its storage already exists.
     [[nodiscard]] bool add_stack_variable(Address function_entry, StackVariable variable) {
+        MutationScope mutation{*this, "stack_variable"};
         auto function = functions_.find(function_entry);
         if (function == functions_.end()) {
             return false;
@@ -1537,16 +1701,19 @@ public:
                              return existing.offset == variable.offset && existing.size == variable.size;
                          });
         if (duplicate != function->second.stack_variables.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         function->second.stack_variables.push_back(std::move(variable));
         emit(EventKind::function_changed, function_entry);
+        mutation.finish("applied");
         return true;
     }
 
     /// Adds or changes a flow override on a reference at an instruction.
     [[nodiscard]] bool set_flow_override(Address source, FlowOverride override_kind,
                                          std::optional<Address> target = std::nullopt) {
+        MutationScope mutation{*this, "flow_override"};
         bool changed = false;
         for (auto& reference : references_) {
             if (reference.source == source && (!target || reference.target == *target) &&
@@ -1582,18 +1749,24 @@ public:
         }
         if (changed) {
             emit(EventKind::flow_changed, source);
+            mutation.finish("applied");
+        } else {
+            mutation.finish("duplicate_noop");
         }
         return changed;
     }
 
     /// Sets the no-return property and emits a function-change event if needed.
     [[nodiscard]] bool set_function_no_return(Address entry, bool no_return) {
+        MutationScope mutation{*this, "function_no_return"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || function->second.no_return == no_return) {
+            mutation.finish(function != functions_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
         function->second.no_return = no_return;
         emit(EventKind::function_changed, entry);
+        mutation.finish("applied");
         return true;
     }
 
@@ -1606,28 +1779,34 @@ public:
     /// @invariant A function without a resolved fixup has no call-fixup metadata; this operation requires an existing
     /// function and a non-empty payload name.
     [[nodiscard]] bool set_function_call_fixup(Address entry, std::string fixup_name, bool falls_through) {
+        MutationScope mutation{*this, "function_call_fixup"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || fixup_name.empty()) {
             return false;
         }
         if (function->second.call_fixup_name == fixup_name &&
             function->second.call_fixup_fallthrough == falls_through) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         function->second.call_fixup_name = std::move(fixup_name);
         function->second.call_fixup_fallthrough = falls_through;
         emit(EventKind::function_changed, entry);
+        mutation.finish("applied");
         return true;
     }
 
     /// Sets the thunk property and emits the corresponding change.
     [[nodiscard]] bool set_function_thunk(Address entry, bool thunk) {
+        MutationScope mutation{*this, "function_thunk"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || function->second.thunk == thunk) {
+            mutation.finish(function != functions_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
         function->second.thunk = thunk;
         emit(EventKind::function_changed, entry);
+        mutation.finish("applied");
         return true;
     }
 
@@ -1635,6 +1814,7 @@ public:
     [[nodiscard]] bool set_function_stack_frame(Address entry, std::uint32_t frame_size,
                                                 std::int64_t stack_pointer_delta,
                                                 std::optional<std::string> frame_pointer) {
+        MutationScope mutation{*this, "stack_frame"};
         auto function = functions_.find(entry);
         if (function == functions_.end()) {
             return false;
@@ -1642,53 +1822,64 @@ public:
         if (function->second.stack_frame_size == frame_size &&
             function->second.stack_pointer_delta == stack_pointer_delta &&
             function->second.frame_pointer == frame_pointer) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         function->second.stack_frame_size = frame_size;
         function->second.stack_pointer_delta = stack_pointer_delta;
         function->second.frame_pointer = std::move(frame_pointer);
         emit(EventKind::function_changed, entry);
+        mutation.finish("applied");
         return true;
     }
 
     /// Sets the no-return property of an imported/external symbol.
     [[nodiscard]] bool set_external_no_return(Address iat_address, bool no_return) {
+        MutationScope mutation{*this, "external_symbol_no_return"};
         auto symbol = std::find_if(external_symbols_.begin(), external_symbols_.end(),
                                    [&](const ExternalSymbol& item) { return item.iat_address == iat_address; });
         if (symbol == external_symbols_.end() || symbol->no_return == no_return) {
+            mutation.finish(symbol != external_symbols_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
         symbol->no_return = no_return;
         emit(EventKind::external_changed, iat_address);
+        mutation.finish("applied");
         return true;
     }
 
     /// Removes a function entry while preserving a removal event for analyzers.
     [[nodiscard]] bool remove_function(Address entry) {
+        MutationScope mutation{*this, "function_removal"};
         const auto function = functions_.find(entry);
         if (function == functions_.end()) {
             return false;
         }
         functions_.erase(function);
         emit(EventKind::function_changed, entry, true);
+        mutation.finish("applied");
         return true;
     }
 
     /// Adds one bookmark unless the same address/category/comment exists.
     [[nodiscard]] bool add_bookmark(Bookmark bookmark) {
+        MutationScope mutation{*this, "bookmark"};
         const auto duplicate = std::find_if(bookmarks_.begin(), bookmarks_.end(), [&](const Bookmark& existing) {
             return existing.address == bookmark.address && existing.category == bookmark.category &&
                    existing.comment == bookmark.comment;
         });
         if (duplicate != bookmarks_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         bookmarks_.push_back(std::move(bookmark));
+        mutation.finish("applied");
         return true;
     }
 
     /// Adds one constant fact unless the same fact is already known.
     [[nodiscard]] bool add_constant_fact(ConstantFact fact) {
+        MutationScope mutation{*this, "constant_fact"};
         const auto duplicate =
             std::find_if(constant_facts_.begin(), constant_facts_.end(), [&](const ConstantFact& old) {
                 return old.instruction == fact.instruction && old.location == fact.location &&
@@ -1696,22 +1887,27 @@ public:
                        old.function_entry == fact.function_entry;
             });
         if (duplicate != constant_facts_.end()) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         const Address address = fact.instruction;
         constant_facts_.push_back(std::move(fact));
         emit(EventKind::constant_added, address);
+        mutation.finish("applied");
         return true;
     }
 
     /// Retains a candidate and its source pattern index for delayed analysis.
     [[nodiscard]] bool mark_potential_function_start(Address address, std::size_t pattern_index,
                                                      FunctionStartProperties properties = {}) {
+        MutationScope mutation{*this, "function_start_candidate"};
         if (potential_function_starts_.contains(address)) {
+            mutation.finish("duplicate_noop");
             return false;
         }
         potential_function_starts_.emplace(address, pattern_index);
         potential_function_properties_.emplace(address, std::move(properties));
+        mutation.finish("applied");
         return true;
     }
 

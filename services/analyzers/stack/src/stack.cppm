@@ -1,6 +1,7 @@
 export module analyzer_stack;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the stack variable analyzer declaration and implementation.
@@ -16,6 +17,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Parses a signed stack/frame-pointer displacement from Sleigh operand text.
@@ -118,19 +120,53 @@ void StackAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEv
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/function/StackVariableAnalyzer.java
     // Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/NewFunctionStackAnalysisCmd.java
     // Relevant methods: added(), analyzeLocation(), stack-frame construction, and local-variable creation.
-    if (!context.options().stack)
+    telemetry::Span span{"analyzer.stack", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                         "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().stack);
+    span.attribute("recode.analyzer.machine", pe::machine_name(context.image().coff_header().machine));
+    span.attribute("recode.analyzer.create_stack_parameters", context.options().create_stack_parameters);
+    span.attribute("recode.analyzer.function_count", static_cast<std::int64_t>(context.functions().size()));
+    std::size_t eligible_functions{};
+    std::size_t instructions_considered{};
+    std::size_t missing_instruction_records{};
+    std::size_t stack_allocations{};
+    std::size_t stack_deallocations{};
+    std::size_t frame_pointer_setups{};
+    std::size_t frame_operand_fallbacks{};
+    std::size_t stack_operands_parsed{};
+    std::size_t offsets_out_of_range{};
+    std::size_t stack_variables_added{};
+    std::size_t stack_variable_noops{};
+    std::size_t stack_references_added{};
+    std::size_t stack_frames_updated{};
+    std::size_t stack_slots{};
+    std::size_t parameter_slots{};
+    std::size_t local_slots{};
+    std::int64_t accumulated_stack_delta{};
+    std::int64_t accumulated_frame_delta{};
+    std::uint32_t maximum_frame_size{};
+    bool cancelled = false;
+    if (!context.options().stack) {
+        span.result("disabled");
         return;
+    }
     for (const auto& [entry, function] : context.functions()) {
+        ++eligible_functions;
         std::uint32_t frame_size = 0;
         std::int64_t stack_pointer_delta = 0;
         std::int64_t frame_pointer_delta = 0;
         std::optional<std::string> frame_pointer;
         for (const Address address : function.instruction_starts) {
-            if (cancellation.is_cancelled())
-                return;
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            ++instructions_considered;
             const auto instruction = context.instructions().find(address);
-            if (instruction == context.instructions().end())
+            if (instruction == context.instructions().end()) {
+                ++missing_instruction_records;
                 continue;
+            }
             // Sleigh stores the mnemonic and operand body separately. The
             // original NewFunctionStackAnalysisCmd consumes instruction
             // semantics, so combine both fields before recognizing prologue
@@ -143,19 +179,27 @@ void StackAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEv
                 if (const auto immediate = frame_immediate(assembly)) {
                     frame_size += *immediate;
                     stack_pointer_delta -= *immediate;
+                    ++stack_allocations;
                 }
             }
             if (assembly.find("add rsp") != std::string::npos || assembly.find("add esp") != std::string::npos) {
-                if (const auto immediate = frame_immediate(assembly))
+                if (const auto immediate = frame_immediate(assembly)) {
                     stack_pointer_delta += *immediate;
+                    ++stack_deallocations;
+                }
             }
-            if (assembly.find("push rbp") != std::string::npos)
+            if (assembly.find("push rbp") != std::string::npos) {
                 stack_pointer_delta -= 8;
-            if (assembly.find("pop rbp") != std::string::npos)
+                ++stack_allocations;
+            }
+            if (assembly.find("pop rbp") != std::string::npos) {
                 stack_pointer_delta += 8;
+                ++stack_deallocations;
+            }
             if (assembly.find("mov rbp, rsp") != std::string::npos) {
                 frame_pointer = "rbp";
                 frame_pointer_delta = stack_pointer_delta;
+                ++frame_pointer_setups;
             }
             bool found_stack_storage = false;
             const auto record_storage = [&](std::string_view storage_text,
@@ -163,8 +207,10 @@ void StackAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEv
                 const auto& [register_name, offset] = parsed;
                 static_cast<void>(register_name);
                 if (offset >= 2048 || offset < -65536) {
+                    ++offsets_out_of_range;
                     return;
                 }
+                ++stack_operands_parsed;
                 const bool parameter = offset >= 0 && context.options().create_stack_parameters;
                 std::ostringstream name;
                 if (parameter)
@@ -172,10 +218,18 @@ void StackAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEv
                 else
                     name << "local_res" << std::hex << std::nouppercase << std::llabs(offset);
                 const auto size = operand_size(std::string(storage_text));
-                static_cast<void>(
-                    context.add_stack_variable(entry, StackVariable{offset, size, name.str(), parameter}));
-                static_cast<void>(context.add_reference(Reference{address, 0, ReferenceKind::stack, std::nullopt,
-                                                                  std::nullopt, FlowOverride::none, true, offset}));
+                if (context.add_stack_variable(entry, StackVariable{offset, size, name.str(), parameter}))
+                    ++stack_variables_added;
+                else
+                    ++stack_variable_noops;
+                stack_references_added += context.add_reference(
+                                              Reference{address, 0, ReferenceKind::stack, std::nullopt, std::nullopt,
+                                                        FlowOverride::none, true, offset})
+                                              ? 1U
+                                              : 0U;
+                ++stack_slots;
+                parameter_slots += parameter ? 1U : 0U;
+                local_slots += parameter ? 0U : 1U;
                 found_stack_storage = true;
             };
             for (const auto& operand : instruction->second.instruction.operands) {
@@ -189,6 +243,7 @@ void StackAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEv
                 record_storage(operand.text, adjusted);
             }
             if (!found_stack_storage) {
+                ++frame_operand_fallbacks;
                 if (const auto parsed = parse_stack_operand(assembly)) {
                     auto adjusted = *parsed;
                     adjusted.second += adjusted.first.starts_with("rbp") || adjusted.first.starts_with("ebp")
@@ -198,8 +253,46 @@ void StackAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEv
                 }
             }
         }
-        static_cast<void>(context.set_function_stack_frame(entry, frame_size, stack_pointer_delta, frame_pointer));
+        if (cancelled)
+            break;
+        stack_frames_updated +=
+            context.set_function_stack_frame(entry, frame_size, stack_pointer_delta, frame_pointer) ? 1U : 0U;
+        accumulated_stack_delta += stack_pointer_delta;
+        accumulated_frame_delta += frame_pointer_delta;
+        maximum_frame_size = std::max(maximum_frame_size, frame_size);
     }
+    span.attribute("recode.analyzer.eligible_functions", static_cast<std::int64_t>(eligible_functions));
+    span.attribute("recode.analyzer.instructions_considered", static_cast<std::int64_t>(instructions_considered));
+    span.attribute("recode.analyzer.missing_instruction_records",
+                   static_cast<std::int64_t>(missing_instruction_records));
+    span.attribute("recode.analyzer.stack_allocations", static_cast<std::int64_t>(stack_allocations));
+    span.attribute("recode.analyzer.stack_deallocations", static_cast<std::int64_t>(stack_deallocations));
+    span.attribute("recode.analyzer.frame_pointer_setups", static_cast<std::int64_t>(frame_pointer_setups));
+    span.attribute("recode.analyzer.frame_operand_fallbacks", static_cast<std::int64_t>(frame_operand_fallbacks));
+    span.attribute("recode.analyzer.stack_operands_parsed", static_cast<std::int64_t>(stack_operands_parsed));
+    span.attribute("recode.analyzer.offsets_out_of_range", static_cast<std::int64_t>(offsets_out_of_range));
+    span.attribute("recode.analyzer.stack_variables_added", static_cast<std::int64_t>(stack_variables_added));
+    span.attribute("recode.analyzer.stack_variable_noops", static_cast<std::int64_t>(stack_variable_noops));
+    span.attribute("recode.analyzer.stack_references_added", static_cast<std::int64_t>(stack_references_added));
+    span.attribute("recode.analyzer.stack_frames_updated", static_cast<std::int64_t>(stack_frames_updated));
+    span.attribute("recode.analyzer.stack_slots", static_cast<std::int64_t>(stack_slots));
+    span.attribute("recode.analyzer.parameter_slots", static_cast<std::int64_t>(parameter_slots));
+    span.attribute("recode.analyzer.local_slots", static_cast<std::int64_t>(local_slots));
+    span.attribute("recode.analyzer.accumulated_stack_pointer_delta", accumulated_stack_delta);
+    span.attribute("recode.analyzer.accumulated_frame_pointer_delta", accumulated_frame_delta);
+    span.attribute("recode.analyzer.maximum_frame_size", static_cast<std::int64_t>(maximum_frame_size));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled" : stack_slots != 0U ? "stack_storage_found" : "no_stack_storage";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : stack_slots != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                   "analyzer", "Stack frame analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.stack_slots", static_cast<std::int64_t>(stack_slots)},
+                              telemetry::Field{"recode.analyzer.stack_frames_updated",
+                                               static_cast<std::int64_t>(stack_frames_updated)},
+                              telemetry::Field{"recode.analyzer.maximum_frame_size",
+                                               static_cast<std::int64_t>(maximum_frame_size)}});
 }
 
 } // namespace recode::analyzer

@@ -1,6 +1,7 @@
 export module analyzer_x86_constant_reference;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 // Original sources:
@@ -20,19 +21,8 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
-
-/// Resolves an image VA or image-relative RVA through the existing PE loader.
-[[nodiscard]] std::optional<Address> resolve_address(const AnalysisContext& context, std::uint64_t value) {
-    if (context.image().find_memory_region(value)) {
-        return value;
-    }
-    const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(value));
-    if (translated && context.image().find_memory_region(*translated)) {
-        return *translated;
-    }
-    return std::nullopt;
-}
 
 /// Parses an absolute hexadecimal address from a printed LEA operand.
 [[nodiscard]] std::optional<std::uint64_t> printed_address(std::string_view text) {
@@ -79,38 +69,107 @@ AnalyzerDescriptor X86ConstantReferenceAnalyzer::descriptor() const {
 /// Materializes DATA references from stable LEA constants without reimplementing the p-code propagator.
 void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                            CancellationToken& cancellation) {
-    if (!context.options().x86_constant_reference || (context.image().coff_header().machine != pe::Machine::i386 &&
-                                                      context.image().coff_header().machine != pe::Machine::amd64)) {
+    telemetry::Span span{"analyzer.x86_constant_reference", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto machine = context.image().coff_header().machine;
+    const bool supported_machine = machine == pe::Machine::i386 || machine == pe::Machine::amd64;
+    span.attribute("recode.analyzer.enabled", context.options().x86_constant_reference);
+    span.attribute("recode.analyzer.machine", pe::machine_name(machine));
+    span.attribute("recode.analyzer.machine_supported", supported_machine);
+    span.attribute("recode.analyzer.instruction_count", static_cast<std::int64_t>(context.instructions().size()));
+    span.attribute("recode.analyzer.constant_fact_count", static_cast<std::int64_t>(context.constant_facts().size()));
+    std::size_t instructions_scanned{};
+    std::size_t lea_instructions{};
+    std::size_t concrete_operands{};
+    std::size_t printed_operand_fallbacks{};
+    std::size_t propagated_register_facts{};
+    std::size_t values_at_or_below_minimum{};
+    std::size_t direct_va_targets{};
+    std::size_t translated_rva_targets{};
+    std::size_t unmapped_targets{};
+    std::size_t references_attempted{};
+    std::size_t references_added{};
+    bool cancelled = false;
+    if (!context.options().x86_constant_reference || !supported_machine) {
+        span.result(!context.options().x86_constant_reference ? "disabled" : "unsupported_machine");
         return;
     }
     for (const auto& [address, record] : context.instructions()) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++instructions_scanned;
         if (!is_lea(record.instruction) || record.instruction.operands.size() < 2U) {
             continue;
         }
+        ++lea_instructions;
         std::optional<std::uint64_t> value = record.instruction.operands[1].value;
+        concrete_operands += value.has_value() ? 1U : 0U;
         if (!value) {
             value = printed_address(record.instruction.operands[1].text);
+            printed_operand_fallbacks += value.has_value() ? 1U : 0U;
         }
         for (const auto& operation : record.instruction.pcode) {
             if (operation.output && operation.output->space == "register") {
                 if (const auto propagated = propagated_value(context, address, *operation.output)) {
                     value = propagated;
+                    ++propagated_register_facts;
                 }
             }
         }
-        if (!value || *value <= 0x1000U) {
+        if (!value) {
             continue;
         }
-        const auto target = resolve_address(context, *value);
+        if (*value <= 0x1000U) {
+            ++values_at_or_below_minimum;
+            continue;
+        }
+        std::optional<Address> target;
+        if (context.image().find_memory_region(*value)) {
+            target = *value;
+            ++direct_va_targets;
+        } else if (const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(*value)); translated &&
+                   context.image().find_memory_region(*translated)) {
+            target = *translated;
+            ++translated_rva_targets;
+        }
         if (!target) {
+            ++unmapped_targets;
             continue;
         }
-        static_cast<void>(context.add_reference(
-            Reference{address, *target, ReferenceKind::data, 1U, std::nullopt, FlowOverride::none, true}));
+        ++references_attempted;
+        references_added += context.add_reference(
+                                Reference{address, *target, ReferenceKind::data, 1U, std::nullopt,
+                                          FlowOverride::none, true})
+                                ? 1U
+                                : 0U;
     }
+    span.attribute("recode.analyzer.instructions_scanned", static_cast<std::int64_t>(instructions_scanned));
+    span.attribute("recode.analyzer.lea_instructions", static_cast<std::int64_t>(lea_instructions));
+    span.attribute("recode.analyzer.concrete_operands", static_cast<std::int64_t>(concrete_operands));
+    span.attribute("recode.analyzer.printed_operand_fallbacks", static_cast<std::int64_t>(printed_operand_fallbacks));
+    span.attribute("recode.analyzer.propagated_register_facts", static_cast<std::int64_t>(propagated_register_facts));
+    span.attribute("recode.analyzer.values_at_or_below_minimum",
+                   static_cast<std::int64_t>(values_at_or_below_minimum));
+    span.attribute("recode.analyzer.direct_va_targets", static_cast<std::int64_t>(direct_va_targets));
+    span.attribute("recode.analyzer.translated_rva_targets", static_cast<std::int64_t>(translated_rva_targets));
+    span.attribute("recode.analyzer.unmapped_targets", static_cast<std::int64_t>(unmapped_targets));
+    span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
+    span.attribute("recode.analyzer.references_added", static_cast<std::int64_t>(references_added));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled" : references_added != 0U ? "references_added" : "no_match";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : references_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                   "analyzer", "x86 constant reference analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.lea_instructions",
+                                               static_cast<std::int64_t>(lea_instructions)},
+                              telemetry::Field{"recode.analyzer.references_added",
+                                               static_cast<std::int64_t>(references_added)},
+                              telemetry::Field{"recode.analyzer.unmapped_targets",
+                                               static_cast<std::int64_t>(unmapped_targets)}});
 }
 
 } // namespace recode::analyzer

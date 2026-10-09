@@ -1,3 +1,5 @@
+// Module purpose: This aggregate registration unit links every built-in legacy analyzer implementation into the
+// backend while keeping individual analyzer libraries independently buildable and observable as one profile.
 import analyzer;
 import analyzer_aggressive_instruction_finder;
 import analyzer_apply_data_archives;
@@ -28,6 +30,8 @@ import analyzer_variadic_function_signature_override;
 import analyzer_windows_pe_x86_propagate_external_parameters;
 import analyzer_windows_resource_reference;
 import analyzer_x86_constant_reference;
+import recode.runtime.telemetry;
+import std;
 
 namespace recode::analyzer {
 
@@ -35,6 +39,10 @@ namespace recode::analyzer {
 /// Individual analyzer libraries intentionally do not depend on this aggregate
 /// registration unit, allowing their focused builds and tests to remain isolated.
 void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
+    recode::runtime::telemetry::Span span{"analysis.legacy_registry", recode::runtime::telemetry::current_operation_id(),
+                                          recode::runtime::telemetry::SpanKind::internal, "analyzer"};
+    constexpr std::int64_t expected_builtin_count = 34;
+    const std::size_t count_before = manager.registry().analyzers().size();
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<EmbeddedMediaAnalyzer>());
     manager.register_analyzer(std::make_unique<ApplyDataArchivesAnalyzer>());
@@ -69,6 +77,38 @@ void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     manager.register_analyzer(std::make_unique<VariadicFunctionSignatureOverrideAnalyzer>());
     manager.register_analyzer(std::make_unique<PdbUniversalAnalyzer>());
     manager.register_analyzer(std::make_unique<PdbMsdiaAnalyzer>());
+    const auto& analyzers = manager.registry().analyzers();
+    const std::size_t registered_count = analyzers.size() - count_before;
+    std::set<EventKind> trigger_kinds;
+    std::size_t pdb_analyzer_count = 0;
+    std::size_t decompiler_analyzer_count = 0;
+    std::size_t function_start_phase_count = 0;
+    for (std::size_t index = count_before; index < analyzers.size(); ++index) {
+        const auto descriptor = analyzers[index]->descriptor();
+        trigger_kinds.insert(descriptor.triggers.begin(), descriptor.triggers.end());
+        pdb_analyzer_count += descriptor.name.starts_with("pdb_") ? 1U : 0U;
+        decompiler_analyzer_count += descriptor.name.starts_with("decompiler_") ? 1U : 0U;
+        function_start_phase_count += descriptor.name.starts_with("Function Start") ? 1U : 0U;
+    }
+    span.attribute("recode.analysis.registered_analyzer_count", static_cast<std::int64_t>(registered_count));
+    span.attribute("recode.analysis.expected_analyzer_count", expected_builtin_count);
+    span.attribute("recode.analysis.distinct_trigger_kind_count", static_cast<std::int64_t>(trigger_kinds.size()));
+    span.attribute("recode.analysis.category.pdb_count", static_cast<std::int64_t>(pdb_analyzer_count));
+    span.attribute("recode.analysis.category.decompiler_count", static_cast<std::int64_t>(decompiler_analyzer_count));
+    span.attribute("recode.analysis.category.function_start_phase_count",
+                   static_cast<std::int64_t>(function_start_phase_count));
+    if (registered_count != static_cast<std::size_t>(expected_builtin_count)) {
+        span.fail("Built-in analyzer registration count differs from the expected profile");
+        recode::runtime::telemetry::log(
+            recode::runtime::telemetry::Severity::warning, "analyzer",
+            "Built-in analyzer registration does not match the expected profile",
+            std::array{recode::runtime::telemetry::Field{"recode.analysis.registered_analyzer_count",
+                                                          static_cast<std::int64_t>(registered_count)},
+                       recode::runtime::telemetry::Field{"recode.analysis.expected_analyzer_count",
+                                                          expected_builtin_count}});
+    } else {
+        span.result("registered");
+    }
 }
 
 } // namespace recode::analyzer

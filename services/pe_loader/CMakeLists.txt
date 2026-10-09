@@ -4,7 +4,7 @@ target_sources(pe_loader PUBLIC
 )
 add_library(ReCode::PeLoader ALIAS pe_loader)
 target_compile_features(pe_loader PUBLIC cxx_std_23)
-target_link_libraries(pe_loader PUBLIC ReCode::Std)
+target_link_libraries(pe_loader PUBLIC ReCode::Std ReCode::RuntimeTelemetry)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
