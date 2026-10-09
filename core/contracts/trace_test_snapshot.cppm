@@ -34,9 +34,9 @@ struct TraceTestSnapshotAbiType {
     std::string pointee_fingerprint;
 };
 
-/// Supplies one analyzed function ABI that may be reached by a direct call or a concrete TTD-resolved indirect call.
+/// Supplies one same-image or imported function ABI that may be reached by a decoded call boundary.
 struct TraceTestSnapshotCallTarget {
-    /// Stable module-relative identity used by generated function references during isolated replay.
+    /// Stable module-relative identity; imported targets use an empty module and their caller image's IAT-slot RVA.
     SnapshotFunctionIdentity identity;
     /// Canonical signature whose storage locations distinguish supported register arguments and returns.
     FunctionSignature signature;
@@ -44,6 +44,10 @@ struct TraceTestSnapshotCallTarget {
     std::vector<TraceTestSnapshotAbiType> parameter_types;
     /// Resolved return descriptor, including void when the callee has no return value.
     TraceTestSnapshotAbiType return_type;
+    /// Original PE import module for an imported target; empty for same-image function candidates.
+    std::string external_module;
+    /// Exact PE import symbol for an imported target; empty for same-image function candidates.
+    std::string external_symbol;
 };
 
 /// Supplies one analyzed target and its generated snapshot destination.

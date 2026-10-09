@@ -231,6 +231,9 @@ using Json = nlohmann::ordered_json;
     Json effects = Json::array();
     for (const auto& effect : call.effects)
         effects.push_back(memory_value_json(effect));
+    Json pointer_effects = Json::array();
+    for (const auto& edge : call.pointer_effects)
+        pointer_effects.push_back(pointer_edge_json(edge));
     Json result = nullptr;
     if (call.result)
         result = value_json(*call.result);
@@ -246,7 +249,8 @@ using Json = nlohmann::ordered_json;
                 {"result", std::move(result)},
                 {"completion", completion_kind_name(call.completion)},
                 {"exceptionType", call.exception_type},
-                {"effects", std::move(effects)}};
+                {"effects", std::move(effects)},
+                {"pointerEffects", std::move(pointer_effects)}};
 }
 
 /// Encodes a complete one-invocation record using the stable schema-v1 field order.
@@ -262,6 +266,9 @@ using Json = nlohmann::ordered_json;
     Json pointer_edges = Json::array();
     for (const auto& edge : snapshot.pointer_edges)
         pointer_edges.push_back(pointer_edge_json(edge));
+    Json expected_pointer_edges = Json::array();
+    for (const auto& edge : snapshot.expected_pointer_edges)
+        expected_pointer_edges.push_back(pointer_edge_json(edge));
     Json function_pointers = Json::array();
     for (const auto& reference : snapshot.function_pointers)
         function_pointers.push_back(function_pointer_json(reference));
@@ -298,6 +305,7 @@ using Json = nlohmann::ordered_json;
                 {"arguments", std::move(arguments)},
                 {"objects", std::move(objects)},
                 {"pointerEdges", std::move(pointer_edges)},
+                {"expectedPointerEdges", std::move(expected_pointer_edges)},
                 {"functionPointers", std::move(function_pointers)},
                 {"inputs", std::move(inputs)},
                 {"mockCalls", std::move(mock_calls)},

@@ -186,6 +186,17 @@ Recording is coordinated by the provider-neutral `TraceRecordingCoordinator`, wh
 
 The coordinator enforces `maximumDurationMs` on the backend and reports `durationLimitReached`; this works even if the editor closes. `maximumFileSizeBytes`, rolling mode, children, module filters, and replay CPU/virtual CPU settings are advertised through provider capabilities, with provider-specific values carried only in `providerConfiguration`. Existing trace and advertised diagnostic companion files are never silently replaced: explicit naming fails on collision, while numeric/timestamp strategies choose an unused stem. `keepDiagnosticLog` controls whether a provider-created companion log remains after capture; the Windows TTD provider removes its `.out` sidecar when the option is false. Backend shutdown requests a provider stop and joins the session worker. TTD attach may leave its injected recorder components in the target after tracing stops, as documented by Microsoft; stopping capture does not kill the target.
 
+### TTD Function Snapshots
+
+Function snapshot extraction replays a recorded trace and writes portable, isolated test inputs beneath each selected function's existing generated `build/tests` directory. A selected batch is processed in one ordered replay so call boundaries and nested target invocations retain one shared trace order.
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `traceTestSnapshot/create` | `{ tracePath, functionId, limit? }` for one function, or `{ tracePath, functionIds: string[], limit? }` for a selected batch. The ID forms are mutually exclusive; the batch must be non-empty and contain unique IDs. `limit` is an optional per-target invocation bound. | Aggregate counts and one result per selected target, including status, scanned/created invocation counts, snapshot file paths, and bounded diagnostics. Every selected function must already have a generated test project. |
+| `traceTestSnapshot/createAll` | `{ tracePath, limit? }` | The same result shape for every function that already has a generated test project. |
+
+Target status is `created`, `no_invocations`, `unsupported`, or `failed`. An unsupported invocation is omitted from generated snapshots and includes diagnostics; callers should inspect the target details even when the RPC itself succeeds. Both methods publish `rpc/writeCompleted` after successful RPC completion.
+
 ### Analysis and Functions
 
 | Method | Parameters | Result and behavior |

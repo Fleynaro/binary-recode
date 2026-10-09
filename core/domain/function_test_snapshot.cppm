@@ -268,6 +268,8 @@ struct SnapshotMockCall {
     std::string exception_type;
     /// Caller-observed bytes reconciled only during this mock dispatch.
     std::vector<SnapshotMemoryValue> effects;
+    /// Object-pointer slots changed by this call, applied after its byte effects and checked at target exit.
+    std::vector<SnapshotPointerEdge> pointer_effects;
 };
 
 /// Carries a stable unsupported/non-hermetic reason without leaking binary or address payloads.
@@ -291,7 +293,7 @@ struct FunctionTestSnapshot {
     /// Major schema version; incompatible required fields use a new major number.
     std::uint16_t schema_major{1U};
     /// Minor schema version for backward-compatible optional additions.
-    std::uint16_t schema_minor{1U};
+    std::uint16_t schema_minor{2U};
     /// Sanitized trace identity used only for provenance, never for replay addressing.
     std::string trace_identity;
     /// Stable identity of the tested function.
@@ -326,6 +328,8 @@ struct FunctionTestSnapshot {
     std::vector<SnapshotObject> objects;
     /// Pointer relationships, including null edges and shared aliases.
     std::vector<SnapshotPointerEdge> pointer_edges;
+    /// Pointer relationships expected after the target returns, including changed nulls and aliases.
+    std::vector<SnapshotPointerEdge> expected_pointer_edges;
     /// Function-pointer slots redirected to runtime trampolines during isolated materialization.
     std::vector<SnapshotFunctionPointer> function_pointers;
     /// Read-before-definition memory captured at the function entry boundary.
@@ -428,6 +432,21 @@ struct FunctionTestSnapshot {
                                                "Snapshot pointer edge is dangling or outside its object bounds",
                                                "Regenerate the snapshot after rebuilding its bounded object graph."));
     }
+    std::set<std::pair<std::uint64_t, std::uint64_t>> expected_pointer_slots;
+    for (const auto& edge : snapshot.expected_pointer_edges) {
+        const auto source = std::ranges::find(snapshot.objects, edge.source_object_id, &SnapshotObject::object_id);
+        if (source == snapshot.objects.end() || edge.source_offset > source->byte_size ||
+            snapshot.pointer_width / 8U > source->byte_size - edge.source_offset ||
+            !expected_pointer_slots.emplace(edge.source_object_id, edge.source_offset).second ||
+            (edge.target &&
+             (!object_ids.contains(edge.target->object_id) ||
+              edge.target->offset >
+                  std::ranges::find(snapshot.objects, edge.target->object_id, &SnapshotObject::object_id)->byte_size)))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Snapshot expected pointer edge is duplicated, dangling, or outside its object bounds",
+                "Regenerate the snapshot after rebuilding its final object graph."));
+    }
 
     // Executable pointer slots are distinct from object edges: they must resolve to code trampolines, never data.
     std::set<std::pair<std::uint64_t, std::uint64_t>> function_pointer_slots;
@@ -458,6 +477,22 @@ struct FunctionTestSnapshot {
             return std::unexpected(
                 Error::make(DiagnosticCode::invalid_argument, "Supported mock exception is missing its exception type",
                             "Record a concrete supported exception type or mark the call unsupported."));
+        std::set<std::pair<std::uint64_t, std::uint64_t>> pointer_effect_slots;
+        for (const auto& edge : call.pointer_effects) {
+            const auto source = std::ranges::find(snapshot.objects, edge.source_object_id, &SnapshotObject::object_id);
+            if (source == snapshot.objects.end() || edge.source_offset > source->byte_size ||
+                snapshot.pointer_width / 8U > source->byte_size - edge.source_offset ||
+                !pointer_effect_slots.emplace(edge.source_object_id, edge.source_offset).second ||
+                (edge.target &&
+                 (!object_ids.contains(edge.target->object_id) ||
+                  edge.target->offset >
+                      std::ranges::find(snapshot.objects, edge.target->object_id, &SnapshotObject::object_id)
+                          ->byte_size)))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Snapshot mock pointer effect is duplicated, dangling, or outside its object bounds",
+                    "Regenerate the snapshot with a stable call-boundary pointer graph."));
+        }
     }
     if (!std::ranges::is_sorted(snapshot.mock_calls, {}, &SnapshotMockCall::call_ordinal))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,

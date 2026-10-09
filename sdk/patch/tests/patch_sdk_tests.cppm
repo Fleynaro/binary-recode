@@ -56,6 +56,15 @@ std::int32_t snapshot_nested_sdk_function(SnapshotNestedState* state, std::int32
     return *alias;
 }
 
+/// Replaces one nested pointer with a different captured object so final pointer identity is observable.
+/// @param state Root object whose first pointer field is retargeted before the function returns.
+/// @param replacement Arena-backed scalar object that becomes the root's final pointer target.
+/// @return The scalar reached through the replacement pointer, compared independently from pointer topology.
+std::int32_t snapshot_retarget_nested_sdk_function(SnapshotNestedState* state, std::int32_t* replacement) {
+    state->value = replacement;
+    return *state->value;
+}
+
 /// Returns its arena-backed argument unchanged so pointer comparison checks stable object identity and offset.
 /// @param value Pointer materialized from the invocation's object graph.
 /// @return The same arena pointer, compared against the snapshot's normalized object reference.
@@ -1181,6 +1190,30 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysZeroArgumentCallAgainstRecoveredCallee
     EXPECT_EQ(runtime->run(&snapshot_zero_argument_mock_function), 47);
 }
 
+/// Ensures an empty edited argument list cannot bypass a verifiable two-position recorded call boundary.
+TEST(PatchSdkSnapshotRuntimeTests, RejectsOmittedArgumentsWhenRecordedBoundaryIsVerifiable) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["mockCalls"][0]["arguments"] = {
+            nlohmann::ordered_json{{"kind", "scalar"},
+                                   {"typeFingerprint", "i64"},
+                                   {"bytes", {1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}},
+                                   {"object", nullptr}},
+            nlohmann::ordered_json{
+                {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {2U, 0U, 0U, 0U}}, {"object", nullptr}},
+        };
+        document["mockCalls"][0]["verifyArguments"] = true;
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+
+    try {
+        static_cast<void>(runtime->run(&snapshot_zero_argument_mock_function));
+        FAIL() << "A verifiable recorded call accepted an edited call with no arguments.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("argument count differs"), std::string_view::npos);
+    }
+}
+
 /// Verifies recorded zero-argument boundaries reject newly added edited arguments.
 TEST(PatchSdkSnapshotRuntimeTests, RejectsExtraArgumentWhenRecordedMockArgumentVectorIsEmpty) {
     SnapshotFixtureFile fixture;
@@ -1415,6 +1448,36 @@ TEST(PatchSdkSnapshotRuntimeTests, FixesNestedObjectPointerBeforeApplyingInputs)
     auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "nested-prototype");
 
     EXPECT_EQ(runtime->run(&snapshot_nested_sdk_function), 6);
+}
+
+/// Verifies a recorded final pointer graph follows the retargeted object and rejects a stale target edge.
+TEST(PatchSdkSnapshotRuntimeTests, ChecksFinalPointerTopologyAfterNestedObjectRetargeting) {
+    NestedSnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        using Json = nlohmann::ordered_json;
+        document["arguments"][1]["object"] = Json{{"objectId", 3U}, {"offset", 0U}};
+        document["objects"].push_back(Json{{"objectId", 3U},
+                                           {"byteSize", 4U},
+                                           {"alignment", 4U},
+                                           {"aliases", Json::array()}});
+        document["inputs"][1]["bytes"] = {12U, 0U, 0U, 0U};
+        document["expectedOutputs"][0]["bytes"] = {12U, 0U, 0U, 0U};
+        document["expectedReturn"]["bytes"] = {12U, 0U, 0U, 0U};
+        document["expectedPointerEdges"] = Json::array(
+            {Json{{"sourceObjectId", 1U},
+                  {"sourceOffset", 0U},
+                  {"target", Json{{"objectId", 3U}, {"offset", 0U}}}}});
+    });
+    auto correct_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "nested-prototype");
+    EXPECT_EQ(correct_runtime->run(&snapshot_retarget_nested_sdk_function), 12);
+
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["expectedPointerEdges"][0]["target"] = nlohmann::ordered_json{{"objectId", 2U}, {"offset", 0U}};
+    });
+    auto stale_topology_runtime =
+        SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "nested-prototype");
+    EXPECT_THROW((static_cast<void>(stale_topology_runtime->run(&snapshot_retarget_nested_sdk_function))),
+                 std::runtime_error);
 }
 
 /// Verifies pointer returns compare by stable arena object identity instead of raw process address.

@@ -857,6 +857,40 @@ protected:
         return analysis_error_.empty();
     }
 
+    /// Runs PDB analysis for only the named snapshot targets when a focused test has no full shared analysis yet.
+    /// @param source_names Exact demangled procedure names whose PE-relative entries should be imported.
+    /// @return True when the requested function entries were analyzed, or when the shared full profile already ran.
+    /// @throws std::exception If PDB lookup, RPC analysis, or project access fails.
+    [[nodiscard]] static bool ensure_snapshot_functions_analyzed(std::span<const std::string_view> source_names) {
+        if (analyzed_)
+            return analysis_error_.empty();
+        if (source_names.empty()) {
+            analysis_error_ = "Focused snapshot analysis requires at least one PDB procedure name";
+            return false;
+        }
+        try {
+            const PdbSymbolResolver symbols{fixture_path_};
+            std::string function_rvas;
+            for (const auto source_name : source_names) {
+                if (!function_rvas.empty())
+                    function_rvas.push_back(';');
+                function_rvas += std::format("0x{:X}", symbols.function_rva(source_name));
+            }
+            auto pdb_path = fixture_path_;
+            pdb_path.replace_extension(".pdb");
+            analysis_result_ = service().handle(
+                "analysis/start",
+                object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
+                        {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()},
+                                                                          {"functionRvas", function_rvas}})}})}}));
+        } catch (const std::exception& error) {
+            analysis_error_ = error.what();
+        } catch (...) {
+            analysis_error_ = "unknown focused snapshot analysis failure";
+        }
+        return analysis_error_.empty();
+    }
+
     /// Returns the active image identifier used by listing and instruction requests.
     [[nodiscard]] static std::string image_id() {
         return service().handle("workspace/load", object({})).at("image").at("imageId").string();
@@ -883,23 +917,16 @@ protected:
         throw std::runtime_error("real PE is missing function entry: " + std::string(entry));
     }
 
-    /// Resolves the project-owned snapshot test folder from the canonical generated source path for a function.
+    /// Resolves one function's generated test folder from the stable entry-based source naming contract.
     /// @param function_id Stable function identity returned by the active workspace.
-    /// @return `build/tests` beneath the generated function directory.
-    /// @note The source-tree query may materialize generated files; using its path preserves the service's folder
-    /// contract.
-    /// @throws std::runtime_error If `source/tree` does not publish a source file for the requested function.
+    /// @return `build/tests` beneath the function's generated source directory.
+    /// @note Generated function basenames use `FUN_<uppercase absolute entry>`. Creating only this folder keeps
+    /// snapshot tests from materializing every function's generated source file merely to prepare one test target.
+    /// @throws std::exception If function lookup fails or its entry address is missing or malformed.
     [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
-        const auto source_tree = service().handle("source/tree", object({}));
-        const auto& files = source_tree.at("files").array();
-        const auto source = std::ranges::find_if(files, [&](const auto& file) {
-            return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
-        });
-        // Do not reconstruct the folder from an entry address; the canonical source path owns this layout decision.
-        if (source == files.end())
-            throw std::runtime_error("source tree is missing the generated source for function ID: " +
-                                     std::string{function_id});
-        return std::filesystem::path{source->at("absolutePath").string()}.parent_path() / "build" / "tests";
+        const auto function = service().handle("function/get", object({{"functionId", std::string{function_id}}}));
+        const auto entry = std::stoull(function.at("entry").string(), nullptr, 0);
+        return project_root_ / "recode" / "functions" / std::format("FUN_{:X}", entry) / "build" / "tests";
     }
 
     /// Returns the shared parsed PDB index used to anchor integration cases to source-level fixture symbols.
@@ -1881,6 +1908,12 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     EXPECT_TRUE(std::ranges::any_of(ascii_strings->at("settings").array(), [](const auto& setting) {
         return setting.at("id").string() == "minimumLength" && setting.at("kind").string() == "number";
     }));
+    const auto pdb_universal = std::ranges::find_if(
+        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "pdb-universal"; });
+    ASSERT_NE(pdb_universal, catalog.array().end());
+    EXPECT_TRUE(std::ranges::any_of(pdb_universal->at("settings").array(), [](const auto& setting) {
+        return setting.at("id").string() == "functionRvas" && setting.at("kind").string() == "text";
+    }));
 
     expect_rpc_error([&] { return service().handle("analysis/start", object({})); }, -32602, "at least one");
     expect_rpc_error(
@@ -1902,6 +1935,14 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
                                              {"pdb-universal", object({{"pdbPath", "universal.pdb"}})}})}}));
         },
         -32602, "same PDB path");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "analysis/start",
+                object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
+                        {"settings", object({{"pdb-universal", object({{"functionRvas", "0x1000;invalid"}})}})}}));
+        },
+        -32602, "valid PE-relative integers");
     const auto selected_analysis = service().handle(
         "analysis/start",
         object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},

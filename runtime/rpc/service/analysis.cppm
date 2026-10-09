@@ -268,9 +268,14 @@ private:
                                   std::int64_t{3}),
                  analyzer_setting("noReturnNamesFile", "No-return names file",
                                   "Optional file containing additional no-return function names.", "text", "")}),
-            analyzer_definition("pdb-universal", "PDB Universal", "Loads symbols and types from a PDB file.",
-                                "Provide a PDB path to enable this optional analyzer.", false,
-                                {analyzer_setting("pdbPath", "PDB path", "Path to the PDB file to load.", "text", "")}),
+            analyzer_definition(
+                "pdb-universal", "PDB Universal", "Loads symbols and types from a PDB file.",
+                "Provide a PDB path to enable this optional analyzer. Procedure RVAs can limit function creation.",
+                false,
+                {analyzer_setting("pdbPath", "PDB path", "Path to the PDB file to load.", "text", ""),
+                 analyzer_setting("functionRvas", "Procedure RVAs",
+                                  "Optional semicolon-separated PE-relative procedure addresses; empty imports all procedures.",
+                                  "text", "")}),
             analyzer_definition("pdb-msdia", "PDB MSDIA", "Loads PDB records through Microsoft's DIA provider.",
                                 "Requires a compatible DIA installation and an explicit PDB path.", false,
                                 {analyzer_setting("pdbPath", "PDB path", "Path to the PDB file to load.", "text", "")}),
@@ -508,6 +513,31 @@ private:
             } else if (id == "pdb-universal") {
                 options.pdb_universal = true;
                 options.pdb_path = text("pdbPath");
+                const auto rvas = text("functionRvas");
+                std::size_t start{};
+                // The setting is optional so an ordinary PDB analysis keeps importing every procedure as before.
+                while (start < rvas.size()) {
+                    const auto separator = rvas.find(';', start);
+                    const auto end = separator == std::string::npos ? rvas.size() : separator;
+                    const auto token = std::string_view{rvas}.substr(start, end - start);
+                    std::size_t parsed{};
+                    std::uint64_t rva{};
+                    try {
+                        rva = std::stoull(std::string{token}, &parsed, 0);
+                    } catch (const std::exception&) {
+                        throw RpcError{-32602, "PDB Universal functionRvas must contain valid PE-relative integers."};
+                    }
+                    if (token.empty() || parsed != token.size() || rva == 0U)
+                        throw RpcError{-32602,
+                                       "PDB Universal functionRvas must contain non-zero PE-relative integers."};
+                    if (std::ranges::find(options.pdb_function_rvas, rva) == options.pdb_function_rvas.end())
+                        options.pdb_function_rvas.push_back(rva);
+                    if (separator == std::string::npos)
+                        break;
+                    start = separator + 1U;
+                    if (start == rvas.size())
+                        throw RpcError{-32602, "PDB Universal functionRvas cannot end with an empty value."};
+                }
             } else if (id == "pdb-msdia") {
                 options.pdb_msdia = true;
                 options.pdb_path = text("pdbPath");
