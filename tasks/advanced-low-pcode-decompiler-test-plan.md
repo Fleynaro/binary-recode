@@ -1337,9 +1337,23 @@ deterministic randomized coverage; use a recorded seed if randomized vectors are
 - [x] Select 15 distinct difficult combinations and write paired Low P-Code/C listings.
 - [x] Review the plan for false novelty, invalid low input, unsafe reference C and unsupported metadata.
 - [x] Specify semantic observables, boundary vectors and implementation prerequisites.
-- [ ] Implement the scenarios after the user requests that phase.
-- [ ] Establish and run the selected execution oracles.
-- [ ] Build, run and review all new golden reports.
+- [x] Implement the scenarios after the user requests that phase.
+- [ ] Establish and run differential execution oracles. The current integration harness has no executor for
+  arbitrary Low P-Code or emitted C; delivered checks are provider input, native analysis, C contracts and goldens.
+- [x] Build, run and review all new golden reports.
 
-Execution details for this documentation-only task:
+## Implementation review (2026-10-09)
+
+- Added all 15 planned scenarios to `services/decompiler/tests/decompiler_integration_tests.cppm`; the endian case
+  has separate little- and big-endian runs, so the suite owns 16 complete Markdown reports.
+- The signed sparse-switch scenario exposed a C-printer bug: labels recovered from a one-byte signed switch were
+  formatted from wider sign-extended values, producing `-0xffffff03` instead of `-3`. The test remains an expected-C
+  contract; the printer now masks to the typed width before signed formatting, and the reviewed golden shows cases
+  `-3`, `-2`, and `-1`.
+- `build.bat decompiler --test --gtest_filter=DecompilerLowPcode.Advanced*` passed after the printer fix.
+- `build.bat decompiler --test` passed all registered decompiler checks, including 204 cases in the main test binary.
+- Boundary vectors remain design references rather than executed inputs: no independent Low P-Code / transformed-C
+  runner was added. Do not interpret graph, C, or golden assertions as differential semantic execution.
+
+Execution details for the original planning phase:
 [planning execution report](2026-10-09_09-44-26_advanced-low-pcode-test-plan.md).
