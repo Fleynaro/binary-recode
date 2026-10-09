@@ -142,6 +142,151 @@ TEST(DecompilerLowPcode, DecompilesLoadAndStoreDirectly) {
                                    "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
 }
 
+/// Verifies that a condition in direct Low P-Code selects between two independently terminating paths.
+/// The single provider record has an internal relative CBRANCH whose sequence offset targets the second arm;
+/// the false arm falls through. Distinct return values ensure native flow recovery preserves both outcomes.
+TEST(DecompilerLowPcode, DirectRelativeBranchDiamond) {
+    constexpr std::uint64_t entry = 0x4300;
+    std::vector<PcodeOperation> operations{
+        low_pcode::INT_NOTEQUAL(low_pcode::unique(0x00, 1), low_pcode::reg(0x08, 8), low_pcode::constant(0, 8)),
+        // The relative offset is measured in p-code sequence slots: operation 1 + 3 targets operation 4.
+        low_pcode::CBRANCH(low_pcode::constant(3, 8), low_pcode::unique(0x00, 1)),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::constant(5, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::constant(9, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    ProviderContext providers;
+    providers.pcode = std::make_shared<ScriptedPcodeProvider>(std::vector<Instruction>{
+        Instruction{entry, 1, "LOW_PCODE", "conditional branch diamond", std::move(operations)}});
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    const ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint64_t", 8, false))
+            .prototype(entry, make_prototype("__cdecl", "uint64_t", storage("register", 0, 8),
+                                             {parameter("condition", "uint64_t", storage("register", 8, 8))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"pcode_branch_diamond", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    const auto& raw = result.raw_instructions.front().pcode;
+    ASSERT_EQ(raw.size(), 6U);
+    EXPECT_EQ(raw[1].opcode, PcodeOpcode::cbranch);
+    ASSERT_EQ(raw[1].inputs.size(), 2U);
+    EXPECT_EQ(raw[1].inputs[0].offset, 3U);
+    EXPECT_EQ(raw[1].inputs[1].size, 1U);
+    expect_contains(result.control_flow, "If");
+    expect_function_body_contains(result, "pcode_branch_diamond", "if");
+    expect_function_body_contains(result, "pcode_branch_diamond", "5");
+    expect_function_body_contains(result, "pcode_branch_diamond", "9");
+    report::verify_function_report("DirectLowPcodeBranchDiamond",
+                                   "A direct Low P-Code conditional sequence branch preserves both return arms.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
+/// Verifies a byte extraction that straddles the 64-bit boundary of a 128-bit PIECE value.
+/// The SUBPIECE offset is seven bytes, so the returned 64-bit window combines the low operand's last byte
+/// with the high operand's lower seven bytes. Checking both named inputs and the full report protects that
+/// byte-order and truncation boundary without depending on a particular C printer's parentheses.
+TEST(DecompilerLowPcode, SubpieceCrossesPieceBoundary) {
+    constexpr std::uint64_t entry = 0x4400;
+    std::vector<PcodeOperation> operations{
+        low_pcode::PIECE(low_pcode::unique(0x20, 16), low_pcode::reg(0x08, 8), low_pcode::reg(0x10, 8)),
+        low_pcode::SUBPIECE(low_pcode::unique(0x30, 8), low_pcode::unique(0x20, 16), low_pcode::constant(7, 8)),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::unique(0x30, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    ProviderContext providers;
+    providers.pcode = std::make_shared<ScriptedPcodeProvider>(
+        std::vector<Instruction>{Instruction{entry, 1, "LOW_PCODE", "PIECE / SUBPIECE boundary", std::move(operations)}});
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    const ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint64_t", 8, false))
+            .prototype(entry, make_prototype("__cdecl", "uint64_t", storage("register", 0, 8),
+                                             {parameter("high", "uint64_t", storage("register", 8, 8)),
+                                              parameter("low", "uint64_t", storage("register", 0x10, 8))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"pcode_subpiece_boundary", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    const auto& raw = result.raw_instructions.front().pcode;
+    ASSERT_EQ(raw.size(), 4U);
+    ASSERT_TRUE(raw[0].output.has_value());
+    EXPECT_EQ(raw[0].opcode, PcodeOpcode::piece);
+    EXPECT_EQ(raw[0].output->size, 16U);
+    ASSERT_EQ(raw[0].inputs.size(), 2U);
+    EXPECT_EQ(raw[0].inputs[0].size, 8U);
+    EXPECT_EQ(raw[0].inputs[1].size, 8U);
+    ASSERT_TRUE(raw[1].output.has_value());
+    EXPECT_EQ(raw[1].opcode, PcodeOpcode::subpiece);
+    EXPECT_EQ(raw[1].output->size, 8U);
+    ASSERT_EQ(raw[1].inputs.size(), 2U);
+    EXPECT_EQ(raw[1].inputs[0].size, 16U);
+    EXPECT_EQ(raw[1].inputs[1].offset, 7U);
+    expect_function_body_contains(result, "pcode_subpiece_boundary", "high");
+    expect_function_body_contains(result, "pcode_subpiece_boundary", "low");
+    report::verify_function_report("DirectLowPcodeSubpieceBoundary",
+                                   "A direct Low P-Code SUBPIECE window crosses the join between two 64-bit inputs.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
+/// Verifies unsigned addition keeps its one-byte result width at the provider boundary.
+/// The byte-sized destination forces modulo-256 truncation in Low P-Code itself, rather than relying only on
+/// assignment to a narrow C return type after a wider addition has already occurred.
+TEST(DecompilerLowPcode, NarrowUnsignedAdditionKeepsByteWidth) {
+    constexpr std::uint64_t entry = 0x4500;
+    std::vector<PcodeOperation> operations{
+        low_pcode::INT_ADD(low_pcode::unique(0x00, 1), low_pcode::reg(0x08, 1), low_pcode::constant(1, 1)),
+        low_pcode::COPY(low_pcode::reg(0x00, 1), low_pcode::unique(0x00, 1)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    ProviderContext providers;
+    providers.pcode = std::make_shared<ScriptedPcodeProvider>(std::vector<Instruction>{
+        Instruction{entry, 1, "LOW_PCODE", "one-byte unsigned increment", std::move(operations)}});
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    const ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint8_t", 1, false))
+            .prototype(entry, make_prototype("__cdecl", "uint8_t", storage("register", 0, 1),
+                                             {parameter("value", "uint8_t", storage("register", 8, 1))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"pcode_byte_increment", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    const auto& raw = result.raw_instructions.front().pcode;
+    ASSERT_EQ(raw.size(), 3U);
+    ASSERT_TRUE(raw[0].output.has_value());
+    EXPECT_EQ(raw[0].opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(raw[0].output->size, 1U);
+    ASSERT_EQ(raw[0].inputs.size(), 2U);
+    EXPECT_EQ(raw[0].inputs[0].size, 1U);
+    EXPECT_EQ(raw[0].inputs[1].size, 1U);
+    ASSERT_TRUE(raw[1].output.has_value());
+    EXPECT_EQ(raw[1].output->size, 1U);
+    ASSERT_EQ(raw[1].inputs.size(), 1U);
+    EXPECT_EQ(raw[1].inputs[0].size, 1U);
+    expect_function_body_contains(result, "pcode_byte_increment", "value");
+    expect_function_body_contains(result, "pcode_byte_increment", "return");
+    report::verify_function_report("DirectLowPcodeByteIncrement",
+                                   "A direct one-byte unsigned addition retains modulo-256 result width.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
 /// Verifies the entire provider contract and the native engine's raw-flow path.
 TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
     try {
