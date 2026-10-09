@@ -5,6 +5,7 @@
 export module analyzer_embedded_media;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the Embedded Media analyzer declaration and implementation.
@@ -25,6 +26,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Describes one media datatype match before it is applied to the listing model.
@@ -331,45 +333,124 @@ void EmbeddedMediaAnalyzer::analyze(AnalysisContext& context, std::span<const An
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/EmbeddedMediaAnalyzer.java
     // Relevant methods: added(), addByteSearchPattern(), and the media Dynamic datatype contracts in
     // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/.
+    telemetry::Span span{"analyzer.embedded_media", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().embedded_media);
+    span.attribute("recode.analyzer.memory_region_count",
+                   static_cast<std::int64_t>(context.image().memory_regions().size()));
+    std::size_t eligible_regions{};
+    std::size_t initialized_bytes{};
+    std::size_t visited_addresses{};
+    std::size_t read_calls{};
+    std::size_t bytes_copied{};
+    std::size_t read_failures{};
+    std::size_t already_defined_addresses{};
+    std::size_t recognizer_attempts{};
+    std::size_t candidate_signatures{};
+    std::size_t malformed_or_truncated_matches{};
+    std::size_t out_of_region_matches{};
+    std::size_t duplicate_records{};
+    std::size_t media_added{};
+    std::size_t bookmarks_added{};
+    std::map<std::string, std::size_t> candidates_by_family;
+    bool cancelled = false;
     if (!context.options().embedded_media) {
+        span.result("disabled");
         return;
     }
     for (const auto& region : context.image().memory_regions()) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
         if (!region.initialized || region.size == 0U) {
             continue;
         }
+        ++eligible_regions;
+        initialized_bytes += static_cast<std::size_t>(std::min<std::uint64_t>(
+            region.size, std::numeric_limits<std::size_t>::max() - initialized_bytes));
         for (std::uint64_t offset = 0; offset < region.size; ++offset) {
             if (cancellation.is_cancelled()) {
-                return;
+                cancelled = true;
+                break;
             }
+            ++visited_addresses;
             const Address address = region.start + offset;
             if (is_defined(context, address)) {
+                ++already_defined_addresses;
                 continue;
             }
+            ++read_calls;
             const auto bytes = context.image().read_memory(address, region.size - offset);
             if (!bytes) {
+                ++read_failures;
                 continue;
             }
+            bytes_copied += bytes->size();
+            ++recognizer_attempts;
             const auto matches = identify_media(*bytes);
             for (const auto& match : matches) {
-                if (match.size > bytes->size() ||
-                    context.image().find_memory_region(address, match.size) == std::nullopt) {
+                ++candidate_signatures;
+                ++candidates_by_family[match.name];
+                if (match.size > bytes->size()) {
+                    ++malformed_or_truncated_matches;
+                    continue;
+                }
+                if (context.image().find_memory_region(address, match.size) == std::nullopt) {
+                    ++out_of_region_matches;
                     continue;
                 }
                 if (!context.add_embedded_media(EmbeddedMediaRecord{address, match.size, match.type, true})) {
+                    ++duplicate_records;
                     continue;
                 }
+                ++media_added;
                 if (context.options().create_analysis_bookmarks) {
-                    static_cast<void>(context.add_bookmark(
-                        Bookmark{address, "Embedded Media", "Found " + match.name + " Embedded Media"}));
+                    bookmarks_added += context.add_bookmark(
+                                           Bookmark{address, "Embedded Media", "Found " + match.name + " Embedded Media"})
+                                           ? 1U
+                                           : 0U;
                 }
                 break;
             }
         }
+        if (cancelled)
+            break;
     }
+    span.attribute("recode.analyzer.eligible_region_count", static_cast<std::int64_t>(eligible_regions));
+    span.attribute("recode.analyzer.initialized_bytes", static_cast<std::int64_t>(initialized_bytes));
+    span.attribute("recode.analyzer.visited_addresses", static_cast<std::int64_t>(visited_addresses));
+    span.attribute("recode.analyzer.read_calls", static_cast<std::int64_t>(read_calls));
+    span.attribute("recode.analyzer.bytes_copied", static_cast<std::int64_t>(bytes_copied));
+    span.attribute("recode.analyzer.read_failures", static_cast<std::int64_t>(read_failures));
+    span.attribute("recode.analyzer.already_defined_addresses", static_cast<std::int64_t>(already_defined_addresses));
+    span.attribute("recode.analyzer.recognizer_attempts", static_cast<std::int64_t>(recognizer_attempts));
+    span.attribute("recode.analyzer.candidate_signatures", static_cast<std::int64_t>(candidate_signatures));
+    span.attribute("recode.analyzer.malformed_or_truncated_matches",
+                   static_cast<std::int64_t>(malformed_or_truncated_matches));
+    span.attribute("recode.analyzer.out_of_region_matches", static_cast<std::int64_t>(out_of_region_matches));
+    span.attribute("recode.analyzer.duplicate_records", static_cast<std::int64_t>(duplicate_records));
+    span.attribute("recode.analyzer.media_added", static_cast<std::int64_t>(media_added));
+    span.attribute("recode.analyzer.bookmarks_added", static_cast<std::int64_t>(bookmarks_added));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    for (const auto& [family, count] : candidates_by_family) {
+        const auto family_attribute = "recode.analyzer.candidate_family." + family;
+        span.attribute(family_attribute, static_cast<std::int64_t>(count));
+    }
+    const auto outcome = cancelled ? "cancelled" : media_added != 0U ? "media_added" : "no_match";
+    span.result(outcome);
+    telemetry::log(cancelled || read_failures != 0U ? telemetry::Severity::warning
+                                                    : media_added != 0U ? telemetry::Severity::info
+                                                                        : telemetry::Severity::debug,
+                   "analyzer", "Embedded media scan completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.visited_addresses",
+                                               static_cast<std::int64_t>(visited_addresses)},
+                              telemetry::Field{"recode.analyzer.bytes_copied",
+                                               static_cast<std::int64_t>(bytes_copied)},
+                              telemetry::Field{"recode.analyzer.media_added", static_cast<std::int64_t>(media_added)},
+                              telemetry::Field{"recode.analyzer.read_failures",
+                                               static_cast<std::int64_t>(read_failures)}});
 }
 
 } // namespace recode::analyzer

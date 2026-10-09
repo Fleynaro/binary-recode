@@ -205,6 +205,24 @@ void CallConventionIdAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]
                                        CancellationToken& cancellation) {
     telemetry::Span analysis_span{"analyzer.call_convention_id", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "analyzer"};
+    analysis_span.attribute("recode.analyzer.enabled", context.options().call_convention_id);
+    analysis_span.attribute("recode.analyzer.machine", pe::machine_name(context.image().coff_header().machine));
+    analysis_span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
+    analysis_span.attribute("recode.analyzer.function_count", static_cast<std::int64_t>(context.functions().size()));
+    std::size_t external_exclusions{};
+    std::size_t thunk_exclusions{};
+    std::size_t call_fixup_exclusions{};
+    std::size_t standard_library_exclusions{};
+    std::size_t known_convention_exclusions{};
+    std::size_t missing_typed_signature_exclusions{};
+    std::size_t candidate_count{};
+    std::size_t decompile_attempts{};
+    std::size_t decompile_unavailable{};
+    std::size_t convention_unknown{};
+    std::size_t convention_valid{};
+    std::size_t commit_attempts{};
+    std::size_t commit_noops{};
+    bool cancelled = false;
     if (!context.options().call_convention_id) {
         analysis_span.result("disabled");
         return;
@@ -227,35 +245,64 @@ void CallConventionIdAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]
         const bool qualified_nondefault_signature =
             function.name.find("::") != std::string::npos && function.signature_source != SymbolSource::default_source;
         const bool standard_library_namespace = function.name.starts_with("std::");
-        if (!function.external && !function.thunk && !function.call_fixup_name && !standard_library_namespace &&
-            unknown_convention && (has_defined_parameters(function) || qualified_nondefault_signature)) {
-            entries.push_back(entry);
+        if (function.external) { ++external_exclusions; continue; }
+        if (function.thunk) { ++thunk_exclusions; continue; }
+        if (function.call_fixup_name) { ++call_fixup_exclusions; continue; }
+        if (standard_library_namespace) { ++standard_library_exclusions; continue; }
+        if (!unknown_convention) { ++known_convention_exclusions; continue; }
+        if (!has_defined_parameters(function) && !qualified_nondefault_signature) {
+            ++missing_typed_signature_exclusions;
+            continue;
         }
+        entries.push_back(entry);
     }
-    analysis_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
+    candidate_count = entries.size();
+    analysis_span.attribute("recode.analyzer.external_exclusions", static_cast<std::int64_t>(external_exclusions));
+    analysis_span.attribute("recode.analyzer.thunk_exclusions", static_cast<std::int64_t>(thunk_exclusions));
+    analysis_span.attribute("recode.analyzer.call_fixup_exclusions", static_cast<std::int64_t>(call_fixup_exclusions));
+    analysis_span.attribute("recode.analyzer.standard_library_exclusions",
+                            static_cast<std::int64_t>(standard_library_exclusions));
+    analysis_span.attribute("recode.analyzer.known_convention_exclusions",
+                            static_cast<std::int64_t>(known_convention_exclusions));
+    analysis_span.attribute("recode.analyzer.missing_typed_signature_exclusions",
+                            static_cast<std::int64_t>(missing_typed_signature_exclusions));
+    analysis_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(candidate_count));
+    telemetry::Span decompile_span{"analyzer.call_convention_id.decompile", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "analyzer"};
+    decompile_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(candidate_count));
     std::int64_t updated_count = 0;
     std::int64_t failed_count = 0;
     for (const Address entry : entries) {
         if (cancellation.is_cancelled()) {
-            analysis_span.result("cancelled");
-            return;
+            cancelled = true;
+            break;
         }
         const auto* function = context.function_at(entry);
-        if (!function)
+        if (!function) {
             continue;
+        }
         try {
+            ++decompile_attempts;
             const auto result = decompile(context, *function);
-            if (!result)
+            if (!result) {
+                ++decompile_unavailable;
                 continue;
+            }
             const std::string& convention = result->recovered_prototype.calling_convention;
-            if (convention.empty() || convention == "default" || convention == "unknown")
+            if (convention.empty() || convention == "default" || convention == "unknown") {
+                ++convention_unknown;
                 continue;
+            }
+            ++convention_valid;
             const SymbolSource source = function->signature_source == SymbolSource::default_source
                                             ? SymbolSource::analysis
                                             : function->signature_source;
+            ++commit_attempts;
             if (context.set_function_signature(entry, convention, function->return_type, function->parameters,
                                                function->variadic, function->signature_committed, source)) {
                 ++updated_count;
+            } else {
+                ++commit_noops;
             }
         } catch (...) {
             // One malformed or unsupported native function must not abort the
@@ -265,9 +312,30 @@ void CallConventionIdAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]
             continue;
         }
     }
+    decompile_span.attribute("recode.analyzer.decompile_attempts", static_cast<std::int64_t>(decompile_attempts));
+    decompile_span.attribute("recode.analyzer.decompile_unavailable", static_cast<std::int64_t>(decompile_unavailable));
+    decompile_span.attribute("recode.analyzer.unknown_conventions", static_cast<std::int64_t>(convention_unknown));
+    decompile_span.attribute("recode.analyzer.valid_conventions", static_cast<std::int64_t>(convention_valid));
+    decompile_span.attribute("recode.analyzer.commit_attempts", static_cast<std::int64_t>(commit_attempts));
+    decompile_span.attribute("recode.analyzer.commit_noops", static_cast<std::int64_t>(commit_noops));
+    decompile_span.attribute("recode.analyzer.failed_count", failed_count);
+    decompile_span.result(cancelled ? "cancelled" : failed_count != 0 ? "partial" : "completed");
     analysis_span.attribute("recode.analyzer.updated_count", updated_count);
     analysis_span.attribute("recode.analyzer.failed_count", failed_count);
-    analysis_span.result("ok");
+    analysis_span.attribute("recode.analyzer.decompile_attempts", static_cast<std::int64_t>(decompile_attempts));
+    analysis_span.attribute("recode.analyzer.commit_noops", static_cast<std::int64_t>(commit_noops));
+    analysis_span.attribute("recode.analyzer.cancelled", cancelled);
+    analysis_span.result(cancelled ? "cancelled" : failed_count != 0 ? "partial" : "completed");
+    telemetry::log(cancelled || failed_count != 0 ? telemetry::Severity::warning
+                    : updated_count != 0 ? telemetry::Severity::info
+                                         : telemetry::Severity::debug,
+                   "analyzer", "Calling-convention identification completed",
+                   std::array{telemetry::Field{"recode.analyzer.candidate_count",
+                                               static_cast<std::int64_t>(candidate_count)},
+                              telemetry::Field{"recode.analyzer.updated_count", updated_count},
+                              telemetry::Field{"recode.analyzer.failed_count", failed_count},
+                              telemetry::Field{"recode.analyzer.commit_noops",
+                                               static_cast<std::int64_t>(commit_noops)}});
 }
 
 } // namespace recode::analyzer

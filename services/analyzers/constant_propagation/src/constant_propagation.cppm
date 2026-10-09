@@ -1,10 +1,14 @@
 export module analyzer_constant_propagation;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the p-code constant propagation analyzer declaration and implementation.
 export namespace recode::analyzer {
+
+namespace telemetry = recode::runtime::telemetry;
+
 class ConstantPropagationAnalyzer final : public Analyzer {
 public:
     /// Returns the ConstantPropagationAnalyzer-compatible contract.
@@ -328,12 +332,41 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/ConstantPropagationAnalyzer.java
     // Ghidra/Features/Base/src/main/java/ghidra/program/util/SymbolicPropogator.java
     // Relevant methods: added(), flowConstants(), applyPcode(), and evaluator reference hooks.
+    telemetry::Span span{"analyzer.constant_propagation", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().constant_propagation);
+    span.attribute("recode.analyzer.machine", pe::machine_name(context.image().coff_header().machine));
+    span.attribute("recode.analyzer.iteration_limit", std::int64_t{4096});
+    std::size_t eligible_functions = 0;
+    std::size_t empty_functions = 0;
+    std::size_t processed_functions = 0;
+    std::size_t total_blocks = 0;
+    std::size_t dequeued_blocks = 0;
+    std::size_t evaluated_operations = 0;
+    std::size_t call_operations = 0;
+    std::size_t successor_joins = 0;
+    std::size_t changed_joins = 0;
+    std::size_t facts_attempted = 0;
+    std::size_t facts_added = 0;
+    std::size_t stable_facts = 0;
+    std::size_t unstable_facts = 0;
+    std::size_t unresolved_writes = 0;
+    std::size_t functions_at_iteration_limit = 0;
+    bool cancelled = false;
     if (!context.options().constant_propagation) {
+        span.result("disabled");
+        telemetry::log(telemetry::Severity::debug, "analyzer", "Constant propagation is disabled",
+                       std::array{telemetry::Field{"recode.analyzer.result", std::string{"disabled"}}});
         return;
     }
     for (const auto& [entry, function] : context.functions()) {
-        if (function.blocks.empty())
+        total_blocks += function.blocks.size();
+        if (function.blocks.empty()) {
+            ++empty_functions;
             continue;
+        }
+        ++eligible_functions;
+        ++processed_functions;
         struct FlowState {
             std::map<std::string, std::uint64_t> values;
             std::map<std::string, std::uint64_t> memory;
@@ -345,8 +378,11 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
         worklist.push_back(function.blocks.front().start);
         std::size_t iterations = 0;
         while (!worklist.empty() && iterations++ < 4096) {
-            if (cancellation.is_cancelled())
-                return;
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            ++dequeued_blocks;
             const Address block_start = worklist.front();
             worklist.pop_front();
             const auto block_it = std::find_if(function.blocks.begin(), function.blocks.end(),
@@ -359,6 +395,7 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                 if (instruction == context.instructions().end())
                     continue;
                 for (const auto& operation : instruction->second.instruction.pcode) {
+                    ++evaluated_operations;
                     if (operation.opcode == sleigh_runtime::PcodeOpcode::call ||
                         operation.opcode == sleigh_runtime::PcodeOpcode::call_ind ||
                         operation.opcode == sleigh_runtime::PcodeOpcode::call_other) {
@@ -366,6 +403,7 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                         // register but does not invalidate known memory facts.
                         std::erase_if(state.values,
                                       [](const auto& item) { return item.first.starts_with("register:"); });
+                        ++call_operations;
                         continue;
                     }
                     if (operation.opcode == sleigh_runtime::PcodeOpcode::store) {
@@ -386,15 +424,22 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                             state.memory.erase(location_key(*operation.output));
                         else
                             state.values.erase(location_key(*operation.output));
+                        ++unresolved_writes;
                         continue;
                     }
                     const auto normalized = truncate_value(*value, operation.output->size);
                     state.values[location_key(*operation.output)] = normalized;
-                    static_cast<void>(context.add_constant_fact(
-                        ConstantFact{address, *operation.output, normalized, state.path_stable, entry}));
+                    ++facts_attempted;
+                    stable_facts += state.path_stable ? 1U : 0U;
+                    unstable_facts += state.path_stable ? 0U : 1U;
+                    facts_added += context.add_constant_fact(
+                                       ConstantFact{address, *operation.output, normalized, state.path_stable, entry})
+                                       ? 1U
+                                       : 0U;
                 }
             }
             for (const Address successor : block_it->successors) {
+                ++successor_joins;
                 auto target = incoming.find(successor);
                 if (target == incoming.end()) {
                     incoming.emplace(successor, state);
@@ -414,11 +459,58 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                 joined.path_stable = target->second.path_stable && state.path_stable && paths_match;
                 if (joined.values != target->second.values || joined.memory != target->second.memory ||
                     joined.path_stable != target->second.path_stable) {
+                    ++changed_joins;
                     target->second = std::move(joined);
                     worklist.push_back(successor);
                 }
             }
         }
+        if (!worklist.empty() && iterations >= 4096U) {
+            ++functions_at_iteration_limit;
+        }
+        if (cancelled) {
+            break;
+        }
+    }
+    span.attribute("recode.analyzer.function_count", static_cast<std::int64_t>(context.functions().size()));
+    span.attribute("recode.analyzer.eligible_function_count", static_cast<std::int64_t>(eligible_functions));
+    span.attribute("recode.analyzer.empty_function_count", static_cast<std::int64_t>(empty_functions));
+    span.attribute("recode.analyzer.processed_function_count", static_cast<std::int64_t>(processed_functions));
+    span.attribute("recode.analyzer.basic_block_count", static_cast<std::int64_t>(total_blocks));
+    span.attribute("recode.analyzer.blocks_dequeued", static_cast<std::int64_t>(dequeued_blocks));
+    span.attribute("recode.analyzer.pcode_operations_evaluated", static_cast<std::int64_t>(evaluated_operations));
+    span.attribute("recode.analyzer.calls_skipped", static_cast<std::int64_t>(call_operations));
+    span.attribute("recode.analyzer.successor_joins", static_cast<std::int64_t>(successor_joins));
+    span.attribute("recode.analyzer.changed_joins", static_cast<std::int64_t>(changed_joins));
+    span.attribute("recode.analyzer.facts_attempted", static_cast<std::int64_t>(facts_attempted));
+    span.attribute("recode.analyzer.facts_added", static_cast<std::int64_t>(facts_added));
+    span.attribute("recode.analyzer.path_stable_facts", static_cast<std::int64_t>(stable_facts));
+    span.attribute("recode.analyzer.path_unstable_facts", static_cast<std::int64_t>(unstable_facts));
+    span.attribute("recode.analyzer.unresolved_writes", static_cast<std::int64_t>(unresolved_writes));
+    span.attribute("recode.analyzer.functions_at_iteration_limit",
+                   static_cast<std::int64_t>(functions_at_iteration_limit));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    if (cancelled) {
+        span.result("cancelled");
+        telemetry::log(telemetry::Severity::warning, "analyzer", "Constant propagation was cancelled",
+                       std::array{telemetry::Field{"recode.analyzer.processed_function_count",
+                                                   static_cast<std::int64_t>(processed_functions)},
+                                  telemetry::Field{"recode.analyzer.facts_added", static_cast<std::int64_t>(facts_added)}});
+    } else if (functions_at_iteration_limit != 0U) {
+        span.result("iteration_limit");
+        telemetry::log(telemetry::Severity::warning, "analyzer", "Constant propagation reached its worklist limit",
+                       std::array{telemetry::Field{"recode.analyzer.functions_at_iteration_limit",
+                                                   static_cast<std::int64_t>(functions_at_iteration_limit)},
+                                  telemetry::Field{"recode.analyzer.iteration_limit", std::int64_t{4096}}});
+    } else {
+        const auto outcome = facts_added != 0U ? "facts_added" : eligible_functions == 0U ? "no_eligible_functions" : "no_match";
+        span.result(outcome);
+        telemetry::log(facts_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug, "analyzer",
+                       "Constant propagation completed",
+                       std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                                  telemetry::Field{"recode.analyzer.facts_added", static_cast<std::int64_t>(facts_added)},
+                                  telemetry::Field{"recode.analyzer.unresolved_writes",
+                                                   static_cast<std::int64_t>(unresolved_writes)}});
     }
 }
 

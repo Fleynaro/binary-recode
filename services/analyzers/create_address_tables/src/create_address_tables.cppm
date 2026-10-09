@@ -5,10 +5,13 @@
 export module analyzer_create_address_tables;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the Create Address Tables analyzer declaration and implementation.
 export namespace recode::analyzer {
+
+namespace telemetry = recode::runtime::telemetry;
 class CreateAddressTablesAnalyzer final : public Analyzer {
 public:
     /// Returns the AddressTableAnalyzer-compatible contract.
@@ -65,6 +68,26 @@ struct IncomingReferenceIndex {
     std::unordered_set<Address> fallthrough_destinations;
     /// Function-interior destinations with a data or direct-jump reference, allowed as shared routines.
     std::unordered_set<Address> shared_function_destinations;
+};
+
+/// Aggregates pointer-table rejections so byte-level decisions stay out of span and log volume.
+struct TableScanCounters {
+    /// Candidate cells passed to the bounded table reader.
+    std::size_t cells_considered{};
+    /// Candidate cells rejected because they overlap an existing listing unit.
+    std::size_t listing_conflicts{};
+    /// Candidate cells rejected because relocation guidance had no matching relocation.
+    std::size_t relocation_rejections{};
+    /// Candidate cells rejected because their contents did not resolve to an acceptable pointer target.
+    std::size_t invalid_targets{};
+    /// Candidate cells rejected by code, function-interior, or fall-through checks.
+    std::size_t target_collisions{};
+    /// Runs stopped because an interior pointer cell already had an incoming reference.
+    std::size_t referenced_interiors{};
+    /// Runs stopped because adjacent targets exceeded the configured maximum distance.
+    std::size_t distance_rejections{};
+    /// Entries accepted before a stable boundary or rejection ended a run.
+    std::size_t accepted_targets{};
 };
 
 /// Holds the optional byte index associated with one primary address table.
@@ -216,16 +239,20 @@ struct SecondaryIndex {
 /// @param relocation_backed Whether the image has relocation entries requiring per-cell validation.
 /// @param references Indexed incoming references used for candidate and target validation.
 /// @param cancellation Token used to stop long candidate scans promptly.
+/// @param counters Optional aggregate counters updated for each inspected pointer cell.
 /// @return Absolute mapped targets accepted before the first invalid or referenced interior cell.
 [[nodiscard]] std::vector<Address> read_table(const AnalysisContext& context, Address start,
                                               const pe::MemoryRegion& region, std::uint32_t pointer_size,
                                               const AnalysisOptions& options, bool relocation_backed,
                                               const IncomingReferenceIndex& references,
-                                              CancellationToken& cancellation) {
+                                              CancellationToken& cancellation, TableScanCounters* counters = nullptr) {
     std::vector<Address> targets;
     Address cursor = start;
     std::optional<Address> previous;
     while (!cancellation.is_cancelled()) {
+        if (counters != nullptr) {
+            ++counters->cells_considered;
+        }
         // Reanalysis events include the pointer data just created by this pass. Treat those
         // bytes as owned table storage instead of rediscovering shifted overlapping runs.
         if (cursor != start && belongs_to_existing_table(context, cursor)) {
@@ -236,13 +263,16 @@ struct SecondaryIndex {
             break;
         }
         if (conflicts_with_listing(context, cursor, true)) {
+            if (counters != nullptr) ++counters->listing_conflicts;
             break;
         }
         if (options.address_table_relocation_guide && relocation_backed && !has_relocation_at(context, cursor)) {
+            if (counters != nullptr) ++counters->relocation_rejections;
             break;
         }
         const auto raw = read_pointer(context, cursor, pointer_size);
         if (!raw || *raw == 0U) {
+            if (counters != nullptr) ++counters->invalid_targets;
             break;
         }
         const auto target = CreateAddressTablesAnalyzer::resolve_pointer_target(context.image(), *raw, pointer_size,
@@ -250,19 +280,30 @@ struct SecondaryIndex {
         if (!target || *target < options.address_table_minimum_pointer_address ||
             *target % std::max<std::uint32_t>(1U, options.address_table_pointer_alignment) != 0U ||
             has_target_collision(context, *target, options.address_table_allow_offcuts, references)) {
+            if (counters != nullptr) {
+                if (!target || *target < options.address_table_minimum_pointer_address ||
+                    *target % std::max<std::uint32_t>(1U, options.address_table_pointer_alignment) != 0U) {
+                    ++counters->invalid_targets;
+                } else {
+                    ++counters->target_collisions;
+                }
+            }
             break;
         }
         if (targets.size() > 1U && references.destinations.contains(cursor)) {
             // Ghidra rejects an interior table cell once two entries establish a candidate run.
+            if (counters != nullptr) ++counters->referenced_interiors;
             break;
         }
         if (previous) {
             const auto difference = *previous >= *target ? *previous - *target : *target - *previous;
             if (difference > options.address_table_maximum_distance) {
+                if (counters != nullptr) ++counters->distance_rejections;
                 break;
             }
         }
         targets.push_back(*target);
+        if (counters != nullptr) ++counters->accepted_targets;
         previous = *target;
         if (cursor > std::numeric_limits<Address>::max() - pointer_size) {
             break;
@@ -490,7 +531,15 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/AddressTable.java
     // Relevant methods: canAnalyze(), added(), processAddressTable(), getEntry(), makeTable(), and
     // getFunctionEntries(). The 32-bit data-organization pointer shift is supplied through AnalysisOptions.
+    telemetry::Span span{"analyzer.create_address_tables", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().create_address_tables);
+    span.attribute("recode.analyzer.machine", pe::machine_name(context.image().coff_header().machine));
+    span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
     if (!context.options().create_address_tables) {
+        span.result("disabled");
+        telemetry::log(telemetry::Severity::debug, "analyzer", "Address table discovery is disabled",
+                       std::array{telemetry::Field{"recode.analyzer.result", std::string{"disabled"}}});
         return;
     }
     const std::uint32_t pointer_size = context.image().optional_header().pe32_plus ? 8U : 4U;
@@ -498,6 +547,13 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
         std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
                     [](const auto& block) { return !block.entries.empty(); });
     const std::uint32_t table_alignment = std::max<std::uint32_t>(1U, context.options().address_table_alignment);
+    span.attribute("recode.analyzer.pointer_width_bytes", static_cast<std::int64_t>(pointer_size));
+    span.attribute("recode.analyzer.table_alignment", static_cast<std::int64_t>(table_alignment));
+    span.attribute("recode.analyzer.pointer_alignment",
+                   static_cast<std::int64_t>(context.options().address_table_pointer_alignment));
+    span.attribute("recode.analyzer.maximum_target_distance",
+                   static_cast<std::int64_t>(context.options().address_table_maximum_distance));
+    span.attribute("recode.analyzer.relocation_evidence_present", relocation_backed);
     std::uint64_t mapped_bytes = 0U;
     for (const auto& region : context.image().memory_regions()) {
         if (region.size > std::numeric_limits<std::uint64_t>::max() - mapped_bytes) {
@@ -509,6 +565,9 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     const std::uint32_t configured_minimum = context.options().address_table_minimum_entries;
     const std::uint32_t minimum_entries =
         configured_minimum == 0U ? minimum_entries_for(mapped_bytes, pointer_size) : configured_minimum;
+    span.attribute("recode.analyzer.mapped_bytes", static_cast<std::int64_t>(mapped_bytes));
+    span.attribute("recode.analyzer.configured_minimum_entries", static_cast<std::int64_t>(configured_minimum));
+    span.attribute("recode.analyzer.effective_minimum_entries", static_cast<std::int64_t>(minimum_entries));
     IncomingReferenceIndex incoming_references;
     std::size_t indexed_reference_count = 0U;
     const auto refresh_reference_index = [&] {
@@ -557,9 +616,29 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
             }
         }
     }
+    span.attribute("recode.analyzer.scan_range_count", static_cast<std::int64_t>(scan_ranges.size()));
+    std::uint64_t scanned_address_count = 0;
+    for (const auto& [range_start, range_end] : scan_ranges) {
+        const std::uint64_t range_size = range_end - range_start + 1U;
+        scanned_address_count = range_size > std::numeric_limits<std::uint64_t>::max() - scanned_address_count
+                                    ? std::numeric_limits<std::uint64_t>::max()
+                                    : scanned_address_count + range_size;
+    }
+    span.attribute("recode.analyzer.scan_address_count", static_cast<std::int64_t>(scanned_address_count));
+    std::size_t scanned_cells = 0;
+    std::size_t unaligned_cells = 0;
+    std::size_t main_listing_conflicts = 0;
+    std::size_t existing_tables = 0;
+    std::size_t short_runs = 0;
+    std::size_t accepted_tables = 0;
+    std::size_t duplicate_tables = 0;
+    std::size_t target_entries = 0;
+    std::size_t disassembly_attempts = 0;
+    std::size_t disassembly_successes = 0;
+    TableScanCounters table_counters;
     for (const auto& region : context.image().memory_regions()) {
         if (cancellation.is_cancelled()) {
-            return;
+            break;
         }
         if (!region.initialized || (!region.readable && !region.writable && !region.executable) ||
             region.size < pointer_size) {
@@ -572,9 +651,15 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
             }
             for (Address start = scan_start; start <= scan_end; ++start) {
                 if (cancellation.is_cancelled()) {
-                    return;
+                    break;
                 }
-                if (start % table_alignment != 0U || conflicts_with_listing(context, start, true)) {
+                ++scanned_cells;
+                if (start % table_alignment != 0U) {
+                    ++unaligned_cells;
+                    continue;
+                }
+                if (conflicts_with_listing(context, start, true)) {
+                    ++main_listing_conflicts;
                     continue;
                 }
                 const bool has_existing_table_bookmark =
@@ -583,17 +668,19 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                     });
                 // The Ghidra analysis bookmark also acts as a durable duplicate-detection marker after reload.
                 if (belongs_to_existing_table(context, start) || has_existing_table_bookmark) {
+                    ++existing_tables;
                     continue;
                 }
                 auto targets = read_table(context, start, region, pointer_size, context.options(), relocation_backed,
-                                          incoming_references, cancellation);
+                                          incoming_references, cancellation, &table_counters);
                 if (targets.size() < minimum_entries) {
+                    ++short_runs;
                     continue;
                 }
                 auto secondary_index =
                     read_secondary_index(context, start, region, pointer_size, targets, cancellation);
                 if (cancellation.is_cancelled()) {
-                    return;
+                    break;
                 }
                 const auto primary_size = static_cast<std::uint64_t>(targets.size()) * pointer_size;
                 const auto candidate_size = primary_size + secondary_index.values.size();
@@ -618,8 +705,11 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                 table.secondary_index_address = secondary_index.address;
                 table.secondary_index_values = std::move(secondary_index.values);
                 if (!context.add_address_table(std::move(table))) {
+                    ++duplicate_tables;
                     continue;
                 }
+                ++accepted_tables;
+                target_entries += targets.size();
                 if (context.options().address_table_create_bookmarks && context.options().create_analysis_bookmarks) {
                     static_cast<void>(context.add_bookmark(Bookmark{
                         start, "Address Table", "Address table[" + std::to_string(targets.size()) + "] created"}));
@@ -662,13 +752,17 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                 if (all_code) {
                     for (const Address target : targets) {
                         if (cancellation.is_cancelled()) {
-                            return;
+                            break;
                         }
                         if (!context.instructions().contains(target)) {
-                            static_cast<void>(context.disassemble_flow(target));
+                            ++disassembly_attempts;
+                            disassembly_successes += context.disassemble_flow(target) != 0U ? 1U : 0U;
                         }
                     }
                     refresh_reference_index();
+                }
+                if (cancellation.is_cancelled()) {
+                    break;
                 }
                 if (start > std::numeric_limits<Address>::max() - pointer_size) {
                     break;
@@ -683,6 +777,35 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
             }
         }
     }
+    span.attribute("recode.analyzer.scanned_cells", static_cast<std::int64_t>(scanned_cells));
+    span.attribute("recode.analyzer.unaligned_cells", static_cast<std::int64_t>(unaligned_cells));
+    span.attribute("recode.analyzer.main_listing_conflicts", static_cast<std::int64_t>(main_listing_conflicts));
+    span.attribute("recode.analyzer.existing_table_rejections", static_cast<std::int64_t>(existing_tables));
+    span.attribute("recode.analyzer.short_runs", static_cast<std::int64_t>(short_runs));
+    span.attribute("recode.analyzer.table_cells_considered", static_cast<std::int64_t>(table_counters.cells_considered));
+    span.attribute("recode.analyzer.table_listing_conflicts", static_cast<std::int64_t>(table_counters.listing_conflicts));
+    span.attribute("recode.analyzer.relocation_rejections",
+                   static_cast<std::int64_t>(table_counters.relocation_rejections));
+    span.attribute("recode.analyzer.invalid_targets", static_cast<std::int64_t>(table_counters.invalid_targets));
+    span.attribute("recode.analyzer.target_collisions", static_cast<std::int64_t>(table_counters.target_collisions));
+    span.attribute("recode.analyzer.referenced_interiors", static_cast<std::int64_t>(table_counters.referenced_interiors));
+    span.attribute("recode.analyzer.distance_rejections", static_cast<std::int64_t>(table_counters.distance_rejections));
+    span.attribute("recode.analyzer.validated_targets", static_cast<std::int64_t>(table_counters.accepted_targets));
+    span.attribute("recode.analyzer.accepted_tables", static_cast<std::int64_t>(accepted_tables));
+    span.attribute("recode.analyzer.duplicate_table_attempts", static_cast<std::int64_t>(duplicate_tables));
+    span.attribute("recode.analyzer.target_entry_count", static_cast<std::int64_t>(target_entries));
+    span.attribute("recode.analyzer.disassembly_attempts", static_cast<std::int64_t>(disassembly_attempts));
+    span.attribute("recode.analyzer.disassembly_successes", static_cast<std::int64_t>(disassembly_successes));
+    span.attribute("recode.analyzer.cancelled", cancellation.is_cancelled());
+    const auto outcome = cancellation.is_cancelled() ? "cancelled" : accepted_tables != 0U ? "tables_added" : "no_match";
+    span.result(outcome);
+    telemetry::log(accepted_tables != 0U ? telemetry::Severity::info : telemetry::Severity::debug, "analyzer",
+                   "Address table discovery completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.scanned_cells", static_cast<std::int64_t>(scanned_cells)},
+                              telemetry::Field{"recode.analyzer.accepted_tables", static_cast<std::int64_t>(accepted_tables)},
+                              telemetry::Field{"recode.analyzer.target_entry_count",
+                                               static_cast<std::int64_t>(target_entries)}});
 }
 
 } // namespace recode::analyzer

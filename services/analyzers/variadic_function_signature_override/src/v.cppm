@@ -1,6 +1,7 @@
 export module analyzer_variadic_function_signature_override;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 // Ported behavior is traced to
@@ -37,6 +38,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Skips one bounded decimal field.
@@ -210,33 +212,71 @@ AnalyzerDescriptor VariadicFunctionSignatureOverrideAnalyzer::descriptor() const
 /// Records one call-site's parsed variadic argument contract without corrupting the target function signature.
 void VariadicFunctionSignatureOverrideAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                                         CancellationToken& cancellation) {
-    if (!context.options().variadic_function_signature_override)
+    telemetry::Span span{"analyzer.variadic_function_signature_override", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().variadic_function_signature_override);
+    span.attribute("recode.analyzer.call_site_override", "bookmark_only");
+    span.attribute("recode.analyzer.callee_signature_mutated", false);
+    std::size_t recognized_printf_targets{};
+    std::size_t recognized_scanf_targets{};
+    std::size_t target_call_references_inspected{};
+    std::size_t matching_calls{};
+    std::size_t format_arguments_unavailable{};
+    std::size_t malformed_formats{};
+    std::size_t parsed_empty_formats{};
+    std::size_t parsed_directives{};
+    std::size_t bookmarks_added{};
+    bool cancelled = false;
+    if (!context.options().variadic_function_signature_override) {
+        span.result("disabled");
         return;
+    }
     std::vector<std::pair<Address, const Function*>> targets;
-    for (const auto& [entry, function] : context.functions())
+    for (const auto& [entry, function] : context.functions()) {
         if (is_variadic_format_function(function) &&
-            (function.name.find("printf") != std::string::npos || function.name.find("scanf") != std::string::npos))
+            (function.name.find("printf") != std::string::npos || function.name.find("scanf") != std::string::npos)) {
             targets.emplace_back(entry, &function);
+            recognized_scanf_targets += function.name.find("scanf") != std::string::npos ? 1U : 0U;
+            recognized_printf_targets += function.name.find("printf") != std::string::npos ? 1U : 0U;
+        }
+    }
     for (const auto& [target, function] : targets) {
-        if (cancellation.is_cancelled())
-            return;
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
         for (const auto& reference : context.references()) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            ++target_call_references_inspected;
             if (reference.target != target || (reference.kind != ReferenceKind::unconditional_call &&
                                                reference.kind != ReferenceKind::conditional_call))
                 continue;
+            ++matching_calls;
             const auto format = format_at_call(context, reference.source);
-            if (!format)
+            if (!format) {
+                ++format_arguments_unavailable;
                 continue;
+            }
             const bool scanf_output = function->name.find("scanf") != std::string::npos;
             const auto parsed = parse_format_string(*format, scanf_output);
             if (!parsed) {
+                ++malformed_formats;
                 if (context.options().create_analysis_bookmarks)
-                    static_cast<void>(context.add_bookmark(Bookmark{
-                        reference.source, "Analysis", "Format string parse failed: " + parsed.error().message}));
+                    bookmarks_added += context.add_bookmark(Bookmark{
+                                             reference.source, "Analysis",
+                                             "Format string parse failed: " + parsed.error().message})
+                                           ? 1U
+                                           : 0U;
                 continue;
             }
-            if (parsed->empty())
+            if (parsed->empty()) {
+                ++parsed_empty_formats;
                 continue;
+            }
+            parsed_directives += parsed->size();
             if (context.options().create_analysis_bookmarks) {
                 std::string comment = "Override for call to " + function->name + ": ";
                 for (std::size_t index = 0; index < parsed->size(); ++index) {
@@ -244,14 +284,45 @@ void VariadicFunctionSignatureOverrideAnalyzer::analyze(AnalysisContext& context
                         comment += ", ";
                     comment += (*parsed)[index].type;
                 }
-                static_cast<void>(
-                    context.add_bookmark(Bookmark{reference.source, "Function Signature Override", comment}));
+                bookmarks_added += context.add_bookmark(
+                                       Bookmark{reference.source, "Function Signature Override", comment})
+                                       ? 1U
+                                       : 0U;
             }
             // Ghidra stores this as a call-site signature override. The native
             // context intentionally has no call-site override table, so changing
             // the callee's persistent signature here would be incorrect.
         }
+        if (cancelled)
+            break;
     }
+    span.attribute("recode.analyzer.printf_target_count", static_cast<std::int64_t>(recognized_printf_targets));
+    span.attribute("recode.analyzer.scanf_target_count", static_cast<std::int64_t>(recognized_scanf_targets));
+    span.attribute("recode.analyzer.target_call_references_inspected",
+                   static_cast<std::int64_t>(target_call_references_inspected));
+    span.attribute("recode.analyzer.matching_call_count", static_cast<std::int64_t>(matching_calls));
+    span.attribute("recode.analyzer.format_argument_unavailable_count",
+                   static_cast<std::int64_t>(format_arguments_unavailable));
+    span.attribute("recode.analyzer.malformed_format_count", static_cast<std::int64_t>(malformed_formats));
+    span.attribute("recode.analyzer.parsed_empty_format_count", static_cast<std::int64_t>(parsed_empty_formats));
+    span.attribute("recode.analyzer.parsed_directive_count", static_cast<std::int64_t>(parsed_directives));
+    span.attribute("recode.analyzer.bookmarks_added", static_cast<std::int64_t>(bookmarks_added));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled" : malformed_formats != 0U ? "partial"
+                         : parsed_directives != 0U ? "call_site_evidence_recorded"
+                                                   : "no_format_evidence";
+    span.result(outcome);
+    telemetry::log(cancelled || malformed_formats != 0U ? telemetry::Severity::warning
+                    : parsed_directives != 0U ? telemetry::Severity::info
+                                              : telemetry::Severity::debug,
+                   "analyzer", "Variadic format analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.matching_call_count",
+                                               static_cast<std::int64_t>(matching_calls)},
+                              telemetry::Field{"recode.analyzer.parsed_directive_count",
+                                               static_cast<std::int64_t>(parsed_directives)},
+                              telemetry::Field{"recode.analyzer.bookmarks_added",
+                                               static_cast<std::int64_t>(bookmarks_added)}});
 }
 
 } // namespace recode::analyzer

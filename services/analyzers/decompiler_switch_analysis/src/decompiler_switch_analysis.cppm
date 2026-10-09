@@ -2,6 +2,7 @@ export module analyzer_decompiler_switch_analysis;
 
 import analyzer;
 import decompiler;
+import recode.runtime.telemetry;
 import std;
 
 // Ported behavior is traced to
@@ -27,6 +28,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Supplies mapped PE bytes to the native frontend.
@@ -168,31 +170,77 @@ AnalyzerDescriptor DecompilerSwitchAnalysisAnalyzer::descriptor() const {
 /// @return No value; recovered switch labels, references, and completion flags are written into `context`.
 void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                                CancellationToken& cancellation) {
-    if (!context.options().decompiler_switch_analysis)
+    telemetry::Span span{"analyzer.decompiler_switch_analysis", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().decompiler_switch_analysis);
+    span.attribute("recode.analyzer.input_event_count", static_cast<std::int64_t>(events.size()));
+    std::size_t relevant_events{};
+    std::size_t candidate_addresses{};
+    std::size_t external_exclusions{};
+    std::size_t already_recovered_exclusions{};
+    std::size_t duplicate_candidates{};
+    std::size_t decompile_attempts{};
+    std::size_t decompile_unavailable{};
+    std::size_t no_switch_results{};
+    std::size_t indirect_branches{};
+    std::size_t resolved_switch_targets{};
+    std::size_t references_added{};
+    std::size_t recovered_functions{};
+    std::size_t failed_candidates{};
+    bool cancelled = false;
+    if (!context.options().decompiler_switch_analysis) {
+        span.result("disabled");
+        telemetry::log(telemetry::Severity::debug, "analyzer", "Decompiler switch analysis is disabled",
+                       std::array{telemetry::Field{"recode.analyzer.result", std::string{"disabled"}}});
         return;
+    }
     std::vector<Address> entries;
     for (const auto& event : events) {
         if (event.kind != EventKind::function_added && event.kind != EventKind::function_changed)
             continue;
+        ++relevant_events;
         for (const Address address : event.addresses) {
+            ++candidate_addresses;
             const auto* function = context.function_at(address);
-            if (function != nullptr && !function->external && !function->switch_recovered)
+            if (function != nullptr && function->external) {
+                ++external_exclusions;
+                continue;
+            }
+            if (function != nullptr && function->switch_recovered) {
+                ++already_recovered_exclusions;
+                continue;
+            }
+            if (function != nullptr)
                 entries.push_back(function->entry);
         }
     }
     // Different event kinds are delivered separately, so deduplicate a function that was both created and changed.
     std::ranges::sort(entries);
-    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+    const auto unique_end = std::unique(entries.begin(), entries.end());
+    duplicate_candidates = static_cast<std::size_t>(entries.end() - unique_end);
+    entries.erase(unique_end, entries.end());
+    telemetry::Span decompile_span{"analyzer.decompiler_switch_analysis.decompile", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "analyzer"};
+    decompile_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
     for (const Address entry : entries) {
-        if (cancellation.is_cancelled())
-            return;
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
         const auto* function = context.function_at(entry);
         if (!function)
             continue;
         try {
+            ++decompile_attempts;
             const auto result = decompile(context, *function);
-            if (!result || result->c_source.find("switch") == std::string::npos)
+            if (!result) {
+                ++decompile_unavailable;
                 continue;
+            }
+            if (result->c_source.find("switch") == std::string::npos) {
+                ++no_switch_results;
+                continue;
+            }
             for (const auto& instruction : result->raw_instructions) {
                 if (instruction.address == 0U)
                     continue;
@@ -200,6 +248,7 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                 if (decoded == context.instructions().end() ||
                     decoded->second.instruction.flow.kind != sleigh_runtime::FlowKind::indirect_branch)
                     continue;
+                ++indirect_branches;
                 const auto expected_case_count = [&] {
                     std::size_t count = 0;
                     for (std::size_t position = result->c_source.find("case "); position != std::string::npos;
@@ -221,22 +270,61 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                 }();
                 const auto targets =
                     switch_targets(context, *function, *result, instruction.address, expected_case_count);
-                for (const Address target : targets)
-                    static_cast<void>(context.add_reference(
-                        Reference{instruction.address, target, ReferenceKind::computed_jump, std::nullopt, std::nullopt,
-                                  FlowOverride::none, true, std::nullopt, std::nullopt, std::nullopt}));
+                for (const Address target : targets) {
+                    ++resolved_switch_targets;
+                    references_added += context.add_reference(
+                                            Reference{instruction.address, target, ReferenceKind::computed_jump,
+                                                      std::nullopt, std::nullopt, FlowOverride::none, true,
+                                                      std::nullopt, std::nullopt, std::nullopt})
+                                            ? 1U
+                                            : 0U;
+                }
                 if (!targets.empty()) {
                     static_cast<void>(
                         context.add_symbol(SymbolRecord{instruction.address, {}, "switchD", {}, "label", false, true}));
-                    static_cast<void>(context.set_switch_recovered(entry));
+                    recovered_functions += context.set_switch_recovered(entry) ? 1U : 0U;
                 }
                 break;
             }
         } catch (...) {
             // Native decompilation is intentionally best-effort. Unsupported
             // bodies are skipped without aborting later switch candidates.
+            ++failed_candidates;
             continue;
         }
+    }
+    decompile_span.attribute("recode.analyzer.decompile_attempt_count", static_cast<std::int64_t>(decompile_attempts));
+    decompile_span.attribute("recode.analyzer.decompile_unavailable_count",
+                             static_cast<std::int64_t>(decompile_unavailable));
+    decompile_span.attribute("recode.analyzer.no_switch_count", static_cast<std::int64_t>(no_switch_results));
+    decompile_span.attribute("recode.analyzer.indirect_branch_count", static_cast<std::int64_t>(indirect_branches));
+    decompile_span.attribute("recode.analyzer.switch_target_count", static_cast<std::int64_t>(resolved_switch_targets));
+    decompile_span.attribute("recode.analyzer.reference_added_count", static_cast<std::int64_t>(references_added));
+    decompile_span.attribute("recode.analyzer.failed_candidate_count", static_cast<std::int64_t>(failed_candidates));
+    decompile_span.attribute("recode.analyzer.cancelled", cancelled);
+    decompile_span.result(cancelled ? "cancelled" : failed_candidates != 0U ? "partial" : "completed");
+    span.attribute("recode.analyzer.relevant_event_count", static_cast<std::int64_t>(relevant_events));
+    span.attribute("recode.analyzer.candidate_address_count", static_cast<std::int64_t>(candidate_addresses));
+    span.attribute("recode.analyzer.external_exclusions", static_cast<std::int64_t>(external_exclusions));
+    span.attribute("recode.analyzer.already_recovered_exclusions",
+                   static_cast<std::int64_t>(already_recovered_exclusions));
+    span.attribute("recode.analyzer.duplicate_candidate_count", static_cast<std::int64_t>(duplicate_candidates));
+    span.attribute("recode.analyzer.functions_recovered", static_cast<std::int64_t>(recovered_functions));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    span.result(cancelled ? "cancelled" : failed_candidates != 0U ? "partial" : "completed");
+    if (failed_candidates != 0U) {
+        telemetry::log(telemetry::Severity::warning, "analyzer", "Some switch candidates could not be decompiled",
+                       std::array{telemetry::Field{"recode.analyzer.failed_candidate_count",
+                                                   static_cast<std::int64_t>(failed_candidates)},
+                                  telemetry::Field{"recode.analyzer.decompile_attempt_count",
+                                                   static_cast<std::int64_t>(decompile_attempts)}});
+    } else {
+        telemetry::log(recovered_functions != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                       "analyzer", "Decompiler switch analysis completed",
+                       std::array{telemetry::Field{"recode.analyzer.functions_recovered",
+                                                   static_cast<std::int64_t>(recovered_functions)},
+                              telemetry::Field{"recode.analyzer.switch_target_count",
+                                                   static_cast<std::int64_t>(resolved_switch_targets)}});
     }
 }
 

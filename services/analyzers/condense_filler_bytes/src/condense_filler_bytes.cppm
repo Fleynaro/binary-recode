@@ -5,6 +5,7 @@
 export module analyzer_condense_filler_bytes;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the Condense Filler Bytes analyzer declaration and implementation.
@@ -25,6 +26,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Reports whether a byte belongs to an existing code or data listing unit.
@@ -96,48 +98,113 @@ void CondenseFillerBytesAnalyzer::analyze(AnalysisContext& context, std::span<co
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/analyzers/CondenseFillerBytesAnalyzer.java
     // Relevant methods: determineFillerValue(), added(), countUndefineds(), and replaceFillerBytes().
-    if (!context.options().condense_filler_bytes) {
+    telemetry::Span span{"analyzer.condense_filler_bytes", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto& options = context.options();
+    span.attribute("recode.analyzer.enabled", options.condense_filler_bytes);
+    span.attribute("recode.analyzer.auto_detect", options.filler_auto_detect);
+    span.attribute("recode.analyzer.configured_filler_byte_hex",
+                   std::string{"0x"} + [&] {
+                       std::ostringstream value;
+                       value << std::hex << std::nouppercase << static_cast<unsigned>(options.filler_byte);
+                       return value.str();
+                   }());
+    const auto minimum = std::max<std::uint32_t>(1U, options.filler_minimum_length);
+    span.attribute("recode.analyzer.minimum_run_length", static_cast<std::int64_t>(minimum));
+    std::size_t functions_sampled{};
+    std::size_t usable_samples{};
+    std::size_t matching_samples{};
+    std::size_t undefined_runs{};
+    std::size_t short_runs{};
+    std::size_t alignment_objects_added{};
+    std::size_t alignment_object_noops{};
+    std::size_t observed_bytes{};
+    bool cancelled = false;
+    bool has_filler = false;
+    std::uint8_t filler = options.filler_byte;
+    if (!options.condense_filler_bytes) {
+        span.result("disabled");
         return;
     }
     std::vector<std::uint8_t> observations;
     for (const auto& [entry, function] : context.functions()) {
         static_cast<void>(entry);
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++functions_sampled;
         if (const auto sample = first_filler_byte(context, function)) {
             observations.push_back(sample->second);
+            ++usable_samples;
         }
     }
-    if (observations.empty()) {
-        return;
-    }
-
-    std::uint8_t filler = context.options().filler_byte;
-    if (context.options().filler_auto_detect) {
+    if (!cancelled && !observations.empty() && options.filler_auto_detect) {
         const auto winner = most_frequent_filler(observations);
-        if (!winner) {
-            return;
+        if (winner) {
+            filler = *winner;
+            has_filler = true;
         }
-        filler = *winner;
+    } else if (!cancelled && !observations.empty()) {
+        has_filler = true;
     }
-    const std::uint32_t minimum = std::max<std::uint32_t>(1U, context.options().filler_minimum_length);
-    for (const auto& [entry, function] : context.functions()) {
-        static_cast<void>(entry);
-        if (cancellation.is_cancelled()) {
-            return;
+    if (has_filler && !cancelled) {
+        for (const auto& value : observations)
+            observed_bytes += value == filler ? 1U : 0U;
+        for (const auto& [entry, function] : context.functions()) {
+            static_cast<void>(entry);
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            const auto sample = first_filler_byte(context, function);
+            if (!sample || sample->second != filler) {
+                continue;
+            }
+            ++matching_samples;
+            ++undefined_runs;
+            const std::uint32_t length = filler_run_length(context, sample->first, filler);
+            if (length < minimum) {
+                ++short_runs;
+                continue;
+            }
+            // AlignmentDataType is represented as an alignment DataObject in the native listing model.
+            if (context.add_data(DataObject{sample->first, length, "alignment", "", false, true, false}))
+                ++alignment_objects_added;
+            else
+                ++alignment_object_noops;
         }
-        const auto sample = first_filler_byte(context, function);
-        if (!sample || sample->second != filler) {
-            continue;
-        }
-        const std::uint32_t length = filler_run_length(context, sample->first, filler);
-        if (length < minimum) {
-            continue;
-        }
-        // AlignmentDataType is represented as an alignment DataObject in the native listing model.
-        static_cast<void>(context.add_data(DataObject{sample->first, length, "alignment", "", false, true, false}));
     }
+    std::ostringstream selected_filler;
+    selected_filler << "0x" << std::hex << std::nouppercase << static_cast<unsigned>(filler);
+    span.attribute("recode.analyzer.selected_filler_byte_hex", selected_filler.str());
+    span.attribute("recode.analyzer.functions_sampled", static_cast<std::int64_t>(functions_sampled));
+    span.attribute("recode.analyzer.usable_samples", static_cast<std::int64_t>(usable_samples));
+    span.attribute("recode.analyzer.observations_matching_selected_byte",
+                   static_cast<std::int64_t>(observed_bytes));
+    span.attribute("recode.analyzer.matching_functions", static_cast<std::int64_t>(matching_samples));
+    span.attribute("recode.analyzer.undefined_runs", static_cast<std::int64_t>(undefined_runs));
+    span.attribute("recode.analyzer.runs_below_minimum", static_cast<std::int64_t>(short_runs));
+    span.attribute("recode.analyzer.alignment_objects_added", static_cast<std::int64_t>(alignment_objects_added));
+    span.attribute("recode.analyzer.alignment_object_noops", static_cast<std::int64_t>(alignment_object_noops));
+    span.attribute("recode.analyzer.cancelled", cancelled || cancellation.is_cancelled());
+    const auto outcome = cancelled || cancellation.is_cancelled() ? "cancelled"
+                         : observations.empty()                 ? "no_observations"
+                         : !has_filler                           ? "no_selected_byte"
+                         : alignment_objects_added != 0U         ? "alignment_data_added"
+                                                                : "no_run_materialized";
+    span.result(outcome);
+    telemetry::log(cancelled || cancellation.is_cancelled() ? telemetry::Severity::warning
+                    : alignment_objects_added != 0U ? telemetry::Severity::info
+                                                    : telemetry::Severity::debug,
+                   "analyzer", "Filler-byte analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.functions_sampled",
+                                               static_cast<std::int64_t>(functions_sampled)},
+                              telemetry::Field{"recode.analyzer.usable_samples",
+                                               static_cast<std::int64_t>(usable_samples)},
+                              telemetry::Field{"recode.analyzer.alignment_objects_added",
+                                               static_cast<std::int64_t>(alignment_objects_added)}});
 }
 
 std::optional<std::uint8_t>

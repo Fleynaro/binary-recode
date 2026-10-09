@@ -5,6 +5,7 @@
 export module pe_loader;
 
 import std;
+import recode.runtime.telemetry;
 
 // Ported/adapted from Ghidra:
 // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java
@@ -15,6 +16,8 @@ import std;
 // owned value types and checked translation methods.
 
 export namespace pe {
+
+namespace telemetry = recode::runtime::telemetry;
 
 /// One byte from the original PE file or its mapped image; bytes are retained verbatim unless a parsed value is
 /// derived.
@@ -133,6 +136,11 @@ struct MemoryError {
     /// Stable diagnostic; no partial byte buffer is returned when an operation fails.
     std::string message;
 };
+
+/// Logs a failed checked memory read using only an error category, address, and bounded size bucket.
+/// @param source Stable operation name that identifies the caller without including request content.
+/// @param error Structured failure details; the diagnostic message is intentionally excluded.
+void log_memory_failure(std::string_view source, const MemoryError& error);
 
 /// Enumerates PE machine values while retaining unknown values in the raw header.
 enum class Machine : std::uint16_t {
@@ -1376,14 +1384,20 @@ public:
     /// @return A complete copy of the mapped bytes, including zero-fill, or a checked failure with no partial result.
     /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-image, or gap ranges.
     [[nodiscard]] std::expected<std::vector<Byte>, MemoryError> read_memory(Va address, std::uint64_t size) const {
+        const auto reject = [&](MemoryErrorCode code, std::string message)
+            -> std::expected<std::vector<Byte>, MemoryError> {
+            MemoryError error{code, address, size, std::move(message)};
+            // Failed reads are rare compared with successful byte access, so a structured DEBUG record makes
+            // provider gaps diagnosable without adding spans or log work to the hot success path.
+            log_memory_failure("read_memory", error);
+            return std::unexpected(std::move(error));
+        };
         if (size > std::numeric_limits<std::size_t>::max()) {
-            return std::unexpected(
-                MemoryError{MemoryErrorCode::overflow, address, size, "Requested memory range is too large"});
+            return reject(MemoryErrorCode::overflow, "Requested memory range is too large");
         }
         auto rva = va_to_rva(address);
         if (!rva || size > storage_->optional.size_of_image - *rva) {
-            return std::unexpected(MemoryError{MemoryErrorCode::outside_image, address, size,
-                                               "Requested memory range is outside SizeOfImage"});
+            return reject(MemoryErrorCode::outside_image, "Requested memory range is outside SizeOfImage");
         }
         for (const auto& region : storage_->memory_regions) {
             const auto delta = address >= region.start ? address - region.start : 0;
@@ -1394,8 +1408,7 @@ public:
                                              static_cast<std::size_t>(size));
             }
         }
-        return std::unexpected(
-            MemoryError{MemoryErrorCode::unmapped, address, size, "Requested range crosses an unmapped image gap"});
+        return reject(MemoryErrorCode::unmapped, "Requested range crosses an unmapped image gap");
     }
 
     /// Reads one byte from a mapped image region.
@@ -1414,6 +1427,12 @@ public:
     /// @return A copy of the complete payload, including valid zero-length payloads, or a checked error.
     /// Failure: Returns `outside_image` for a foreign leaf or invalid RVA, and propagates mapped-read failures.
     [[nodiscard]] std::expected<std::vector<Byte>, MemoryError> read_resource_payload(const ResourceLeaf& leaf) const {
+        const auto reject = [&](Va address, std::uint64_t size, std::string message)
+            -> std::expected<std::vector<Byte>, MemoryError> {
+            MemoryError error{MemoryErrorCode::outside_image, address, size, std::move(message)};
+            log_memory_failure("read_resource_payload", error);
+            return std::unexpected(std::move(error));
+        };
         const auto same_identifier = [](const ResourceIdentifier& left, const ResourceIdentifier& right) {
             return left.named == right.named && left.id == right.id && left.name == right.name;
         };
@@ -1430,16 +1449,14 @@ public:
                                    parsed.file_offset == leaf.file_offset;
                         });
         if (!is_parsed_leaf) {
-            return std::unexpected(MemoryError{MemoryErrorCode::outside_image, leaf.data_rva, leaf.size,
-                                               "Resource leaf does not belong to the parsed resource tree"});
+            return reject(leaf.data_rva, leaf.size, "Resource leaf does not belong to the parsed resource tree");
         }
         if (leaf.size == 0) {
             return std::vector<Byte>{};
         }
         auto address = rva_to_va(leaf.data_rva);
         if (!address) {
-            return std::unexpected(MemoryError{MemoryErrorCode::outside_image, leaf.data_rva, leaf.size,
-                                               "Resource payload RVA is outside the loaded image"});
+            return reject(leaf.data_rva, leaf.size, "Resource payload RVA is outside the loaded image");
         }
         return read_memory(*address, leaf.size);
     }
@@ -1450,8 +1467,10 @@ public:
     /// Failure: Returns `outside_image` when no resource tree exists or the index is out of range.
     [[nodiscard]] std::expected<std::vector<Byte>, MemoryError> read_resource_payload(std::size_t leaf_index) const {
         if (!storage_->resources || leaf_index >= storage_->resources->leaves.size()) {
-            return std::unexpected(MemoryError{MemoryErrorCode::outside_image, 0, 0,
-                                               "Resource leaf index is outside the parsed resource tree"});
+            MemoryError error{MemoryErrorCode::outside_image, 0, 0,
+                              "Resource leaf index is outside the parsed resource tree"};
+            log_memory_failure("read_resource_payload", error);
+            return std::unexpected(std::move(error));
         }
         return read_resource_payload(storage_->resources->leaves[leaf_index]);
     }
@@ -1486,6 +1505,77 @@ namespace {
 template <typename T>
 [[nodiscard]] std::expected<T, ParseError> parse_failure(ParseErrorCode code, FileOffset offset, std::string message) {
     return std::unexpected(ParseError{code, offset, std::move(message)});
+}
+
+/// Returns the stable lowercase category for parser telemetry and structured diagnostics.
+/// @param code Typed parser error category assigned by the validation or decoding stage.
+/// @return Bounded category spelling that does not include the diagnostic message or input bytes.
+[[nodiscard]] std::string_view parse_error_code_name(ParseErrorCode code) noexcept {
+    switch (code) {
+        case ParseErrorCode::empty_input: return "empty_input";
+        case ParseErrorCode::io_failure: return "io_failure";
+        case ParseErrorCode::truncated: return "truncated";
+        case ParseErrorCode::invalid_dos_signature: return "invalid_dos_signature";
+        case ParseErrorCode::invalid_pe_signature: return "invalid_pe_signature";
+        case ParseErrorCode::invalid_dos_offset: return "invalid_dos_offset";
+        case ParseErrorCode::invalid_optional_header: return "invalid_optional_header";
+        case ParseErrorCode::invalid_alignment: return "invalid_alignment";
+        case ParseErrorCode::invalid_image_size: return "invalid_image_size";
+        case ParseErrorCode::invalid_section_table: return "invalid_section_table";
+        case ParseErrorCode::invalid_section_range: return "invalid_section_range";
+        case ParseErrorCode::invalid_directory: return "invalid_directory";
+        case ParseErrorCode::invalid_import: return "invalid_import";
+        case ParseErrorCode::invalid_export: return "invalid_export";
+        case ParseErrorCode::invalid_relocation: return "invalid_relocation";
+        case ParseErrorCode::invalid_debug_data: return "invalid_debug_data";
+        case ParseErrorCode::invalid_resource: return "invalid_resource";
+        case ParseErrorCode::invalid_certificate: return "invalid_certificate";
+        case ParseErrorCode::unsupported: return "unsupported";
+        case ParseErrorCode::limit_exceeded: return "limit_exceeded";
+    }
+    return "unknown";
+}
+
+/// Renders a parser offset for humans while preserving a numeric field for filtering and arithmetic.
+/// @param offset File offset or RVA supplied by the stage that detected the error.
+/// @return Lowercase hexadecimal representation prefixed with `0x`.
+[[nodiscard]] std::string parse_offset_hex(FileOffset offset) {
+    std::ostringstream rendered;
+    rendered << "0x" << std::hex << std::nouppercase << offset;
+    return rendered.str();
+}
+
+/// Emits metadata-only diagnostics when a consumer requests bytes the mapped PE image cannot provide.
+/// @param source Stable low-cardinality operation name identifying the checked memory API.
+/// @param error Typed failure; the diagnostic text is deliberately omitted because it can contain caller data.
+void log_memory_failure(std::string_view source, const MemoryError& error) {
+    const std::string_view category = error.code == MemoryErrorCode::overflow ? "overflow"
+                                     : error.code == MemoryErrorCode::outside_image ? "outside_image"
+                                                                                   : "unmapped";
+    const std::string_view size_bucket = error.size == 0U ? "zero"
+                                         : error.size == 1U ? "one_byte"
+                                         : error.size <= 16U ? "small"
+                                         : error.size <= 4096U ? "medium"
+                                                               : "large";
+    telemetry::log(telemetry::Severity::debug, "pe_loader", "PE memory request could not be satisfied",
+                   std::array{telemetry::Field{"recode.pe.memory.source", std::string{source}},
+                              telemetry::Field{"recode.pe.memory.error_category", std::string{category}},
+                              telemetry::Field{"recode.pe.memory.address_hex", parse_offset_hex(error.address)},
+                              telemetry::Field{"recode.pe.memory.size_bucket", std::string{size_bucket}}});
+}
+
+/// Attaches only bounded typed parser error data to a span; messages may contain paths and are intentionally omitted.
+/// @param span Active parser stage or outer parse span receiving the failure fields.
+/// @param error Typed failure returned by the parser stage.
+/// @param stage Stable parser stage name where the error was observed.
+/// @param offset_kind Addressing domain used by the error offset, either file_offset or rva.
+void record_parse_error(telemetry::Span& span, const ParseError& error, std::string_view stage,
+                        std::string_view offset_kind = "file_offset") {
+    span.attribute("recode.pe.parse.error_code", parse_error_code_name(error.code));
+    span.attribute("recode.pe.parse.error_stage", stage);
+    span.attribute("recode.pe.parse.offset_kind", offset_kind);
+    span.attribute("recode.pe.parse.error_offset", static_cast<std::int64_t>(error.offset));
+    span.attribute("recode.pe.parse.error_offset_hex", parse_offset_hex(error.offset));
 }
 
 /// Returns true when adding two unsigned values would overflow.
@@ -1774,8 +1864,10 @@ public:
     /// Creates a parser over caller bytes while retaining no caller-owned lifetime.
     /// @param bytes Immutable PE input; it must remain alive until `run` completes because Reader borrows it.
     /// @param options Parsing switches and attacker-input limits copied into the parser for this operation.
+    /// @param route Entry route used to distinguish caller-owned bytes from a file-read invocation.
     /// @post The parser owns no reference beyond the synchronous parse call and starts with empty decoded storage.
-    Parser(std::span<const Byte> bytes, const LoadOptions& options) : reader_(bytes), options_(options) {}
+    Parser(std::span<const Byte> bytes, const LoadOptions& options, std::string_view route = "bytes")
+        : reader_(bytes), options_(options), route_(route) {}
 
     /// Runs all validation and returns an owning loaded image on success.
     /// @return Image that owns a copy of the source bytes and all decoded/mapped data.
@@ -1783,47 +1875,223 @@ public:
     /// tables.
     /// @post On success, no returned view depends on the caller's input span; allocation failures are categorized.
     [[nodiscard]] std::expected<LoadedPeImage, ParseError> run() {
-        try {
-            storage_.file.assign(reader_.bytes().begin(), reader_.bytes().end());
-        } catch (const std::bad_alloc&) {
-            // The public image promises to own its input; fail early if that ownership copy cannot be established.
-            return parse_failure<LoadedPeImage>(ParseErrorCode::limit_exceeded, 0,
-                                                "Unable to retain the PE input bytes");
+        telemetry::Span parser_span{"pe_loader.parser", telemetry::current_operation_id(),
+                                    telemetry::SpanKind::internal, "pe_loader"};
+        parser_span.attribute("recode.pe.parse.route", route_);
+        parser_span.attribute("recode.pe.parse.input_file_size", static_cast<std::int64_t>(reader_.bytes().size()));
+        parser_span.attribute("recode.pe.parse.strict", options_.strict);
+        parser_span.attribute("recode.pe.parse.parse_directories", options_.parse_directories);
+        parser_span.attribute("recode.pe.parse.parse_rich_header", options_.parse_rich_header);
+        parser_span.attribute("recode.pe.parse.maximum_image_size", static_cast<std::int64_t>(options_.maximum_image_size));
+        parser_span.attribute("recode.pe.parse.maximum_directory_entries",
+                              static_cast<std::int64_t>(options_.maximum_directory_entries));
+        parser_span.attribute("recode.pe.parse.maximum_resource_depth",
+                              static_cast<std::int64_t>(options_.maximum_resource_depth));
+        const auto finish_error = [&](const ParseError& error, std::string_view stage,
+                                      std::string_view offset_kind = "file_offset") {
+            record_parse_error(parser_span, error, stage, offset_kind);
+            parser_span.fail("PE parser rejected the input");
+            parser_span.result(error.code == ParseErrorCode::limit_exceeded ? "limit_exceeded" : "error");
+            telemetry::log(telemetry::Severity::error, "pe_loader", "PE parsing failed",
+                           std::array{telemetry::Field{"recode.pe.parse.error_code",
+                                                       std::string{parse_error_code_name(error.code)}},
+                                      telemetry::Field{"recode.pe.parse.error_stage", std::string{stage}},
+                                      telemetry::Field{"recode.pe.parse.offset_kind", std::string{offset_kind}},
+                                      telemetry::Field{"recode.pe.parse.error_offset_hex",
+                                                       parse_offset_hex(error.offset)}});
+        };
+
+        auto input_copy = observe_stage("input_copy", [this]() -> std::expected<void, ParseError> {
+            try {
+                storage_.file.assign(reader_.bytes().begin(), reader_.bytes().end());
+                return {};
+            } catch (const std::bad_alloc&) {
+                // The public image owns its source bytes, so allocation failure is reported before parsing proceeds.
+                return parse_failure<void>(ParseErrorCode::limit_exceeded, 0,
+                                           "Unable to retain the PE input bytes");
+            }
+        });
+        if (!input_copy) {
+            finish_error(input_copy.error(), "input_copy");
+            return std::unexpected(input_copy.error());
         }
-        auto headers = parse_headers();
+        auto headers = observe_stage("headers", [this] { return parse_headers(); });
         if (!headers) {
+            finish_error(headers.error(), "headers");
             return std::unexpected(headers.error());
         }
-        auto symbols = parse_coff_symbols();
+        parser_span.attribute("recode.pe.machine", machine_name(storage_.coff.machine));
+        parser_span.attribute("recode.pe.machine_raw", static_cast<std::int64_t>(storage_.coff.machine_raw));
+        parser_span.attribute("recode.pe.format", storage_.optional.pe32_plus ? "pe32_plus" : "pe32");
+        parser_span.attribute("recode.pe.section_count", static_cast<std::int64_t>(storage_.sections.size()));
+        parser_span.attribute("recode.pe.directory_count", static_cast<std::int64_t>(storage_.directories.size()));
+        parser_span.attribute("recode.pe.pointer_width_bytes", storage_.optional.pe32_plus ? std::int64_t{8} : std::int64_t{4});
+        parser_span.attribute("recode.pe.image_base_hex", parse_offset_hex(storage_.optional.image_base));
+        parser_span.attribute("recode.pe.entry_rva_hex", parse_offset_hex(storage_.optional.address_of_entry_point));
+        parser_span.attribute("recode.pe.section_alignment", static_cast<std::int64_t>(storage_.optional.section_alignment));
+        parser_span.attribute("recode.pe.file_alignment", static_cast<std::int64_t>(storage_.optional.file_alignment));
+        parser_span.attribute("recode.pe.declared_image_size", static_cast<std::int64_t>(storage_.optional.size_of_image));
+
+        auto symbols = observe_stage("coff_symbols", [this] { return parse_coff_symbols(); });
         if (!symbols) {
             if (options_.strict) {
+                finish_error(symbols.error(), "coff_symbols");
                 return std::unexpected(symbols.error());
             }
             // COFF symbols are auxiliary metadata, so relaxed mode can still return a mapped image while exposing
             // the failed symbol-table stage through partial status and diagnostics.
             record_partial(symbols.error());
         }
-        auto mapping = map_image();
+        std::size_t auxiliary_symbols = 0;
+        for (const auto& symbol : storage_.coff_symbols) {
+            auxiliary_symbols += symbol.auxiliary_count;
+        }
+        parser_span.attribute("recode.pe.coff_primary_symbol_count", static_cast<std::int64_t>(storage_.coff_symbols.size()));
+        parser_span.attribute("recode.pe.coff_auxiliary_symbol_count", static_cast<std::int64_t>(auxiliary_symbols));
+        parser_span.attribute("recode.pe.coff_symbol_table_declared",
+                              storage_.coff.pointer_to_symbol_table != 0U && storage_.coff.number_of_symbols != 0U);
+        parser_span.attribute("recode.pe.coff.string_table_present", coff_string_table_present_);
+
+        auto mapping = observe_stage("map_image", [this] { return map_image(); });
         if (!mapping) {
+            finish_error(mapping.error(), "map_image");
             return std::unexpected(mapping.error());
+        }
+        std::uint64_t file_backed_bytes = 0;
+        std::uint64_t zero_fill_bytes = 0;
+        std::size_t executable_regions = 0;
+        std::size_t writable_regions = 0;
+        std::size_t ignored_zero_size_sections = 0;
+        std::map<std::string, std::int64_t, std::less<>> region_permissions;
+        for (const auto& section : storage_.sections) {
+            file_backed_bytes += section.file_backed_size;
+            ignored_zero_size_sections += section.loaded_size == 0U ? 1U : 0U;
+            if (section.loaded_size > section.file_backed_size) {
+                zero_fill_bytes += section.loaded_size - section.file_backed_size;
+            }
+        }
+        for (const auto& region : storage_.memory_regions) {
+            executable_regions += region.executable ? 1U : 0U;
+            writable_regions += region.writable ? 1U : 0U;
+            std::string permissions;
+            permissions.push_back(region.readable ? 'r' : '-');
+            permissions.push_back(region.writable ? 'w' : '-');
+            permissions.push_back(region.executable ? 'x' : '-');
+            ++region_permissions[std::move(permissions)];
+        }
+        parser_span.attribute("recode.pe.mapped_region_count", static_cast<std::int64_t>(storage_.memory_regions.size()));
+        parser_span.attribute("recode.pe.executable_region_count", static_cast<std::int64_t>(executable_regions));
+        parser_span.attribute("recode.pe.writable_region_count", static_cast<std::int64_t>(writable_regions));
+        parser_span.attribute("recode.pe.file_backed_bytes", static_cast<std::int64_t>(file_backed_bytes));
+        parser_span.attribute("recode.pe.zero_fill_bytes", static_cast<std::int64_t>(zero_fill_bytes));
+        parser_span.attribute("recode.pe.mapped_image_size", static_cast<std::int64_t>(storage_.mapped_image.size()));
+        parser_span.attribute("recode.pe.maximum_image_size", static_cast<std::int64_t>(options_.maximum_image_size));
+        parser_span.attribute("recode.pe.ignored_zero_size_section_count",
+                              static_cast<std::int64_t>(ignored_zero_size_sections));
+        for (const auto& [permissions, count] : region_permissions) {
+            parser_span.attribute("recode.pe.region.permissions." + permissions + ".count", count);
         }
         if (options_.parse_directories) {
             // Directory traversal is optional for callers that need only validated layout and mapped image bytes.
-            auto directories = parse_directories();
+            auto directories = observe_stage("directory_dispatch", [this] { return parse_directories(); });
             if (!directories) {
+                const std::string_view offset_kind = directories.error().code == ParseErrorCode::invalid_certificate
+                                                         ? "file_offset"
+                                                         : "rva";
+                finish_error(directories.error(), "directory_dispatch", offset_kind);
                 return std::unexpected(directories.error());
             }
+        }
+        parser_span.attribute("recode.pe.export_entry_count", static_cast<std::int64_t>(storage_.exported_symbols.size()));
+        parser_span.attribute("recode.pe.named_export_count", static_cast<std::int64_t>(std::ranges::count_if(
+                                                                        storage_.exported_symbols,
+                                                                        [](const auto& item) { return item.name.has_value(); })));
+        parser_span.attribute("recode.pe.forwarded_export_count", static_cast<std::int64_t>(std::ranges::count_if(
+                                                                           storage_.exported_symbols,
+                                                                           [](const auto& item) { return item.forwarded; })));
+        parser_span.attribute("recode.pe.import_descriptor_count", static_cast<std::int64_t>(storage_.imports.size()));
+        std::size_t imported_symbols = 0;
+        for (const auto& descriptor : storage_.imports) {
+            imported_symbols += descriptor.symbols.size();
+        }
+        parser_span.attribute("recode.pe.import_symbol_count", static_cast<std::int64_t>(imported_symbols));
+        parser_span.attribute("recode.pe.iat_entry_count", static_cast<std::int64_t>(storage_.iat_entries.size()));
+        parser_span.attribute("recode.pe.relocation_block_count", static_cast<std::int64_t>(storage_.relocations.size()));
+        std::size_t relocation_count = 0;
+        for (const auto& block : storage_.relocations) {
+            relocation_count += block.entries.size();
+        }
+        parser_span.attribute("recode.pe.relocation_entry_count", static_cast<std::int64_t>(relocation_count));
+        parser_span.attribute("recode.pe.debug_entry_count", static_cast<std::int64_t>(storage_.debug_entries.size()));
+        parser_span.attribute("recode.pe.exception_function_count",
+                              static_cast<std::int64_t>(storage_.exception_functions.size()));
+        parser_span.attribute("recode.pe.tls_callback_count",
+                              static_cast<std::int64_t>(storage_.tls ? storage_.tls->callback_addresses.size() : 0U));
+        parser_span.attribute("recode.pe.resource_leaf_count",
+                              static_cast<std::int64_t>(storage_.resources ? storage_.resources->leaves.size() : 0U));
+        parser_span.attribute("recode.pe.certificate_count", static_cast<std::int64_t>(storage_.certificates.size()));
+        parser_span.attribute("recode.pe.bound_import_count", static_cast<std::int64_t>(storage_.bound_imports.size()));
+        parser_span.attribute("recode.pe.delay_import_count", static_cast<std::int64_t>(storage_.delay_imports.size()));
+        parser_span.attribute("recode.pe.clr_header_present", storage_.clr_header.has_value());
+        std::map<ParseErrorCode, std::int64_t> partial_error_counts;
+        for (const auto& diagnostic : storage_.parse_diagnostics) {
+            ++partial_error_counts[diagnostic.code];
+        }
+        for (const auto& [code, count] : partial_error_counts) {
+            const std::string key = "recode.pe.parse.partial_error." + std::string{parse_error_code_name(code)} + ".count";
+            parser_span.attribute(key, count);
+        }
+        parser_span.attribute("recode.pe.parse.retained_diagnostic_count",
+                              static_cast<std::int64_t>(storage_.parse_diagnostics.size()));
+        if (storage_.parse_status == ParseStatus::partial) {
+            parser_span.result("partial");
+            telemetry::log(telemetry::Severity::warning, "pe_loader", "PE image parsed with partial metadata",
+                           std::array{telemetry::Field{"recode.pe.machine", std::string{machine_name(storage_.coff.machine)}},
+                                      telemetry::Field{"recode.pe.parse.strict", options_.strict},
+                                      telemetry::Field{"recode.pe.parse.retained_diagnostic_count",
+                                                       static_cast<std::int64_t>(storage_.parse_diagnostics.size())}});
+        } else {
+            parser_span.result("complete");
         }
         return LoadedPeImage(std::make_unique<LoadedPeImage::Storage>(std::move(storage_)));
     }
 
 private:
+    /// Runs one parser boundary under a child span and emits only typed error metadata.
+    /// @tparam Action Callable that executes one bounded parsing stage and returns an expected result.
+    /// @param stage Stable low-cardinality parser stage name used in the child span.
+    /// @param action Synchronous stage operation; it must not retain parser references after returning.
+    /// @param offset_kind Addressing domain for stage errors, either file_offset or rva.
+    /// @return The stage's original expected result, with its error unchanged for the caller.
+    template <typename Action>
+    [[nodiscard]] auto observe_stage(std::string_view stage, Action&& action,
+                                    std::string_view offset_kind = "file_offset") {
+        telemetry::Span span{"pe_loader.parse." + std::string{stage}, telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "pe_loader"};
+        span.attribute("recode.pe.parse.stage", stage);
+        auto result = std::invoke(std::forward<Action>(action));
+        if (!result) {
+            record_parse_error(span, result.error(), stage, offset_kind);
+            span.fail("PE parser stage failed");
+            span.result(result.error().code == ParseErrorCode::limit_exceeded ? "limit_exceeded" : "error");
+        } else {
+            span.result("ok");
+        }
+        return result;
+    }
+
     /// Parses DOS, NT, COFF, optional-header, directory, and section metadata.
     /// @return Success after required headers and section table have been decoded and validated.
     /// Failure: Returns a categorized error for missing signatures, truncated records, invalid alignment, or bad
     /// ranges.
     /// @post Populates header, directory, and section state but does not allocate the mapped image.
     [[nodiscard]] std::expected<void, ParseError> parse_headers() {
+        // These spans stop at format-stage boundaries so malformed input can be located without tracing individual
+        // field reads or adding per-section telemetry.
+        telemetry::Span dos_span{"pe_loader.parse.headers.dos", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "pe_loader"};
+        dos_span.attribute("recode.pe.parse.stage", "dos_header_and_e_lfanew");
+        dos_span.attribute("recode.pe.parse.input_file_size", static_cast<std::int64_t>(reader_.bytes().size()));
         if (reader_.bytes().empty()) {
             return parse_failure<void>(ParseErrorCode::empty_input, 0, "The PE input is empty");
         }
@@ -1913,14 +2181,24 @@ private:
             return parse_failure<void>(ParseErrorCode::invalid_dos_offset, 0x3c,
                                        "DOS e_lfanew points outside the input");
         }
+        dos_span.attribute("recode.pe.parse.e_lfanew_hex", parse_offset_hex(nt_offset_));
+        dos_span.result("validated");
 
         if (options_.parse_rich_header) {
-            auto rich = parse_rich_header();
+            auto rich = observe_stage("rich_header", [this] { return parse_rich_header(); });
             if (!rich) {
                 return std::unexpected(rich.error());
             }
+        } else {
+            // Recording the skip category distinguishes an absent optional stage from a parser that forgot to run it.
+            telemetry::Span rich_span{"pe_loader.parse.rich_header", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "pe_loader"};
+            rich_span.result("disabled");
         }
 
+        telemetry::Span nt_coff_span{"pe_loader.parse.headers.nt_coff", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "pe_loader"};
+        nt_coff_span.attribute("recode.pe.parse.stage", "nt_signature_and_coff_header");
         auto signature = reader_.span(nt_offset_, 4, "PE signature");
         if (!signature) {
             return std::unexpected(signature.error());
@@ -1958,7 +2236,15 @@ private:
         storage_.coff.number_of_symbols = *coff_symbol_count;
         storage_.coff.size_of_optional_header = *coff_optional_size;
         storage_.coff.characteristics = *coff_characteristics;
+        nt_coff_span.attribute("recode.pe.machine", machine_name(storage_.coff.machine));
+        nt_coff_span.attribute("recode.pe.section_count", static_cast<std::int64_t>(storage_.coff.number_of_sections));
+        nt_coff_span.attribute("recode.pe.optional_header_size",
+                               static_cast<std::int64_t>(storage_.coff.size_of_optional_header));
+        nt_coff_span.result("validated");
 
+        telemetry::Span optional_span{"pe_loader.parse.headers.optional", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "pe_loader"};
+        optional_span.attribute("recode.pe.parse.stage", "pe32_or_pe32_plus_optional_header");
         const FileOffset optional_offset = file_header_offset + 20;
         storage_.optional.file_offset = optional_offset;
         storage_.optional.declared_size = storage_.coff.size_of_optional_header;
@@ -2096,6 +2382,14 @@ private:
         storage_.optional.dll_characteristics = *dll_characteristics;
         storage_.optional.loader_flags = *loader_flags;
         storage_.optional.number_of_rva_and_sizes = *directory_count;
+        optional_span.attribute("recode.pe.format", storage_.optional.pe32_plus ? "pe32_plus" : "pe32");
+        optional_span.attribute("recode.pe.pointer_width_bytes", storage_.optional.pe32_plus ? std::int64_t{8}
+                                                                                              : std::int64_t{4});
+        optional_span.attribute("recode.pe.image_base_hex", parse_offset_hex(storage_.optional.image_base));
+        optional_span.attribute("recode.pe.entry_rva_hex", parse_offset_hex(storage_.optional.address_of_entry_point));
+        optional_span.attribute("recode.pe.section_alignment", static_cast<std::int64_t>(storage_.optional.section_alignment));
+        optional_span.attribute("recode.pe.file_alignment", static_cast<std::int64_t>(storage_.optional.file_alignment));
+        optional_span.attribute("recode.pe.declared_image_size", static_cast<std::int64_t>(storage_.optional.size_of_image));
 
         if (storage_.optional.pe32_plus) {
             auto image_base = optional_u64(24, "PE32+ image base");
@@ -2175,6 +2469,10 @@ private:
             return parse_failure<void>(ParseErrorCode::invalid_optional_header, optional_offset + directory_offset,
                                        "Data-directory count exceeds optional-header storage");
         }
+        telemetry::Span directory_slots_span{"pe_loader.parse.headers.directory_slots", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "pe_loader"};
+        directory_slots_span.attribute("recode.pe.parse.declared_directory_count",
+                                       static_cast<std::int64_t>(storage_.optional.number_of_rva_and_sizes));
         storage_.directories.reserve(storage_.optional.number_of_rva_and_sizes);
         storage_.optional.data_directories.reserve(storage_.optional.number_of_rva_and_sizes);
         for (std::uint32_t index = 0; index < storage_.optional.number_of_rva_and_sizes; ++index) {
@@ -2202,7 +2500,15 @@ private:
             storage_.directories.push_back(data_directory);
             storage_.optional.data_directories.push_back(data_directory);
         }
+        directory_slots_span.attribute("recode.pe.parse.decoded_directory_count",
+                                       static_cast<std::int64_t>(storage_.directories.size()));
+        directory_slots_span.result("decoded");
+        optional_span.result("validated");
 
+        telemetry::Span section_table_span{"pe_loader.parse.headers.section_table", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "pe_loader"};
+        section_table_span.attribute("recode.pe.parse.declared_section_count",
+                                     static_cast<std::int64_t>(storage_.coff.number_of_sections));
         const FileOffset section_table_offset = optional_offset + storage_.coff.size_of_optional_header;
         const auto section_table_size = static_cast<std::uint64_t>(storage_.coff.number_of_sections) * 40;
         if (multiply_overflow(storage_.coff.number_of_sections, 40) ||
@@ -2327,6 +2633,9 @@ private:
             }
         }
         storage_.optional.data_directories = storage_.directories;
+        section_table_span.attribute("recode.pe.parse.decoded_section_count",
+                                     static_cast<std::int64_t>(storage_.sections.size()));
+        section_table_span.result("validated");
         return {};
     }
 
@@ -2447,6 +2756,9 @@ private:
     /// Failure: In strict mode, returns the first directory failure; relaxed mode stores it and continues.
     /// @post Updates directory-derived storage and marks tolerated failures as a partial parse.
     [[nodiscard]] std::expected<void, ParseError> parse_directories() {
+        telemetry::Span dispatch_span{"pe_loader.parse.directory_dispatch", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "pe_loader"};
+        dispatch_span.attribute("recode.pe.parse.strict", options_.strict);
         // Preserve upstream dependency order: load-config can reveal CHPE metadata that changes how exception rows
         // are decoded, so it must run before the exception parser consults that state.
         const std::array<std::pair<DirectoryIndex, std::expected<void, ParseError> (Parser::*)(const DataDirectory&)>,
@@ -2469,38 +2781,442 @@ private:
                 {DirectoryIndex::global_pointer, &Parser::parse_global_pointer},
                 {DirectoryIndex::import_address_table, &Parser::parse_iat},
             }};
+        std::size_t absent_count = 0;
+        std::size_t empty_count = 0;
+        std::size_t present_count = 0;
+        std::size_t out_of_image_count = 0;
+        std::size_t partial_count = 0;
         for (const auto& [index, parser] : parsers) {
             const auto* data_directory = directory(index);
             // A global-pointer slot can carry a meaningful RVA even with Size == 0; table-like slots need a payload
             // extent, and an all-zero address denotes an absent optional directory.
             const bool global_pointer_without_payload =
                 index == DirectoryIndex::global_pointer && data_directory != nullptr && data_directory->rva != 0;
-            if (data_directory == nullptr || (data_directory->size == 0 && !global_pointer_without_payload) ||
-                data_directory->rva == 0 || parser == nullptr) {
+            if (data_directory == nullptr || data_directory->rva == 0 || parser == nullptr) {
+                ++absent_count;
+                const std::string name{directory_name(index)};
+                const std::array fields{telemetry::Field{"recode.pe.directory.name", name},
+                                        telemetry::Field{"recode.pe.directory.result", std::string{"absent"}}};
+                dispatch_span.event("directory_skipped", fields);
                 continue;
             }
+            if (data_directory->size == 0 && !global_pointer_without_payload) {
+                ++empty_count;
+                const std::string name{directory_name(index)};
+                const std::array fields{telemetry::Field{"recode.pe.directory.name", name},
+                                        telemetry::Field{"recode.pe.directory.result", std::string{"empty"}}};
+                dispatch_span.event("directory_skipped", fields);
+                continue;
+            }
+            const std::string directory_display{directory_name(index)};
+            telemetry::Span directory_span{"pe_loader.parse.directory." + directory_display,
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "pe_loader"};
+            directory_span.attribute("recode.pe.directory.name", directory_display);
+            directory_span.attribute("recode.pe.directory.index", static_cast<std::int64_t>(index));
+            directory_span.attribute("recode.pe.directory.rva", static_cast<std::int64_t>(data_directory->rva));
+            directory_span.attribute("recode.pe.directory.rva_hex", parse_offset_hex(data_directory->rva));
+            directory_span.attribute("recode.pe.directory.size", static_cast<std::int64_t>(data_directory->size));
+            directory_span.attribute("recode.pe.directory.offset_kind",
+                                     data_directory->address_is_file_offset ? "file_offset" : "rva");
+            directory_span.attribute("recode.pe.directory.strict", options_.strict);
+            ++present_count;
             if (index != DirectoryIndex::security &&
                 (data_directory->rva >= storage_.optional.size_of_image ||
                  data_directory->size > storage_.optional.size_of_image - data_directory->rva)) {
                 ParseError error{ParseErrorCode::invalid_directory, data_directory->rva,
                                  std::string(directory_name(index)) + " exceeds SizeOfImage"};
+                ++out_of_image_count;
+                record_parse_error(directory_span, error, "directory_range",
+                                   data_directory->address_is_file_offset ? "file_offset" : "rva");
+                directory_span.fail("PE directory range exceeds the declared image");
                 if (options_.strict) {
+                    directory_span.result("error");
+                    dispatch_span.attribute("recode.pe.directory.absent_count", static_cast<std::int64_t>(absent_count));
+                    dispatch_span.attribute("recode.pe.directory.empty_count", static_cast<std::int64_t>(empty_count));
+                    dispatch_span.attribute("recode.pe.directory.present_count", static_cast<std::int64_t>(present_count));
+                    dispatch_span.attribute("recode.pe.directory.out_of_image_count",
+                                            static_cast<std::int64_t>(out_of_image_count));
                     return std::unexpected(std::move(error));
                 }
                 // Relaxed parsing preserves independent directories after one malformed slot while making the
                 // incomplete status explicit through a retained diagnostic.
                 record_partial(std::move(error));
+                ++partial_count;
+                directory_span.result("partial");
                 continue;
             }
+            const std::size_t record_count_before = directory_record_count(index);
             auto result = (this->*parser)(*data_directory);
+            record_directory_metrics(directory_span, index);
+            if (index == DirectoryIndex::resource_table) {
+                directory_span.attribute("recode.pe.resource.node_count",
+                                         static_cast<std::int64_t>(resource_node_count_));
+                directory_span.attribute("recode.pe.resource.depth_limit_rejection_count",
+                                         static_cast<std::int64_t>(resource_depth_rejection_count_));
+                directory_span.attribute("recode.pe.resource.cycle_rejection_count",
+                                         static_cast<std::int64_t>(resource_cycle_rejection_count_));
+            }
             if (!result) {
+                record_parse_error(directory_span, result.error(), "directory_parse",
+                                   data_directory->address_is_file_offset ? "file_offset" : "rva");
+                directory_span.fail("PE directory parser rejected its declared range");
                 if (options_.strict) {
+                    directory_span.result("error");
+                    dispatch_span.attribute("recode.pe.directory.absent_count", static_cast<std::int64_t>(absent_count));
+                    dispatch_span.attribute("recode.pe.directory.empty_count", static_cast<std::int64_t>(empty_count));
+                    dispatch_span.attribute("recode.pe.directory.present_count", static_cast<std::int64_t>(present_count));
+                    dispatch_span.attribute("recode.pe.directory.out_of_image_count",
+                                            static_cast<std::int64_t>(out_of_image_count));
+                    dispatch_span.attribute("recode.pe.directory.partial_count", static_cast<std::int64_t>(partial_count));
                     return std::unexpected(result.error());
                 }
                 record_partial(result.error());
+                ++partial_count;
+                directory_span.result("partial");
+            } else {
+                directory_span.result("ok");
             }
+            directory_span.attribute("recode.pe.directory.record_count",
+                                     static_cast<std::int64_t>(directory_record_count(index) - record_count_before));
         }
+        dispatch_span.attribute("recode.pe.directory.absent_count", static_cast<std::int64_t>(absent_count));
+        dispatch_span.attribute("recode.pe.directory.empty_count", static_cast<std::int64_t>(empty_count));
+        dispatch_span.attribute("recode.pe.directory.present_count", static_cast<std::int64_t>(present_count));
+        dispatch_span.attribute("recode.pe.directory.out_of_image_count", static_cast<std::int64_t>(out_of_image_count));
+        dispatch_span.attribute("recode.pe.directory.partial_count", static_cast<std::int64_t>(partial_count));
+        dispatch_span.result(partial_count == 0 ? "complete" : "partial");
         return {};
+    }
+
+    /// Counts the aggregate records produced by one directory family without exposing record contents.
+    /// @param index Directory kind whose current output collection is summarized.
+    /// @return Stable record count for that directory, including nested symbols or relocation entries where relevant.
+    [[nodiscard]] std::size_t directory_record_count(DirectoryIndex index) const {
+        switch (index) {
+            case DirectoryIndex::export_table:
+                return storage_.exported_symbols.size();
+            case DirectoryIndex::import_table: {
+                std::size_t count = 0;
+                for (const auto& descriptor : storage_.imports) {
+                    count += descriptor.symbols.size();
+                }
+                return count;
+            }
+            case DirectoryIndex::resource_table:
+                return storage_.resources ? storage_.resources->leaves.size() : 0U;
+            case DirectoryIndex::load_config:
+                return storage_.load_config ? 1U : 0U;
+            case DirectoryIndex::exception_table:
+                return storage_.exception_functions.size();
+            case DirectoryIndex::security:
+                return storage_.certificates.size();
+            case DirectoryIndex::base_relocation_table: {
+                std::size_t count = 0;
+                for (const auto& block : storage_.relocations) {
+                    count += block.entries.size();
+                }
+                return count;
+            }
+            case DirectoryIndex::debug:
+                return storage_.debug_entries.size();
+            case DirectoryIndex::tls_table:
+                return storage_.tls ? storage_.tls->callback_addresses.size() : 0U;
+            case DirectoryIndex::bound_import:
+                return storage_.bound_imports.size();
+            case DirectoryIndex::delay_import:
+                return storage_.delay_imports.size();
+            case DirectoryIndex::clr_runtime_header:
+                return storage_.clr_header ? 1U : 0U;
+            case DirectoryIndex::architecture:
+                return storage_.architecture_directory ? 1U : 0U;
+            case DirectoryIndex::global_pointer:
+                return storage_.global_pointer_directory ? 1U : 0U;
+            case DirectoryIndex::import_address_table:
+                return storage_.iat_entries.size();
+            case DirectoryIndex::reserved:
+                return 0U;
+        }
+        return 0U;
+    }
+
+    /// Records metadata-only details specific to one populated directory without exposing record names or payloads.
+    /// @param span Directory child span receiving bounded counts and format categories.
+    /// @param index Directory family whose parsed output is summarized.
+    void record_directory_metrics(telemetry::Span& span, DirectoryIndex index) const {
+        if (index == DirectoryIndex::export_table) {
+            std::size_t unnamed = 0;
+            std::size_t zero_targets = 0;
+            std::size_t executable_targets = 0;
+            std::size_t data_targets = 0;
+            std::size_t unmapped_targets = 0;
+            for (const auto& symbol : storage_.exported_symbols) {
+                unnamed += symbol.name ? 0U : 1U;
+                if (symbol.address_rva == 0U) {
+                    ++zero_targets;
+                    continue;
+                }
+                if (symbol.forwarded) {
+                    continue;
+                }
+                const auto region = std::ranges::find_if(storage_.memory_regions, [&](const MemoryRegion& candidate) {
+                    return symbol.address_va >= candidate.start && symbol.address_va - candidate.start < candidate.size;
+                });
+                if (region == storage_.memory_regions.end()) {
+                    ++unmapped_targets;
+                } else if (region->executable) {
+                    ++executable_targets;
+                } else {
+                    ++data_targets;
+                }
+            }
+            span.attribute("recode.pe.exports.function_table_entries",
+                           static_cast<std::int64_t>(storage_.exports ? storage_.exports->number_of_functions : 0U));
+            span.attribute("recode.pe.exports.name_table_entries",
+                           static_cast<std::int64_t>(storage_.exports ? storage_.exports->number_of_names : 0U));
+            span.attribute("recode.pe.exports.unnamed_count", static_cast<std::int64_t>(unnamed));
+            span.attribute("recode.pe.exports.zero_target_count", static_cast<std::int64_t>(zero_targets));
+            span.attribute("recode.pe.exports.forwarded_count", static_cast<std::int64_t>(std::ranges::count_if(
+                               storage_.exported_symbols, [](const auto& item) { return item.forwarded; })));
+            span.attribute("recode.pe.exports.executable_target_count", static_cast<std::int64_t>(executable_targets));
+            span.attribute("recode.pe.exports.data_target_count", static_cast<std::int64_t>(data_targets));
+            span.attribute("recode.pe.exports.unmapped_target_count", static_cast<std::int64_t>(unmapped_targets));
+        } else if (index == DirectoryIndex::import_table) {
+            std::size_t named = 0;
+            std::size_t ordinal = 0;
+            std::size_t fallback_lookup_tables = 0;
+            std::size_t bound_descriptors = 0;
+            for (const auto& descriptor : storage_.imports) {
+                fallback_lookup_tables += descriptor.original_first_thunk_rva == 0U ? 1U : 0U;
+                bound_descriptors += descriptor.bound ? 1U : 0U;
+                for (const auto& symbol : descriptor.symbols) {
+                    ordinal += symbol.imported_by_ordinal ? 1U : 0U;
+                    named += symbol.imported_by_ordinal ? 0U : 1U;
+                }
+            }
+            span.attribute("recode.pe.imports.named_symbol_count", static_cast<std::int64_t>(named));
+            span.attribute("recode.pe.imports.ordinal_symbol_count", static_cast<std::int64_t>(ordinal));
+            span.attribute("recode.pe.imports.lookup_uses_iat_fallback_count",
+                           static_cast<std::int64_t>(fallback_lookup_tables));
+            span.attribute("recode.pe.imports.bound_descriptor_count", static_cast<std::int64_t>(bound_descriptors));
+            span.attribute("recode.pe.imports.pointer_width_bytes", storage_.optional.pe32_plus ? std::int64_t{8}
+                                                                                               : std::int64_t{4});
+        } else if (index == DirectoryIndex::import_address_table) {
+            span.attribute("recode.pe.iat.slot_count", static_cast<std::int64_t>(storage_.iat_entries.size()));
+            span.attribute("recode.pe.iat.pointer_width_bytes", storage_.optional.pe32_plus ? std::int64_t{8}
+                                                                                           : std::int64_t{4});
+        } else if (index == DirectoryIndex::base_relocation_table) {
+            std::map<std::uint16_t, std::int64_t> relocation_types;
+            std::uint64_t relocation_bytes = 0;
+            for (const auto& block : storage_.relocations) {
+                relocation_bytes += block.block_size;
+                for (const auto& entry : block.entries) {
+                    ++relocation_types[entry.type];
+                }
+            }
+            std::int64_t architecture_specific = 0;
+            std::int64_t unknown = 0;
+            std::int64_t active_targets = 0;
+            const std::size_t maximum_type_fields = 16U;
+            std::size_t emitted_types = 0;
+            std::int64_t other_type_count = 0;
+            for (const auto& [type, count] : relocation_types) {
+                active_targets += type == 0U ? 0 : count;
+                switch (type) {
+                    case 0:
+                    case 1:
+                    case 2:
+                    case 3:
+                    case 4:
+                    case 10:
+                        break;
+                    case 5:
+                    case 6:
+                    case 7:
+                    case 8:
+                    case 9:
+                        architecture_specific += count;
+                        break;
+                    default:
+                        unknown += count;
+                        break;
+                }
+                if (emitted_types++ < maximum_type_fields) {
+                    const std::string key = "recode.pe.relocations.type_" + std::to_string(type) + ".count";
+                    span.attribute(key, count);
+                } else {
+                    other_type_count += count;
+                }
+            }
+            span.attribute("recode.pe.relocations.distinct_type_count", static_cast<std::int64_t>(relocation_types.size()));
+            span.attribute("recode.pe.relocations.unreported_type_entry_count", other_type_count);
+            span.attribute("recode.pe.relocations.absolute_padding_count",
+                           relocation_types.contains(0U) ? relocation_types.at(0U) : 0);
+            span.attribute("recode.pe.relocations.high_count",
+                           relocation_types.contains(1U) ? relocation_types.at(1U) : 0);
+            span.attribute("recode.pe.relocations.low_count",
+                           relocation_types.contains(2U) ? relocation_types.at(2U) : 0);
+            span.attribute("recode.pe.relocations.highlow_count",
+                           relocation_types.contains(3U) ? relocation_types.at(3U) : 0);
+            span.attribute("recode.pe.relocations.highadj_count",
+                           relocation_types.contains(4U) ? relocation_types.at(4U) : 0);
+            span.attribute("recode.pe.relocations.dir64_count",
+                           relocation_types.contains(10U) ? relocation_types.at(10U) : 0);
+            span.attribute("recode.pe.relocations.architecture_specific_count", architecture_specific);
+            span.attribute("recode.pe.relocations.unknown_type_count", unknown);
+            span.attribute("recode.pe.relocations.block_bytes_consumed", static_cast<std::int64_t>(relocation_bytes));
+            span.attribute("recode.pe.relocations.accepted_target_count", active_targets);
+            span.attribute("recode.pe.relocations.invalid_target_count", std::int64_t{0});
+            span.attribute("recode.pe.relocations.pointer_width_bytes", storage_.optional.pe32_plus ? std::int64_t{8}
+                                                                                                  : std::int64_t{4});
+        } else if (index == DirectoryIndex::debug) {
+            std::size_t code_view_count = 0;
+            std::size_t valid_code_view_count = 0;
+            std::size_t rsds_count = 0;
+            std::size_t nb10_count = 0;
+            std::size_t pdb_path_present_count = 0;
+            std::size_t file_offset_only_count = 0;
+            for (const auto& entry : storage_.debug_entries) {
+                code_view_count += entry.type == DebugType::code_view ? 1U : 0U;
+                file_offset_only_count += entry.address_of_raw_data == 0U && entry.pointer_to_raw_data != 0U ? 1U : 0U;
+                if (!entry.code_view) {
+                    continue;
+                }
+                valid_code_view_count += entry.code_view->valid ? 1U : 0U;
+                rsds_count += entry.code_view->signature == "RSDS" ? 1U : 0U;
+                nb10_count += entry.code_view->signature == "NB10" ? 1U : 0U;
+                pdb_path_present_count += entry.code_view->path.empty() ? 0U : 1U;
+            }
+            span.attribute("recode.pe.debug.code_view_count", static_cast<std::int64_t>(code_view_count));
+            span.attribute("recode.pe.debug.valid_code_view_count", static_cast<std::int64_t>(valid_code_view_count));
+            span.attribute("recode.pe.debug.rsds_count", static_cast<std::int64_t>(rsds_count));
+            span.attribute("recode.pe.debug.nb10_count", static_cast<std::int64_t>(nb10_count));
+            span.attribute("recode.pe.debug.pdb_path_present_count", static_cast<std::int64_t>(pdb_path_present_count));
+            span.attribute("recode.pe.debug.file_offset_only_count", static_cast<std::int64_t>(file_offset_only_count));
+        } else if (index == DirectoryIndex::exception_table) {
+            const auto packed = std::ranges::count_if(storage_.exception_functions,
+                                                       [](const RuntimeFunction& item) { return item.packed_unwind_data.has_value(); });
+            span.attribute("recode.pe.exceptions.machine", machine_name(storage_.coff.machine));
+            span.attribute("recode.pe.exceptions.runtime_function_count",
+                           static_cast<std::int64_t>(storage_.exception_functions.size()));
+            span.attribute("recode.pe.exceptions.packed_unwind_count", static_cast<std::int64_t>(packed));
+            span.attribute("recode.pe.exceptions.chpe_metadata_present",
+                           storage_.load_config && storage_.load_config->chpe_metadata_pointer != 0U);
+        } else if (index == DirectoryIndex::tls_table) {
+            span.attribute("recode.pe.tls.present", storage_.tls.has_value());
+            span.attribute("recode.pe.tls.callback_count",
+                           static_cast<std::int64_t>(storage_.tls ? storage_.tls->callback_addresses.size() : 0U));
+            span.attribute("recode.pe.tls.callback_terminator_observed", tls_callback_terminated_);
+            span.attribute("recode.pe.tls.pointer_width_bytes", storage_.optional.pe32_plus ? std::int64_t{8}
+                                                                                           : std::int64_t{4});
+            if (storage_.tls) {
+                std::string samples;
+                const auto sample_count = std::min<std::size_t>(4U, storage_.tls->callback_addresses.size());
+                for (std::size_t sample = 0; sample < sample_count; ++sample) {
+                    if (!samples.empty()) samples.push_back(',');
+                    samples += parse_offset_hex(storage_.tls->callback_addresses[sample]);
+                }
+                span.attribute("recode.pe.tls.callback_address_samples", samples);
+                span.attribute("recode.pe.tls.callback_samples_suppressed",
+                               static_cast<std::int64_t>(storage_.tls->callback_addresses.size() - sample_count));
+            }
+        } else if (index == DirectoryIndex::load_config && storage_.load_config) {
+            const auto& config = *storage_.load_config;
+            span.attribute("recode.pe.load_config.declared_size", static_cast<std::int64_t>(config.size));
+            span.attribute("recode.pe.load_config.decoded_size", static_cast<std::int64_t>(config.available_size));
+            span.attribute("recode.pe.load_config.major_version", static_cast<std::int64_t>(config.major_version));
+            span.attribute("recode.pe.load_config.minor_version", static_cast<std::int64_t>(config.minor_version));
+            span.attribute("recode.pe.load_config.guard_cf_instrumented", (config.guard_flags & 0x100U) != 0U);
+            span.attribute("recode.pe.load_config.guard_cf_present",
+                           config.guard_cf_function_table != 0U || config.guard_cf_check_function_pointer != 0U);
+            span.attribute("recode.pe.load_config.guard_cf_table_present", config.guard_cf_function_table != 0U);
+            span.attribute("recode.pe.load_config.guard_cf_function_count",
+                           static_cast<std::int64_t>(config.guard_cf_function_count));
+            span.attribute("recode.pe.load_config.guard_address_taken_iat_present",
+                           config.guard_address_taken_iat_entry_table != 0U);
+            span.attribute("recode.pe.load_config.guard_address_taken_iat_count",
+                           static_cast<std::int64_t>(config.guard_address_taken_iat_entry_count));
+            span.attribute("recode.pe.load_config.guard_long_jump_table_present",
+                           config.guard_long_jump_target_table != 0U);
+            span.attribute("recode.pe.load_config.guard_long_jump_target_count",
+                           static_cast<std::int64_t>(config.guard_long_jump_target_count));
+            span.attribute("recode.pe.load_config.chpe_metadata_present", config.chpe_metadata_pointer != 0U);
+            span.attribute("recode.pe.load_config.arm64ec_metadata_present", config.arm64ec_metadata_pointer != 0U);
+        } else if (index == DirectoryIndex::resource_table) {
+            span.attribute("recode.pe.resource.leaf_count",
+                           static_cast<std::int64_t>(storage_.resources ? storage_.resources->leaves.size() : 0U));
+            span.attribute("recode.pe.resource.named_identifier_count",
+                           static_cast<std::int64_t>(resource_named_identifier_count_));
+            span.attribute("recode.pe.resource.numeric_identifier_count",
+                           static_cast<std::int64_t>(resource_numeric_identifier_count_));
+            span.attribute("recode.pe.resource.payload_bytes", static_cast<std::int64_t>(resource_payload_bytes_));
+            span.attribute("recode.pe.resource.maximum_depth",
+                           static_cast<std::int64_t>(resource_maximum_depth_));
+        } else if (index == DirectoryIndex::security) {
+            std::uint64_t certificate_payload_bytes = 0;
+            for (const auto& certificate : storage_.certificates) {
+                certificate_payload_bytes += certificate.certificate_bytes.size();
+            }
+            span.attribute("recode.pe.security.certificate_count", static_cast<std::int64_t>(storage_.certificates.size()));
+            span.attribute("recode.pe.security.certificate_payload_bytes",
+                           static_cast<std::int64_t>(certificate_payload_bytes));
+        } else if (index == DirectoryIndex::bound_import) {
+            std::size_t forwarder_count = 0;
+            for (const auto& descriptor : storage_.bound_imports) {
+                forwarder_count += descriptor.forwarder_modules.size();
+            }
+            span.attribute("recode.pe.bound_import.forwarder_reference_count",
+                           static_cast<std::int64_t>(forwarder_count));
+        } else if (index == DirectoryIndex::delay_import) {
+            std::size_t symbol_count = 0;
+            std::size_t rva_descriptor_count = 0;
+            for (const auto& descriptor : storage_.delay_imports) {
+                symbol_count += descriptor.symbols.size();
+                rva_descriptor_count += descriptor.uses_rva ? 1U : 0U;
+            }
+            span.attribute("recode.pe.delay_import.symbol_count", static_cast<std::int64_t>(symbol_count));
+            span.attribute("recode.pe.delay_import.rva_descriptor_count", static_cast<std::int64_t>(rva_descriptor_count));
+            span.attribute("recode.pe.delay_import.va_descriptor_count",
+                           static_cast<std::int64_t>(storage_.delay_imports.size() - rva_descriptor_count));
+        } else if (index == DirectoryIndex::clr_runtime_header && storage_.clr_header) {
+            const auto& clr = *storage_.clr_header;
+            const auto image_size = storage_.optional.size_of_image;
+            const bool metadata_range_in_image = clr.metadata_rva <= image_size &&
+                                                 clr.metadata_size <= image_size - clr.metadata_rva;
+            bool metadata_range_mapped = false;
+            if (metadata_range_in_image) {
+                const Va metadata_start = storage_.optional.image_base + clr.metadata_rva;
+                metadata_range_mapped = clr.metadata_size == 0U || std::ranges::any_of(
+                    storage_.memory_regions, [&](const MemoryRegion& region) {
+                        if (metadata_start < region.start) {
+                            return false;
+                        }
+                        const auto delta = metadata_start - region.start;
+                        return delta <= region.size && clr.metadata_size <= region.size - delta;
+                    });
+            }
+            span.attribute("recode.pe.clr.header_size", static_cast<std::int64_t>(clr.size));
+            span.attribute("recode.pe.clr.runtime_major", static_cast<std::int64_t>(clr.major_runtime_version));
+            span.attribute("recode.pe.clr.runtime_minor", static_cast<std::int64_t>(clr.minor_runtime_version));
+            span.attribute("recode.pe.clr.native_entry_point", clr.entry_point_is_native);
+            span.attribute("recode.pe.clr.metadata_size", static_cast<std::int64_t>(clr.metadata_size));
+            span.attribute("recode.pe.clr.metadata_range_in_image", metadata_range_in_image);
+            span.attribute("recode.pe.clr.metadata_range_mapped", metadata_range_mapped);
+            span.attribute("recode.pe.clr.strong_name_signature_present", clr.strong_name_signature_size != 0U);
+            span.attribute("recode.pe.clr.managed_native_header_present", clr.managed_native_header_size != 0U);
+        } else if (index == DirectoryIndex::architecture) {
+            span.attribute("recode.pe.architecture_directory.present", storage_.architecture_directory.has_value());
+            span.attribute("recode.pe.architecture_directory.file_backed",
+                           storage_.architecture_directory && storage_.architecture_directory->file_offset.has_value());
+            span.attribute("recode.pe.architecture_directory.payload_bytes",
+                           static_cast<std::int64_t>(storage_.architecture_directory
+                                                         ? storage_.architecture_directory->size
+                                                         : 0U));
+        } else if (index == DirectoryIndex::global_pointer) {
+            span.attribute("recode.pe.global_pointer.present", storage_.global_pointer_directory.has_value());
+            span.attribute("recode.pe.global_pointer.file_backed",
+                           storage_.global_pointer_directory && storage_.global_pointer_directory->file_offset.has_value());
+        }
     }
 
     // Related source:
@@ -3162,6 +3878,7 @@ private:
     /// termination.
     /// @post Stores callback VAs in order without running them or resolving their code.
     [[nodiscard]] std::expected<void, ParseError> parse_tls(const DataDirectory& directory_value) {
+        tls_callback_terminated_ = false;
         const std::uint32_t minimum_size = storage_.optional.pe32_plus ? 40 : 24;
         if (directory_value.size < minimum_size) {
             return parse_failure<void>(ParseErrorCode::invalid_directory, directory_value.rva,
@@ -3218,6 +3935,7 @@ private:
                                                "TLS callback array is unmapped or unterminated");
                 }
                 if (*callback == 0) {
+                    tls_callback_terminated_ = true;
                     break;
                 }
                 tls.callback_addresses.push_back(*callback);
@@ -3388,6 +4106,13 @@ private:
     /// ranges.
     /// @post Stores a flattened leaf list; payload bytes remain in the mapped image and are read on demand.
     [[nodiscard]] std::expected<void, ParseError> parse_resources(const DataDirectory& directory_value) {
+        resource_node_count_ = 0;
+        resource_named_identifier_count_ = 0;
+        resource_numeric_identifier_count_ = 0;
+        resource_depth_rejection_count_ = 0;
+        resource_cycle_rejection_count_ = 0;
+        resource_maximum_depth_ = 0;
+        resource_payload_bytes_ = 0;
         if (directory_value.size < 16) {
             return parse_failure<void>(ParseErrorCode::invalid_resource, directory_value.rva,
                                        "Resource directory is shorter than its root header");
@@ -3458,13 +4183,21 @@ private:
         std::function<std::expected<void, ParseError>(std::uint32_t, const Path&, std::uint32_t)> walk;
         walk = [&](std::uint32_t relative, const Path& path, std::uint32_t depth) -> std::expected<void, ParseError> {
             if (depth > options_.maximum_resource_depth) {
+                ++resource_depth_rejection_count_;
                 return parse_failure<void>(ParseErrorCode::limit_exceeded, directory_value.rva + relative,
                                            "Resource directory depth exceeds the configured limit");
             }
-            if (relative > directory_value.size - 16 || !active_directories.insert(relative).second) {
+            if (relative > directory_value.size - 16) {
                 return parse_failure<void>(ParseErrorCode::invalid_resource, directory_value.rva + relative,
-                                           "Resource directory contains an invalid or cyclic node");
+                                           "Resource directory node is outside its declared extent");
             }
+            if (!active_directories.insert(relative).second) {
+                ++resource_cycle_rejection_count_;
+                return parse_failure<void>(ParseErrorCode::invalid_resource, directory_value.rva + relative,
+                                           "Resource directory contains a cycle");
+            }
+            ++resource_node_count_;
+            resource_maximum_depth_ = std::max(resource_maximum_depth_, static_cast<std::size_t>(depth + 1U));
             // Entry arrays follow their node header and must fit inside the root directory's declared extent.
             auto named = mapped_u16(directory_value.rva + relative + 12);
             auto ids = mapped_u16(directory_value.rva + relative + 14);
@@ -3488,6 +4221,11 @@ private:
                 if (!identifier) {
                     active_directories.erase(relative);
                     return std::unexpected(identifier.error());
+                }
+                if (identifier->named) {
+                    ++resource_named_identifier_count_;
+                } else {
+                    ++resource_numeric_identifier_count_;
                 }
                 Path next_path = path;
                 next_path.push_back(std::move(*identifier));
@@ -3539,6 +4277,7 @@ private:
                                                    "Resource payload is not file-backed");
                     }
                 }
+                resource_payload_bytes_ += leaf.size;
                 resources.leaves.push_back(std::move(leaf));
             }
             active_directories.erase(relative);
@@ -3863,6 +4602,7 @@ private:
             return parse_failure<void>(ParseErrorCode::invalid_directory, string_table_offset,
                                        "COFF string table is truncated");
         }
+        coff_string_table_present_ = true;
         auto read_symbol_name = [&](FileOffset offset) -> std::expected<std::string, ParseError> {
             auto name_bytes = reader_.span(offset, 8, "COFF symbol name");
             if (!name_bytes) {
@@ -4078,10 +4818,30 @@ private:
     Reader reader_;
     /// Per-load option copy, keeping strictness and limits stable throughout every parsing stage.
     LoadOptions options_;
+    /// Public load route captured so direct parser use stays distinct from service conversion work.
+    std::string route_;
     /// Mutable aggregate populated in validation order and moved into the public image only on success.
     LoadedPeImage::Storage storage_;
     /// File offset of the validated NT signature, reused as the upper bound for DOS-stub metadata searches.
     FileOffset nt_offset_{};
+    /// Recursive resource-directory nodes reached before the parse result, excluding repeated cycle entries.
+    std::size_t resource_node_count_{};
+    /// Number of named identifiers decoded from resource directory entries.
+    std::size_t resource_named_identifier_count_{};
+    /// Number of numeric identifiers decoded from resource directory entries.
+    std::size_t resource_numeric_identifier_count_{};
+    /// Number of resource branches stopped by the configured depth limit.
+    std::size_t resource_depth_rejection_count_{};
+    /// Number of resource branches stopped because a directory node repeated on the active traversal path.
+    std::size_t resource_cycle_rejection_count_{};
+    /// Maximum one-based tree depth reached during the latest resource traversal.
+    std::size_t resource_maximum_depth_{};
+    /// Sum of declared payload sizes for validated resource leaves in the latest traversal.
+    std::uint64_t resource_payload_bytes_{};
+    /// Whether the latest TLS callback-array scan reached its required null terminator.
+    bool tls_callback_terminated_{};
+    /// Whether the COFF string-table header and declared extent passed validation.
+    bool coff_string_table_present_{};
 };
 
 } // namespace
@@ -4098,11 +4858,33 @@ public:
     /// Failure: Returns the first fatal parse/allocation error with a stable category and source offset.
     [[nodiscard]] static std::expected<LoadedPeImage, ParseError> load(std::span<const Byte> bytes,
                                                                        const LoadOptions& options = {}) {
+        telemetry::Span load_span{"pe_loader.load_bytes", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "pe_loader"};
+        load_span.attribute("recode.pe.parse.route", "bytes");
+        load_span.attribute("recode.pe.parse.input_file_size", static_cast<std::int64_t>(bytes.size()));
         try {
-            return Parser(bytes, options).run();
+            auto parsed = Parser(bytes, options, "bytes").run();
+            if (!parsed) {
+                record_parse_error(load_span, parsed.error(), "parse",
+                                   parsed.error().code == ParseErrorCode::invalid_certificate ? "file_offset" : "rva");
+                load_span.fail("PE parser rejected the byte input");
+                load_span.result(parsed.error().code == ParseErrorCode::limit_exceeded ? "limit_exceeded" : "error");
+                return std::unexpected(parsed.error());
+            }
+            load_span.attribute("recode.pe.parse.mapped_image_size", static_cast<std::int64_t>(parsed->image_size()));
+            load_span.attribute("recode.pe.parse.retained_diagnostic_count",
+                                static_cast<std::int64_t>(parsed->parse_diagnostics().size()));
+            load_span.result(parsed->is_partial() ? "partial" : "complete");
+            return parsed;
         } catch (const std::bad_alloc&) {
-            return parse_failure<LoadedPeImage>(ParseErrorCode::limit_exceeded, 0,
-                                                "PE parsing exceeded available memory");
+            ParseError error{ParseErrorCode::limit_exceeded, 0, "PE parsing exceeded available memory"};
+            record_parse_error(load_span, error, "allocation", "file_offset");
+            load_span.fail("PE parsing exceeded available memory");
+            load_span.result("limit_exceeded");
+            telemetry::log(telemetry::Severity::error, "pe_loader", "PE parsing exceeded available memory",
+                           std::array{telemetry::Field{"recode.pe.parse.error_code", std::string{"limit_exceeded"}},
+                                      telemetry::Field{"recode.pe.parse.error_stage", std::string{"allocation"}}});
+            return std::unexpected(std::move(error));
         }
     }
 
@@ -4114,37 +4896,113 @@ public:
     /// parse error.
     [[nodiscard]] static std::expected<LoadedPeImage, ParseError> load_file(const std::filesystem::path& path,
                                                                             const LoadOptions& options = {}) {
+        telemetry::Span file_span{"pe_loader.file_read", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "pe_loader"};
+        file_span.attribute("recode.pe.parse.route", "file");
+        file_span.attribute("recode.pe.parse.strict", options.strict);
+        file_span.attribute("recode.pe.parse.parse_directories", options.parse_directories);
+        file_span.attribute("recode.pe.parse.parse_rich_header", options.parse_rich_header);
+        file_span.attribute("recode.pe.parse.maximum_image_size", static_cast<std::int64_t>(options.maximum_image_size));
+        file_span.attribute("recode.pe.parse.maximum_directory_entries",
+                            static_cast<std::int64_t>(options.maximum_directory_entries));
+        file_span.attribute("recode.pe.parse.maximum_resource_depth",
+                            static_cast<std::int64_t>(options.maximum_resource_depth));
+        const auto fail_file_stage = [&](ParseError error, std::string_view stage)
+            -> std::expected<LoadedPeImage, ParseError> {
+            record_parse_error(file_span, error, stage, "file_offset");
+            file_span.fail("PE file read failed");
+            file_span.result(error.code == ParseErrorCode::limit_exceeded ? "limit_exceeded" : "error");
+            telemetry::log(telemetry::Severity::error, "pe_loader", "PE file could not be loaded",
+                           std::array{telemetry::Field{"recode.pe.parse.error_code",
+                                                       std::string{parse_error_code_name(error.code)}},
+                                      telemetry::Field{"recode.pe.parse.error_stage", std::string{stage}},
+                                      telemetry::Field{"recode.pe.parse.offset_kind", std::string{"file_offset"}},
+                                      telemetry::Field{"recode.pe.parse.error_offset_hex",
+                                                       parse_offset_hex(error.offset)}});
+            return std::unexpected(std::move(error));
+        };
+
+        telemetry::Span open_span{"pe_loader.file_read.open", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "pe_loader"};
         std::ifstream input(path, std::ios::binary | std::ios::ate);
         if (!input) {
-            return parse_failure<LoadedPeImage>(ParseErrorCode::io_failure, 0,
-                                                "Unable to open PE file: " + path.string());
+            ParseError error{ParseErrorCode::io_failure, 0, "Unable to open PE file: " + path.string()};
+            record_parse_error(open_span, error, "open", "file_offset");
+            open_span.fail("PE file could not be opened");
+            open_span.result("io_failure");
+            return fail_file_stage(std::move(error), "open");
         }
+        open_span.result("ok");
+        telemetry::Span size_span{"pe_loader.file_read.size", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "pe_loader"};
         const auto end = input.tellg();
         if (end < 0) {
-            return parse_failure<LoadedPeImage>(ParseErrorCode::io_failure, 0,
-                                                "Unable to determine PE file size: " + path.string());
+            ParseError error{ParseErrorCode::io_failure, 0, "Unable to determine PE file size: " + path.string()};
+            record_parse_error(size_span, error, "size", "file_offset");
+            size_span.fail("PE file size could not be queried");
+            size_span.result("io_failure");
+            return fail_file_stage(std::move(error), "size");
         }
         const auto size = static_cast<std::uint64_t>(end);
+        size_span.attribute("recode.pe.parse.input_file_size", static_cast<std::int64_t>(size));
+        size_span.result("ok");
+        file_span.attribute("recode.pe.parse.input_file_size", static_cast<std::int64_t>(size));
         if (size > std::numeric_limits<std::size_t>::max()) {
-            return parse_failure<LoadedPeImage>(ParseErrorCode::limit_exceeded, 0,
-                                                "PE file is too large for this process");
+            return fail_file_stage(ParseError{ParseErrorCode::limit_exceeded, 0,
+                                              "PE file is too large for this process"}, "size");
         }
         std::vector<Byte> bytes;
+        telemetry::Span allocation_span{"pe_loader.file_read.allocation", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "pe_loader"};
+        allocation_span.attribute("recode.pe.parse.input_file_size", static_cast<std::int64_t>(size));
         try {
             bytes.resize(static_cast<std::size_t>(size));
         } catch (const std::bad_alloc&) {
-            return parse_failure<LoadedPeImage>(ParseErrorCode::limit_exceeded, 0,
-                                                "PE file is too large to retain in memory");
+            ParseError error{ParseErrorCode::limit_exceeded, 0, "PE file is too large to retain in memory"};
+            record_parse_error(allocation_span, error, "allocation", "file_offset");
+            allocation_span.fail("PE input buffer allocation failed");
+            allocation_span.result("limit_exceeded");
+            return fail_file_stage(std::move(error), "allocation");
         }
+        allocation_span.result("ok");
         input.seekg(0);
+        telemetry::Span read_span{"pe_loader.file_read.read", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "pe_loader"};
+        read_span.attribute("recode.pe.parse.requested_bytes", static_cast<std::int64_t>(size));
+        std::size_t bytes_read = 0;
         if (!bytes.empty()) {
             input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            bytes_read = static_cast<std::size_t>(std::max<std::streamsize>(input.gcount(), 0));
+            read_span.attribute("recode.pe.parse.read_bytes", static_cast<std::int64_t>(bytes_read));
             if (!input) {
-                return parse_failure<LoadedPeImage>(ParseErrorCode::io_failure, 0,
-                                                    "Unable to read PE file: " + path.string());
+                ParseError error{ParseErrorCode::io_failure, static_cast<FileOffset>(bytes_read),
+                                 "Unable to read PE file: " + path.string()};
+                record_parse_error(read_span, error, "read", "file_offset");
+                read_span.fail("PE file read was incomplete");
+                read_span.result("io_failure");
+                return fail_file_stage(std::move(error), "read");
             }
         }
-        return load(bytes, options);
+        read_span.attribute("recode.pe.parse.read_bytes", static_cast<std::int64_t>(bytes_read));
+        read_span.result("ok");
+        try {
+            auto parsed = Parser(bytes, options, "file").run();
+            if (!parsed) {
+                record_parse_error(file_span, parsed.error(), "parse",
+                                   parsed.error().code == ParseErrorCode::invalid_certificate ? "file_offset" : "rva");
+                file_span.fail("PE parser rejected the file input");
+                file_span.result(parsed.error().code == ParseErrorCode::limit_exceeded ? "limit_exceeded" : "error");
+                return std::unexpected(parsed.error());
+            }
+            file_span.attribute("recode.pe.parse.mapped_image_size", static_cast<std::int64_t>(parsed->image_size()));
+            file_span.attribute("recode.pe.parse.retained_diagnostic_count",
+                                static_cast<std::int64_t>(parsed->parse_diagnostics().size()));
+            file_span.result(parsed->is_partial() ? "partial" : "complete");
+            return parsed;
+        } catch (const std::bad_alloc&) {
+            return fail_file_stage(ParseError{ParseErrorCode::limit_exceeded, 0,
+                                              "PE parsing exceeded available memory"}, "parse");
+        }
     }
 };
 

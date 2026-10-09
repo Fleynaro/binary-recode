@@ -4,6 +4,7 @@
 export module analyzer_reference;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the p-code memory-reference analyzer declaration and implementation.
@@ -22,6 +23,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Accepts provider memory/address kinds and textual x86 memory qualifiers.
@@ -204,7 +206,28 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/OperandReferenceAnalyzer.java
     // Relevant methods: added(), createDisassemblyCommandsForAddress(), and flow-reference handling.
+    telemetry::Span span{"analyzer.reference", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                         "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().reference);
+    span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
+    span.attribute("recode.analyzer.instruction_count", static_cast<std::int64_t>(context.instructions().size()));
+    span.attribute("recode.analyzer.constant_fact_count", static_cast<std::int64_t>(context.constant_facts().size()));
+    span.attribute("recode.analyzer.external_symbol_count", static_cast<std::int64_t>(context.external_symbols().size()));
+    std::size_t scoped_instructions{};
+    std::size_t instructions_skipped_by_scope{};
+    std::size_t memory_operands_inspected{};
+    std::size_t concrete_memory_operands{};
+    std::size_t printed_operand_fallbacks{};
+    std::size_t operand_resolution_failures{};
+    std::size_t pcode_load_store_inspected{};
+    std::size_t pcode_resolution_failures{};
+    std::size_t external_call_references{};
+    std::size_t references_attempted{};
+    std::size_t references_added{};
+    bool broad_rescan = events.empty();
+    bool cancelled = false;
     if (!context.options().reference) {
+        span.result("disabled");
         return;
     }
     const auto is_in_event_scope = [&](Address address) {
@@ -214,6 +237,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         for (const auto& event : events) {
             if (event.kind == EventKind::constant_added || event.kind == EventKind::external_added) {
                 // A changed fact can affect later consumers; refresh broadly until reverse dependencies are modeled.
+                broad_rescan = true;
                 return true;
             }
             if (event.kind == EventKind::code_added &&
@@ -225,14 +249,20 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     };
     for (const auto& [address, record] : context.instructions()) {
         if (!is_in_event_scope(address)) {
+            ++instructions_skipped_by_scope;
             continue;
         }
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++scoped_instructions;
         for (std::size_t operand_index = 0; operand_index < record.instruction.operands.size(); ++operand_index) {
             const auto& operand = record.instruction.operands[operand_index];
             if (is_memory_operand(operand)) {
+                ++memory_operands_inspected;
+                concrete_memory_operands += operand.value.has_value() ? 1U : 0U;
+                printed_operand_fallbacks += operand.value.has_value() ? 0U : 1U;
                 const auto target = operand.value ? operand_address(context, *operand.value)
                                                   : printed_operand_address(context, operand.text);
                 if (target) {
@@ -254,7 +284,11 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                         FlowOverride::none,
                                         true};
                     reference.access = access_for_operand(record, operand_index, *target);
-                    static_cast<void>(context.add_reference(std::move(reference)));
+                    ++references_attempted;
+                    references_added += context.add_reference(std::move(reference)) ? 1U : 0U;
+                    external_call_references += external && call_flow ? 1U : 0U;
+                } else {
+                    ++operand_resolution_failures;
                 }
             }
         }
@@ -263,8 +297,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 operation.opcode != sleigh_runtime::PcodeOpcode::store) {
                 continue;
             }
+            ++pcode_load_store_inspected;
             const auto target = memory_operand(context, address, operation);
             if (!target || !context.image().find_memory_region(*target)) {
+                ++pcode_resolution_failures;
                 continue;
             }
             const auto operand_index =
@@ -285,9 +321,37 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 true};
             reference.access =
                 operation.opcode == sleigh_runtime::PcodeOpcode::load ? ReferenceAccess::read : ReferenceAccess::write;
-            static_cast<void>(context.add_reference(std::move(reference)));
+            ++references_attempted;
+            references_added += context.add_reference(std::move(reference)) ? 1U : 0U;
+            external_call_references += external && call_flow ? 1U : 0U;
         }
     }
+    span.attribute("recode.analyzer.broad_rescan", broad_rescan);
+    span.attribute("recode.analyzer.scoped_instructions", static_cast<std::int64_t>(scoped_instructions));
+    span.attribute("recode.analyzer.instructions_skipped_by_scope",
+                   static_cast<std::int64_t>(instructions_skipped_by_scope));
+    span.attribute("recode.analyzer.memory_operands_inspected", static_cast<std::int64_t>(memory_operands_inspected));
+    span.attribute("recode.analyzer.concrete_memory_operands", static_cast<std::int64_t>(concrete_memory_operands));
+    span.attribute("recode.analyzer.printed_operand_fallbacks", static_cast<std::int64_t>(printed_operand_fallbacks));
+    span.attribute("recode.analyzer.operand_resolution_failures", static_cast<std::int64_t>(operand_resolution_failures));
+    span.attribute("recode.analyzer.pcode_load_store_inspected", static_cast<std::int64_t>(pcode_load_store_inspected));
+    span.attribute("recode.analyzer.pcode_resolution_failures", static_cast<std::int64_t>(pcode_resolution_failures));
+    span.attribute("recode.analyzer.external_call_references", static_cast<std::int64_t>(external_call_references));
+    span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
+    span.attribute("recode.analyzer.references_added", static_cast<std::int64_t>(references_added));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled" : references_added != 0U ? "references_added" : "no_reference_changes";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : references_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                   "analyzer", "Operand and p-code reference analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.references_attempted",
+                                               static_cast<std::int64_t>(references_attempted)},
+                              telemetry::Field{"recode.analyzer.references_added",
+                                               static_cast<std::int64_t>(references_added)},
+                              telemetry::Field{"recode.analyzer.pcode_resolution_failures",
+                                               static_cast<std::int64_t>(pcode_resolution_failures)}});
 }
 
 } // namespace recode::analyzer

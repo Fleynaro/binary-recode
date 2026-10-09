@@ -1,6 +1,7 @@
 export module analyzer_scalar_operand_references;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 /// Owns the scalar operand reference analyzer declaration and implementation.
@@ -16,6 +17,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 
 /// Returns the Scalar Operand analyzer priority and code-event contract.
 AnalyzerDescriptor ScalarOperandReferencesAnalyzer::descriptor() const {
@@ -28,10 +30,36 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/ScalarOperandAnalyzer.java
     // Relevant methods: checkOperands(), addReference(), checkOffcutFuncRef(), and checkForJumpTable().
+    telemetry::Span span{"analyzer.scalar_operand_references", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.analyzer.enabled", context.options().scalar_operand_references);
+    span.attribute("recode.analyzer.machine", pe::machine_name(context.image().coff_header().machine));
+    span.attribute("recode.analyzer.pointer_width_bytes",
+                   static_cast<std::int64_t>(context.image().optional_header().pe32_plus ? 8U : 4U));
+    span.attribute("recode.analyzer.relocation_entry_count",
+                   static_cast<std::int64_t>(context.image().relocations().size()));
+    std::size_t instructions_scanned{};
+    std::size_t operands_inspected{};
+    std::size_t non_scalar_operands{};
+    std::size_t sentinels_rejected{};
+    std::size_t small_values_without_relocation{};
+    std::size_t relocation_checks{};
+    std::size_t relocation_matches{};
+    std::size_t direct_va_targets{};
+    std::size_t translated_rva_targets{};
+    std::size_t unmapped_targets{};
+    std::size_t instruction_offcuts{};
+    std::size_t function_offcuts{};
+    std::size_t duplicate_references{};
+    std::size_t references_attempted{};
+    std::size_t references_added{};
+    bool cancelled = false;
     if (!context.options().scalar_operand_references) {
+        span.result("disabled");
         return;
     }
     const auto relocation_matches_scalar = [&](Address address, std::size_t length, std::uint64_t scalar) {
+        ++relocation_checks;
         return std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
                            [&](const pe::RelocationBlock& block) {
                                return std::any_of(
@@ -68,7 +96,9 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
                                            encoded &= (std::uint64_t{1} << (width * 8U)) - 1U;
                                            expected &= (std::uint64_t{1} << (width * 8U)) - 1U;
                                        }
-                                       return encoded == expected;
+                                       const bool matches = encoded == expected;
+                                       relocation_matches += matches ? 1U : 0U;
+                                       return matches;
                                    });
                            });
     };
@@ -92,30 +122,47 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     };
     for (const auto& [address, record] : context.instructions()) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++instructions_scanned;
         for (std::size_t operand_index = 0; operand_index < record.instruction.operands.size(); ++operand_index) {
             const auto& operand = record.instruction.operands[operand_index];
-            if (!operand.value ||
-                (operand.kind != sleigh_runtime::OperandKind::immediate &&
-                 operand.kind != sleigh_runtime::OperandKind::address) ||
-                rejected_sentinel(*operand.value)) {
+            ++operands_inspected;
+            if (!operand.value || (operand.kind != sleigh_runtime::OperandKind::immediate &&
+                                   operand.kind != sleigh_runtime::OperandKind::address)) {
+                ++non_scalar_operands;
+                continue;
+            }
+            if (rejected_sentinel(*operand.value)) {
+                ++sentinels_rejected;
                 continue;
             }
             const bool relocation_backed =
                 relocation_matches_scalar(address, record.instruction.length, *operand.value);
             if (!relocation_backed && *operand.value < 0x1000) {
+                ++small_values_without_relocation;
                 continue;
             }
             std::optional<Address> target;
             if (context.image().find_memory_region(*operand.value)) {
                 target = *operand.value;
+                ++direct_va_targets;
             } else if (const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(*operand.value));
                        translated) {
                 target = *translated;
+                ++translated_rva_targets;
             }
-            if (!target || !context.image().find_memory_region(*target) || offcut_instruction(*target) ||
-                offcut_function(*target)) {
+            if (!target || !context.image().find_memory_region(*target)) {
+                ++unmapped_targets;
+                continue;
+            }
+            if (offcut_instruction(*target)) {
+                ++instruction_offcuts;
+                continue;
+            }
+            if (offcut_function(*target)) {
+                ++function_offcuts;
                 continue;
             }
             const auto duplicate =
@@ -130,11 +177,46 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
                                                            (flow_reference && reference.target == *target));
                 });
             if (duplicate == context.references().end()) {
-                static_cast<void>(context.add_reference(Reference{
-                    address, *target, ReferenceKind::scalar, operand_index, std::nullopt, FlowOverride::none, true}));
+                ++references_attempted;
+                references_added += context.add_reference(Reference{
+                                        address, *target, ReferenceKind::scalar, operand_index, std::nullopt,
+                                        FlowOverride::none, true})
+                                        ? 1U
+                                        : 0U;
+            } else {
+                ++duplicate_references;
             }
         }
     }
+    span.attribute("recode.analyzer.instructions_scanned", static_cast<std::int64_t>(instructions_scanned));
+    span.attribute("recode.analyzer.operands_inspected", static_cast<std::int64_t>(operands_inspected));
+    span.attribute("recode.analyzer.non_scalar_operands", static_cast<std::int64_t>(non_scalar_operands));
+    span.attribute("recode.analyzer.sentinels_rejected", static_cast<std::int64_t>(sentinels_rejected));
+    span.attribute("recode.analyzer.small_values_without_relocation",
+                   static_cast<std::int64_t>(small_values_without_relocation));
+    span.attribute("recode.analyzer.relocation_checks", static_cast<std::int64_t>(relocation_checks));
+    span.attribute("recode.analyzer.relocation_matches", static_cast<std::int64_t>(relocation_matches));
+    span.attribute("recode.analyzer.direct_va_targets", static_cast<std::int64_t>(direct_va_targets));
+    span.attribute("recode.analyzer.translated_rva_targets", static_cast<std::int64_t>(translated_rva_targets));
+    span.attribute("recode.analyzer.unmapped_targets", static_cast<std::int64_t>(unmapped_targets));
+    span.attribute("recode.analyzer.instruction_offcuts", static_cast<std::int64_t>(instruction_offcuts));
+    span.attribute("recode.analyzer.function_offcuts", static_cast<std::int64_t>(function_offcuts));
+    span.attribute("recode.analyzer.duplicate_references", static_cast<std::int64_t>(duplicate_references));
+    span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
+    span.attribute("recode.analyzer.references_added", static_cast<std::int64_t>(references_added));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled" : references_added != 0U ? "references_added" : "no_match";
+    span.result(outcome);
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : references_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                   "analyzer", "Scalar operand reference analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.operands_inspected",
+                                               static_cast<std::int64_t>(operands_inspected)},
+                              telemetry::Field{"recode.analyzer.references_added",
+                                               static_cast<std::int64_t>(references_added)},
+                              telemetry::Field{"recode.analyzer.unmapped_targets",
+                                               static_cast<std::int64_t>(unmapped_targets)}});
 }
 
 } // namespace recode::analyzer

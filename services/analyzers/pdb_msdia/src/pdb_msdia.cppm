@@ -9,6 +9,7 @@ module;
 export module analyzer_pdb_msdia;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 // Ported behavior is traced to
@@ -101,6 +102,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::pdb::msdia {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Converts a failed HRESULT to a stable diagnostic without hiding its code.
@@ -138,16 +140,27 @@ template <typename Interface> void release(Interface*& pointer) noexcept {
 /// Enumerates one DIA symbol collection into portable records.
 [[nodiscard]] std::expected<void, MsdiaError> enumerate(IDiaEnumSymbols* enumeration, bool function,
                                                         std::vector<MsdiaSymbol>& output) {
+    telemetry::Span span{"analyzer.pdb.msdia.enumerate", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    span.attribute("recode.pdb.symbol_kind", function ? "function" : "data");
+    const auto initial_count = output.size();
     if (enumeration == nullptr)
+    {
+        span.result("collection_unavailable");
         return {};
+    }
     while (true) {
         IDiaSymbol* symbol = nullptr;
         ULONG fetched = 0;
         const HRESULT result = enumeration->Next(1, &symbol, &fetched);
         if (result == S_FALSE || fetched == 0U)
             break;
-        if (FAILED(result))
+        if (FAILED(result)) {
+            span.attribute("recode.pdb.enumerated_count", static_cast<std::int64_t>(output.size() - initial_count));
+            span.attribute("recode.pdb.enumeration_hresult", static_cast<std::int64_t>(result));
+            span.fail("DIA symbol enumeration failed");
             return std::unexpected(hresult_error("IDiaEnumSymbols::Next", result));
+        }
         if (symbol == nullptr)
             continue;
         BSTR name = nullptr;
@@ -165,6 +178,8 @@ template <typename Interface> void release(Interface*& pointer) noexcept {
             SysFreeString(name);
         symbol->Release();
     }
+    span.attribute("recode.pdb.enumerated_count", static_cast<std::int64_t>(output.size() - initial_count));
+    span.result("enumerated");
     return {};
 }
 
@@ -174,53 +189,102 @@ template <typename Interface> void release(Interface*& pointer) noexcept {
 
 /// Opens the actual Microsoft DIA COM provider and enumerates supported symbols.
 std::expected<MsdiaSession, MsdiaError> MsdiaSession::open(const std::filesystem::path& path) {
+    telemetry::Span open_span{"analyzer.pdb.msdia.open", telemetry::current_operation_id(),
+                              telemetry::SpanKind::internal, "analyzer"};
+    open_span.attribute("recode.pdb.msdia.path_configured", !path.empty());
+    open_span.attribute("recode.pdb.msdia.platform_supported", platform_supported());
 #ifndef _WIN32
     static_cast<void>(path);
+    open_span.result("unsupported_platform");
     return std::unexpected(
         MsdiaError{"PDB MSDIA requires Windows and the Microsoft DIA SDK; this build is non-Windows"});
 #else
-    if (path.empty())
+    if (path.empty()) {
+        open_span.attribute("recode.pdb.msdia.failure_stage", "path_validation");
+        open_span.result("path_missing");
         return std::unexpected(MsdiaError{"PDB MSDIA: no PDB path was supplied"});
-    if (!std::filesystem::exists(path))
+    }
+    if (!std::filesystem::exists(path)) {
+        open_span.attribute("recode.pdb.msdia.failure_stage", "path_validation");
+        open_span.result("path_missing");
         return std::unexpected(MsdiaError{"PDB MSDIA: PDB path does not exist: " + path.string()});
+    }
     MsdiaSession result(path);
+    telemetry::Span com_span{"analyzer.pdb.msdia.com_initialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analyzer"};
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE)
+    com_span.attribute("recode.pdb.msdia.hresult", static_cast<std::int64_t>(initialized));
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
+        com_span.fail("COM initialization failed");
+        open_span.attribute("recode.pdb.msdia.failure_stage", "com_initialize");
+        open_span.result("provider_error");
         return std::unexpected(hresult_error("CoInitializeEx", initialized));
+    }
     result.com_initialized_ = SUCCEEDED(initialized);
+    com_span.result(initialized == RPC_E_CHANGED_MODE ? "already_initialized_with_other_apartment" : "initialized");
+    telemetry::Span source_span{"analyzer.pdb.msdia.source_create", telemetry::current_operation_id(),
+                                telemetry::SpanKind::internal, "analyzer"};
     HRESULT created = CoCreateInstance(__uuidof(DiaSource), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IDiaDataSource),
                                        reinterpret_cast<void**>(&result.data_source_));
+    source_span.attribute("recode.pdb.msdia.hresult", static_cast<std::int64_t>(created));
     if (FAILED(created)) {
+        source_span.fail("DIA source creation failed");
+        open_span.attribute("recode.pdb.msdia.failure_stage", "source_create");
+        open_span.result("provider_error");
         if (result.com_initialized_)
             CoUninitialize();
         return std::unexpected(hresult_error("CoCreateInstance(DiaSource)", created));
     }
+    source_span.result("created");
+    telemetry::Span load_span{"analyzer.pdb.msdia.load_pdb", telemetry::current_operation_id(),
+                              telemetry::SpanKind::internal, "analyzer"};
     created = result.data_source_->loadDataFromPdb(path.c_str());
+    load_span.attribute("recode.pdb.msdia.hresult", static_cast<std::int64_t>(created));
     if (FAILED(created)) {
+        load_span.fail("DIA could not load the configured PDB");
+        open_span.attribute("recode.pdb.msdia.failure_stage", "load_pdb");
+        open_span.result("provider_error");
         result.data_source_->Release();
         result.data_source_ = nullptr;
         if (result.com_initialized_)
             CoUninitialize();
         return std::unexpected(hresult_error("IDiaDataSource::loadDataFromPdb", created));
     }
+    load_span.result("loaded");
+    telemetry::Span session_span{"analyzer.pdb.msdia.open_session", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "analyzer"};
     created = result.data_source_->openSession(&result.session_);
+    session_span.attribute("recode.pdb.msdia.hresult", static_cast<std::int64_t>(created));
     if (FAILED(created)) {
+        session_span.fail("DIA session creation failed");
+        open_span.attribute("recode.pdb.msdia.failure_stage", "open_session");
+        open_span.result("provider_error");
         result.data_source_->Release();
         result.data_source_ = nullptr;
         if (result.com_initialized_)
             CoUninitialize();
         return std::unexpected(hresult_error("IDiaDataSource::openSession", created));
     }
+    session_span.result("opened");
+    telemetry::Span global_span{"analyzer.pdb.msdia.global_scope", telemetry::current_operation_id(),
+                                telemetry::SpanKind::internal, "analyzer"};
     IDiaSymbol* global = nullptr;
     created = result.session_->get_globalScope(&global);
+    global_span.attribute("recode.pdb.msdia.hresult", static_cast<std::int64_t>(created));
     if (FAILED(created) || global == nullptr) {
+        global_span.fail("DIA global scope was unavailable");
+        open_span.attribute("recode.pdb.msdia.failure_stage", "global_scope");
+        open_span.result("provider_error");
         if (global != nullptr)
             global->Release();
         return std::unexpected(hresult_error("IDiaSession::get_globalScope", created));
     }
+    global_span.result("available");
     IDiaEnumSymbols* functions = nullptr;
     created = global->findChildren(SymTagFunction, nullptr, nsNone, &functions);
     if (FAILED(created)) {
+        open_span.attribute("recode.pdb.msdia.failure_stage", "function_enumeration_setup");
+        open_span.result("provider_error");
         global->Release();
         return std::unexpected(hresult_error("IDiaSymbol::findChildren(function)", created));
     }
@@ -228,6 +292,8 @@ std::expected<MsdiaSession, MsdiaError> MsdiaSession::open(const std::filesystem
     if (functions != nullptr)
         functions->Release();
     if (!function_result) {
+        open_span.attribute("recode.pdb.msdia.failure_stage", "function_enumeration");
+        open_span.result("provider_error");
         global->Release();
         return std::unexpected(function_result.error());
     }
@@ -238,6 +304,8 @@ std::expected<MsdiaSession, MsdiaError> MsdiaSession::open(const std::filesystem
         if (data != nullptr)
             data->Release();
         if (!data_result) {
+            open_span.attribute("recode.pdb.msdia.failure_stage", "data_enumeration");
+            open_span.result("provider_error");
             global->Release();
             return std::unexpected(data_result.error());
         }
@@ -246,6 +314,16 @@ std::expected<MsdiaSession, MsdiaError> MsdiaSession::open(const std::filesystem
     std::sort(result.symbols_.begin(), result.symbols_.end(), [](const MsdiaSymbol& left, const MsdiaSymbol& right) {
         return std::tie(left.virtual_address, left.name) < std::tie(right.virtual_address, right.name);
     });
+    open_span.attribute("recode.pdb.msdia.symbol_count", static_cast<std::int64_t>(result.symbols_.size()));
+    open_span.attribute("recode.pdb.msdia.function_symbol_count",
+                        static_cast<std::int64_t>(std::count_if(result.symbols_.begin(), result.symbols_.end(),
+                                                               [](const auto& symbol) { return symbol.function; })));
+    open_span.attribute("recode.pdb.msdia.data_symbol_count",
+                        static_cast<std::int64_t>(result.symbols_.size()) -
+                            static_cast<std::int64_t>(std::count_if(
+                                result.symbols_.begin(), result.symbols_.end(),
+                                [](const auto& symbol) { return symbol.function; })));
+    open_span.result("opened_and_enumerated");
     return result;
 #endif
 }
@@ -294,6 +372,7 @@ MsdiaSession& MsdiaSession::operator=(MsdiaSession&& other) noexcept {
 } // namespace recode::pdb::msdia
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 
 /// Returns the Windows-only DIA analyzer scheduling contract.
 AnalyzerDescriptor PdbMsdiaAnalyzer::descriptor() const {
@@ -303,31 +382,83 @@ AnalyzerDescriptor PdbMsdiaAnalyzer::descriptor() const {
 /// Applies DIA function and data symbols, with a deterministic non-Windows error.
 void PdbMsdiaAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                CancellationToken& cancellation) {
-    if (!context.options().pdb_msdia || context.options().pdb_path.empty() || cancellation.is_cancelled())
+    telemetry::Span span{"analyzer.pdb_msdia", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                         "analyzer"};
+    span.attribute("recode.analysis.pdb_msdia.enabled", context.options().pdb_msdia);
+    span.attribute("recode.analysis.pdb_msdia.path_configured", !context.options().pdb_path.empty());
+    if (!context.options().pdb_msdia) {
+        span.result("disabled");
         return;
+    }
+    if (context.options().pdb_path.empty()) {
+        span.result("path_missing");
+        return;
+    }
+    if (cancellation.is_cancelled()) {
+        span.result("cancelled_before_open");
+        return;
+    }
     const auto session = recode::pdb::msdia::MsdiaSession::open(context.options().pdb_path);
-    if (!session)
+    if (!session) {
+        span.attribute("recode.analysis.failure_stage", "open");
+        span.attribute("recode.analysis.provider_error_category",
+                       recode::pdb::msdia::MsdiaSession::platform_supported() ? "dia_provider" : "unsupported_platform");
+        span.fail("PDB MSDIA provider could not open the configured database");
+        telemetry::log(telemetry::Severity::error, "analyzer", "PDB MSDIA could not open the configured database",
+                       std::array{telemetry::Field{"recode.analysis.provider_error_category",
+                                                   std::string{recode::pdb::msdia::MsdiaSession::platform_supported()
+                                                                   ? "dia_provider"
+                                                                   : "unsupported_platform"}}});
         throw std::runtime_error(session.error().message);
+    }
+    std::size_t mapped_symbols{};
+    std::size_t unmapped_symbols{};
+    std::size_t functions_materialized{};
+    std::size_t data_materialized{};
+    std::size_t records_added{};
+    bool cancelled = false;
     for (const auto& symbol : session->symbols()) {
-        if (cancellation.is_cancelled())
-            return;
-        if (!context.image().find_memory_region(symbol.virtual_address))
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+        if (!context.image().find_memory_region(symbol.virtual_address)) {
+            ++unmapped_symbols;
             continue;
+        }
+        ++mapped_symbols;
         const std::string kind = symbol.function ? "function" : "data";
-        static_cast<void>(context.add_pdb_symbol(
-            PdbSymbolRecord{symbol.virtual_address, symbol.name, {}, kind, symbol.length, symbol.function, false}));
+        records_added += context.add_pdb_symbol(
+            PdbSymbolRecord{symbol.virtual_address, symbol.name, {}, kind, symbol.length, symbol.function, false});
         static_cast<void>(context.add_symbol(
             SymbolRecord{symbol.virtual_address, {}, symbol.name, {}, kind, false, true, SymbolSource::imported}));
         if (symbol.function) {
             if (!context.instructions().contains(symbol.virtual_address))
                 static_cast<void>(context.disassemble_flow(symbol.virtual_address));
             if (!context.functions().contains(symbol.virtual_address))
-                static_cast<void>(context.create_function(symbol.virtual_address, symbol.name));
+                functions_materialized += context.create_function(symbol.virtual_address, symbol.name) ? 1U : 0U;
             static_cast<void>(context.set_function_name(symbol.virtual_address, symbol.name));
         } else if (symbol.length != 0U) {
-            static_cast<void>(context.add_data(DataObject{symbol.virtual_address, symbol.length, "pdb_data"}));
+            data_materialized += context.add_data(DataObject{symbol.virtual_address, symbol.length, "pdb_data"}) ? 1U : 0U;
         }
     }
+    span.attribute("recode.pdb.msdia.symbol_count", static_cast<std::int64_t>(session->symbols().size()));
+    span.attribute("recode.pdb.msdia.mapped_symbol_count", static_cast<std::int64_t>(mapped_symbols));
+    span.attribute("recode.pdb.msdia.unmapped_symbol_count", static_cast<std::int64_t>(unmapped_symbols));
+    span.attribute("recode.pdb.msdia.records_added", static_cast<std::int64_t>(records_added));
+    span.attribute("recode.pdb.msdia.functions_materialized", static_cast<std::int64_t>(functions_materialized));
+    span.attribute("recode.pdb.msdia.data_materialized", static_cast<std::int64_t>(data_materialized));
+    span.attribute("recode.pdb.msdia.cancelled", cancelled);
+    span.result(cancelled ? "cancelled" : "applied");
+    telemetry::log(cancelled ? telemetry::Severity::warning
+                             : mapped_symbols != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
+                   "analyzer", cancelled ? "PDB MSDIA application was cancelled" : "PDB MSDIA symbols were applied",
+                   std::array{telemetry::Field{"recode.pdb.msdia.mapped_symbol_count",
+                                               static_cast<std::int64_t>(mapped_symbols)},
+                              telemetry::Field{"recode.pdb.msdia.unmapped_symbol_count",
+                                               static_cast<std::int64_t>(unmapped_symbols)},
+                              telemetry::Field{"recode.pdb.msdia.functions_materialized",
+                                               static_cast<std::int64_t>(functions_materialized)}});
     if (context.options().create_analysis_bookmarks)
         static_cast<void>(context.add_bookmark(Bookmark{context.image().optional_header().image_base, "PDB MSDIA",
                                                         "DIA provider loaded: " + session->path().string()}));

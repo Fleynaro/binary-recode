@@ -5,6 +5,7 @@
 export module analyzer_demangler_microsoft;
 
 import analyzer;
+import recode.runtime.telemetry;
 import std;
 
 // Original sources:
@@ -1117,6 +1118,7 @@ std::optional<std::string> MicrosoftDemangler::demangle_type(std::string_view na
 }
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 
 namespace {
 
@@ -1158,7 +1160,41 @@ AnalyzerDescriptor DemanglerMicrosoftAnalyzer::descriptor() const {
 /// Applies broad Microsoft demangled names and signatures through the public context API.
 void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                          CancellationToken& cancellation) {
-    if (!context.options().demangler_microsoft) {
+    telemetry::Span span{"analyzer.demangler_microsoft", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "analyzer"};
+    const auto& options = context.options();
+    span.attribute("recode.analyzer.enabled", options.demangler_microsoft);
+    span.attribute("recode.analyzer.apply_namespaces", options.demangler_apply_namespaces);
+    span.attribute("recode.analyzer.apply_function_signatures", options.demangler_apply_function_signatures);
+    span.attribute("recode.analyzer.apply_udt_argument_type_tag", options.demangler_apply_udt_argument_type_tag);
+    span.attribute("recode.analyzer.encoded_anonymous_namespace", options.demangler_use_encoded_anonymous_namespace);
+    span.attribute("recode.analyzer.reject_trailing_input", options.demangler_error_on_remaining_chars);
+    std::size_t existing_symbols_seen{};
+    std::size_t export_symbols_seen{};
+    std::size_t forwarded_exports_skipped{};
+    std::size_t external_symbols_seen{};
+    std::size_t parse_attempts{};
+    std::size_t invalid_encodings{};
+    std::size_t empty_short_names{};
+    std::size_t duplicates_skipped{};
+    std::size_t source_priority_skips{};
+    std::size_t namespace_skips{};
+    std::size_t function_symbols_parsed{};
+    std::size_t data_symbols_parsed{};
+    std::size_t symbols_added{};
+    std::size_t external_names_applied{};
+    std::size_t unsupported_data_layouts{};
+    std::size_t data_objects_added{};
+    std::size_t function_disassemblies{};
+    std::size_t functions_created{};
+    std::size_t names_applied{};
+    std::size_t signatures_applied{};
+    std::size_t sample_suppressed{};
+    bool cancelled = false;
+    std::vector<std::string> samples;
+    constexpr std::size_t maximum_samples = 16U;
+    if (!options.demangler_microsoft) {
+        span.result("disabled");
         return;
     }
     const MicrosoftDemangler demangler;
@@ -1169,23 +1205,49 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
     const auto apply = [&](std::string_view mangled, std::optional<Address> address, bool external, bool primary,
                            SymbolSource source, std::string_view existing_namespace) {
         if (!processed_symbols.emplace(address.value_or(0U), std::string(mangled)).second) {
+            ++duplicates_skipped;
             return;
         }
-        if (source == SymbolSource::default_source || (!external && !existing_namespace.empty()) ||
-            (external && existing_namespace.empty())) {
+        if (source == SymbolSource::default_source) {
+            ++source_priority_skips;
             return;
         }
+        if ((!external && !existing_namespace.empty()) || (external && existing_namespace.empty())) {
+            ++namespace_skips;
+            return;
+        }
+        ++parse_attempts;
         const auto parsed = demangler.demangle(mangled, demangler_options);
-        if (!parsed.valid || parsed.short_name.empty()) {
+        if (!parsed.valid) {
+            ++invalid_encodings;
             return;
+        }
+        if (parsed.short_name.empty()) {
+            ++empty_short_names;
+            return;
+        }
+        function_symbols_parsed += parsed.function ? 1U : 0U;
+        data_symbols_parsed += parsed.function ? 0U : 1U;
+        if (telemetry::enabled(telemetry::Severity::trace, "analyzer")) {
+            if (samples.size() < maximum_samples) {
+                std::ostringstream sample;
+                sample << (external ? "external" : "image") << ':'
+                       << (address ? "0x" : "") << std::hex << std::nouppercase << address.value_or(0U)
+                       << ':' << parsed.short_name.substr(0U, 64U) << ':' << (parsed.function ? "function" : "data");
+                samples.push_back(sample.str());
+            } else {
+                ++sample_suppressed;
+            }
         }
         const std::string namespace_name =
             context.options().demangler_apply_namespaces ? parsed.namespace_name : std::string{};
-        static_cast<void>(context.add_symbol(SymbolRecord{address.value_or(0), std::string(mangled), parsed.short_name,
-                                                          namespace_name, "demangler_microsoft", external, primary,
-                                                          SymbolSource::analysis}));
+        symbols_added += context.add_symbol(SymbolRecord{address.value_or(0), std::string(mangled), parsed.short_name,
+                                                         namespace_name, "demangler_microsoft", external, primary,
+                                                         SymbolSource::analysis})
+                             ? 1U
+                             : 0U;
         if (external) {
-            static_cast<void>(context.set_external_demangled_name(address.value_or(0), parsed.short_name));
+            external_names_applied += context.set_external_demangled_name(address.value_or(0), parsed.short_name) ? 1U : 0U;
             return;
         }
         if (!address) {
@@ -1196,6 +1258,7 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
             if (function && !function->thunk &&
                 symbol_source_priority(function->signature_source) >= symbol_source_priority(SymbolSource::imported)) {
                 // AbstractDemanglerAnalyzer skips non-thunk functions whose signatures came from imported or user data.
+                ++source_priority_skips;
                 return;
             }
         }
@@ -1211,7 +1274,9 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
                 data.size = *data_size;
                 data.type = parsed.data_type;
                 data.read_only = !region->writable;
-                static_cast<void>(context.add_data(std::move(data)));
+                data_objects_added += context.add_data(std::move(data)) ? 1U : 0U;
+            } else {
+                ++unsupported_data_layouts;
             }
             return;
         }
@@ -1219,13 +1284,14 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
             context.decode(*address)) {
             // AbstractDemanglerAnalyzer's default doDisassembly option lets a decorated function symbol seed code
             // and a function even when no earlier analyzer has created its listing object.
+            ++function_disassemblies;
             static_cast<void>(context.disassemble_flow(*address));
-            static_cast<void>(context.create_function(*address, parsed.short_name));
+            functions_created += context.create_function(*address, parsed.short_name) ? 1U : 0U;
         }
         if (!context.function_at(*address)) {
             return;
         }
-        static_cast<void>(context.set_function_name(*address, parsed.short_name, SymbolSource::analysis));
+        names_applied += context.set_function_name(*address, parsed.short_name, SymbolSource::analysis) ? 1U : 0U;
         if (!context.options().demangler_apply_function_signatures || !parsed.function) {
             return;
         }
@@ -1235,31 +1301,95 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
                 index == 0U && parsed.non_static_member ? "this" : "param_" + std::to_string(index),
                 parsed.parameter_types[index], "register", static_cast<std::int64_t>(index * 8U), 8U, false});
         }
-        static_cast<void>(context.set_function_signature(*address, parsed.calling_convention, parsed.return_type,
-                                                         parameters, false, true, SymbolSource::analysis));
+        signatures_applied += context.set_function_signature(*address, parsed.calling_convention, parsed.return_type,
+                                                             parameters, false, true, SymbolSource::analysis)
+                                  ? 1U
+                                  : 0U;
     };
     // Ghidra iterates primary and alternate memory symbols, not only PE exports. Copy first because applying a
     // demangled record appends to the symbol vector being inspected.
     const auto existing_symbols = context.symbols();
     for (const auto& symbol : existing_symbols) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++existing_symbols_seen;
         if (!symbol.external && !symbol.mangled_name.empty()) {
             apply(symbol.mangled_name, symbol.address, false, symbol.primary, symbol.source, symbol.namespace_name);
         }
     }
     for (const auto& symbol : context.image().exported_symbols()) {
-        if (cancellation.is_cancelled() || symbol.forwarded || !symbol.name) {
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+        ++export_symbols_seen;
+        if (symbol.forwarded || !symbol.name) {
+            forwarded_exports_skipped += symbol.forwarded ? 1U : 0U;
             continue;
         }
         apply(*symbol.name, symbol.address_va, false, true, SymbolSource::imported, {});
     }
     for (const auto& symbol : context.external_symbols()) {
         if (cancellation.is_cancelled()) {
-            return;
+            cancelled = true;
+            break;
         }
+        ++external_symbols_seen;
         apply(symbol.name, symbol.iat_address, true, true, SymbolSource::imported, symbol.library);
+    }
+    span.attribute("recode.analyzer.existing_symbols_seen", static_cast<std::int64_t>(existing_symbols_seen));
+    span.attribute("recode.analyzer.export_symbols_seen", static_cast<std::int64_t>(export_symbols_seen));
+    span.attribute("recode.analyzer.forwarded_or_unnamed_exports_skipped",
+                   static_cast<std::int64_t>(forwarded_exports_skipped));
+    span.attribute("recode.analyzer.external_symbols_seen", static_cast<std::int64_t>(external_symbols_seen));
+    span.attribute("recode.analyzer.parse_attempts", static_cast<std::int64_t>(parse_attempts));
+    span.attribute("recode.analyzer.invalid_encodings", static_cast<std::int64_t>(invalid_encodings));
+    span.attribute("recode.analyzer.empty_short_names", static_cast<std::int64_t>(empty_short_names));
+    span.attribute("recode.analyzer.duplicates_skipped", static_cast<std::int64_t>(duplicates_skipped));
+    span.attribute("recode.analyzer.source_priority_skips", static_cast<std::int64_t>(source_priority_skips));
+    span.attribute("recode.analyzer.namespace_skips", static_cast<std::int64_t>(namespace_skips));
+    span.attribute("recode.analyzer.function_symbols_parsed", static_cast<std::int64_t>(function_symbols_parsed));
+    span.attribute("recode.analyzer.data_symbols_parsed", static_cast<std::int64_t>(data_symbols_parsed));
+    span.attribute("recode.analyzer.symbols_added", static_cast<std::int64_t>(symbols_added));
+    span.attribute("recode.analyzer.external_names_applied", static_cast<std::int64_t>(external_names_applied));
+    span.attribute("recode.analyzer.unsupported_data_layouts", static_cast<std::int64_t>(unsupported_data_layouts));
+    span.attribute("recode.analyzer.data_objects_added", static_cast<std::int64_t>(data_objects_added));
+    span.attribute("recode.analyzer.function_disassemblies", static_cast<std::int64_t>(function_disassemblies));
+    span.attribute("recode.analyzer.functions_created", static_cast<std::int64_t>(functions_created));
+    span.attribute("recode.analyzer.names_applied", static_cast<std::int64_t>(names_applied));
+    span.attribute("recode.analyzer.signatures_applied", static_cast<std::int64_t>(signatures_applied));
+    span.attribute("recode.analyzer.cancelled", cancelled);
+    const auto outcome = cancelled ? "cancelled"
+                         : parse_attempts == 0U ? "no_candidate"
+                         : invalid_encodings != 0U ? "partial"
+                         : symbols_added != 0U ? "parsed_and_applied"
+                                              : "no_state_change";
+    span.result(outcome);
+    telemetry::log(cancelled || invalid_encodings != 0U ? telemetry::Severity::warning
+                    : symbols_added != 0U ? telemetry::Severity::info
+                                          : telemetry::Severity::debug,
+                   "analyzer", "Microsoft demangler analysis completed",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.parse_attempts",
+                                               static_cast<std::int64_t>(parse_attempts)},
+                              telemetry::Field{"recode.analyzer.invalid_encodings",
+                                               static_cast<std::int64_t>(invalid_encodings)},
+                              telemetry::Field{"recode.analyzer.symbols_added",
+                                               static_cast<std::int64_t>(symbols_added)},
+                              telemetry::Field{"recode.analyzer.signatures_applied",
+                                               static_cast<std::int64_t>(signatures_applied)}});
+    if (!samples.empty() && telemetry::enabled(telemetry::Severity::trace, "analyzer")) {
+        std::string sample_list;
+        for (const auto& sample : samples) {
+            if (!sample_list.empty()) sample_list.push_back(',');
+            sample_list.append(sample);
+        }
+        telemetry::log(telemetry::Severity::trace, "analyzer", "Capped demangled symbol samples",
+                       std::array{telemetry::Field{"recode.analyzer.samples", sample_list},
+                                  telemetry::Field{"recode.analyzer.samples_suppressed",
+                                                   static_cast<std::int64_t>(sample_suppressed)}});
     }
 }
 

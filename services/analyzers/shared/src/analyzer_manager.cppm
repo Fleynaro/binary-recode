@@ -32,6 +32,248 @@ export void register_builtin_analyzers_impl(AutoAnalysisManager& manager);
 /// Coalesces program events and executes eligible analyzers by priority.
 export class GHIDRA_ANALYZER_MODULE_EXPORT AutoAnalysisManager final {
 private:
+    /// Returns a bounded stable name for event telemetry without exposing address-bearing event payloads.
+    /// @param kind Analysis event kind whose stable category is recorded on telemetry.
+    /// @return Lowercase category name suitable for a span attribute key.
+    [[nodiscard]] static std::string_view event_kind_name(EventKind kind) noexcept {
+        switch (kind) {
+            case EventKind::memory_added: return "memory_added";
+            case EventKind::code_added: return "code_added";
+            case EventKind::function_added: return "function_added";
+            case EventKind::function_changed: return "function_changed";
+            case EventKind::data_added: return "data_added";
+            case EventKind::reference_added: return "reference_added";
+            case EventKind::constant_added: return "constant_added";
+            case EventKind::external_added: return "external_added";
+            case EventKind::external_changed: return "external_changed";
+            case EventKind::external_entry_added: return "external_entry_added";
+            case EventKind::symbol_added: return "symbol_added";
+            case EventKind::data_archive_added: return "data_archive_added";
+            case EventKind::address_table_added: return "address_table_added";
+            case EventKind::embedded_media_added: return "embedded_media_added";
+            case EventKind::pdb_symbol_added: return "pdb_symbol_added";
+            case EventKind::pdb_type_added: return "pdb_type_added";
+            case EventKind::flow_changed: return "flow_changed";
+        }
+        return "unknown";
+    }
+
+    /// Resolves each legacy analyzer name to the option that gates its implementation.
+    /// @param options Effective configuration snapshot used for this analysis run.
+    /// @param analyzer_name Stable descriptor name supplied by the analyzer registry.
+    /// @return The effective enablement value, or no value for non-gated lifecycle analyzers.
+    [[nodiscard]] static std::optional<bool> analyzer_enabled(const AnalysisOptions& options,
+                                                              std::string_view analyzer_name) noexcept {
+        if (analyzer_name == "Aggressive Instruction Finder") return options.aggressive_instruction_finder;
+        if (analyzer_name == "Apply Data Archives") return options.apply_data_archives;
+        if (analyzer_name == "ASCII Strings") return options.ascii_strings;
+        if (analyzer_name == "Call Convention ID") return options.call_convention_id;
+        if (analyzer_name == "Call-Fixup Installer") return options.call_fixup_installer;
+        if (analyzer_name == "Condense Filler Bytes") return options.condense_filler_bytes;
+        if (analyzer_name == "Constant Propagation") return options.constant_propagation;
+        if (analyzer_name == "Create Address Tables") return options.create_address_tables;
+        if (analyzer_name == "Data Reference") return options.data_reference;
+        if (analyzer_name == "Decompiler Parameter ID") return options.decompiler_parameter_id;
+        if (analyzer_name == "Decompiler Switch Analysis") return options.decompiler_switch_analysis;
+        if (analyzer_name == "Microsoft Demangler") return options.demangler_microsoft;
+        if (analyzer_name == "Disassemble Entry Points") return options.disassemble_entry_points;
+        if (analyzer_name == "Embedded Media") return options.embedded_media;
+        if (analyzer_name == "External Entry References") return options.external_entry_references;
+        if (analyzer_name == "Function ID") return options.function_id;
+        if (analyzer_name == "Function Start Pre Search" || analyzer_name == "Function Start Search" ||
+            analyzer_name == "Function Start Search In Functions") return options.function_start_search;
+        if (analyzer_name == "Function Start Search After Code") return options.function_start_after_code;
+        if (analyzer_name == "Function Start Search After Data") return options.function_start_after_data;
+        if (analyzer_name == "Non-Returning Functions - Known") return options.known_non_returning_functions;
+        if (analyzer_name == "Non-Returning Functions - Discovered") return options.discovered_non_returning_functions;
+        if (analyzer_name == "PDB MSDIA") return options.pdb_msdia;
+        if (analyzer_name == "PDB Universal") return options.pdb_universal;
+        if (analyzer_name == "Reference") return options.reference;
+        if (analyzer_name == "Scalar Operand References") return options.scalar_operand_references;
+        if (analyzer_name == "Shared Return Calls") return options.shared_return_calls;
+        if (analyzer_name == "Stack") return options.stack;
+        if (analyzer_name == "Subroutine References") return options.subroutine_references;
+        if (analyzer_name == "Variadic Function Signature Override") return options.variadic_function_signature_override;
+        if (analyzer_name == "WindowsPE x86 Propagate External Parameters")
+            return options.windows_pe_x86_propagate_external_parameters;
+        if (analyzer_name == "WindowsResourceReference") return options.windows_resource_reference;
+        if (analyzer_name == "x86 Constant Reference Analyzer") return options.x86_constant_reference;
+        return std::nullopt;
+    }
+
+    /// Hashes the ordered analyzer registry contract into a bounded pipeline identity.
+    /// @param analyzers Registered implementations whose names, priority and trigger sets define the pipeline.
+    /// @return Stable FNV-1a digest string that changes when a registered analyzer contract changes.
+    [[nodiscard]] static std::string analyzer_set_identity(const std::vector<std::unique_ptr<Analyzer>>& analyzers) {
+        std::uint64_t hash = 14695981039346656037ULL;
+        const auto mix = [&hash](unsigned char value) {
+            hash ^= value;
+            hash *= 1099511628211ULL;
+        };
+        for (const auto& analyzer : analyzers) {
+            const auto descriptor = analyzer->descriptor();
+            for (const unsigned char value : descriptor.name) {
+                mix(value);
+            }
+            mix(0U);
+            for (unsigned shift = 0; shift < 32; shift += 8) {
+                mix(static_cast<unsigned char>((static_cast<std::uint32_t>(descriptor.priority) >> shift) & 0xffU));
+            }
+            for (const auto trigger : descriptor.triggers) {
+                mix(static_cast<unsigned char>(trigger));
+            }
+            mix(0xffU);
+        }
+        std::ostringstream identity;
+        identity << "fnv1a64:" << std::hex << std::setw(16) << std::setfill('0') << hash;
+        return identity.str();
+    }
+
+    /// Holds bounded before/after artifact counts used to attribute outputs to one analyzer invocation.
+    struct ArtifactCounts {
+        std::size_t instructions{};
+        std::size_t functions{};
+        std::size_t references{};
+        std::size_t data{};
+        std::size_t symbols{};
+        std::size_t stack_facts{};
+        std::size_t constants{};
+        std::size_t bookmarks{};
+        std::size_t address_tables{};
+        std::size_t embedded_media{};
+        std::size_t pdb_symbols{};
+        std::size_t pdb_types{};
+        std::size_t archives{};
+        std::size_t external_entries{};
+        std::size_t strings{};
+        std::size_t candidate_starts{};
+        std::size_t candidate_proposals{};
+        std::size_t named_functions{};
+        std::size_t committed_signatures{};
+        std::size_t no_return_functions{};
+        std::size_t thunk_functions{};
+        std::size_t functions_with_stack_frames{};
+        std::size_t flow_overrides{};
+        std::size_t external_no_return_symbols{};
+    };
+
+    /// Counts current analyzer outputs while keeping names and payloads out of telemetry.
+    /// @param context Analysis state whose artifact families are summarized.
+    /// @return Bounded counts for before/after mutation comparison.
+    [[nodiscard]] static ArtifactCounts artifact_counts(const AnalysisContext& context) {
+        std::size_t stack_facts = 0;
+        for (const auto& [address, function] : context.functions_) {
+            static_cast<void>(address);
+            stack_facts += function.stack_variables.size();
+        }
+        ArtifactCounts counts{context.instructions_.size(), context.functions_.size(), context.references_.size(),
+                              context.data_.size(), context.symbols_.size(), stack_facts,
+                              context.constant_facts_.size(), context.bookmarks_.size(), context.address_tables_.size(),
+                              context.embedded_media_.size(), context.pdb_symbols_.size(), context.pdb_types_.size(),
+                              context.data_archives_.size(), context.external_entries_.size(), context.strings_.size(),
+                              context.potential_function_starts_.size(), context.function_candidate_proposals_.size()};
+        for (const auto& [address, function] : context.functions_) {
+            static_cast<void>(address);
+            counts.named_functions += function.name_source != SymbolSource::default_source ? 1U : 0U;
+            counts.committed_signatures += function.signature_committed ? 1U : 0U;
+            counts.no_return_functions += function.no_return ? 1U : 0U;
+            counts.thunk_functions += function.thunk ? 1U : 0U;
+            counts.functions_with_stack_frames +=
+                function.stack_frame_size != 0U || function.stack_pointer_delta != 0 || function.frame_pointer.has_value() ||
+                        !function.stack_variables.empty()
+                    ? 1U
+                    : 0U;
+        }
+        for (const auto& reference : context.references_) {
+            counts.flow_overrides += reference.flow_override != FlowOverride::none ? 1U : 0U;
+        }
+        for (const auto& symbol : context.external_symbols_) {
+            counts.external_no_return_symbols += symbol.no_return ? 1U : 0U;
+        }
+        return counts;
+    }
+
+    /// Records before counts or signed deltas for every stable artifact family.
+    /// @param span Active analyzer invocation span receiving the values.
+    /// @param counts Artifact snapshot at the selected boundary.
+    /// @param prefix Attribute prefix identifying before-count or output-delta fields.
+    /// @param previous Optional prior snapshot; absence records absolute counts.
+    static void record_artifact_counts(telemetry::Span& span, const ArtifactCounts& counts, std::string_view prefix,
+                                       const ArtifactCounts* previous = nullptr) {
+        const auto record = [&](std::string_view family, std::size_t value, std::size_t before = 0U) {
+            const std::string key = "recode.analysis." + std::string{prefix} + "." + std::string{family};
+            const auto signed_value = previous == nullptr
+                                          ? static_cast<std::int64_t>(value)
+                                          : static_cast<std::int64_t>(value) - static_cast<std::int64_t>(before);
+            span.attribute(key, signed_value);
+        };
+        record("instructions", counts.instructions, previous == nullptr ? 0U : previous->instructions);
+        record("functions", counts.functions, previous == nullptr ? 0U : previous->functions);
+        record("references", counts.references, previous == nullptr ? 0U : previous->references);
+        record("data", counts.data, previous == nullptr ? 0U : previous->data);
+        record("symbols", counts.symbols, previous == nullptr ? 0U : previous->symbols);
+        record("stack_facts", counts.stack_facts, previous == nullptr ? 0U : previous->stack_facts);
+        record("constants", counts.constants, previous == nullptr ? 0U : previous->constants);
+        record("bookmarks", counts.bookmarks, previous == nullptr ? 0U : previous->bookmarks);
+        record("address_tables", counts.address_tables, previous == nullptr ? 0U : previous->address_tables);
+        record("embedded_media", counts.embedded_media, previous == nullptr ? 0U : previous->embedded_media);
+        record("pdb_symbols", counts.pdb_symbols, previous == nullptr ? 0U : previous->pdb_symbols);
+        record("pdb_types", counts.pdb_types, previous == nullptr ? 0U : previous->pdb_types);
+        record("archives", counts.archives, previous == nullptr ? 0U : previous->archives);
+        record("external_entries", counts.external_entries, previous == nullptr ? 0U : previous->external_entries);
+        record("strings", counts.strings, previous == nullptr ? 0U : previous->strings);
+        record("function_start_candidates", counts.candidate_starts,
+               previous == nullptr ? 0U : previous->candidate_starts);
+        record("function_candidate_proposals", counts.candidate_proposals,
+               previous == nullptr ? 0U : previous->candidate_proposals);
+        record("named_functions", counts.named_functions, previous == nullptr ? 0U : previous->named_functions);
+        record("committed_signatures", counts.committed_signatures,
+               previous == nullptr ? 0U : previous->committed_signatures);
+        record("no_return_functions", counts.no_return_functions,
+               previous == nullptr ? 0U : previous->no_return_functions);
+        record("thunk_functions", counts.thunk_functions, previous == nullptr ? 0U : previous->thunk_functions);
+        record("functions_with_stack_frames", counts.functions_with_stack_frames,
+               previous == nullptr ? 0U : previous->functions_with_stack_frames);
+        record("flow_overrides", counts.flow_overrides, previous == nullptr ? 0U : previous->flow_overrides);
+        record("external_no_return_symbols", counts.external_no_return_symbols,
+               previous == nullptr ? 0U : previous->external_no_return_symbols);
+    }
+
+    /// Records nonzero canonical mutation outcomes and reports whether any state-changing result occurred.
+    /// @param span Analyzer invocation span receiving mutation outcome deltas.
+    /// @param before Aggregate mutation counters captured before the analyzer ran.
+    /// @param after Aggregate mutation counters captured after the analyzer returned.
+    /// @return True when at least one mutation applied or refined analysis state.
+    [[nodiscard]] static bool record_mutation_deltas(
+        telemetry::Span& span,
+        const std::map<std::string, AnalysisContext::MutationCounts, std::less<>>& before,
+        const std::map<std::string, AnalysisContext::MutationCounts, std::less<>>& after) {
+        bool changed = false;
+        for (const auto& [family, after_counts] : after) {
+            const auto previous = before.find(family);
+            const AnalysisContext::MutationCounts empty{};
+            const auto& before_counts = previous == before.end() ? empty : previous->second;
+            const std::string prefix = "recode.analysis.mutation." + family + ".";
+            const auto record = [&span, &prefix](std::string_view outcome, std::size_t current, std::size_t prior) {
+                const auto delta = current - prior;
+                if (delta != 0U) {
+                    span.attribute(prefix + std::string{outcome}, static_cast<std::int64_t>(delta));
+                }
+            };
+            record("attempted", after_counts.attempted, before_counts.attempted);
+            record("applied", after_counts.applied, before_counts.applied);
+            record("merged", after_counts.merged, before_counts.merged);
+            record("duplicate_noop", after_counts.duplicate_noop, before_counts.duplicate_noop);
+            record("superseded_by_priority", after_counts.superseded_by_priority,
+                   before_counts.superseded_by_priority);
+            record("overlap_rejected", after_counts.overlap_rejected, before_counts.overlap_rejected);
+            record("rejected", after_counts.rejected, before_counts.rejected);
+            changed = changed || after_counts.applied != before_counts.applied ||
+                      after_counts.merged != before_counts.merged;
+        }
+        return changed;
+    }
+
     /// Returns whether an event kind is present in an analyzer trigger set.
     [[nodiscard]] static bool triggered_by(const AnalyzerDescriptor& descriptor, EventKind kind) {
         return descriptor.triggers.contains(kind);
@@ -97,6 +339,12 @@ public:
     [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds) {
         telemetry::Span analysis_span{"analysis.legacy_profile", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "analyzer"};
+        analysis_span.attribute("recode.analysis.profile", "legacy");
+        analysis_span.attribute("recode.analysis.registered_analyzer_count",
+                                static_cast<std::int64_t>(registry_.analyzers().size()));
+        analysis_span.attribute("recode.analysis.analyzer_set_identity", analyzer_set_identity(registry_.analyzers()));
+        analysis_span.attribute("recode.analysis.seed_address_count", static_cast<std::int64_t>(seeds.size()));
+        analysis_span.attribute("recode.analysis.maximum_events", static_cast<std::int64_t>(context_.options().maximum_events));
         struct PendingTask {
             std::size_t index{};
             std::int32_t priority{};
@@ -119,14 +367,38 @@ public:
         AnalysisResult result;
         if (cancellation_.is_cancelled()) {
             result.cancelled = true;
+            analysis_span.attribute("recode.analysis.cancelled", true);
+            analysis_span.attribute("recode.analysis.lifecycle_stage", "before_dispatch");
+            telemetry::log(telemetry::Severity::debug, "analyzer", "Legacy analysis was cancelled before dispatch",
+                           std::array{telemetry::Field{"recode.analysis.registered_analyzer_count",
+                                                       static_cast<std::int64_t>(registry_.analyzers().size())}});
             analysis_span.result("cancelled");
             context_.pending_events_.clear();
             for (const auto& analyzer : registry_.analyzers()) {
-                analyzer->analysis_ended(context_, true);
+                try {
+                    analyzer->analysis_ended(context_, true);
+                } catch (const std::exception&) {
+                    analysis_span.exception("std.exception", "analysis_ended exception details omitted");
+                    telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed after cancellation",
+                                   std::array{telemetry::Field{"recode.analysis.analyzer_id",
+                                                               analyzer->descriptor().name},
+                                              telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
+                                              telemetry::Field{"recode.analysis.exception_category",
+                                                               std::string{"std.exception"}}});
+                } catch (...) {
+                    analysis_span.exception("unknown", "analysis_ended exception details omitted");
+                    telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed after cancellation",
+                                   std::array{telemetry::Field{"recode.analysis.analyzer_id",
+                                                               analyzer->descriptor().name},
+                                              telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
+                                              telemetry::Field{"recode.analysis.exception_category",
+                                                               std::string{"unknown"}}});
+                }
             }
             cancellation_.reset();
             return result;
         }
+        std::size_t prerequisite_failure_count = 0;
         for (const auto& analyzer : registry_.analyzers()) {
             const auto descriptor = analyzer->descriptor();
             for (const auto& prerequisite : descriptor.prerequisites) {
@@ -135,14 +407,24 @@ public:
                                  [&](const auto& candidate) { return candidate->descriptor().name == prerequisite; });
                 if (dependency == registry_.analyzers().end()) {
                     result.errors.push_back(descriptor.name + ": missing prerequisite analyzer " + prerequisite);
+                    ++prerequisite_failure_count;
                 } else if (dependency->get()->descriptor().priority >= descriptor.priority) {
                     result.errors.push_back(descriptor.name +
                                             ": prerequisite must have a higher priority: " + prerequisite);
+                    ++prerequisite_failure_count;
                 }
             }
         }
+        analysis_span.attribute("recode.analysis.prerequisite_failure_count",
+                                static_cast<std::int64_t>(prerequisite_failure_count));
         if (!result.errors.empty()) {
             analysis_span.fail("Legacy analyzer prerequisites are invalid");
+            analysis_span.attribute("recode.analysis.lifecycle_stage", "prerequisite_validation");
+            telemetry::log(telemetry::Severity::warning, "analyzer", "Legacy analyzer setup was rejected",
+                           std::array{telemetry::Field{"recode.analysis.prerequisite_failure_count",
+                                                       static_cast<std::int64_t>(prerequisite_failure_count)},
+                                      telemetry::Field{"recode.analysis.registered_analyzer_count",
+                                                       static_cast<std::int64_t>(registry_.analyzers().size())}});
             // A rejected analysis setup is still a completed lifecycle attempt. Ghidra
             // notifies analyzers when a run ends, including runs that cannot start because
             // their analysis graph is invalid.
@@ -151,6 +433,20 @@ public:
                     analyzer->analysis_ended(context_, false);
                 } catch (const std::exception& error) {
                     result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: " + error.what());
+                    telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed after setup rejection",
+                                   std::array{telemetry::Field{"recode.analysis.analyzer_id",
+                                                               analyzer->descriptor().name},
+                                              telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
+                                              telemetry::Field{"recode.analysis.exception_category",
+                                                               std::string{"std.exception"}}});
+                } catch (...) {
+                    result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: unknown exception");
+                    telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed after setup rejection",
+                                   std::array{telemetry::Field{"recode.analysis.analyzer_id",
+                                                               analyzer->descriptor().name},
+                                              telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
+                                              telemetry::Field{"recode.analysis.exception_category",
+                                                               std::string{"unknown"}}});
                 }
             }
             cancellation_.reset();
@@ -165,10 +461,16 @@ public:
         std::uint64_t schedule_sequence = 1;
         std::size_t processed_events = 0;
         std::size_t dispatched_events = 0;
+        std::size_t triggered_dispatches = 0;
+        std::size_t coalesced_events = 0;
+        std::size_t scheduled_analyzers = 0;
+        std::size_t maximum_queue_depth = 0;
+        bool event_limit_reached = false;
         auto dispatch = [&](const std::vector<AnalysisEvent>& events) {
             for (const auto& event : events) {
                 if (++dispatched_events > context_.options().maximum_events) {
                     result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
+                    event_limit_reached = true;
                     return;
                 }
                 for (std::size_t index = 0; index < registry_.analyzers().size(); ++index) {
@@ -176,6 +478,7 @@ public:
                     if (!triggered_by(descriptor, event.kind)) {
                         continue;
                     }
+                    ++triggered_dispatches;
                     auto& target = pending[index];
                     auto existing = std::find_if(target.begin(), target.end(), [&](const AnalysisEvent& queued) {
                         return queued.kind == event.kind && queued.removed == event.removed;
@@ -183,6 +486,7 @@ public:
                     if (existing == target.end()) {
                         target.push_back(event);
                     } else {
+                        ++coalesced_events;
                         for (const Address address : event.addresses) {
                             if (std::find(existing->addresses.begin(), existing->addresses.end(), address) ==
                                 existing->addresses.end()) {
@@ -193,6 +497,8 @@ public:
                     }
                     if (scheduled.insert(index).second) {
                         queue.push(PendingTask{index, descriptor.priority, descriptor.name, schedule_sequence++});
+                        ++scheduled_analyzers;
+                        maximum_queue_depth = std::max(maximum_queue_depth, queue.size());
                     }
                 }
             }
@@ -204,6 +510,7 @@ public:
         while (!queue.empty()) {
             if (++processed_events > context_.options().maximum_events) {
                 result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
+                event_limit_reached = true;
                 break;
             }
             if (cancellation_.is_cancelled()) {
@@ -218,7 +525,91 @@ public:
             telemetry::Span analyzer_span{"analysis.legacy_analyzer", telemetry::current_operation_id(),
                                           telemetry::SpanKind::internal, "analyzer"};
             analyzer_span.attribute("recode.analysis.analyzer_id", task.name);
+            const auto descriptor = registry_.analyzers()[task.index]->descriptor();
+            if (const auto enabled = analyzer_enabled(context_.options(), task.name))
+                analyzer_span.attribute("recode.analysis.enabled", *enabled);
+            analyzer_span.attribute("recode.analysis.priority", static_cast<std::int64_t>(descriptor.priority));
+            analyzer_span.attribute("recode.analysis.trigger_count", static_cast<std::int64_t>(descriptor.triggers.size()));
+            std::string trigger_names;
+            for (const auto trigger : descriptor.triggers) {
+                if (!trigger_names.empty()) {
+                    trigger_names.push_back(',');
+                }
+                trigger_names.append(event_kind_name(trigger));
+            }
+            analyzer_span.attribute("recode.analysis.trigger_kinds", trigger_names);
             analyzer_span.attribute("recode.analysis.input_event_count", static_cast<std::int64_t>(events.size()));
+            std::set<Address> input_addresses;
+            std::map<EventKind, std::int64_t> event_counts;
+            for (const auto& event : events) {
+                ++event_counts[event.kind];
+                input_addresses.insert(event.addresses.begin(), event.addresses.end());
+            }
+            for (const auto& [kind, count] : event_counts) {
+                const std::string key = "recode.analysis.input_event." + std::string{event_kind_name(kind)} + ".count";
+                analyzer_span.attribute(key, count);
+            }
+            analyzer_span.attribute("recode.analysis.input_address_count", static_cast<std::int64_t>(input_addresses.size()));
+            const auto artifacts_before = artifact_counts(context_);
+            record_artifact_counts(analyzer_span, artifacts_before, "input");
+            const auto mutations_before = context_.mutation_counts_;
+            std::size_t processed_analyzer_count = 0;
+            for (const auto& [address, instruction] : context_.instructions_) {
+                static_cast<void>(address);
+                processed_analyzer_count += instruction.instruction.bytes.size();
+            }
+            analyzer_span.attribute("recode.analysis.input.instruction_byte_count",
+                                    static_cast<std::int64_t>(processed_analyzer_count));
+            analyzer_span.attribute("recode.analysis.input.memory_region_count",
+                                    static_cast<std::int64_t>(context_.image().memory_regions().size()));
+            analyzer_span.attribute("recode.analysis.input.import_descriptor_count",
+                                    static_cast<std::int64_t>(context_.image().imports().size()));
+            analyzer_span.attribute("recode.analysis.input.export_count",
+                                    static_cast<std::int64_t>(context_.image().exported_symbols().size()));
+            analyzer_span.attribute("recode.analysis.input.exception_function_count",
+                                    static_cast<std::int64_t>(context_.image().exception_functions().size()));
+            analyzer_span.attribute("recode.analysis.machine", pe::machine_name(context_.image().coff_header().machine));
+            analyzer_span.attribute("recode.analysis.scope", "program");
+            const auto& options = context_.options();
+            analyzer_span.attribute("recode.analysis.config.maximum_disassembly_instructions",
+                                    static_cast<std::int64_t>(options.maximum_disassembly_instructions));
+            analyzer_span.attribute("recode.analysis.config.maximum_events", static_cast<std::int64_t>(options.maximum_events));
+            analyzer_span.attribute("recode.analysis.config.non_return_threshold",
+                                    static_cast<std::int64_t>(options.non_return_threshold));
+            analyzer_span.attribute("recode.analysis.config.function_id_minimum_instructions",
+                                    static_cast<std::int64_t>(options.function_id_minimum_instructions));
+            analyzer_span.attribute("recode.analysis.config.function_id_maximum_matches",
+                                    static_cast<std::int64_t>(options.function_id_maximum_matches));
+            analyzer_span.attribute("recode.analysis.config.fid_database_path_count",
+                                    static_cast<std::int64_t>(options.fid_database_paths.size()));
+            analyzer_span.attribute("recode.analysis.config.data_archive_path_count",
+                                    static_cast<std::int64_t>(options.data_archive_paths.size()));
+            analyzer_span.attribute("recode.analysis.config.pdb_path_configured", !options.pdb_path.empty());
+            analyzer_span.attribute("recode.analysis.config.pdb_function_rva_filter_count",
+                                    static_cast<std::int64_t>(options.pdb_function_rvas.size()));
+            analyzer_span.attribute("recode.analysis.config.pattern_root_configured", !options.pattern_root.empty());
+            analyzer_span.attribute("recode.analysis.config.decompiler_timeout_ms",
+                                    static_cast<std::int64_t>(options.decompiler_timeout.count()));
+            analyzer_span.attribute("recode.analysis.config.address_table_alignment",
+                                    static_cast<std::int64_t>(options.address_table_alignment));
+            analyzer_span.attribute("recode.analysis.config.address_table_pointer_width_bytes",
+                                    static_cast<std::int64_t>(context_.image().optional_header().pe32_plus ? 8 : 4));
+            analyzer_span.attribute("recode.analysis.config.address_table_minimum_entries",
+                                    static_cast<std::int64_t>(options.address_table_minimum_entries));
+            analyzer_span.attribute("recode.analysis.config.address_table_maximum_distance",
+                                    static_cast<std::int64_t>(options.address_table_maximum_distance));
+            analyzer_span.attribute("recode.analysis.config.ascii_minimum_length",
+                                    static_cast<std::int64_t>(options.ascii_minimum_length));
+            analyzer_span.attribute("recode.analysis.config.ascii_alignment", static_cast<std::int64_t>(options.ascii_alignment));
+            analyzer_span.attribute("recode.analysis.config.filler_auto_detect", options.filler_auto_detect);
+            analyzer_span.attribute("recode.analysis.config.filler_minimum_length",
+                                    static_cast<std::int64_t>(options.filler_minimum_length));
+            analyzer_span.attribute("recode.analysis.config.demangler_apply_function_signatures",
+                                    options.demangler_apply_function_signatures);
+            analyzer_span.attribute("recode.analysis.config.demangler_apply_namespaces",
+                                    options.demangler_apply_namespaces);
+            analyzer_span.attribute("recode.analysis.config.demangler_error_on_remaining_chars",
+                                    options.demangler_error_on_remaining_chars);
             // Proposal attribution must name the analyzer that observed the candidate before legacy carving.
             context_.active_analyzer_name_ = task.name;
             try {
@@ -237,12 +628,76 @@ public:
                 analyzer_span.attribute("recode.analysis.added_event_count", static_cast<std::int64_t>(added.size()));
                 analyzer_span.attribute("recode.analysis.removed_event_count",
                                         static_cast<std::int64_t>(removed.size()));
-                analyzer_span.result("ok");
+                const auto artifacts_after = artifact_counts(context_);
+                record_artifact_counts(analyzer_span, artifacts_after, "output_delta", &artifacts_before);
+                const bool mutation_changed =
+                    record_mutation_deltas(analyzer_span, mutations_before, context_.mutation_counts_);
+                std::map<EventKind, std::int64_t> output_event_counts;
+                std::map<EventKind, std::int64_t> output_removed_event_counts;
+                for (const auto& event : context_.pending_events_) {
+                    ++(event.removed ? output_removed_event_counts : output_event_counts)[event.kind];
+                }
+                for (const auto& [kind, count] : output_event_counts) {
+                    const std::string key = "recode.analysis.output_event." + std::string{event_kind_name(kind)} + ".count";
+                    analyzer_span.attribute(key, count);
+                }
+                for (const auto& [kind, count] : output_removed_event_counts) {
+                    const std::string key = "recode.analysis.output_event_removed." + std::string{event_kind_name(kind)} + ".count";
+                    analyzer_span.attribute(key, count);
+                }
+                const bool changed = artifacts_after.instructions != artifacts_before.instructions ||
+                                     artifacts_after.functions != artifacts_before.functions ||
+                                     artifacts_after.references != artifacts_before.references ||
+                                     artifacts_after.data != artifacts_before.data ||
+                                     artifacts_after.symbols != artifacts_before.symbols ||
+                                     artifacts_after.stack_facts != artifacts_before.stack_facts ||
+                                     artifacts_after.constants != artifacts_before.constants ||
+                                     artifacts_after.bookmarks != artifacts_before.bookmarks ||
+                                     artifacts_after.address_tables != artifacts_before.address_tables ||
+                                     artifacts_after.embedded_media != artifacts_before.embedded_media ||
+                                     artifacts_after.pdb_symbols != artifacts_before.pdb_symbols ||
+                                     artifacts_after.pdb_types != artifacts_before.pdb_types ||
+                                     artifacts_after.archives != artifacts_before.archives ||
+                                     artifacts_after.external_entries != artifacts_before.external_entries ||
+                                     artifacts_after.strings != artifacts_before.strings ||
+                                     artifacts_after.candidate_starts != artifacts_before.candidate_starts ||
+                                     artifacts_after.candidate_proposals != artifacts_before.candidate_proposals ||
+                                     artifacts_after.named_functions != artifacts_before.named_functions ||
+                                     artifacts_after.committed_signatures != artifacts_before.committed_signatures ||
+                                     artifacts_after.no_return_functions != artifacts_before.no_return_functions ||
+                                     artifacts_after.thunk_functions != artifacts_before.thunk_functions ||
+                                     artifacts_after.functions_with_stack_frames !=
+                                         artifacts_before.functions_with_stack_frames ||
+                                     artifacts_after.flow_overrides != artifacts_before.flow_overrides ||
+                                     artifacts_after.external_no_return_symbols !=
+                                         artifacts_before.external_no_return_symbols ||
+                                     mutation_changed;
+                analyzer_span.attribute("recode.analysis.state_changed", changed);
+                analyzer_span.attribute("recode.analysis.cancelled", cancellation_.is_cancelled());
+                analyzer_span.result(cancellation_.is_cancelled() ? "cancelled" : changed ? "ok_with_changes" : "no_state_changes");
+                if (changed) {
+                    telemetry::log(telemetry::Severity::info, "analyzer", "Legacy analyzer completed with changes",
+                                   std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
+                                              telemetry::Field{"recode.analysis.result", std::string{"ok_with_changes"}}});
+                } else {
+                    telemetry::log(telemetry::Severity::debug, "analyzer", "Legacy analyzer completed without state changes",
+                                   std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
+                                              telemetry::Field{"recode.analysis.result", std::string{"no_state_changes"}}});
+                }
             } catch (const std::exception& error) {
                 analyzer_span.fail("Legacy analyzer threw an exception");
+                analyzer_span.exception("std.exception", "Analyzer exception details are omitted from telemetry");
                 telemetry::log(telemetry::Severity::error, "analyzer", "Legacy analyzer failed",
-                               std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name}});
+                               std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
+                                          telemetry::Field{"recode.analysis.exception_category", std::string{"std.exception"}}});
                 result.errors.push_back(task.name + ": " + error.what());
+            } catch (...) {
+                analyzer_span.fail("Legacy analyzer failed with an unknown exception");
+                analyzer_span.exception("unknown", "Unknown exception details are omitted from telemetry");
+                telemetry::log(telemetry::Severity::error, "analyzer", "Legacy analyzer failed with an unknown exception",
+                               std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
+                                          telemetry::Field{"recode.analysis.exception_category", std::string{"unknown"}}});
+                result.errors.push_back(task.name + ": unknown exception");
             }
             context_.active_analyzer_name_.clear();
             dispatch(std::exchange(context_.pending_events_, std::vector<AnalysisEvent>{}));
@@ -265,12 +720,40 @@ public:
             } catch (const std::exception& error) {
                 result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: " + error.what());
                 result.completed = false;
+                telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
+                               std::array{telemetry::Field{"recode.analysis.analyzer_id", analyzer->descriptor().name},
+                                          telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
+                                          telemetry::Field{"recode.analysis.exception_category",
+                                                           std::string{"std.exception"}}});
+            } catch (...) {
+                result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: unknown exception");
+                result.completed = false;
+                telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
+                               std::array{telemetry::Field{"recode.analysis.analyzer_id", analyzer->descriptor().name},
+                                          telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
+                                          telemetry::Field{"recode.analysis.exception_category",
+                                                           std::string{"unknown"}}});
             }
         }
         cancellation_.reset();
         analysis_span.attribute("recode.analysis.analyzer_count",
                                 static_cast<std::int64_t>(result.executed_analyzers.size()));
         analysis_span.attribute("recode.analysis.error_count", static_cast<std::int64_t>(result.errors.size()));
+        analysis_span.attribute("recode.analysis.dispatched_event_count", static_cast<std::int64_t>(dispatched_events));
+        analysis_span.attribute("recode.analysis.triggered_dispatch_count", static_cast<std::int64_t>(triggered_dispatches));
+        analysis_span.attribute("recode.analysis.coalesced_event_count", static_cast<std::int64_t>(coalesced_events));
+        analysis_span.attribute("recode.analysis.scheduled_analyzer_count", static_cast<std::int64_t>(scheduled_analyzers));
+        analysis_span.attribute("recode.analysis.processed_task_count", static_cast<std::int64_t>(processed_events));
+        analysis_span.attribute("recode.analysis.maximum_queue_depth", static_cast<std::int64_t>(maximum_queue_depth));
+        analysis_span.attribute("recode.analysis.event_limit_reached", event_limit_reached);
+        analysis_span.attribute("recode.analysis.cancelled", result.cancelled);
+        if (event_limit_reached) {
+            telemetry::log(telemetry::Severity::warning, "analyzer", "Legacy analysis stopped at the configured event limit",
+                           std::array{telemetry::Field{"recode.analysis.maximum_events",
+                                                       static_cast<std::int64_t>(context_.options().maximum_events)},
+                                      telemetry::Field{"recode.analysis.dispatched_event_count",
+                                                       static_cast<std::int64_t>(dispatched_events)}});
+        }
         analysis_span.result(result.completed ? "ok" : result.cancelled ? "cancelled" : "error");
         return result;
     }
