@@ -228,6 +228,9 @@ using Json = nlohmann::ordered_json;
     Json arguments = Json::array();
     for (const auto& argument : call.arguments)
         arguments.push_back(value_json(argument));
+    Json argument_verification = Json::array();
+    for (const auto verified : call.argument_verification)
+        argument_verification.push_back(verified);
     Json effects = Json::array();
     for (const auto& effect : call.effects)
         effects.push_back(memory_value_json(effect));
@@ -245,6 +248,7 @@ using Json = nlohmann::ordered_json;
                 {"calleeOccurrence", call.callee_occurrence},
                 {"diagnosticCallsiteAddress", std::move(callsite)},
                 {"arguments", std::move(arguments)},
+                {"argumentVerification", std::move(argument_verification)},
                 {"verifyArguments", call.verify_arguments},
                 {"result", std::move(result)},
                 {"completion", completion_kind_name(call.completion)},

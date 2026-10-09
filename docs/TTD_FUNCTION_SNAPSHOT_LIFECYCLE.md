@@ -56,7 +56,7 @@ The JSON fields have different jobs. Separating them prevents the test from acci
 | **arguments** and **inputs** | Before the edited function starts | Set argument 0 to 3 and copy recorded entry bytes into the arena |
 | **pointerEdges** and **objects** | While building the arena | Recreate that two pointers refer to the same object |
 | **mockCalls[].result** and **mockCalls[].effects** | At that call boundary | Return the recorded scalar and apply caller-visible bytes |
-| **expectedReturn** and **expectedOutputs** | After the edited function returns | Compare the computed return and written memory |
+| **expectedReturn** and **expectedOutputs** | After the edited function returns | Compare the computed return and final observable memory |
 
 ## Stage 1: Creating snapshots from a TTD trace
 
@@ -114,7 +114,7 @@ At function entry, the extractor captures scalar argument bits from ABI location
 For each proven memory path, the extractor distinguishes:
 
 - **Input bytes**: bytes the tested function reads before it writes them. These must be present when the edited function starts.
-- **Target-owned output bytes**: bytes written by the tested function. Their final values are captured at target return and checked after the edited function runs.
+- **Final observable bytes**: bytes written by the tested function or a modeled callee, plus captured input bytes whose unchanged final values must remain part of the oracle. They are sampled at target return and checked after the edited function runs.
 - **Pointer edges**: pointer fields that connect objects, including explicit null pointers and shared aliases.
 
 A write before the first read of a byte does not make the old byte an input. That byte is part of the target's computation. It can still be included as an expected final output. This prevents setup from pre-populating output with the answer.
@@ -251,7 +251,7 @@ The runtime does not preload the expected return or expected output bytes. The e
 
 ## Reading the schema-v1 JSON
 
-Each file describes exactly one target invocation. Schema version 1.1 is the current writer version. This is a simplified view of the top-level structure:
+Each file describes exactly one target invocation. Schema version 1.3 is the current writer version. This is a simplified view of the top-level structure:
 
     {
       "schemaVersion": { "major": 1, "minor": 0 },
@@ -296,8 +296,8 @@ Each file describes exactly one target invocation. Schema version 1.1 is the cur
 | **functionPointers** | Executable function-pointer slots: source object ID and byte offset, plus stable original target module/RVA. During SDK setup, each slot is replaced with the cached target trampoline address. |
 | **inputs** | Read-before-write bytes that must be present at function entry. Each item is a normalized path plus bytes. |
 | **mockCalls** | Ordered same-image direct CALLs, TTD-resolved indirect CALLs, and proven terminal tail JMPs to replace. Each has stable callee identity, call order, captured callee arguments, result, completion, and any modeled effects. |
-| **mockCalls[].verifyArguments** | Whether replay can compare the edited source call's argument values with the captured callee-entry values. It is false for ordinary indirect calls when decompiler syntax does not establish which volatile-register values are deliberate arguments; target identity, call order, results, and effects are still checked. |
-| **expectedOutputs** | Final target-owned memory bytes. These are compared after execution and are never injected at entry. |
+| **mockCalls[].argumentVerification** | One boolean per recorded callee ABI position. Runnable snapshots require every position to be verified; a missing or false position is unsupported because its value may be stale volatile-register state. The legacy **verifyArguments** field remains true for schema-v1 compatibility, and a false value is rejected. |
+| **expectedOutputs** | Final observable memory bytes, including caller writes, modeled callee writes, and preserved captured inputs. They are compared after execution and are never injected at entry. |
 | **expectedReturn** | Expected scalar, null pointer, or normalized object pointer. It is null for a void return. |
 | **diagnostics** | Stable error code, message, and remediation for unsupported or non-hermetic records. Runnable records have no diagnostics. |
 
@@ -632,9 +632,7 @@ Decompiler output can use **undefined8**, **int8**, **uint8**, or an unresolved 
 
 ### Callee prototype omits arguments in edited source
 
-A callee's real trace ABI can contain arguments even when the edited call expression is empty. The snapshot retains what TTD observed at the callee boundary. A zero-argument edited call can still consume that mock by stable identity and order. A pointer effect can use the recorded normalized callee argument to locate an arena object. This is why **mockCalls[].arguments** and top-level **arguments** have different owners.
-
-For runtime-trampoline indirect calls, the callee-entry register image can also contain values left over from the tested function, even when the edited expression supplies no arguments. When **verifyArguments** is false, the trampoline deliberately does not treat those residual register bits as source arguments. It still resolves the original executable target and consumes the next matching call record; recorded effects can use normalized argument roots, and the recorded result is returned through the original expression. Direct mock calls and ABI-preserving terminal tail calls keep argument checks enabled when their source contract is known.
+A callee's real trace ABI can contain arguments even when the edited call expression is empty. Those values alone do not prove the edited call supplied them: volatile registers may hold unrelated residual bits. The current SDK therefore rejects such a snapshot unless the edited call and recovered callee ABI have matching, verifiable positions. A genuine zero-argument callee remains supported with an empty **arguments** array. A pointer effect cannot use a saved pointer from an omitted source argument as a substitute for observing the edited call's boundary. This keeps **mockCalls[].arguments** distinct from top-level **arguments** while preventing stale values from silently authorizing effects.
 
 ### Callee changes memory that the caller later reads
 

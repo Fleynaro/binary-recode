@@ -1238,20 +1238,17 @@ private:
             pointer_width, signature.calling_convention.name, signature.this_call);
         std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
         std::set<std::uint64_t> included_callees;
-        const auto terminal_instruction = std::ranges::max_element(
-            instructions, {}, [](const core::Instruction& instruction) { return instruction.key.address.offset; });
         for (const auto& instruction : instructions) {
             const bool is_direct_call = instruction.flow.kind == core::FlowKind::call ||
                                         instruction.flow.kind == core::FlowKind::conditional_call;
-            // Only the final unconditional same-image branch can be a tail dependency; internal branches remain
-            // control flow and must not be mistaken for calls while collecting analyzed callee prototypes.
-            const bool is_terminal_tail_jump = terminal_instruction != instructions.end() &&
-                                               std::addressof(instruction) == std::addressof(*terminal_instruction) &&
-                                               instruction.flow.kind == core::FlowKind::branch &&
-                                               instruction.flow.terminal && !instruction.flow.has_fallthrough &&
-                                               instruction.flow.target &&
-                                               instruction.flow.target->space == function.key.entry.space;
-            if ((!is_direct_call && !is_terminal_tail_jump) || !instruction.flow.target)
+            // Conditional exits can tail-delegate from multiple blocks; use body membership to distinguish those
+            // boundaries from ordinary intra-function branches instead of relying on the highest decoded address.
+            const bool is_direct_tail_jump = instruction.flow.kind == core::FlowKind::branch &&
+                                             instruction.flow.terminal && !instruction.flow.has_fallthrough &&
+                                             instruction.flow.target &&
+                                             instruction.flow.target->space == function.key.entry.space &&
+                                             !function.body.contains(*instruction.flow.target);
+            if ((!is_direct_call && !is_direct_tail_jump) || !instruction.flow.target)
                 continue;
             const auto callee = query->function_at(*instruction.flow.target);
             if (!callee || callee->key.entry.offset < query_state_.preferred_image_base)
@@ -1337,16 +1334,18 @@ private:
             if (included_callees.insert(imported_target.identity.relative_entry).second)
                 call_targets.push_back(std::move(imported_target));
         }
-        // The decoder can retain fallthrough for an unresolved target; a final Low-P-code BRANCHIND is still
-        // unconditional, with TTD supplying the actual destination.
-        const bool contains_terminal_indirect_jump =
-            terminal_instruction != instructions.end() &&
-            terminal_instruction->flow.kind == core::FlowKind::indirect_branch &&
-            std::ranges::any_of(terminal_instruction->pcode.operations, [](const core::PcodeOp& operation) {
-                return operation.opcode == core::PcodeOpcode::branch_ind;
+        // The decoder can retain fallthrough for unresolved targets; every decoded terminal BRANCHIND may delegate
+        // from a conditional exit, with TTD supplying the concrete destination at the executed boundary.
+        const bool contains_indirect_tail_jump = std::ranges::any_of(
+            instructions, [](const core::Instruction& instruction) {
+                return instruction.flow.kind == core::FlowKind::indirect_branch && instruction.flow.terminal &&
+                       !instruction.flow.has_fallthrough &&
+                       std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                           return operation.opcode == core::PcodeOpcode::branch_ind;
+                       });
             });
         const bool contains_indirect_transfer =
-            contains_terminal_indirect_jump ||
+            contains_indirect_tail_jump ||
             std::ranges::any_of(instructions, [](const core::Instruction& instruction) {
                 return instruction.flow.kind == core::FlowKind::indirect_call ||
                        std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {

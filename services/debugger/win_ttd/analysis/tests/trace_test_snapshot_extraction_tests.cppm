@@ -2999,13 +2999,13 @@ make_call_effect_target(const std::filesystem::path& executable, const std::file
     return target;
 }
 
-/// Builds a memory-writing target whose final direct JMP transfers to a same-image void helper.
-/// The caller and callee use the same pointer register so replay can capture the callee input at target entry.
+/// Builds a memory-writing target with one recorded and two cold terminal direct-JMP candidates.
+/// The caller and callee use the same pointer register so replay can capture the executed callee input at its boundary.
 /// @param executable Fixture image used to derive stable caller and callee identities.
 /// @param output_directory Isolated destination for the target invocation snapshot.
 /// @param function_rva Exported target function entry in the fixture image.
 /// @param callee_rva Exported helper reached by the target's terminal direct JMP.
-/// @return A pointer-backed target whose terminal tail mock owns the final object bytes.
+/// @return A pointer-backed target whose executed tail mock survives valid and unresolved cold tail candidates.
 [[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
 make_terminal_tail_jump_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
                                std::uint64_t function_rva, std::uint64_t callee_rva) {
@@ -3064,6 +3064,38 @@ make_terminal_tail_jump_target(const std::filesystem::path& executable, const st
     tail_jump.flow.has_fallthrough = false;
     tail_jump.flow.terminal = true;
 
+    // This later-addressed transfer is deliberately absent from the fixture trace. It proves tail planning follows
+    // every decoded exit instead of guessing the only boundary from the highest instruction address.
+    core::Instruction cold_tail_jump;
+    cold_tail_jump.key = {core::EntityId{"snapshot-direct-tail-jump-cold-transfer"},
+                          core::Address{core::AddressSpaceId{"ram"}, function_rva + 11U}};
+    cold_tail_jump.length = 5U;
+    cold_tail_jump.architecture = "x86:LE:64:default";
+    cold_tail_jump.provenance = "sleigh-fixture-contract";
+    cold_tail_jump.pcode.instruction = cold_tail_jump.key.address;
+    cold_tail_jump.pcode.operations = {core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", callee_rva + 1U, 8U}}}};
+    cold_tail_jump.flow.kind = core::FlowKind::branch;
+    cold_tail_jump.flow.target = core::Address{core::AddressSpaceId{"ram"}, callee_rva + 1U};
+    cold_tail_jump.flow.has_fallthrough = false;
+    cold_tail_jump.flow.terminal = true;
+
+    // This second cold exit has no analyzed callee prototype. A trace that never takes it must remain eligible.
+    core::Instruction unresolved_cold_tail_jump;
+    unresolved_cold_tail_jump.key = {core::EntityId{"snapshot-direct-tail-jump-unresolved-cold-transfer"},
+                                     core::Address{core::AddressSpaceId{"ram"}, function_rva + 16U}};
+    unresolved_cold_tail_jump.length = 5U;
+    unresolved_cold_tail_jump.architecture = "x86:LE:64:default";
+    unresolved_cold_tail_jump.provenance = "sleigh-fixture-contract";
+    unresolved_cold_tail_jump.pcode.instruction = unresolved_cold_tail_jump.key.address;
+    const auto unresolved_cold_callee = (std::numeric_limits<std::uint64_t>::max)() - 8U;
+    unresolved_cold_tail_jump.pcode.operations = {core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", unresolved_cold_callee, 8U}}}};
+    unresolved_cold_tail_jump.flow.kind = core::FlowKind::branch;
+    unresolved_cold_tail_jump.flow.target = core::Address{core::AddressSpaceId{"ram"}, unresolved_cold_callee};
+    unresolved_cold_tail_jump.flow.has_fallthrough = false;
+    unresolved_cold_tail_jump.flow.terminal = true;
+
     return core::contracts::TraceTestSnapshotTarget{
         .function = std::move(function),
         .identity = {executable.filename().string(), function_rva},
@@ -3075,12 +3107,23 @@ make_terminal_tail_jump_target(const std::filesystem::path& executable, const st
         .parameter_types = {pointer_type},
         .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
         .call_targets = {core::contracts::TraceTestSnapshotCallTarget{
-            .identity = {executable.filename().string(), callee_rva},
-            .signature = callee_signature,
-            .parameter_types = {pointer_type},
-            .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
-        }},
-        .instructions = {std::move(initialize), std::move(tail_jump)},
+                             .identity = {executable.filename().string(), callee_rva},
+                             .signature = callee_signature,
+                             .parameter_types = {pointer_type},
+                             .return_type =
+                                 core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
+                         },
+                         core::contracts::TraceTestSnapshotCallTarget{
+                             .identity = {executable.filename().string(), callee_rva + 1U},
+                             .signature = core::FunctionSignature{
+                                 .return_type = core::DataTypeId{"void"},
+                                 .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+                             },
+                             .return_type =
+                                 core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
+                         }},
+        .instructions = {std::move(initialize), std::move(tail_jump), std::move(cold_tail_jump),
+                         std::move(unresolved_cold_tail_jump)},
         .snapshot_directory = output_directory,
     };
 }
@@ -3639,7 +3682,10 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
             EXPECT_EQ(selector, 1U);
             EXPECT_EQ(branch_mock_snapshot.at("inputs").size(), 1U);
             EXPECT_TRUE(branch_mock_snapshot.at("mockCalls").empty());
-            EXPECT_TRUE(branch_mock_snapshot.at("expectedOutputs").empty());
+            // H01 preservation outputs retain this unchanged input so edited code cannot silently mutate it.
+            ASSERT_EQ(branch_mock_snapshot.at("expectedOutputs").size(), 1U);
+            EXPECT_EQ(branch_mock_snapshot.at("expectedOutputs")[0].at("bytes"),
+                      (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
             EXPECT_EQ(branch_mock_snapshot.at("inputs")[0].at("bytes"), (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
             EXPECT_EQ(branch_mock_snapshot.at("expectedReturn").at("bytes"),
                       (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
@@ -3813,9 +3859,21 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     });
     ASSERT_NE(nested_input, nested_pointer_snapshot.at("inputs").end());
     EXPECT_EQ(nested_input->at("bytes")[0], 93U);
-    ASSERT_EQ(nested_pointer_snapshot.at("expectedOutputs").size(), 1U);
-    EXPECT_EQ(nested_pointer_snapshot.at("expectedOutputs")[0].at("path").at("steps").size(), 2U);
-    EXPECT_EQ(nested_pointer_snapshot.at("expectedOutputs")[0].at("bytes")[0], 94U);
+    // Both aliases name the same written scalar, and H01 records its final value through both captured input paths.
+    ASSERT_EQ(nested_pointer_snapshot.at("expectedOutputs").size(), 2U);
+    const auto nested_path_output = std::ranges::find_if(
+        nested_pointer_snapshot.at("expectedOutputs"), [](const auto& output) {
+            return output.at("path").at("steps").size() == 2U;
+        });
+    ASSERT_NE(nested_path_output, nested_pointer_snapshot.at("expectedOutputs").end());
+    EXPECT_EQ(nested_path_output->at("bytes")[0], 94U);
+    const auto alias_path_output = std::ranges::find_if(
+        nested_pointer_snapshot.at("expectedOutputs"), [](const auto& output) {
+            const auto& root = output.at("path").at("root");
+            return root.contains("argumentIndex") && root.at("argumentIndex") == 1U;
+        });
+    ASSERT_NE(alias_path_output, nested_pointer_snapshot.at("expectedOutputs").end());
+    EXPECT_EQ(alias_path_output->at("bytes")[0], 94U);
     EXPECT_EQ(nested_pointer_snapshot.at("expectedReturn").at("bytes")[0], 94U);
 
     const auto& pointer_return_result = result->targets[10];
@@ -3953,7 +4011,9 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
         loop_returns.emplace(count, return_byte);
         if (count == 0U) {
             EXPECT_EQ(entry_byte, 7U);
-            EXPECT_TRUE(loop_snapshot.at("expectedOutputs").empty());
+            ASSERT_EQ(loop_snapshot.at("expectedOutputs").size(), 1U);
+            EXPECT_EQ(loop_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 0U);
+            EXPECT_EQ(loop_snapshot.at("expectedOutputs")[0].at("bytes")[0], entry_byte);
         } else {
             ASSERT_EQ(loop_snapshot.at("expectedOutputs").size(), 1U);
             EXPECT_EQ(loop_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 0U);
@@ -4088,9 +4148,13 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
         EXPECT_EQ(input.at("bytes"), (std::vector<std::uint8_t>{94U, 0U, 0U, 0U}));
     }
     EXPECT_EQ(stack_graph_input_roots, (std::set<std::uint32_t>{5U, 6U}));
-    ASSERT_EQ(stack_pointer_graph_snapshot.at("expectedOutputs").size(), 1U);
-    EXPECT_EQ(stack_pointer_graph_snapshot.at("expectedOutputs")[0].at("bytes"),
-              (std::vector<std::uint8_t>{95U, 0U, 0U, 0U}));
+    ASSERT_EQ(stack_pointer_graph_snapshot.at("expectedOutputs").size(), 2U);
+    std::set<std::uint32_t> stack_graph_output_roots;
+    for (const auto& output : stack_pointer_graph_snapshot.at("expectedOutputs")) {
+        stack_graph_output_roots.insert(output.at("path").at("root").at("argumentIndex").get<std::uint32_t>());
+        EXPECT_EQ(output.at("bytes"), (std::vector<std::uint8_t>{95U, 0U, 0U, 0U}));
+    }
+    EXPECT_EQ(stack_graph_output_roots, (std::set<std::uint32_t>{5U, 6U}));
     EXPECT_EQ(stack_pointer_graph_snapshot.at("expectedReturn").at("bytes"),
               (std::vector<std::uint8_t>{96U, 0U, 0U, 0U}));
 

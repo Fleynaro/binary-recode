@@ -437,14 +437,15 @@ void validate_mock_effects_at_target_exit(ActiveInvocation& invocation, const Ta
     }
 }
 
-/// Rejects entry-memory inputs that changed without a target output or explicit mock effect.
+/// Preserves every captured non-pointer input byte in the final oracle and rejects unexplained trace mutations.
 /// @param invocation Active portable snapshot containing entry input bytes, outputs, mock effects, and trace roots.
 /// @param target Loaded target metadata used when an input path begins at a module-relative global.
 /// @param entry_memory_view Process-wide memory view at the target's entry boundary, used to anchor paths before the
 /// target can mutate pointers that those paths traverse.
 /// @param final_memory_view Process-wide memory view at the target's normal return boundary, used to re-read the fixed
 /// entry addresses after execution.
-/// @return No value; an unmodeled write to captured input memory marks the invocation non-hermetic.
+/// @post Final bytes for captured inputs are compared by the SDK; pointer slots stay in the normalized edge contract.
+/// @return No value; unreadable or unexplained input mutations mark the invocation non-hermetic.
 void validate_input_memory_stability_at_target_exit(ActiveInvocation& invocation, const TargetRuntime& target,
                                                     SnapshotCallbackMemoryView& entry_memory_view,
                                                     const SnapshotCallbackMemoryView& final_memory_view) {
@@ -480,6 +481,7 @@ void validate_input_memory_stability_at_target_exit(ActiveInvocation& invocation
             return address >= slot_address && address - slot_address < sizeof(std::uint64_t);
         });
     };
+    std::vector<core::SnapshotMemoryValue> final_input_values;
     for (const auto& input : invocation.snapshot.inputs) {
         // Resolve the object identity before the target can retarget a pointer path, then compare those same bytes at exit.
         const auto address = resolve_at_entry(input.path);
@@ -529,7 +531,39 @@ void validate_input_memory_stability_at_target_exit(ActiveInvocation& invocation
                 return;
             }
         }
+
+        // Captured inputs are observable state even when the target leaves them unchanged. Split around pointer
+        // slots so ASLR-dependent bytes remain represented only by the normalized edge contract above.
+        std::size_t byte_index{};
+        while (byte_index < final_bytes.size()) {
+            while (byte_index < final_bytes.size() && modeled_pointer_edge_covers(*address + byte_index))
+                ++byte_index;
+            if (byte_index == final_bytes.size())
+                break;
+            const auto begin = byte_index;
+            while (byte_index < final_bytes.size() && !modeled_pointer_edge_covers(*address + byte_index))
+                ++byte_index;
+            if (begin > std::numeric_limits<std::uint64_t>::max() - input.path.byte_offset) {
+                mark_invocation_unsupported(
+                    invocation, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                           "A preserved input byte range overflows its portable object offset.",
+                                           "Regenerate with bounded input ranges and pointer paths."));
+                invalidate_return_view();
+                return;
+            }
+            auto path = input.path;
+            path.byte_offset += begin;
+            final_input_values.push_back(core::SnapshotMemoryValue{
+                .path = std::move(path),
+                .bytes = std::vector<std::uint8_t>(
+                    final_bytes.begin() + static_cast<std::ptrdiff_t>(begin),
+                    final_bytes.begin() + static_cast<std::ptrdiff_t>(byte_index)),
+            });
+        }
     }
+    invocation.snapshot.expected_outputs.insert(invocation.snapshot.expected_outputs.end(),
+                                                  std::make_move_iterator(final_input_values.begin()),
+                                                  std::make_move_iterator(final_input_values.end()));
     invalidate_return_view();
 }
 
@@ -1737,6 +1771,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
             });
         }
     }
+    std::vector<core::SnapshotPointerEdge> mock_return_pointer_outputs;
     for (std::size_t call_ordinal = 0U; call_ordinal < invocation_abi_plan->mock_return_memory.size(); ++call_ordinal) {
         const auto& mock_return = invocation_abi_plan->mock_return_memory[call_ordinal];
         for (const auto& range : mock_return.output_ranges) {
@@ -1790,6 +1825,47 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                     active, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
                                        "A caller-written mock-return output path is unreadable at target return.",
                                        "Select a trace with readable pointee memory at the target's return boundary."));
+                continue;
+            }
+            if (range.pointer_edge) {
+                if (range.size != sizeof(std::uint64_t)) {
+                    mark_invocation_unsupported(
+                        active, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                           "A mock-return pointer edge does not occupy one complete Windows x64 slot.",
+                                           "Use an aligned eight-byte pointer field in the bounded returned object."));
+                    continue;
+                }
+                const auto source = normalize_observed_pointer(active, *address,
+                                                               static_cast<std::uint32_t>(sizeof(std::uint64_t)));
+                const auto observed_pointer = read_trace_pointer(memory_view, *address);
+                if (!source || !observed_pointer) {
+                    mark_invocation_unsupported(
+                        active, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                           "A caller-written pointer field in a mock-return object could not be read "
+                                           "or assigned a bounded source object.",
+                                           "Keep the pointer slot inside a captured mock-return allocation."));
+                    continue;
+                }
+                std::optional<core::SnapshotObjectReference> final_target;
+                if (*observed_pointer != 0U) {
+                    final_target = normalize_observed_pointer(active, *observed_pointer, 0U);
+                    if (!final_target)
+                        final_target = capture_module_global_pointer_target(active, target, *observed_pointer, 0U);
+                    if (!final_target) {
+                        mark_invocation_unsupported(
+                            active, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                               "A mock-return pointer field targets an object outside the bounded "
+                                               "invocation graph.",
+                                               "Capture the destination through a bounded mock return or module "
+                                               "global before publishing the edge."));
+                        continue;
+                    }
+                }
+                mock_return_pointer_outputs.push_back(core::SnapshotPointerEdge{
+                    .source_object_id = source->object_id,
+                    .source_offset = source->offset,
+                    .target = final_target,
+                });
                 continue;
             }
             std::vector<std::uint8_t> bytes(range.size);
@@ -1855,11 +1931,23 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
             .target = final_target,
         });
     }
+    // A target can link freshly returned objects after their allocation boundary; preserve that final topology too.
+    for (auto& edge : mock_return_pointer_outputs) {
+        const auto existing = std::ranges::find_if(active.snapshot.expected_pointer_edges, [&](const auto& candidate) {
+            return candidate.source_object_id == edge.source_object_id && candidate.source_offset == edge.source_offset;
+        });
+        if (existing == active.snapshot.expected_pointer_edges.end())
+            active.snapshot.expected_pointer_edges.push_back(std::move(edge));
+        else
+            existing->target = std::move(edge.target);
+    }
     // A second actor may change a global after a mocked call; do not emit the stale boundary value as a valid snapshot.
     validate_mock_effects_at_target_exit(active, target, memory_view);
     SnapshotCallbackMemoryView entry_memory_view{*run.memory_cursor, active.entry_boundary.thread_identity,
                                                  active.entry_boundary.position};
     validate_input_memory_stability_at_target_exit(active, target, entry_memory_view, memory_view);
+    // Input-derived final ranges can alias explicit target or mock outputs; coalesce them before validating/serializing.
+    normalize_snapshot_memory_values(active, active.snapshot.expected_outputs);
     if (active.snapshot.hermetic) {
         ObservedInvocationMemory observation{
             .target_runtime_index = target_runtime_index,
@@ -2897,7 +2985,6 @@ struct SnapshotExternalApiAbi {
     frame.supported = true;
     frame.call.callee = identity;
     frame.call.call_ordinal = static_cast<std::uint32_t>(owner.snapshot.mock_calls.size());
-    frame.call.verify_arguments = true;
     frame.call.callee_occurrence = static_cast<std::uint32_t>(std::ranges::count_if(
         owner.snapshot.mock_calls, [&](const core::SnapshotMockCall& prior) { return prior.callee == identity; }));
     frame.call_site_rva = call_site->call_site_rva;
@@ -3012,6 +3099,8 @@ struct SnapshotExternalApiAbi {
         frame.abi.parameter_fingerprints.push_back(argument_abi.type_fingerprint);
         frame.abi.pointer_pointee_sizes.push_back(argument_abi.pointer ? argument_abi.pointee_size : 0U);
     }
+    // The adapter has a concrete Windows x64 ABI for every emitted position; an unknown slot rejects the call above.
+    frame.call.argument_verification.assign(frame.call.arguments.size(), true);
     if (frame.supported)
         capture_mock_pointer_entry_state(owner, frame, memory_view);
     if (!frame.supported) {
@@ -3135,7 +3224,6 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         }
         if (matched_call_site != nullptr) {
             frame.call_site_rva = matched_call_site->call_site_rva;
-            frame.call.verify_arguments = matched_call_site->verify_arguments;
             frame.effect_ranges_by_argument = matched_call_site->effects_by_argument;
             frame.effect_ranges_by_global = matched_call_site->effects_by_global;
             if (matched_call_site->indirect_call) {
@@ -3321,6 +3409,8 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
                 frame.abi.returns_pointer = result_plan->second.kind == SnapshotIndirectResultKind::object_pointer;
             }
         }
+        // A typed callee plan or p-code-proven argument prefix gives each captured slot a comparable ABI value.
+        frame.call.argument_verification.assign(frame.call.arguments.size(), true);
         if (frame.supported)
             capture_mock_pointer_entry_state(owner, frame, memory_view);
     } else if (!try_begin_unanalyzed_indirect_mock_call(run, owner, owner_target, callee_entry, return_address,
@@ -3923,8 +4013,33 @@ void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress
         }
 
         const auto entry = run.entries.find(destination);
-        if (entry == run.entries.end())
+        if (entry == run.entries.end()) {
+            if (has_active_target && !inside_opaque_callee) {
+                auto& owner = active_thread->second.back();
+                const auto& owner_target = run.targets[owner.target_runtime_index];
+                bool destination_inside_owned_body{};
+                if (destination >= owner_target.module_base &&
+                    destination - owner_target.module_base < owner_target.module_size) {
+                    const auto preferred_image_base =
+                        run.preferred_image_bases_by_target[owner_target.request_index];
+                    const auto relative = destination - owner_target.module_base;
+                    if (relative <= std::numeric_limits<std::uint64_t>::max() - preferred_image_base) {
+                        const auto& target = run.request->targets[owner_target.request_index];
+                        destination_inside_owned_body = target.function.body.contains(core::Address{
+                            target.function.key.entry.space, preferred_image_base + relative});
+                    }
+                }
+                // Computed intra-body dispatch remains part of the target path; every destination outside a modeled
+                // body or selected-entry boundary needs an explicit tail mock instead of disappearing from the trace.
+                if (!destination_inside_owned_body)
+                    mark_invocation_unsupported(
+                        owner, diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                                          "TTD observed an indirect transfer outside the selected body with no "
+                                          "validated tail-call boundary.",
+                                          "Refresh the decoded transfer site and resolve its concrete callee ABI."));
+            }
             return;
+        }
         if (run.memory_cursor == nullptr)
             throw std::runtime_error("The process-wide TTD snapshot memory cursor is unavailable.");
         const bool recursive_target_event =
@@ -4039,6 +4154,19 @@ bool __fastcall dynamic_instruction_callback(std::uintptr_t context,
                 std::ranges::find_if(target_runtime.abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
                     return !candidate.tail_call && candidate.indirect_call && candidate.call_site_rva == runtime_rva;
                 });
+            const bool direct_tail_transfer =
+                instruction.flow.kind == core::FlowKind::branch && instruction.flow.target &&
+                instruction.flow.terminal && !instruction.flow.has_fallthrough &&
+                !run.request->targets[target_runtime.request_index].function.body.contains(*instruction.flow.target);
+            if (direct_tail_transfer && tail_call == target_runtime.abi_plan->mock_calls.end()) {
+                mark_invocation_unsupported(
+                    *invocation,
+                    diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                               "TTD executed a direct transfer outside the selected body with no validated tail-call "
+                               "boundary.",
+                               "Refresh the decoded transfer site and resolve its concrete callee ABI."));
+                return false;
+            }
             const bool dynamic_memory_plan = target_runtime.abi_plan->requires_dynamic_memory_plan;
             const auto& position = thread_view->GetPosition();
             const core::SnapshotPosition snapshot_position{static_cast<std::uint64_t>(position.Sequence),

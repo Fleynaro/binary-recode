@@ -108,12 +108,15 @@ namespace {
 /// @param relative_address Module-relative address carried by a module-global provenance root.
 /// @param byte_offset Byte offset from the resolved provenance root.
 /// @param expected_bytes Exact serialized bytes expected at the selected location.
+/// @param call_ordinal Optional mock call ordinal that distinguishes separate returned objects.
 /// @return True when a record with all requested identity, offset, and byte fields exists.
+/// @throws std::exception When a malformed record omits a required root, path, or byte member.
 [[nodiscard]] bool snapshot_has_memory_record(const JsonValue& snapshot, std::string_view collection,
                                               std::string_view root_kind, std::int64_t argument_index,
                                               std::string_view module, std::int64_t relative_address,
                                               std::int64_t byte_offset,
-                                              std::initializer_list<std::int64_t> expected_bytes) {
+                                              std::initializer_list<std::int64_t> expected_bytes,
+                                              std::optional<std::int64_t> call_ordinal = std::nullopt) {
     const auto* records_value = snapshot.find(collection);
     if (records_value == nullptr || !records_value->is_array())
         return false;
@@ -130,6 +133,9 @@ namespace {
         if (root->at("kind").string() != root_kind || root->at("argumentIndex").integer() != argument_index ||
             root->at("module").string() != module || root->at("relativeAddress").integer() != relative_address ||
             path->at("byteOffset").integer() != byte_offset)
+            continue;
+        // Mock-return roots are ordered by call ordinal independently of their callee argument index.
+        if (call_ordinal && root->at("callOrdinal").integer() != *call_ordinal)
             continue;
         if (snapshot_bytes_equal(record.at("bytes"), expected_bytes))
             return true;
@@ -165,6 +171,47 @@ namespace {
             return std::addressof(record);
     }
     return nullptr;
+}
+
+/// Verifies that every captured input byte is preserved at its corresponding final path.
+/// @param snapshot Snapshot JSON object containing entry inputs and final output records.
+/// @return True when each input byte has an equal-valued output byte at the same portable address.
+/// @throws std::exception When a snapshot record is malformed and required JSON members are absent or mistyped.
+[[nodiscard]] bool snapshot_preserves_all_input_bytes(const JsonValue& snapshot) {
+    const auto& inputs = snapshot.at("inputs").array();
+    const auto& outputs = snapshot.at("expectedOutputs").array();
+    if (inputs.empty())
+        return false;
+    for (const auto& input : inputs) {
+        const auto& input_path = input.at("path");
+        const auto& input_bytes = input.at("bytes").array();
+        const auto input_start = static_cast<std::uint64_t>(input_path.at("byteOffset").integer());
+        for (std::size_t index = 0U; index < input_bytes.size(); ++index) {
+            // Guard the address addition because malformed offsets must not wrap into an apparent output match.
+            if (index > (std::numeric_limits<std::uint64_t>::max)() - input_start)
+                return false;
+            const auto offset = input_start + index;
+            bool matched_byte{};
+            for (const auto& output : outputs) {
+                const auto& output_path = output.at("path");
+                // Provenance paths must match before values are compared; equal bytes at unrelated roots prove nothing.
+                if (input_path.at("root").stringify() != output_path.at("root").stringify() ||
+                    input_path.at("steps").stringify() != output_path.at("steps").stringify())
+                    continue;
+                const auto& output_bytes = output.at("bytes").array();
+                const auto output_start = static_cast<std::uint64_t>(output_path.at("byteOffset").integer());
+                if (offset < output_start || offset - output_start >= output_bytes.size())
+                    continue;
+                const auto output_index = static_cast<std::size_t>(offset - output_start);
+                matched_byte = input_bytes[index].integer() == output_bytes[output_index].integer();
+                if (matched_byte)
+                    break;
+            }
+            if (!matched_byte)
+                return false;
+        }
+    }
+    return true;
 }
 
 /// Supplies the snapshot-selected helper identity to the compiled local reimplementation without a fixed fixture RVA.
@@ -431,12 +478,13 @@ private:
 /// Verifies the reusable fixture resolver classifies procedure, global-data, and internal static-data names separately.
 TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     const PdbSymbolResolver fixture_symbols{std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH}};
-    const std::array<std::string_view, 19> function_names{
+    const std::array<std::string_view, 20> function_names{
         "demangle_fixture::Calculator::add", "engine::Entity::~Entity", "engine::Asset::size",
         "engine::ScriptAsset::size", "engine::Entity::update", "callback_mask", "abort_path_two",
         "mutual_alpha", "update_entity", "snapshot_kernel_api", "snapshot_compare_ints", "snapshot_static_qsort",
         "snapshot_nested_leaf", "snapshot_nested_control_flow", "snapshot_pointer_retarget",
-        "snapshot_kernel_filetime", "snapshot_kernel_api_tail", "snapshot_global_write_helper",
+        "snapshot_kernel_filetime", "snapshot_kernel_api_tail", "snapshot_kernel_heap_graph_publish",
+        "snapshot_global_write_helper",
         "snapshot_global_write_caller",
     };
     for (const auto function_name : function_names)
@@ -445,6 +493,7 @@ TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     EXPECT_GT(fixture_symbols.global_rva("engine_selector"), 0U);
     EXPECT_GT(fixture_symbols.global_rva("engine_state"), 0U);
     EXPECT_GT(fixture_symbols.global_rva("snapshot_output_only_global"), 0U);
+    EXPECT_GT(fixture_symbols.global_rva("snapshot_heap_graph_published"), 0U);
     EXPECT_GT(fixture_symbols.data_rva("engine_static_cache"), 0U);
     EXPECT_THROW(static_cast<void>(fixture_symbols.function_rva("engine_state")), std::runtime_error);
     EXPECT_THROW(static_cast<void>(fixture_symbols.global_rva("update_entity")), std::runtime_error);
@@ -2045,14 +2094,16 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     const auto global_write_helper_rva = fixture_symbols.function_rva("snapshot_global_write_helper");
     const auto output_only_global_rva = fixture_symbols.global_rva("snapshot_output_only_global");
     const auto heap_publish_global_rva = fixture_symbols.global_rva("snapshot_heap_published_object");
+    const auto heap_graph_global_rva = fixture_symbols.global_rva("snapshot_heap_graph_published");
     const auto engine_selector_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector"));
     const auto engine_state_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state"));
-    const std::array<std::string_view, 17> requested_targets{
+    const std::array<std::string_view, 18> requested_targets{
         "snapshot_nested_control_flow", "snapshot_static_qsort", "snapshot_kernel_api",
         "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
         "engine::ScriptAsset::size", "mutual_alpha", "update_entity", "snapshot_nested_leaf",
         "snapshot_pointer_retarget", "snapshot_kernel_filetime", "snapshot_kernel_heap_publish",
-        "snapshot_kernel_api_tail", "snapshot_global_write_caller", "snapshot_global_write_helper",
+        "snapshot_kernel_heap_graph_publish", "snapshot_kernel_api_tail", "snapshot_global_write_caller",
+        "snapshot_global_write_helper",
     };
     ASSERT_TRUE(ensure_snapshot_functions_analyzed(requested_targets)) << analysis_error_;
 
@@ -2628,6 +2679,76 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     })) << "No snapshot materialized LocalAlloc's bounded mock-return object and published its final global edge"
         << snapshot_debug_details("snapshot_kernel_heap_publish");
 
+    // Separate LocalAlloc calls must become distinct graph nodes, and the caller's pointer store must survive as a
+    // final edge between those nodes instead of raw process-address bytes.
+    failure_phase = "matching snapshot_kernel_heap_graph_publish snapshot";
+    std::string heap_graph_mismatch;
+    EXPECT_TRUE(has_matching_snapshot("snapshot_kernel_heap_graph_publish", [&](const JsonValue& snapshot) {
+        const auto reject = [&](std::string_view reason) {
+            heap_graph_mismatch = reason;
+            return false;
+        };
+        const auto* calls_value = snapshot.find("mockCalls");
+        const auto* objects_value = snapshot.find("objects");
+        const auto* final_edges_value = snapshot.find("expectedPointerEdges");
+        if (calls_value == nullptr || !calls_value->is_array() || calls_value->array().size() != 2U ||
+            objects_value == nullptr || !objects_value->is_array() || final_edges_value == nullptr ||
+            !final_edges_value->is_array())
+            return reject("expected exactly two mock calls, an object list, and final pointer edges");
+        std::array<std::int64_t, 2U> allocated_object_ids{};
+        for (std::size_t ordinal = 0U; ordinal < calls_value->array().size(); ++ordinal) {
+            const auto& call = calls_value->array()[ordinal];
+            const auto* result = call.find("result");
+            if (call.at("callOrdinal").integer() != static_cast<std::int64_t>(ordinal) || result == nullptr ||
+                !result->is_object() || result->at("kind").string() != "object_pointer" ||
+                !result->at("object").is_object())
+                return reject("a LocalAlloc result is missing or has an unexpected call ordinal");
+            allocated_object_ids[ordinal] = result->at("object").at("objectId").integer();
+        }
+        if (allocated_object_ids[0] == allocated_object_ids[1])
+            return reject("the two LocalAlloc calls resolved to the same snapshot object");
+        const auto global_object = std::ranges::find_if(objects_value->array(), [&](const JsonValue& object) {
+            const auto* aliases = object.find("aliases");
+            return aliases != nullptr && aliases->is_array() &&
+                   std::ranges::any_of(aliases->array(), [&](const JsonValue& alias) {
+                       const auto& root = alias.at("root");
+                       return root.at("kind").string() == "module_global" &&
+                              root.at("module").string() == fixture_module &&
+                              root.at("relativeAddress").integer() ==
+                                  static_cast<std::int64_t>(heap_graph_global_rva);
+                    });
+        });
+        if (global_object == objects_value->array().end())
+            return reject("the published module global has no materialized snapshot object");
+        const auto root_publish_edge = std::ranges::find_if(
+            final_edges_value->array(), [&](const JsonValue& edge) {
+                const auto& target = edge.at("target");
+                return edge.at("sourceObjectId").integer() == global_object->at("objectId").integer() &&
+                       edge.at("sourceOffset").integer() == 0 && target.is_object() &&
+                       target.at("objectId").integer() == allocated_object_ids[0];
+            });
+        const auto linked_child_edge = std::ranges::find_if(
+            final_edges_value->array(), [&](const JsonValue& edge) {
+                const auto& target = edge.at("target");
+                return edge.at("sourceObjectId").integer() == allocated_object_ids[0] &&
+                       edge.at("sourceOffset").integer() == 8 && target.is_object() &&
+                       target.at("objectId").integer() == allocated_object_ids[1];
+            });
+        if (root_publish_edge == final_edges_value->array().end())
+            return reject("the module global's final pointer does not target the first allocation");
+        if (linked_child_edge == final_edges_value->array().end())
+            return reject("the first allocation's final next pointer does not target the second allocation");
+        if (!snapshot_has_memory_record(snapshot, "expectedOutputs", "mock_return", 0, "", 0, 0,
+                                        {0x35, 0x01, 0, 0}, 0))
+            return reject("the first LocalAlloc object is missing its expected payload bytes");
+        if (!snapshot_has_memory_record(snapshot, "expectedOutputs", "mock_return", 0, "", 0, 0,
+                                        {0x46, 0x02, 0, 0}, 1))
+            return reject("the second LocalAlloc object is missing its expected payload bytes");
+        return true;
+    })) << "No snapshot retained both allocated nodes, their portable link, and caller-written payloads; matcher: "
+         << heap_graph_mismatch
+         << snapshot_debug_details("snapshot_kernel_heap_graph_publish");
+
     // A terminal indirect transfer must retain its real external destination and delegated return value.
     failure_phase = "matching snapshot_kernel_api_tail snapshot";
     EXPECT_TRUE(has_matching_snapshot("snapshot_kernel_api_tail", [&](const JsonValue& snapshot) {
@@ -2810,7 +2931,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             !snapshot.at("mockCalls").array().empty() || entry_edges.empty() ||
             final_edges.size() != entry_edges.size() ||
             snapshot.at("objects").array().size() < 3U ||
-            !snapshot.at("expectedOutputs").array().empty() ||
+            !snapshot_preserves_all_input_bytes(snapshot) ||
             !snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {60, 0, 0, 0}))
             return false;
         return std::ranges::any_of(entry_edges, [&](const JsonValue& entry_edge) {
@@ -2844,12 +2965,18 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
             arguments[1].at("typeFingerprint").string() != "type.int4" || objects.size() < 3U ||
             mock_calls.size() != 2U || function_pointers.size() != 2U ||
             snapshot.at("abi").at("callingConvention").string() != "windows-x64" ||
-            snapshot.at("invocation").at("completion").string() != "normal_return" ||
+                snapshot.at("invocation").at("completion").string() != "normal_return" ||
             !snapshot.at("invocation").at("hermetic").boolean() || !snapshot.at("diagnostics").array().empty())
             return false;
         for (std::size_t ordinal = 0U; ordinal < mock_calls.size(); ++ordinal) {
             const auto& mock = mock_calls[ordinal];
             const auto& function_pointer = function_pointers[ordinal];
+            const auto& recorded_arguments = mock.at("arguments").array();
+            const auto& argument_verification = mock.at("argumentVerification").array();
+            if (argument_verification.size() != recorded_arguments.size() ||
+                std::ranges::any_of(argument_verification,
+                                    [](const JsonValue& verified) { return !verified.is_boolean() || !verified.boolean(); }))
+                return false;
             if (mock.at("callOrdinal").integer() != static_cast<std::int64_t>(ordinal) ||
                 mock.at("callee").at("module").string() != fixture_module ||
                 function_pointer.at("target").at("module").string() != mock.at("callee").at("module").string() ||

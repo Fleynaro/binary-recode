@@ -256,9 +256,11 @@ struct SnapshotMockCall {
     std::uint32_t callee_occurrence{};
     /// Optional original trace callsite address kept for diagnostics only.
     std::optional<std::uint64_t> diagnostic_callsite_address;
-    /// Normalized callee arguments used as optional compatibility checks.
+    /// Normalized callee arguments observed at the call boundary.
     std::vector<SnapshotValue> arguments;
-    /// Whether replay can compare the source call's arguments with the captured callee-entry values.
+    /// Per-position ABI observability; runnable records require one verified entry for every argument.
+    std::vector<bool> argument_verification;
+    /// Legacy all-or-none argument validation flag retained for older schema-v1 readers.
     bool verify_arguments{true};
     /// Return value made available immediately when the mock is dispatched.
     std::optional<SnapshotValue> result;
@@ -293,7 +295,7 @@ struct FunctionTestSnapshot {
     /// Major schema version; incompatible required fields use a new major number.
     std::uint16_t schema_major{1U};
     /// Minor schema version for backward-compatible optional additions.
-    std::uint16_t schema_minor{2U};
+    std::uint16_t schema_minor{3U};
     /// Sanitized trace identity used only for provenance, never for replay addressing.
     std::string trace_identity;
     /// Stable identity of the tested function.
@@ -469,6 +471,12 @@ struct FunctionTestSnapshot {
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Snapshot mock call identity or order is invalid",
                                                "Regenerate the snapshot with stable, unique call ordinals."));
+        if (!call.verify_arguments || call.argument_verification.size() != call.arguments.size() ||
+            std::ranges::any_of(call.argument_verification, [](bool verified) { return !verified; }))
+            return std::unexpected(Error::make(
+                DiagnosticCode::unsupported,
+                "Snapshot mock call contains ABI argument positions that cannot be verified safely",
+                "Regenerate the snapshot with a resolved callee prototype and a matching edited call signature."));
         if (call.completion == SnapshotCompletionKind::unsupported_termination)
             return std::unexpected(
                 Error::make(DiagnosticCode::unsupported, "Snapshot contains an unsupported external call completion",
