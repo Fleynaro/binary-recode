@@ -45,6 +45,7 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   evidence. A later `code_added` event reruns the analysis against the completed listing. Missing instructions outside
   executable memory remain boundary evidence. Ghidra evaluates a populated listing in its analyzer pass; the native
   rule avoids a false positive observed when the analyzer runs before neighboring code is decoded.
+- **Partial scheduling adaptation:** the native analyzer retains the post-call instruction paths that justified its own heuristic no-return flags. On later events it rechecks those witnesses against current call-flow state and invalidates a witness when it crosses a different call that has since become terminal. If too few independent witnesses remain and target-only propagation does not support the flag, the analyzer removes its own no-return mark, clears its `CALL_RETURN` overrides, and rebuilds callers. Calls to the candidate itself are ignored during this replay so an inference cannot invalidate its own evidence. Known-name, external-symbol, and non-fall-through call-fixup decisions remain authoritative. Ghidra normally evaluates a more complete listing; this native replay adapts the same evidence rule to staged decoding while preserving direct `INT3` evidence rather than requiring a reachable `RET`.
 - **Complete within the shared reference model:** incoming call references into post-call instructions count as
   suspicious, as do data references when the call has no function owner or the source is earlier in the same calling
   function. P-code `LOAD` and `STORE` relations now retain separate read and write access, duplicate evidence merges to
@@ -66,7 +67,7 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   a synthetic `INT3` after 300 one-byte instructions, read/write/unspecified access behavior for an unowned call with a
   post-call data relation, and rejection of an unrelated-function write reference. A direct simple-block regression
   verifies that an unreachable `RET` is ignored and becomes disqualifying when connected; another test verifies a
-  missing fall-through instruction in executable memory does not prematurely mark its target. The reference PE fixtures and their Ghidra reports live in
+  missing fall-through instruction in executable memory does not prematurely mark its target, and a multi-call fixture verifies that a later terminal call retracts only stale evidence paths and restores the returning caller. The PDB-backed oracle fixture checks `__vcrt_getptd` at [../tests/analyzer_global_integration_tests.cppm](../tests/analyzer_global_integration_tests.cppm); selected report regeneration checks its RPC-visible range and flag in [../../../runtime/rpc/tests/backend_service_integration_tests.cppm](../../../runtime/rpc/tests/backend_service_integration_tests.cppm). The reference PE fixtures and their Ghidra reports live in
   [`../non_returning_functions_known/tests/data/`](../non_returning_functions_known/tests/data/) and
   [`../non_returning_functions_discovered/tests/data/`](../non_returning_functions_discovered/tests/data/).
 

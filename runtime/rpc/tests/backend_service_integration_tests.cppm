@@ -2865,6 +2865,20 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         return address == "0x140002292" || address == "0x140002578";
     }));
 
+    // Re-request the previously false-positive CRT helper through the explicit selector so this RPC path verifies
+    // the corrected no-return flag and its returning instruction body against the oracle-backed function entry.
+    const auto getptd = std::ranges::find_if(qsort_report, [](const JsonValue& report) {
+        return report.at("entryAddress").string() == "0x1400070E8";
+    });
+    ASSERT_NE(getptd, qsort_report.end());
+    const auto getptd_selected = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue::Array{getptd->at("functionId")}}}));
+    ASSERT_EQ(getptd_selected.at("generatedFunctionCount").integer(), 1) << getptd_selected.stringify();
+    ASSERT_EQ(getptd_selected.at("reports").array().size(), 1U);
+    const auto& getptd_markdown = getptd_selected.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(getptd_markdown.find("- **Body ranges:** `0x1400070E8-0x1400070FF`"), std::string::npos);
+    EXPECT_NE(getptd_markdown.find("- **No return:** `false`"), std::string::npos);
+
     // Re-request only abort's affected call chain so the regression checks the RPC selector path and its oracle-visible
     // boundaries after no-return analysis has repaired previously truncated callers.
     const std::array<std::string_view, 4> abort_chain_addresses{

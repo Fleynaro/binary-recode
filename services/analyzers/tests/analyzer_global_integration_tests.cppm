@@ -5,6 +5,7 @@ module;
 export module analyzer_global_integration_tests;
 
 import analyzer_test_support;
+import analyzer_non_returning_functions;
 import std;
 
 namespace recode::analyzer::tests {
@@ -77,6 +78,18 @@ void configure_complete_pipeline(AnalysisContext& context) {
     options.pdb_path.clear();
     options.pdb_universal = false;
     options.pdb_msdia = false;
+}
+
+/// Loads the PDB-backed executable used by the complete function-report integration test.
+/// @return A fresh AMD64 analysis context for the checked-in analyzer integration image.
+[[nodiscard]] AnalysisContext load_report_fixture() {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(path);
+    if (!image) {
+        throw std::runtime_error(image.error().message);
+    }
+    return AnalysisContext(std::move(*image), "x86-64.sla");
 }
 
 /// Returns the native spelling used in stable reference fingerprints.
@@ -428,6 +441,38 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_EQ(fingerprint(context), before_repeat);
     EXPECT_TRUE(has_unique_references(context));
     EXPECT_FALSE(has_overlapping_functions(context));
+}
+
+/// Verifies the real CRT conditional abort path keeps its reachable return edge during no-return inference.
+TEST(AnalyzerGlobalIntegrationTest, GetptdReturningPathDoesNotBecomeNoReturn) {
+    auto context = load_report_fixture();
+    configure_complete_pipeline(context);
+    auto pdb_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                    "test_analyzers_integration.pdb";
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    context.options().pdb_path = pdb_path;
+    context.options().pdb_universal = true;
+
+    AutoAnalysisManager manager(context);
+    manager.register_builtin_analyzers();
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << std::accumulate(
+        result.errors.begin(), result.errors.end(), std::string{},
+        [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
+    EXPECT_TRUE(result.errors.empty());
+
+    constexpr Address getptd_entry = 0x1400070E8ULL;
+    ASSERT_NE(context.function_at(getptd_entry), nullptr);
+    const auto& getptd = *context.function_at(getptd_entry);
+
+    // The CRT implementation returns on the non-null result of __vcrt_getptd_noexit and calls abort only on the
+    // alternate null branch. Its callers also reach no-return terminate calls before padding traps; those traps must
+    // not be attributed to the earlier getptd call.
+    const auto return_instruction = context.instructions().find(0x1400070FAULL);
+    ASSERT_NE(return_instruction, context.instructions().end());
+    EXPECT_EQ(return_instruction->second.instruction.flow.kind, sleigh_runtime::FlowKind::return_op);
+    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, getptd));
+    EXPECT_FALSE(getptd.no_return);
 }
 
 } // namespace

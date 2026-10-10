@@ -279,27 +279,27 @@
 | 182 | `memset` | `0x140005C80` | 110 | 658 | [`FUN_140005C80.md`](FUN_140005C80.md) |
 | 183 | `__DestructExceptionObject` | `0x140006008` | 33 | 169 | [`FUN_140006008.md`](FUN_140006008.md) |
 | 184 | `_CallMemberFunction0` | `0x140006078` | 1 | 1 | [`FUN_140006078.md`](FUN_140006078.md) |
-| 185 | `FUN_14000607C` | `0x14000607C` | 4 | 16 | [`FUN_14000607C.md`](FUN_14000607C.md) |
+| 185 | `_IsExceptionObjectToBeDestroyed` | `0x14000607C` | 17 | 76 | [`FUN_14000607C.md`](FUN_14000607C.md) |
 | 186 | `__AdjustPointer` | `0x1400060AC` | 11 | 60 | [`FUN_1400060AC.md`](FUN_1400060AC.md) |
-| 187 | `FUN_1400060D0` | `0x1400060D0` | 19 | 90 | [`FUN_1400060D0.md`](FUN_1400060D0.md) |
+| 187 | `FUN_1400060D0` | `0x1400060D0` | 28 | 138 | [`FUN_1400060D0.md`](FUN_1400060D0.md) |
 | 188 | `FUN_140006138` | `0x140006138` | 2 | 12 | [`FUN_140006138.md`](FUN_140006138.md) |
 | 189 | `__C_specific_handler` | `0x140006144` | 144 | 670 | [`FUN_140006144.md`](FUN_140006144.md) |
-| 190 | `_CallSETranslator<__FrameHandler3>` | `0x14000633C` | 12 | 50 | [`FUN_14000633C.md`](FUN_14000633C.md) |
-| 191 | `__FrameHandler3::CatchTryBlock` | `0x140006390` | 20 | 81 | [`FUN_140006390.md`](FUN_140006390.md) |
+| 190 | `_CallSETranslator<__FrameHandler3>` | `0x14000633C` | 22 | 86 | [`FUN_14000633C.md`](FUN_14000633C.md) |
+| 191 | `__FrameHandler3::CatchTryBlock` | `0x140006390` | 31 | 142 | [`FUN_140006390.md`](FUN_140006390.md) |
 | 192 | `__FrameHandler3::ExecutionInCatch` | `0x1400063F4` | 14 | 51 | [`FUN_1400063F4.md`](FUN_1400063F4.md) |
-| 193 | `__FrameHandler3::FrameUnwindToEmptyState` | `0x140006420` | 24 | 69 | [`FUN_140006420.md`](FUN_140006420.md) |
+| 193 | `?FrameUnwindToEmptyState@__FrameHandler3@@SAXPEA_KPEAU_xDISPATCHER_CONTEXT@@PEBU_s_FuncInfo@@@Z` | `0x140006420` | 29 | 91 | [`FUN_140006420.md`](FUN_140006420.md) |
 | 194 | `__FrameHandler3::GetEstablisherFrame` | `0x140006484` | 66 | 288 | [`FUN_140006484.md`](FUN_140006484.md) |
 | 195 | `__FrameHandler3::GetRangeOfTrysToCheck` | `0x140006550` | 96 | 420 | [`FUN_140006550.md`](FUN_140006550.md) |
 | 196 | `__FrameHandler3::UnwindNestedFrames` | `0x140006690` | 59 | 232 | [`FUN_140006690.md`](FUN_140006690.md) |
-| 197 | `FUN_140006794` | `0x140006794` | 5 | 18 | [`FUN_140006794.md`](FUN_140006794.md) |
-| 198 | `_FindAndUnlinkFrame` | `0x1400067D0` | 5 | 19 | [`FUN_1400067D0.md`](FUN_1400067D0.md) |
-| 199 | `FUN_140006824` | `0x140006824` | 2 | 12 | [`FUN_140006824.md`](FUN_140006824.md) |
-| 200 | `FUN_140006838` | `0x140006838` | 2 | 12 | [`FUN_140006838.md`](FUN_140006838.md) |
-| 201 | `FUN_14000684C` | `0x14000684C` | 4 | 16 | [`FUN_14000684C.md`](FUN_14000684C.md) |
-| 202 | `_SetThrowImageBase` | `0x140006864` | 4 | 16 | [`FUN_140006864.md`](FUN_140006864.md) |
-| 203 | `FUN_14000687C` | `0x14000687C` | 12 | 34 | [`FUN_14000687C.md`](FUN_14000687C.md) |
+| 197 | `_CreateFrameInfo` | `0x140006794` | 18 | 75 | [`FUN_140006794.md`](FUN_140006794.md) |
+| 198 | `_FindAndUnlinkFrame` | `0x1400067D0` | 25 | 103 | [`FUN_1400067D0.md`](FUN_1400067D0.md) |
+| 199 | `FUN_140006824` | `0x140006824` | 5 | 27 | [`FUN_140006824.md`](FUN_140006824.md) |
+| 200 | `FUN_140006838` | `0x140006838` | 5 | 27 | [`FUN_140006838.md`](FUN_140006838.md) |
+| 201 | `FUN_14000684C` | `0x14000684C` | 8 | 35 | [`FUN_14000684C.md`](FUN_14000684C.md) |
+| 202 | `_SetThrowImageBase` | `0x140006864` | 8 | 35 | [`FUN_140006864.md`](FUN_140006864.md) |
+| 203 | `FUN_14000687C` | `0x14000687C` | 36 | 123 | [`FUN_14000687C.md`](FUN_14000687C.md) |
 | 204 | `FUN_140006920` | `0x140006920` | 68 | 565 | [`FUN_140006920.md`](FUN_140006920.md) |
-| 205 | `__C_specific_handler_noexcept` | `0x1400069E8` | 17 | 79 | [`FUN_1400069E8.md`](FUN_1400069E8.md) |
+| 205 | `__C_specific_handler_noexcept` | `0x1400069E8` | 21 | 91 | [`FUN_1400069E8.md`](FUN_1400069E8.md) |
 | 206 | `FUN_140006A50` | `0x140006A50` | 9 | 37 | [`FUN_140006A50.md`](FUN_140006A50.md) |
 | 207 | `FUN_140006A70` | `0x140006A70` | 204 | 1156 | [`FUN_140006A70.md`](FUN_140006A70.md) |
 | 208 | `FUN_1400070E8` | `0x1400070E8` | 7 | 37 | [`FUN_1400070E8.md`](FUN_1400070E8.md) |
@@ -314,13 +314,13 @@
 | 217 | `__FrameHandler3::SetUnwindTryBlock` | `0x1400072AC` | 17 | 72 | [`FUN_1400072AC.md`](FUN_1400072AC.md) |
 | 218 | `__FrameHandler3::StateFromControlPc` | `0x1400072E8` | 2 | 3 | [`FUN_1400072E8.md`](FUN_1400072E8.md) |
 | 219 | `__FrameHandler3::StateFromIp` | `0x1400072F0` | 33 | 165 | [`FUN_1400072F0.md`](FUN_1400072F0.md) |
-| 220 | `BuildCatchObjectHelperInternal<__FrameHandler3>` | `0x140007358` | 133 | 573 | [`FUN_140007358.md`](FUN_140007358.md) |
-| 221 | `BuildCatchObjectInternal<__FrameHandler3>` | `0x140007558` | 50 | 178 | [`FUN_140007558.md`](FUN_140007558.md) |
-| 222 | `CatchIt<__FrameHandler3>` | `0x140007618` | 33 | 87 | [`FUN_140007618.md`](FUN_140007618.md) |
-| 223 | `FindHandler<__FrameHandler3>` | `0x1400076EC` | 178 | 881 | [`FUN_1400076EC.md`](FUN_1400076EC.md) |
-| 224 | `FindHandlerForForeignException<__FrameHandler3>` | `0x140007BC4` | 29 | 103 | [`FUN_140007BC4.md`](FUN_140007BC4.md) |
-| 225 | `TypeMatchHelper<__FrameHandler3>` | `0x140007DE0` | 23 | 86 | [`FUN_140007DE0.md`](FUN_140007DE0.md) |
-| 226 | `__InternalCxxFrameHandler<__FrameHandler3>` | `0x140007F20` | 14 | 36 | [`FUN_140007F20.md`](FUN_140007F20.md) |
+| 220 | `BuildCatchObjectHelperInternal<__FrameHandler3>` | `0x140007358` | 145 | 609 | [`FUN_140007358.md`](FUN_140007358.md) |
+| 221 | `BuildCatchObjectInternal<__FrameHandler3>` | `0x140007558` | 54 | 202 | [`FUN_140007558.md`](FUN_140007558.md) |
+| 222 | `CatchIt<__FrameHandler3>` | `0x140007618` | 58 | 175 | [`FUN_140007618.md`](FUN_140007618.md) |
+| 223 | `FindHandler<__FrameHandler3>` | `0x1400076EC` | 311 | 1426 | [`FUN_1400076EC.md`](FUN_1400076EC.md) |
+| 224 | `FindHandlerForForeignException<__FrameHandler3>` | `0x140007BC4` | 143 | 660 | [`FUN_140007BC4.md`](FUN_140007BC4.md) |
+| 225 | `TypeMatchHelper<__FrameHandler3>` | `0x140007DE0` | 99 | 430 | [`FUN_140007DE0.md`](FUN_140007DE0.md) |
+| 226 | `__InternalCxxFrameHandler<__FrameHandler3>` | `0x140007F20` | 143 | 632 | [`FUN_140007F20.md`](FUN_140007F20.md) |
 | 227 | `__InternalCxxFrameHandlerWrapper<__FrameHandler3>` | `0x140008158` | 1 | 1 | [`FUN_140008158.md`](FUN_140008158.md) |
 | 228 | `std::bad_exception::bad_exception` | `0x140008160` | 17 | 50 | [`FUN_140008160.md`](FUN_140008160.md) |
 | 229 | `std::bad_exception::bad_exception` | `0x14000819C` | 7 | 26 | [`FUN_14000819C.md`](FUN_14000819C.md) |
@@ -328,12 +328,12 @@
 | 231 | `std::bad_exception::~bad_exception` | `0x1400081F0` | 4 | 13 | [`FUN_1400081F0.md`](FUN_1400081F0.md) |
 | 232 | `std::bad_exception::`scalar deleting destructor'` | `0x140008204` | 19 | 68 | [`FUN_140008204.md`](FUN_140008204.md) |
 | 233 | `std::exception::`scalar deleting destructor'` | `0x140008248` | 19 | 68 | [`FUN_140008248.md`](FUN_140008248.md) |
-| 234 | `__FrameHandler3::CxxCallCatchBlock` | `0x14000828C` | 15 | 92 | [`FUN_14000828C.md`](FUN_14000828C.md) |
-| 235 | `ExFilterRethrow` | `0x140008478` | 38 | 214 | [`FUN_140008478.md`](FUN_140008478.md) |
-| 236 | `__FrameHandler3::FrameUnwindToState` | `0x140008500` | 16 | 47 | [`FUN_140008500.md`](FUN_140008500.md) |
+| 234 | `__FrameHandler3::CxxCallCatchBlock` | `0x14000828C` | 93 | 364 | [`FUN_14000828C.md`](FUN_14000828C.md) |
+| 235 | `?ExFilterRethrow@@YAHPEAU_EXCEPTION_POINTERS@@PEAUEHExceptionRecord@@PEAH@Z` | `0x140008478` | 42 | 222 | [`FUN_140008478.md`](FUN_140008478.md) |
+| 236 | `__FrameHandler3::FrameUnwindToState` | `0x140008500` | 104 | 414 | [`FUN_140008500.md`](FUN_140008500.md) |
 | 237 | `?GetHandlerSearchState@__FrameHandler3@@SAHPEA_KPEAU_xDISPATCHER_CONTEXT@@PEBU_s_FuncInfo@@@Z` | `0x14000868C` | 44 | 109 | [`FUN_14000868C.md`](FUN_14000868C.md) |
-| 238 | `IsInExceptionSpec` | `0x140008724` | 30 | 126 | [`FUN_140008724.md`](FUN_140008724.md) |
-| 239 | `Is_bad_exception_allowed` | `0x140008814` | 18 | 93 | [`FUN_140008814.md`](FUN_140008814.md) |
+| 238 | `IsInExceptionSpec` | `0x140008724` | 69 | 295 | [`FUN_140008724.md`](FUN_140008724.md) |
+| 239 | `Is_bad_exception_allowed` | `0x140008814` | 41 | 212 | [`FUN_140008814.md`](FUN_140008814.md) |
 | 240 | `_CallMemberFunction1` | `0x14000889C` | 3 | 3 | [`FUN_14000889C.md`](FUN_14000889C.md) |
 | 241 | `_CallMemberFunction2` | `0x1400088A8` | 5 | 6 | [`FUN_1400088A8.md`](FUN_1400088A8.md) |
 | 242 | `std::exception::what` | `0x1400088B8` | 4 | 23 | [`FUN_1400088B8.md`](FUN_1400088B8.md) |
@@ -430,12 +430,12 @@
 | 333 | ``__crt_seh_guarded_call<int>::operator()<<lambda_7777bce6b2f8c936911f934f8298dc43>,<lambda_f03950bc5685219e0bcd2087efbe011e> &,<lambda_3883c3dff614d5e0c5f61bb1ac94921c> >'::`1'::fin$0` | `0x14000B60C` | 8 | 33 | [`FUN_14000B60C.md`](FUN_14000B60C.md) |
 | 334 | `_query_new_handler$fin$0` | `0x14000B630` | 7 | 37 | [`FUN_14000B630.md`](FUN_14000B630.md) |
 | 335 | `_set_new_handler$fin$0` | `0x14000B646` | 7 | 37 | [`FUN_14000B646.md`](FUN_14000B646.md) |
-| 336 | `__DestructExceptionObject$filt$0` | `0x14000B65C` | 33 | 155 | [`FUN_14000B65C.md`](FUN_14000B65C.md) |
-| 337 | ``_CallSETranslator<__FrameHandler3>'::`1'::filt$0` | `0x14000B6F2` | 8 | 28 | [`FUN_14000B6F2.md`](FUN_14000B6F2.md) |
+| 336 | `__DestructExceptionObject$filt$0` | `0x14000B65C` | 40 | 176 | [`FUN_14000B65C.md`](FUN_14000B65C.md) |
+| 337 | ``_CallSETranslator<__FrameHandler3>'::`1'::filt$0` | `0x14000B6F2` | 39 | 160 | [`FUN_14000B6F2.md`](FUN_14000B6F2.md) |
 | 338 | ``__FrameHandler3::CxxCallCatchBlock'::`1'::filt$0` | `0x14000B795` | 11 | 40 | [`FUN_14000B795.md`](FUN_14000B795.md) |
-| 339 | ``__FrameHandler3::CxxCallCatchBlock'::`1'::fin$1` | `0x14000B7BA` | 6 | 22 | [`FUN_14000B7BA.md`](FUN_14000B7BA.md) |
+| 339 | ``__FrameHandler3::CxxCallCatchBlock'::`1'::fin$1` | `0x14000B7BA` | 37 | 165 | [`FUN_14000B7BA.md`](FUN_14000B7BA.md) |
 | 340 | ``__FrameHandler3::FrameUnwindToState'::`1'::filt$0` | `0x14000B840` | 8 | 32 | [`FUN_14000B840.md`](FUN_14000B840.md) |
-| 341 | ``__FrameHandler3::FrameUnwindToState'::`1'::fin$1` | `0x14000B856` | 4 | 16 | [`FUN_14000B856.md`](FUN_14000B856.md) |
+| 341 | ``__FrameHandler3::FrameUnwindToState'::`1'::fin$1` | `0x14000B856` | 11 | 65 | [`FUN_14000B856.md`](FUN_14000B856.md) |
 | 342 | `_IsNonwritableInCurrentImage$filt$0` | `0x14000B880` | 11 | 55 | [`FUN_14000B880.md`](FUN_14000B880.md) |
 | 343 | `_fcloseall$fin$0` | `0x14000B8A0` | 7 | 28 | [`FUN_14000B8A0.md`](FUN_14000B8A0.md) |
 | 344 | ``__crt_seh_guarded_call<void>::operator()<<lambda_842d9ff0dc9ef11c61343bbaebe7f885>,<lambda_c5860995281e5c4ce005b3de8f5874ee> &,<lambda_d90129c13df834fdcbf8d2b88dafcf2d> >'::`1'::fin$0` | `0x14000B8B9` | 8 | 32 | [`FUN_14000B8B9.md`](FUN_14000B8B9.md) |
@@ -445,8 +445,8 @@
 | 348 | `_write_internal$fin$0` | `0x14000B923` | 7 | 31 | [`FUN_14000B923.md`](FUN_14000B923.md) |
 | 349 | ``__crt_seh_guarded_call<int>::operator()<<lambda_ad8af0d99a0adf03d037d7dffe354bb5>,<lambda_c9ba49e555ba839a7b07aa3fbecb7617> &,<lambda_2f1ebd5d68526518146ae959c9e734c8> >'::`1'::fin$0` | `0x14000B93A` | 8 | 33 | [`FUN_14000B93A.md`](FUN_14000B93A.md) |
 
-- Original instructions across these reports: `10039`
-- P-code operations across these reports: `45993`
+- Original instructions across these reports: `10963`
+- P-code operations across these reports: `50000`
 - Call-relationship links to functions outside this generated report set are marked as not included.
 - Native call rows include resolved local direct calls; unresolved indirect calls are omitted.
 - The function Markdown is generated by the native backend and is intended for direct comparison with the corresponding PyGhidra oracle files.

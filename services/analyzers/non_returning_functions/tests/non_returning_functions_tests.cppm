@@ -195,6 +195,135 @@ TEST(AnalyzerPipelineTest, DiscoversNoReturnFromIndicatorBeyondFormerScanLimit) 
     EXPECT_EQ(context.references().front().flow_override, FlowOverride::call_return);
 }
 
+/// Prevents an INT3 after a known no-return call from being counted as evidence for an earlier returning call.
+TEST(AnalyzerPipelineTest, StopsFallthroughEvidenceAtKnownNoReturnCall) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address candidate = 0x140010000;
+    constexpr Address known_no_return = 0x140010080;
+    constexpr Address first_caller = 0x140010100;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(candidate, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(candidate, "returning_candidate"));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(known_no_return, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(known_no_return, "known_no_return_target"));
+    ASSERT_TRUE(context.set_function_no_return(known_no_return, true));
+
+    for (std::size_t index = 0; index < 3U; ++index) {
+        const Address caller = first_caller + static_cast<Address>(index * 0x20U);
+        const Address outer_call = caller;
+        const Address middle_instruction = outer_call + 5U;
+        const Address no_return_call = middle_instruction + 1U;
+        const Address trap = no_return_call + 5U;
+
+        auto outer_call_instruction =
+            synthetic_instruction(outer_call, sleigh_runtime::FlowKind::call, candidate, true, false);
+        outer_call_instruction.length = 5U;
+        ASSERT_TRUE(context.define_instruction(std::move(outer_call_instruction)));
+        ASSERT_TRUE(context.add_reference(Reference{outer_call, candidate, ReferenceKind::unconditional_call,
+                                                    std::nullopt, middle_instruction, FlowOverride::none, false}));
+        ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+            middle_instruction, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+        auto no_return_call_instruction =
+            synthetic_instruction(no_return_call, sleigh_runtime::FlowKind::call, known_no_return, true, false);
+        no_return_call_instruction.length = 5U;
+        ASSERT_TRUE(context.define_instruction(std::move(no_return_call_instruction)));
+        ASSERT_TRUE(context.add_reference(Reference{no_return_call, known_no_return, ReferenceKind::unconditional_call,
+                                                    std::nullopt, trap, FlowOverride::none, false}));
+        ASSERT_TRUE(context.set_flow_override(no_return_call, FlowOverride::call_return, known_no_return));
+        auto breakpoint = synthetic_instruction(trap, sleigh_runtime::FlowKind::none, std::nullopt, false, true);
+        breakpoint.mnemonic = "INT3";
+        breakpoint.assembly = "int3";
+        ASSERT_TRUE(context.define_instruction(std::move(breakpoint)));
+        ASSERT_TRUE(context.create_function(caller, "caller_with_unreachable_trap"));
+    }
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 3U;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // Each outer call returns normally before an independent no-return call; its later trap cannot prove otherwise.
+    ASSERT_NE(context.function_at(candidate), nullptr);
+    EXPECT_FALSE(context.function_at(candidate)->no_return);
+    EXPECT_EQ(std::count_if(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+                  return reference.target == candidate && reference.flow_override == FlowOverride::none;
+              }),
+              3);
+}
+
+/// Verifies a heuristic mark is revoked when a later no-return call makes all recorded padding paths unreachable.
+TEST(AnalyzerPipelineTest, RetractsNoReturnWhenLaterTerminalCallsInvalidateEvidence) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address target = 0x140010000;
+    constexpr Address terminal_target = 0x140010080;
+    constexpr Address first_call = 0x140010100;
+    constexpr Address second_call = first_call + 5U;
+    constexpr Address third_call = second_call + 5U;
+    constexpr Address intervening_instruction = third_call + 5U;
+    constexpr Address terminal_call = intervening_instruction + 1U;
+    constexpr Address breakpoint_address = terminal_call + 5U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "returning_candidate"));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(terminal_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(terminal_target, "later_terminal_target"));
+
+    // Three calls in one caller all appear to return to a shared INT3 until the later target is resolved terminal.
+    for (const Address source : {first_call, second_call, third_call}) {
+        auto instruction = synthetic_instruction(source, sleigh_runtime::FlowKind::call, target, true, false);
+        instruction.length = 5U;
+        ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+        ASSERT_TRUE(context.add_reference(Reference{source, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                    source + 5U, FlowOverride::none, false}));
+    }
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        intervening_instruction, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+    auto terminal_instruction =
+        synthetic_instruction(terminal_call, sleigh_runtime::FlowKind::call, terminal_target, true, false);
+    terminal_instruction.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(terminal_instruction)));
+    ASSERT_TRUE(context.add_reference(Reference{terminal_call, terminal_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, breakpoint_address, FlowOverride::none, false}));
+    auto breakpoint =
+        synthetic_instruction(breakpoint_address, sleigh_runtime::FlowKind::none, std::nullopt, false, true);
+    breakpoint.mnemonic = "INT3";
+    breakpoint.assembly = "int3";
+    ASSERT_TRUE(context.define_instruction(std::move(breakpoint)));
+    ASSERT_TRUE(context.create_function(first_call, "caller_with_later_terminal_call"));
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 3U;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    ASSERT_NE(context.function_at(target), nullptr);
+    ASSERT_TRUE(context.function_at(target)->no_return);
+    EXPECT_EQ(std::count_if(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+                  return reference.target == target && reference.flow_override == FlowOverride::call_return;
+              }),
+              3);
+
+    // Another analyzer later marks the shared call terminal. The remembered paths must be replayed against that
+    // updated flow so the unreachable INT3 bytes no longer justify a flag on the three earlier call sites.
+    ASSERT_TRUE(context.set_function_no_return(terminal_target, true));
+    ASSERT_TRUE(context.set_flow_override(terminal_call, FlowOverride::call_return, terminal_target));
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(context.function_at(target)->no_return);
+    EXPECT_EQ(std::count_if(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+                  return reference.target == target && reference.flow_override == FlowOverride::none;
+              }),
+              3);
+}
+
 /// Verifies an incoming data reference to post-call code is Java-compatible evidence when the call has no owner.
 TEST(AnalyzerPipelineTest, DiscoversNoReturnFromDataReferenceAfterUnownedCall) {
     auto context = load_fixture("non_returning_functions_discovered");

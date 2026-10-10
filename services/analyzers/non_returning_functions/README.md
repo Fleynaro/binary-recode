@@ -37,6 +37,6 @@ unreachable returns in target-only traversal, and combine real fixture evidence
 with a fall-through call-fixup rule; see
 [`tests/non_returning_functions_tests.cppm`](tests/non_returning_functions_tests.cppm).
 The executable-gap regression verifies that a call remains returning while its
-mapped fall-through address has not yet been decoded.
+mapped fall-through address has not yet been decoded. The analyzer retains the post-call paths that support its heuristic marks. When later decoding makes an intermediate call terminal, it invalidates only the witness paths crossing that call; if the remaining independent evidence no longer meets the threshold, it removes the stale inferred flag, restores returning call flow, and rebuilds affected caller bodies. A multi-call unit regression and the fixture check for `__vcrt_getptd` protect this behavior.
 See [`GHIDRA_PORT.md`](GHIDRA_PORT.md) for original-source references and the
 remaining parity limits.
