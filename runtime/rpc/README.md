@@ -264,7 +264,7 @@ reconstruction remains part of event/history storage.
   collapsible caller/callee relationships with address-named report links, and
   decompiled C alongside the report text. Native relationships include resolved
   local direct calls; unresolved indirect calls are omitted. The RPC integration
-  test writes ten example reports and a run summary under
+  test writes a report for every local function and a run summary under
   [`tests/reports/native-function-report-generation`](tests/reports/native-function-report-generation).
 - The `recode-backend` target is composed by the parent runtime CMake file and
   starts both transports: stdin/stdout remains the extension's framed RPC
