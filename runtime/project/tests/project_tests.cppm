@@ -481,6 +481,15 @@ struct UserSelectionReportFacts final {
         }
         return text;
     };
+    /// Expresses each view revision relative to BEFORE so unrelated setup events do not shift the golden report.
+    /// @param revision Absolute revision owned by one pinned project view.
+    /// @return Number of committed revisions since the conflicting-preference snapshot.
+    /// @throws std::logic_error If the supplied snapshot predates the report's BEFORE view.
+    const auto revision_offset = [&](std::uint64_t revision) {
+        if (revision < facts.before_revision.value)
+            throw std::logic_error("A report snapshot revision predates its BEFORE view");
+        return revision - facts.before_revision.value;
+    };
 
     output
         << "# Candidate Selection, Authority Cut, and Rename\n\n"
@@ -510,19 +519,20 @@ struct UserSelectionReportFacts final {
            "authority stay `legacy`.\n"
            "- No source prototype, CFG, DFG, or type assertion is seeded by this scenario.\n\n"
            "## Snapshot ledger\n\n"
-           "| Snapshot | Revision | Selection result |\n|---|---:|---|\n"
+            "| Snapshot | Revision delta from BEFORE | Selection result |\n|---|---:|---|\n"
            "| BEFORE | "
-        << facts.before_revision.value << " | Two conflicting candidate IDs; no selection. |\n| AFTER selection | "
-        << facts.selected_revision.value
+         << revision_offset(facts.before_revision.value) << " | Two conflicting candidate IDs; no selection. |\n"
+            "| AFTER selection | "
+         << revision_offset(facts.selected_revision.value)
         << " | Long body selected; short preference is unsupported. |\n"
            "| AFTER rename | "
-        << facts.renamed_revision.value
+         << revision_offset(facts.renamed_revision.value)
         << " | User name is supported by the selected long body. |\n"
            "| AFTER post-cut writers | "
-        << facts.legacy_writer_revision.value
+         << revision_offset(facts.legacy_writer_revision.value)
         << " | Metadata changes and body candidates commit; selected long body remains unchanged. |\n"
            "| REPLAY | "
-        << facts.replayed_revision.value
+         << revision_offset(facts.replayed_revision.value)
         << " | Same selection, support state, and name owner. |\n\n"
            "## BEFORE: conflicting preferences\n\n"
            "- Selected candidate: `None`.\n- Conflicting candidates: `"
