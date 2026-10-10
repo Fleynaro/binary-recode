@@ -4,6 +4,7 @@ export module recode.core.events.code;
 
 import std;
 import recode.core.events.event;
+import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.operand;
@@ -51,12 +52,35 @@ export namespace recode::core::events {
     return result;
 }
 
-/// Creates a compact instruction state event suitable for replay.
+/// Creates a compact instruction state event whose identity follows its serialized snapshot and producer.
 /// @param project Project identity that scopes this operation.
 /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
 /// @param correlation Correlation identity used to associate this request with its result.
+/// @return Replayable instruction state whose unchanged retries share a key and changed content receives a new key.
+/// @throws std::runtime_error If OpenSSL cannot compute the SHA-256 snapshot fingerprint.
 [[nodiscard]] inline EventDraft listing_state_changed(const ProjectId& project, const Instruction& instruction,
                                                       const CorrelationId& correlation) {
+    const auto source_service = instruction.provenance.empty() ? std::string{"sleigh"} : instruction.provenance;
+    auto payload = encode_fields({{"id", instruction.key.entity.value()},
+                                  {"space", instruction.key.address.space.name()},
+                                  {"address", std::to_string(instruction.key.address.offset)},
+                                  {"length", std::to_string(instruction.length)},
+                                  {"mnemonic", instruction.mnemonic},
+                                  {"assembly", instruction.assembly},
+                                  {"bytes", encode_hex(instruction.bytes.values())},
+                                  {"instruction_mask", encode_hex(instruction.instruction_mask)},
+                                  {"operands", encode_operands(instruction.operands)},
+                                  {"flow_kind", std::to_string(std::to_underlying(instruction.flow.kind))},
+                                  {"flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0"},
+                                  {"flow_terminal", instruction.flow.terminal ? "1" : "0"},
+                                  {"flow_target", instruction.flow.target && instruction.flow.kind != FlowKind::return_op
+                                                       ? std::to_string(instruction.flow.target->offset)
+                                                       : ""},
+                                  {"pcode_count", std::to_string(instruction.pcode.operations.size())}});
+    // A loader and later analyzer can publish different snapshots for one address; bind retries to both producer and content.
+    const auto snapshot_identity = encode_fields({{"source_service", source_service}, {"payload", payload}});
+    const auto idempotency_key = "instruction-" + instruction.key.entity.value() + "-snapshot-sha256-v1-" +
+                                 hypothesis_digest_hex(snapshot_identity);
     return EventDraft{
         project,
         "instruction",
@@ -65,24 +89,9 @@ export namespace recode::core::events {
         1,
         correlation,
         std::nullopt,
-        instruction.provenance.empty() ? "sleigh" : instruction.provenance,
-        "instruction-" + instruction.key.entity.value(),
-        encode_fields({{"id", instruction.key.entity.value()},
-                       {"space", instruction.key.address.space.name()},
-                       {"address", std::to_string(instruction.key.address.offset)},
-                       {"length", std::to_string(instruction.length)},
-                       {"mnemonic", instruction.mnemonic},
-                       {"assembly", instruction.assembly},
-                       {"bytes", encode_hex(instruction.bytes.values())},
-                       {"instruction_mask", encode_hex(instruction.instruction_mask)},
-                       {"operands", encode_operands(instruction.operands)},
-                       {"flow_kind", std::to_string(std::to_underlying(instruction.flow.kind))},
-                       {"flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0"},
-                       {"flow_terminal", instruction.flow.terminal ? "1" : "0"},
-                       {"flow_target", instruction.flow.target && instruction.flow.kind != FlowKind::return_op
-                                           ? std::to_string(instruction.flow.target->offset)
-                                           : ""},
-                       {"pcode_count", std::to_string(instruction.pcode.operations.size())}})};
+        source_service,
+        idempotency_key,
+        std::move(payload)};
 }
 
 } // namespace recode::core::events
