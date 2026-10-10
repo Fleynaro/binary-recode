@@ -2595,12 +2595,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
                      "search must contain");
 }
 
-/// Verifies project status, workspace initialization, generated source, and persisted descriptor metadata.
+/// Verifies generated functions are deferred until analysis completes and materialized afterward.
+/// Workspace initialization and direct source-tree reads must keep the function directory empty before analysis, while
+/// accepted analysis must start deferred publication without delaying its RPC response on decompilation.
 TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization) {
     const auto status = service().handle("project/status", object({}));
     ASSERT_EQ(status.at("state").string(), "open");
-    EXPECT_TRUE(status.at("analysisStatus").string() == "not-analyzed" ||
-                status.at("analysisStatus").string() == "ready");
+    ASSERT_EQ(status.at("analysisStatus").string(), "not-analyzed");
     EXPECT_EQ(status.at("project").at("id").string(), "rpc-real-project");
     EXPECT_TRUE(std::filesystem::path(status.at("project").at("rootPath").string()).is_absolute());
     EXPECT_TRUE(std::filesystem::path(status.at("project").at("binaryPath").string()).is_absolute());
@@ -2608,11 +2609,28 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     const auto initialization_started = std::chrono::steady_clock::now();
     const auto initialized = service().handle("workspace/initialize", object({}));
     EXPECT_LT(std::chrono::steady_clock::now() - initialization_started, std::chrono::seconds{2})
-        << "Workspace initialization must return while generated functions continue in the background";
+        << "Workspace initialization must return without starting pre-analysis function generation";
     EXPECT_EQ(initialized.at("rootRelativePath").string(), "recode");
-    EXPECT_TRUE(initialized.at("generation").at("state").string() == "running" ||
-                initialized.at("generation").at("state").string() == "complete");
+    EXPECT_FALSE(initialized.at("generationPending").boolean());
+    EXPECT_EQ(initialized.at("generation").at("state").string(), "idle");
     EXPECT_GT(initialized.at("files").array().size(), 0U);
+    const auto generated_functions_root = project_root_ / "recode" / "functions";
+    ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root));
+    EXPECT_TRUE(std::filesystem::is_empty(generated_functions_root))
+        << "Project open must not create source files below recode/functions";
+    EXPECT_TRUE(std::ranges::none_of(initialized.at("files").array(), [](const auto& file) {
+        const auto kind = file.at("kind").string();
+        return kind == "function-source" || kind == "function-header";
+    }));
+
+    // A direct synchronous source-tree query shares the same analysis gate and cannot bypass deferred generation.
+    const auto explicitly_queried_tree = service().handle("source/tree", object({}));
+    EXPECT_TRUE(std::filesystem::is_empty(generated_functions_root));
+    EXPECT_TRUE(std::ranges::none_of(explicitly_queried_tree.at("files").array(), [](const auto& file) {
+        const auto kind = file.at("kind").string();
+        return kind == "function-source" || kind == "function-header";
+    }));
+
     EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / ".recode" / "project.json"));
     const auto generated_file =
         std::filesystem::path(initialized.at("files").array().front().at("absolutePath").string());
@@ -2621,6 +2639,25 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
                                std::filesystem::perms::others_write;
     EXPECT_EQ(std::filesystem::status(generated_file).permissions() & writable_bits, std::filesystem::perms::none);
     EXPECT_TRUE(service().handle("type/file/list", object({})).array().size() >= 2U);
+
+    const auto analysis = service().handle(
+        "analysis/start", object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed");
+    ASSERT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
+    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{45};
+    auto generation = service().handle("source/tree/status", object({}));
+    while ((generation.at("state").string() == "queued" || generation.at("state").string() == "running") &&
+           std::chrono::steady_clock::now() < generation_deadline) {
+        // Function decompilation runs on its worker so analysis/start does not wait for every generated file.
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        generation = service().handle("source/tree/status", object({}));
+    }
+    ASSERT_EQ(generation.at("state").string(), "complete") << generation.stringify();
+    const auto analyzed_tree = service().handle("source/tree", object({}));
+    EXPECT_FALSE(std::filesystem::is_empty(generated_functions_root));
+    EXPECT_TRUE(std::ranges::any_of(analyzed_tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "function-source";
+    }));
 
     const auto snapshot = service().handle("workspace/load", object({}));
     EXPECT_EQ(snapshot.at("backendVersion").string(), "recode-cpp23/1.0");

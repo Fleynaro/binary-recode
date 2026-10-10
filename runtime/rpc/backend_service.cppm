@@ -3608,12 +3608,18 @@ private:
         write_descriptor();
     }
 
-    /// Executes selected native analyzers and returns their lifecycle events.
+    /// Executes selected native analyzers, then schedules function-source publication for the accepted result.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return Completed analysis lifecycle events after function-source publication has been queued.
+    /// @throws RpcError when analyzer selection, native analysis, or initial source publication fails.
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
         return AnalysisRpcService::start(
             params, static_cast<bool>(project_state_.facade), listing_state_.listing_version,
-            [this](legacy::AnalysisOptions options) { run_native_analysis(std::move(options)); });
+            [this](legacy::AnalysisOptions options) {
+                run_native_analysis(std::move(options));
+                // Analysis acceptance unlocks lifted function files; opening a project alone must leave them deferred.
+                static_cast<void>(source_tree(true));
+            });
     }
     /// Finds a function by its stable projected ID.
     /// @param id Stable identity of the item to look up or change.
@@ -4533,13 +4539,21 @@ private:
                            {"files", JsonValue::Array{}}});
         }
 
+        // Source generation follows accepted analysis; opening a binary alone must leave lifted function files absent.
+        const bool function_generation_allowed = project_state_.analyzed;
+        span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
+        const auto functions_to_publish = function_generation_allowed
+                                               ? std::span<const core::FunctionSnapshot>{query_state_.functions}
+                                               : std::span<const core::FunctionSnapshot>{};
+
         const auto query = project_state_.facade->query();
         const auto types = query->data_types();
         const auto current_source_version = source_version();
         const auto project_id = project_state_.descriptor.id;
         const auto generated_root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
-        const bool manifest_current = source::GeneratedSourceRepository::has_current_function_manifest(
-            generated_root, current_source_version, query_state_.functions);
+        const bool manifest_current =
+            function_generation_allowed && source::GeneratedSourceRepository::has_current_function_manifest(
+                                              generated_root, current_source_version, query_state_.functions);
         if (source_state_.generation_project_id != project_id) {
             source_state_.materialized_function_ids.clear();
             if (source_state_.generation_worker_running) {
@@ -4598,11 +4612,13 @@ private:
         pending_functions.reserve(query_state_.functions.size());
         pending_keys.reserve(query_state_.functions.size());
         for (const auto& function : query_state_.functions) {
-            if (manifest_current || source_state_.materialized_function_ids.contains(function.key.entity.value())) {
+            if (function_generation_allowed &&
+                (manifest_current || source_state_.materialized_function_ids.contains(function.key.entity.value()))) {
                 ++materialized_function_file_count;
                 continue;
             }
-            if (source_state_.repository.contains_artifact(source_artifact_cache_key(function))) {
+            if (function_generation_allowed &&
+                source_state_.repository.contains_artifact(source_artifact_cache_key(function))) {
                 ++cached_function_artifact_count;
                 continue;
             }
@@ -4610,8 +4626,8 @@ private:
             pending_keys.push_back(function.key);
         }
 
-        if (background_generation && !source_state_.generation_pending && !source_state_.generation_complete &&
-            pending_keys.empty()) {
+        if (function_generation_allowed && background_generation && !source_state_.generation_pending &&
+            !source_state_.generation_complete && pending_keys.empty()) {
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
             source_state_.generation_completed_functions = query_state_.functions.size();
@@ -4619,8 +4635,8 @@ private:
         }
         const bool generation_revision_matches =
             source_state_.generation_complete && source_state_.generation_source_version == current_source_version;
-        if (background_generation && !manifest_current && !source_state_.generation_worker_running &&
-            !generation_revision_matches && !pending_keys.empty()) {
+        if (function_generation_allowed && background_generation && !manifest_current &&
+            !source_state_.generation_worker_running && !generation_revision_matches && !pending_keys.empty()) {
             if (source_generation_worker_.joinable() &&
                 source_generation_worker_.get_id() != std::this_thread::get_id())
                 source_generation_worker_.join();
@@ -4649,20 +4665,26 @@ private:
             }
         }
 
-        const bool defer_function_materialization = source_state_.generation_pending ||
+        const bool defer_function_materialization = !function_generation_allowed || source_state_.generation_pending ||
                                                     (background_generation && !source_state_.generation_complete) ||
                                                     !source_state_.generation_errors.empty();
-        const bool synchronous_generation = !defer_function_materialization && !manifest_current;
+        const bool synchronous_generation = function_generation_allowed && !defer_function_materialization &&
+                                            !manifest_current;
         const auto generation_state =
-            source_state_.generation_pending
+            !function_generation_allowed ? std::string{"idle"}
+            : source_state_.generation_pending
                 ? source_state_.generation_worker_running ? std::string{"running"} : std::string{"queued"}
             : !source_state_.generation_errors.empty()                                        ? std::string{"partial"}
             : source_state_.generation_complete || manifest_current || synchronous_generation ? std::string{"complete"}
                                                                                               : std::string{"idle"};
         const source::SourceTreeGenerationStatus generation{
             generation_state,
-            synchronous_generation ? query_state_.functions.size() : source_state_.generation_completed_functions,
-            synchronous_generation ? query_state_.functions.size() : source_state_.generation_total_functions,
+            !function_generation_allowed ? 0U
+            : synchronous_generation     ? query_state_.functions.size()
+                                          : source_state_.generation_completed_functions,
+            !function_generation_allowed ? 0U
+            : synchronous_generation     ? query_state_.functions.size()
+                                          : source_state_.generation_total_functions,
             source_state_.generation_errors};
         // These bounded counts make cache misses visible without attaching function IDs or source contents to telemetry.
         span.attribute("recode.source.tree.function_count",
@@ -4671,21 +4693,23 @@ private:
         span.attribute("recode.source.tree.reusable_function_count",
                        static_cast<std::int64_t>(query_state_.functions.size() - pending_keys.size()));
         span.attribute("recode.source.tree.generation_mode",
-                       source_state_.generation_pending ? "background"
+                       !function_generation_allowed      ? "deferred_until_analysis"
+                       : source_state_.generation_pending ? "background"
                        : synchronous_generation         ? "synchronous"
                                                         : "cached");
         const source::SourceTreeContext context{
             .project_root = std::filesystem::path(project_state_.descriptor.rootPath),
             .source_version = current_source_version,
             .type_files = std::span<const source::SourceTreeTypeFile>{type_files},
-            .functions = std::span<const core::FunctionSnapshot>{query_state_.functions},
+            .functions = functions_to_publish,
             .function_materialization_pending = defer_function_materialization,
-            .function_files_are_current = manifest_current,
+            .function_files_are_current = function_generation_allowed && manifest_current,
             .cached_function_artifact_count = cached_function_artifact_count,
             .materialized_function_file_count = materialized_function_file_count,
             .generation_candidate_count = pending_keys.size(),
-            .allow_single_missing_artifact_repair =
-                background_generation && source_state_.generation_complete && source_state_.generation_errors.empty(),
+            .allow_single_missing_artifact_repair = function_generation_allowed && background_generation &&
+                                                    source_state_.generation_complete &&
+                                                    source_state_.generation_errors.empty(),
             .function_generation = generation,
             .render_type_file =
                 [this](const auto& bound_types, std::string_view relative_path) {
@@ -4716,12 +4740,14 @@ private:
                 return generated_function_artifact(function);
             },
             .function_artifact_available =
-                [this](const auto& function) {
-                    return source_state_.repository.contains_artifact(source_artifact_cache_key(function));
+                [this, function_generation_allowed](const auto& function) {
+                    return function_generation_allowed &&
+                           source_state_.repository.contains_artifact(source_artifact_cache_key(function));
                 },
             .function_files_materialized =
-                [this](const auto& function) {
-                    return source_state_.materialized_function_ids.contains(function.key.entity.value());
+                [this, function_generation_allowed](const auto& function) {
+                    return function_generation_allowed &&
+                           source_state_.materialized_function_ids.contains(function.key.entity.value());
                 },
             .render_function_header =
                 [this](const auto& function, const auto& artifact) {
@@ -4734,17 +4760,18 @@ private:
                     return generated_global_file(symbols);
                 }};
         const auto tree = source::GeneratedSourceTreeService::publish(context);
-        if (manifest_current) {
+        if (function_generation_allowed && manifest_current) {
             for (const auto& function : query_state_.functions)
                 source_state_.materialized_function_ids.insert(function.key.entity.value());
-        } else {
+        } else if (function_generation_allowed) {
             // The publisher writes every cached artifact it reports as materialized, including artifacts queried before
             // startup generation; record that fact so later projection refreshes cannot lose file inventory state.
             for (const auto& function : query_state_.functions)
                 if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
                     source_state_.materialized_function_ids.insert(function.key.entity.value());
         }
-        if (!defer_function_materialization && !manifest_current && source_state_.generation_errors.empty()) {
+        if (function_generation_allowed && !defer_function_materialization && !manifest_current &&
+            source_state_.generation_errors.empty()) {
             source_state_.generation_pending = false;
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
