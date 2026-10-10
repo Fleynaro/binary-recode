@@ -2042,7 +2042,7 @@ TEST(DecompilerExamples, X64DefaultPrototypeReportsFastcallAndFloatingStorage) {
     EXPECT_EQ(result.recovered_prototype.parameters[0].storage->space.name(), "register");
     EXPECT_EQ(result.recovered_prototype.parameters[0].storage->offset, 0x1200U);
     EXPECT_EQ(result.recovered_prototype.parameters[1].storage->space.name(), "register");
-    EXPECT_EQ(result.recovered_prototype.parameters[1].storage->offset, 0x1210U);
+    EXPECT_EQ(result.recovered_prototype.parameters[1].storage->offset, 0x1240U);
     ASSERT_TRUE(result.recovered_prototype.return_storage.has_value());
     EXPECT_EQ(result.recovered_prototype.return_storage->offset, 0x1200U);
     // ParamID reports all native input varnodes, so extra ABI candidates may follow the two typed formals.
@@ -2052,7 +2052,7 @@ TEST(DecompilerExamples, X64DefaultPrototypeReportsFastcallAndFloatingStorage) {
     EXPECT_EQ(result.parameter_id_inputs[0].storage->offset, 0x1200U);
     EXPECT_EQ(result.parameter_id_inputs[1].type_name, "float");
     ASSERT_TRUE(result.parameter_id_inputs[1].storage.has_value());
-    EXPECT_EQ(result.parameter_id_inputs[1].storage->offset, 0x1210U);
+    EXPECT_EQ(result.parameter_id_inputs[1].storage->offset, 0x1240U);
 }
 
 /// Verifies Microsoft's four position-based GP/XMM slots and the first stack argument beyond the 32-byte home area.
@@ -2093,13 +2093,13 @@ TEST(DecompilerExamples, X64FastcallAssignsMixedPositionedArgumentsAndFifthStack
     EXPECT_EQ(parameters[0].storage->offset, 0x08U); // RCX: first integer/pointer argument position.
     ASSERT_TRUE(parameters[1].storage.has_value());
     EXPECT_EQ(parameters[1].storage->space.name(), "register");
-    EXPECT_EQ(parameters[1].storage->offset, 0x1210U); // XMM1: second argument position, not first float slot.
+    EXPECT_EQ(parameters[1].storage->offset, 0x1240U); // XMM1: second argument position, not first float slot.
     ASSERT_TRUE(parameters[2].storage.has_value());
     EXPECT_EQ(parameters[2].storage->space.name(), "register");
     EXPECT_EQ(parameters[2].storage->offset, 0x80U); // R8: third argument position.
     ASSERT_TRUE(parameters[3].storage.has_value());
     EXPECT_EQ(parameters[3].storage->space.name(), "register");
-    EXPECT_EQ(parameters[3].storage->offset, 0x1230U); // XMM3: fourth argument position.
+    EXPECT_EQ(parameters[3].storage->offset, 0x12c0U); // XMM3: fourth argument position.
     ASSERT_TRUE(parameters[4].storage.has_value());
     EXPECT_EQ(parameters[4].storage->space.name(), "stack");
     EXPECT_EQ(parameters[4].storage->offset, 40U); // Return address plus the 32-byte shadow space.

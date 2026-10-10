@@ -1530,6 +1530,31 @@ private:
         }
     }
 
+    /// Marks provider-declared immutable bytes so native read-only propagation can resolve their values.
+    void apply_provider_readonly_ranges() {
+        if (!memory_) {
+            return;
+        }
+        for (const MemoryRangeDescription& readonly_range : memory_->readonly_ranges()) {
+            if (readonly_range.size == 0 ||
+                readonly_range.first > std::numeric_limits<std::uint64_t>::max() - (readonly_range.size - 1U)) {
+                throw std::invalid_argument("Provider read-only range is empty or overflows its address space");
+            }
+            ghidra::AddrSpace* space = translate->getSpaceByName(readonly_range.space);
+            if (space == nullptr) {
+                throw std::invalid_argument("Provider read-only range references an unknown space: " +
+                                            readonly_range.space);
+            }
+            const std::uint64_t last = readonly_range.first + readonly_range.size - 1U;
+            if (readonly_range.first > space->getHighest() || last > space->getHighest()) {
+                throw std::invalid_argument("Provider read-only range exceeds its address space: " +
+                                            readonly_range.space);
+            }
+            symboltab->setPropertyRange(ghidra::Varnode::readonly,
+                                        ghidra::Range(space, readonly_range.first, last));
+        }
+    }
+
     /// Applies provider-owned analysis options through the native option
     /// dispatcher before action construction. This preserves the original
     /// option validation and side effects instead of assigning only a subset
@@ -1881,6 +1906,7 @@ private:
             symboltab->adjustCaches();
             apply_provider_analysis_options();
             apply_provider_volatile_ranges();
+            apply_provider_readonly_ranges();
             if (defaultfp != nullptr) {
                 // The architecture's implicit convention is ABI metadata, not a valid C++ identifier.
                 // Preserve explicitly named models while allowing an empty/default choice to use the host ABI.
@@ -3217,9 +3243,11 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 scope, data_space, symbol.address, symbol.address + static_cast<std::uint64_t>(type->getSize()) - 1U);
         }
         ghidra::Symbol* native_symbol = mapping->getSymbol();
-        if (identity != 0) {
+        // Read-only float data needs a locked scalar type so constant propagation can turn its bytes into an
+        // IEEE value; other identity-free symbols must remain unlocked to preserve native union and volatile-load
+        // analysis. Stable provider identities continue to lock their declared type as before.
+        if (identity != 0 || (symbol.read_only && type->getMetatype() == ghidra::TYPE_FLOAT))
             native_symbol->setProviderInfo(native_symbol->getName(), type, identity);
-        }
         if (symbol.read_only) {
             scope->setAttribute(native_symbol, ghidra::Varnode::readonly);
         }

@@ -55,7 +55,7 @@ static ArchitectureDescription make_x86_64_extended_architecture() {
                                    RegisterDescription{"R14", Storage{"register", 0xb0, 8}},
                                    RegisterDescription{"R15", Storage{"register", 0xb8, 8}},
                                    RegisterDescription{"XMM0", Storage{"register", 0x1200, 16}},
-                                   RegisterDescription{"XMM1", Storage{"register", 0x1210, 16}},
+                                   RegisterDescription{"XMM1", Storage{"register", 0x1240, 16}},
                                    RegisterDescription{"ST0", Storage{"register", 0x1100, 10}},
                                    RegisterDescription{"ST1", Storage{"register", 0x1110, 10}}});
     return architecture;
@@ -100,11 +100,23 @@ make_chunk_image(std::vector<std::pair<std::uint64_t, std::string>> chunks) {
 /// Runs a bounded machine-byte image through Sleigh and the native decompiler,
 /// allowing XML-style discontiguous code and data chunks.
 /// Original pipeline: `loadimage.cc`, `translate.cc`, and `funcdata.cc`.
+/// @param entry Address where native flow begins.
+/// @param image_base Address corresponding to the first byte in `image`.
+/// @param image Contiguous mapped bytes supplied to the p-code and load-image providers.
+/// @param function_size Number of code bytes admitted from `entry`.
+/// @param function_name Source identity used for the root function.
+/// @param metadata Prototype, symbol, type, and analysis-option facts supplied to the native frontend.
+/// @param architecture Native address-space, register, and ABI description.
+/// @param readonly_ranges Exact immutable data intervals used by native readonly propagation.
+/// @return Complete native decompilation artifacts for the bounded provider image.
 static DecompilationResult decompile_embedded_at(std::uint64_t entry, std::uint64_t image_base,
                                                  std::vector<std::uint8_t> image, std::size_t function_size,
                                                  std::string function_name, ProviderContext metadata,
-                                                 ArchitectureDescription architecture) {
-    const auto memory = std::make_shared<SparseMemory>(image_base, std::move(image));
+                                                 ArchitectureDescription architecture,
+                                                 std::vector<MemoryRangeDescription> readonly_ranges = {}) {
+    const auto memory = std::make_shared<SparseMemory>(image_base, std::move(image),
+                                                       std::vector<MemoryRangeDescription>{},
+                                                       std::move(readonly_ranges));
     auto provider = std::make_shared<SleighPcodeProvider>("x86-64.sla", memory, make_x86_64_context());
     metadata.pcode = std::move(provider);
     metadata.memory = memory;
@@ -117,24 +129,42 @@ static DecompilationResult decompile_embedded_at(std::uint64_t entry, std::uint6
 /// compact jump table without loading original XML or database state.
 /// Original pipeline: `translate.cc`, `flow.cc`, and `funcdata.cc` as exercised
 /// by the XML datatests in `Ghidra/Features/Decompiler/src/decompile/datatests`.
+/// @param entry Address where native flow begins.
+/// @param image Contiguous mapped bytes beginning at `entry`.
+/// @param function_size Number of code bytes admitted from `entry`.
+/// @param function_name Source identity used for the root function.
+/// @param metadata Prototype, symbol, type, and analysis-option facts supplied to the native frontend.
+/// @param architecture Native address-space, register, and ABI description.
+/// @param readonly_ranges Exact immutable data intervals used by native readonly propagation.
+/// @return Complete native decompilation artifacts for the bounded provider image.
 static DecompilationResult decompile_embedded(std::uint64_t entry, std::vector<std::uint8_t> image,
                                               std::size_t function_size, std::string function_name,
                                               ProviderContext metadata = {},
-                                              ArchitectureDescription architecture = make_x86_64_architecture()) {
+                                              ArchitectureDescription architecture = make_x86_64_architecture(),
+                                              std::vector<MemoryRangeDescription> readonly_ranges = {}) {
     return decompile_embedded_at(entry, entry, std::move(image), function_size, std::move(function_name),
-                                 std::move(metadata), std::move(architecture));
+                                 std::move(metadata), std::move(architecture), std::move(readonly_ranges));
 }
 
 /// Runs an original XML chunk set with the selected function entry and exact
 /// semantic byte sequence preserved.
 /// Original source: the `<bytechunk>` records in each requested x86 datatest.
+/// @param entry Address where native flow begins.
+/// @param chunks Address-keyed hexadecimal x86 byte strings forming the mapped image.
+/// @param function_size Number of code bytes admitted from `entry`.
+/// @param function_name Source identity used for the root function.
+/// @param metadata Prototype, symbol, type, and analysis-option facts supplied to the native frontend.
+/// @param architecture Native address-space, register, and ABI description.
+/// @param readonly_ranges Exact immutable data intervals used by native readonly propagation.
+/// @return Complete native decompilation artifacts for the bounded provider image.
 static DecompilationResult
 decompile_embedded_chunks(std::uint64_t entry, std::vector<std::pair<std::uint64_t, std::string>> chunks,
                           std::size_t function_size, std::string function_name, ProviderContext metadata = {},
-                          ArchitectureDescription architecture = make_x86_64_extended_architecture()) {
+                          ArchitectureDescription architecture = make_x86_64_extended_architecture(),
+                          std::vector<MemoryRangeDescription> readonly_ranges = {}) {
     auto image = make_chunk_image(std::move(chunks));
     return decompile_embedded_at(entry, image.first, std::move(image.second), function_size, std::move(function_name),
-                                 std::move(metadata), std::move(architecture));
+                                 std::move(metadata), std::move(architecture), std::move(readonly_ranges));
 }
 
 /// Runs a provider-only p-code body through the same native architecture and
@@ -1549,6 +1579,35 @@ TEST(DecompilerDatatests, PortedDataSymbolMetadata) {
 
     expect_complete_analysis(result);
     expect_contains(result.c_source, "readonly_value");
+}
+
+/// Verifies a read-only mapped floating operand folds into a numeric constant in an SSE arithmetic expression.
+/// The provider range and explicit native option mirror the immutable-data propagation path used for PE sections.
+TEST(DecompilerDatatests, ReadonlyFloatMemoryPropagatesAsNumericConstant) {
+    const std::uint64_t entry = 0x100000;
+    const std::uint64_t constant_address = 0x100020;
+    const std::string code = "f30f590d18000000f30f58c0f30f58c1c3";
+    const PrototypeDescription prototype = make_prototype(
+        "__cdecl", "float", Storage{"register", 0x1200, 4},
+        {PrototypeParameterDescription{"left", "float4", Storage{"register", 0x1200, 4}},
+         PrototypeParameterDescription{"right", "float4", Storage{"register", 0x1240, 4}}});
+    SymbolDescription constant_symbol{constant_address, "readonly_float_constant", "", SymbolKind::data, 4,
+                                      "float4"};
+    constant_symbol.read_only = true;
+    ProviderContext metadata = make_metadata({{entry, "readonly_float_constant", ""}, constant_symbol},
+                                             {floating_type("float", 4), floating_type("float4", 4)},
+                                             {{entry, prototype}});
+    metadata.analysis_options.readonly_propagate = true;
+
+    const DecompilationResult result = decompile_embedded_chunks(
+        entry, {{entry, code}, {constant_address, "0000803e"}}, code.size() / 2U, "readonly_float_constant",
+        std::move(metadata), make_x86_64_extended_architecture(),
+        {MemoryRangeDescription{"ram", constant_address, 4U}});
+
+    expect_complete_analysis(result);
+    EXPECT_NE(result.c_source.find("0.25"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("DAT_"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("(float)"), std::string::npos) << result.high_pcode << result.c_source;
 }
 
 /// Exercises the hidden return-pointer storage used by special-return ABIs.

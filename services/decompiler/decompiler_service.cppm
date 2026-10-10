@@ -24,10 +24,19 @@ namespace runtime = recode::runtime;
 /// Bridges canonical memory reads to the native decompiler LoadImage contract.
 class LegacyMemoryProvider final : public recode::decompiler::MemoryProvider {
 public:
-    /// Retains a non-owning shared provider for the duration of a decompiler task.
+    /// Retains immutable image reads and exact IAT exclusions for one decompiler task.
+    /// @param memory Canonical memory source used by native LoadImage reads.
+    /// @param address_space Address space shared by the function body and mapped image.
+    /// @param import_slots Addresses of import cells whose contents must remain symbolic.
+    /// @param pointer_size Width of each import cell in bytes.
     LegacyMemoryProvider(std::shared_ptr<const core::contracts::IMemoryProvider> memory,
-                         core::AddressSpaceId address_space)
-        : memory_(std::move(memory)), address_space_(std::move(address_space)) {}
+                         core::AddressSpaceId address_space, std::vector<std::uint64_t> import_slots,
+                         std::uint32_t pointer_size)
+        : memory_(std::move(memory)), address_space_(std::move(address_space)),
+          import_slots_(std::move(import_slots)), pointer_size_(pointer_size) {
+        std::ranges::sort(import_slots_);
+        import_slots_.erase(std::unique(import_slots_.begin(), import_slots_.end()), import_slots_.end());
+    }
 
     /// Reads a native ram range through the canonical provider.
     [[nodiscard]] std::expected<std::vector<std::uint8_t>, recode::decompiler::ProviderError>
@@ -50,9 +59,52 @@ public:
         return result;
     }
 
+    /// Promotes mapped non-writable regions into the native immutable-memory contract.
+    [[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_ranges() const override {
+        std::vector<recode::decompiler::MemoryRangeDescription> result;
+        const auto append_range = [&](std::uint64_t first, std::uint64_t last) {
+            if (last < first || last - first == std::numeric_limits<std::uint64_t>::max())
+                return;
+            result.push_back(recode::decompiler::MemoryRangeDescription{address_space_.name(), first,
+                                                                        last - first + 1U});
+        };
+        for (const auto& region : memory_->regions()) {
+            const auto& range = region.range;
+            if (range.start.space != address_space_ || range.end.space != address_space_ ||
+                !region.permissions.readable || region.permissions.writable || range.end.offset < range.start.offset ||
+                range.end.offset - range.start.offset == std::numeric_limits<std::uint64_t>::max())
+                continue;
+            // Import address-table cells often share a read-only PE region with constants, but their loaded bytes are
+            // unresolved external references rather than immutable scalar values. Leave only those cells dynamic.
+            std::uint64_t next = range.start.offset;
+            bool exhausted = false;
+            for (const std::uint64_t import_slot : import_slots_) {
+                if (pointer_size_ == 0U || import_slot > std::numeric_limits<std::uint64_t>::max() - (pointer_size_ - 1U))
+                    continue;
+                const std::uint64_t import_end = import_slot + pointer_size_ - 1U;
+                if (import_end < next || import_slot > range.end.offset)
+                    continue;
+                if (import_slot > next)
+                    append_range(next, std::min(range.end.offset, import_slot - 1U));
+                if (import_end >= range.end.offset) {
+                    exhausted = true;
+                    break;
+                }
+                next = std::max(next, import_end + 1U);
+            }
+            if (!exhausted && next <= range.end.offset)
+                append_range(next, range.end.offset);
+        }
+        return result;
+    }
+
 private:
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     core::AddressSpaceId address_space_;
+    /// Sorted import cells omitted from readonly propagation even when their section is non-writable.
+    std::vector<std::uint64_t> import_slots_;
+    /// Native pointer width used to exclude each exact import cell.
+    std::uint32_t pointer_size_{};
 };
 
 /// Adapts the core decoder contract to the native decompiler p-code provider.
@@ -523,6 +575,12 @@ private:
         result.size = source.size;
         result.alignment = source.alignment;
         result.kind = type_kind(source.kind);
+        if (source.kind == core::DataTypeKind::floating_point &&
+            (source.size == 4U || source.size == 8U || source.size == 10U || source.size == 16U)) {
+            // Native p-code already uses the canonical float4/float8 base types. Reusing those identities keeps a
+            // PDB's source spelling from creating a distinct same-width type that forces casts at every operation.
+            result.name = "float" + std::to_string(source.size);
+        }
         result.signed_value = source.signed_value;
         result.element_type = source.element_type;
         result.element_count = source.element_count;
@@ -554,11 +612,17 @@ public:
     /// @param address_space Code address space interpreted by native decompiler providers.
     /// @param root Function snapshot whose own prototype must not be borrowed from another same-entry body.
     /// @param imported_tail_calls Verified import slots whose ABI is inherited from this one-instruction wrapper.
+    /// @param architecture Register inventory and pointer width used to recover omitted Windows x64 float slots.
+    /// @param types Canonical type facts used to distinguish floating parameters from integer parameters.
     QueryPrototypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
                            core::AddressSpaceId address_space, core::FunctionSnapshot root,
-                           std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls = {})
+                           std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls = {},
+                           recode::decompiler::ArchitectureDescription architecture =
+                               recode::decompiler::make_x86_64_architecture(),
+                           std::shared_ptr<const ProjectTypeSnapshot> types = {})
         : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
-          imported_tail_calls_(std::move(imported_tail_calls)) {}
+          imported_tail_calls_(std::move(imported_tail_calls)), architecture_(std::move(architecture)),
+          types_(std::move(types)) {}
 
     /// Returns the current projected signature for a function entry or a verified imported tail-call target.
     /// @param address Function entry or verified IAT slot queried by the native prototype loader.
@@ -602,7 +666,8 @@ public:
         result.no_return = result.no_return || found->signature->no_return;
         result.inline_function = found->signature->inline_hint;
         result.variadic = found->signature->variadic;
-        for (const auto& parameter : found->signature->parameters) {
+        for (std::size_t parameter_index = 0; parameter_index < found->signature->parameters.size(); ++parameter_index) {
+            const auto& parameter = found->signature->parameters[parameter_index];
             recode::decompiler::PrototypeParameterDescription native_parameter;
             native_parameter.name = parameter.name;
             native_parameter.type_name = parameter.type.value();
@@ -614,6 +679,14 @@ public:
             if (native_parameter.storage_pieces.size() == 1U) {
                 native_parameter.storage = std::move(native_parameter.storage_pieces.front());
                 native_parameter.storage_pieces.clear();
+            }
+            if (!native_parameter.storage && native_parameter.storage_pieces.empty() &&
+                !native_parameter.indirect_storage &&
+                found->signature->calling_convention.compiler_spec_id == "windows") {
+                if (const auto inferred = windows_float_parameter_storage(parameter.type, parameter_index)) {
+                    native_parameter.storage = *inferred;
+                    inferred_float_parameter_storage_.emplace(address, parameter_index);
+                }
             }
             result.parameters.push_back(std::move(native_parameter));
         }
@@ -636,7 +709,47 @@ public:
         return result;
     }
 
+    /// Reports distinct float argument slots recovered from the positional Windows x64 XMM assignment.
+    /// @return Number of function and parameter pairs assigned explicit XMM storage for this request.
+    [[nodiscard]] std::size_t inferred_float_parameter_storage_count() const noexcept {
+        return inferred_float_parameter_storage_.size();
+    }
+
 private:
+    /// Resolves an omitted Windows x64 scalar-float parameter to its positional XMM argument register.
+    /// @param type_id Canonical identity of the parameter's source type.
+    /// @param parameter_index Zero-based ABI slot; only the four register-passed slots are considered.
+    /// @return Exact scalar storage when the type and architecture prove a usable XMM register.
+    [[nodiscard]] std::optional<recode::decompiler::Storage>
+    windows_float_parameter_storage(const core::DataTypeId& type_id, std::size_t parameter_index) const {
+        if (!types_ || architecture_.pointer_size != 8U || parameter_index >= 4U)
+            return std::nullopt;
+        const core::DataTypeDescriptor* type = nullptr;
+        std::set<std::string> visited;
+        std::string current_id = type_id.value();
+        while (visited.insert(current_id).second) {
+            const auto found = types_->by_id.find(current_id);
+            if (found == types_->by_id.end())
+                return std::nullopt;
+            type = std::addressof(found->second);
+            if (type->kind != core::DataTypeKind::typedef_type)
+                break;
+            current_id = type->element_type;
+        }
+        if (type == nullptr || type->kind != core::DataTypeKind::floating_point ||
+            (type->size != 4U && type->size != 8U))
+            return std::nullopt;
+
+        const std::string register_name = "XMM" + std::to_string(parameter_index);
+        const auto register_description = std::ranges::find(architecture_.registers, register_name,
+                                                             &recode::decompiler::RegisterDescription::name);
+        if (register_description == architecture_.registers.end() ||
+            register_description->location.size < type->size)
+            return std::nullopt;
+        return recode::decompiler::Storage{register_description->location.space,
+                                           register_description->location.offset, type->size};
+    }
+
     /// Records one exact provider outcome and detects impossible same-request query drift.
     /// @param address Function entry queried by the native decompiler.
     /// @param prototype Returned native prototype, or empty when the provider had no prototype.
@@ -686,6 +799,12 @@ private:
     core::FunctionSnapshot root_;
     /// Verified import slots whose one-instruction wrapper supplies their call ABI.
     std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls_;
+    /// Register map used only when a Windows PDB prototype omits scalar float argument locations.
+    recode::decompiler::ArchitectureDescription architecture_;
+    /// Revision-bound type facts used to classify and size floating parameters.
+    std::shared_ptr<const ProjectTypeSnapshot> types_;
+    /// Distinct parameter slots inferred from the Windows x64 positional XMM convention.
+    mutable std::set<std::pair<std::uint64_t, std::size_t>> inferred_float_parameter_storage_;
     /// Serializes provider callbacks because the native engine may query call prototypes from worker threads.
     mutable std::mutex assumptions_mutex_;
     /// Distinct provider results keyed by address for deterministic fingerprint input.
@@ -901,14 +1020,28 @@ public:
                                                          "Decompiler requires an IMemoryProvider contract"));
             }
             const auto address_space = request.function.key.entry.space;
-            auto legacy_memory = std::make_shared<LegacyMemoryProvider>(provider_memory, address_space);
+            const auto provider_project = request.providers.project ? request.providers.project : query_;
+            const auto architecture =
+                request.providers.architecture && !request.providers.architecture->registers.empty()
+                    ? make_native_architecture(*request.providers.architecture)
+                    : default_native_architecture();
+            std::vector<std::uint64_t> import_slots;
+            if (provider_project) {
+                for (const auto& symbol : provider_project->symbols()) {
+                    if (symbol.source == core::SymbolSource::import && symbol.kind == core::SymbolKind::external &&
+                        symbol.address && symbol.address->space == address_space)
+                        import_slots.push_back(symbol.address->offset);
+                }
+            }
+            auto legacy_memory = std::make_shared<LegacyMemoryProvider>(provider_memory, address_space,
+                                                                        std::move(import_slots),
+                                                                        architecture.pointer_size);
             if (!request.providers.pcode) {
                 span.fail("Decompiler p-code provider is unavailable");
                 log_failure("pcode_provider_unavailable");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IPCodeDecoder contract"));
             }
-            const auto provider_project = request.providers.project ? request.providers.project : query_;
             std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges;
             std::vector<std::uint64_t> candidate_instruction_starts;
             if (request.body_hypothesis) {
@@ -930,10 +1063,6 @@ public:
             auto legacy_pcode = std::make_shared<ContractPcodeProvider>(
                 request.providers.pcode, provider_memory, provider_project, address_space, candidate_body_ranges,
                 candidate_instruction_starts);
-            const auto architecture =
-                request.providers.architecture && !request.providers.architecture->registers.empty()
-                    ? make_native_architecture(*request.providers.architecture)
-                    : default_native_architecture();
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, legacy_pcode, address_space, request.function);
             span.attribute("recode.decompiler.imported_tail_targets",
@@ -964,10 +1093,15 @@ public:
             recode::decompiler::ProviderContext native_context;
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
+            const auto readonly_ranges = legacy_memory->readonly_ranges();
+            native_context.analysis_options.readonly_propagate = !readonly_ranges.empty();
+            span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_ranges.size()));
+            span.attribute("recode.decompiler.readonly_propagate", native_context.analysis_options.readonly_propagate);
             native_context.symbols = imported_tail_calls;
-            native_context.types = std::make_shared<QueryTypeProvider>(project_type_snapshot());
+            const auto project_types = project_type_snapshot();
+            native_context.types = std::make_shared<QueryTypeProvider>(project_types);
             const auto prototype_provider = std::make_shared<QueryPrototypeProvider>(
-                provider_project, address_space, request.function, imported_tail_calls);
+                provider_project, address_space, request.function, imported_tail_calls, architecture, project_types);
             native_context.prototypes = prototype_provider;
             native_context.functions = std::make_shared<QueryFunctionProvider>(provider_project, request.function);
             native_context.flow = std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function,
@@ -1008,6 +1142,8 @@ public:
                 log_failure("prototype_assumption_conflict");
                 return std::unexpected(prototype_assumptions.error());
             }
+            span.attribute("recode.decompiler.inferred_float_parameter_storage_count",
+                           static_cast<std::int64_t>(prototype_provider->inferred_float_parameter_storage_count()));
             core::Decompilation decompilation;
             decompilation.function = request.function.key;
             decompilation.body_hypothesis = request.body_hypothesis;

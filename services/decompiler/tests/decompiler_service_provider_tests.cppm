@@ -73,6 +73,69 @@ TEST(DecompilerServicePrototypeProvider, PreservesRootSignatureStorageAndBehavio
     EXPECT_EQ((*captured)[1].function_address.offset, 0x2000U);
 }
 
+/// Recovers scalar float register slots from the Windows x64 positional ABI when the PDB signature omits storage.
+TEST(DecompilerServicePrototypeProvider, InfersWindowsX64FloatParameterStorage) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::string_view float_id{"type.test.float"};
+    constexpr std::string_view integer_id{"type.test.uint32"};
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor float_type;
+    float_type.id = float_id;
+    float_type.name = "float";
+    float_type.kind = core::DataTypeKind::floating_point;
+    float_type.size = 4U;
+    types->by_id.emplace(float_type.id, float_type);
+    core::DataTypeDescriptor integer_type;
+    integer_type.id = integer_id;
+    integer_type.name = "uint32_t";
+    integer_type.kind = core::DataTypeKind::unsigned_integer;
+    integer_type.size = 4U;
+    types->by_id.emplace(integer_type.id, integer_type);
+
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"windows-float-prototype"}, core::Address{code_space, 0x3000U}};
+    root.name = "combine_float";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{std::string{float_id}};
+    signature.calling_convention = core::CallingConvention{"__cdecl", "windows"};
+    signature.parameters = {
+        core::FunctionParameter{"left", core::DataTypeId{std::string{float_id}}, {}, 0U},
+        core::FunctionParameter{"right", core::DataTypeId{std::string{float_id}}, {}, 1U},
+        core::FunctionParameter{"count", core::DataTypeId{std::string{integer_id}}, {}, 2U},
+    };
+    root.signature = signature;
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),
+                                    types};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 3U);
+    EXPECT_EQ(projected->parameters[0].storage, (recode::decompiler::Storage{"register", 0x1200U, 4U}));
+    EXPECT_EQ(projected->parameters[1].storage, (recode::decompiler::Storage{"register", 0x1240U, 4U}));
+    EXPECT_FALSE(projected->parameters[2].storage);
+    EXPECT_EQ(provider.inferred_float_parameter_storage_count(), 2U);
+}
+
+/// Uses the native scalar floating identity so PDB spellings do not introduce redundant casts in arithmetic output.
+TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor float_type;
+    float_type.id = "type.test.source_float";
+    float_type.name = "float";
+    float_type.kind = core::DataTypeKind::floating_point;
+    float_type.size = 4U;
+    types->by_id.emplace(float_type.id, float_type);
+
+    QueryTypeProvider provider{types};
+    const auto projected = provider.type_named(float_type.id);
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->name, "float4");
+    EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::floating_point);
+    EXPECT_EQ(projected->size, 4U);
+}
+
 /// Keeps import recovery restricted to an unconditional indirect jump through an exact imported IAT slot.
 TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTailJumps) {
     const core::AddressSpaceId code_space{"ram"};

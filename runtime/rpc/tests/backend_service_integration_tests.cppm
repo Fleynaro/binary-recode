@@ -2984,6 +2984,18 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         return address == "0x140002292" || address == "0x140002578";
     }));
 
+    // A read-only PE constant used as a float operand must fold to its numeric value before C rendering.
+    const auto combine = std::ranges::find_if(qsort_report, [](const JsonValue& report) {
+        return report.at("entryAddress").string() == "0x1400010C0";
+    });
+    ASSERT_NE(combine, qsort_report.end());
+    const auto& combine_markdown = combine->at("markdown").string();
+    EXPECT_NE(combine_markdown.find("0.25"), std::string::npos) << combine_markdown;
+    EXPECT_EQ(combine_markdown.find("DAT_14000c390"), std::string::npos) << combine_markdown;
+    EXPECT_EQ(combine_markdown.find("(float)"), std::string::npos) << combine_markdown;
+    EXPECT_EQ(combine_markdown.find("(float4)"), std::string::npos) << combine_markdown;
+    EXPECT_EQ(combine_markdown.find("in_XMM4"), std::string::npos) << combine_markdown;
+
     // Re-request the previously false-positive CRT helper through the explicit selector so this RPC path verifies
     // the corrected no-return flag and its returning instruction body against the oracle-backed function entry.
     const auto getptd = std::ranges::find_if(qsort_report, [](const JsonValue& report) {
