@@ -263,13 +263,15 @@ struct SnapshotPdbType {
 /// @param expected_image_base Preferred image base used by the canonical project view.
 /// @param selected_entry Optional exact RVA to recover when only one root signature is needed.
 /// @param selected_code_extent Optional output for the selected root's bounded code extent from PDB or PE metadata.
+/// @param include_member_receiver Whether to materialize a PDB-sized receiver for a root or resolved direct call.
 /// @return Bounded scalar/pointer direct and member call targets; malformed, missing, mismatched, or unsupported
 /// records are omitted without changing the project model.
 [[nodiscard]] std::vector<core::contracts::TraceTestSnapshotCallTarget>
 snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string& module,
                           std::uint64_t expected_image_base,
                           std::optional<std::uint64_t> selected_entry = std::nullopt,
-                          std::uint32_t* selected_code_extent = nullptr) {
+                          std::uint32_t* selected_code_extent = nullptr,
+                          bool include_member_receiver = false) {
     auto image = pe::PeLoader::load_file(binary);
     if (!image || image->optional_header().image_base != expected_image_base)
         return {};
@@ -339,8 +341,12 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
     std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
     std::set<std::uint64_t> included_rvas;
     const auto& sections = image->sections();
+    // Builds one bounded callable ABI row from `symbol`, `return_spelling`, and `parameter_spellings`;
+    // `member_function` selects member ABI behavior, and `receiver_spelling` supplies the hidden receiver only when
+    // `include_member_receiver` is true. Unsupported records or types leave the target list unchanged.
     auto append_target = [&](const pdb_universal::PdbSymbol& symbol, const std::string& return_spelling,
-                             const std::vector<std::string>& parameter_spellings, bool member_function) {
+                             const std::vector<std::string>& parameter_spellings, bool member_function,
+                             std::string_view receiver_spelling = {}) {
         // Exclude linker metadata and non-executable ranges before translating PDB section offsets into snapshot RVAs.
         if (!symbol.function || symbol.section == 0U || symbol.section > sections.size())
             return;
@@ -369,7 +375,19 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
         signature.this_call = member_function;
         signature.return_type = return_type->type_id;
         std::vector<core::contracts::TraceTestSnapshotAbiType> parameter_types;
-        parameter_types.reserve(parameter_spellings.size());
+        const bool explicit_member_receiver = member_function && include_member_receiver;
+        parameter_types.reserve(parameter_spellings.size() + static_cast<std::size_t>(explicit_member_receiver));
+        if (explicit_member_receiver) {
+            const auto receiver_type = snapshot_pdb_type(receiver_spelling, *parsed);
+            if (!receiver_type || receiver_type->abi_type.kind != core::DataTypeKind::pointer)
+                return;
+            signature.parameters.push_back(core::FunctionParameter{
+                .name = "this",
+                .type = receiver_type->type_id,
+                .ordinal = 0U,
+            });
+            parameter_types.push_back(receiver_type->abi_type);
+        }
         bool supported = true;
         for (std::size_t ordinal = 0U; ordinal < parameter_spellings.size(); ++ordinal) {
             const auto parameter_type = snapshot_pdb_type(parameter_spellings[ordinal], *parsed);
@@ -380,7 +398,7 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
             signature.parameters.push_back(core::FunctionParameter{
                 .name = std::format("arg{}", ordinal),
                 .type = parameter_type->type_id,
-                .ordinal = static_cast<std::uint32_t>(ordinal),
+                .ordinal = static_cast<std::uint32_t>(ordinal + static_cast<std::size_t>(explicit_member_receiver)),
             });
             parameter_types.push_back(parameter_type->abi_type);
         }
@@ -403,7 +421,7 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
         const auto member = parsed->member_function_signature(symbol.type_index);
         if (!member || member->class_type.empty() || member->variadic || member->has_this_adjustment)
             continue;
-        append_target(symbol, member->return_type, member->parameter_types, true);
+        append_target(symbol, member->return_type, member->parameter_types, true, member->this_type);
         if (selected_entry && !call_targets.empty())
             return call_targets;
     }
@@ -1080,7 +1098,7 @@ private:
                                               telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
             function_rva = function.key.entry.offset - query_state_.preferred_image_base;
             const auto pdb_root = snapshot_pdb_call_targets(binary, module, query_state_.preferred_image_base,
-                                                           function_rva, &root_code_extent);
+                                                           function_rva, &root_code_extent, true);
             // A complete prototype assigned through function/prototype/set is the user's source contract; PDB's
             // width-only ABI must not downgrade a precise pointer or structure type back to undefinedN.
             const bool preserve_user_signature = signature.source == "user";
@@ -1246,6 +1264,34 @@ private:
             pointer_width, signature.calling_convention.name, signature.this_call);
         std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
         std::set<std::uint64_t> included_callees;
+        std::optional<std::vector<core::contracts::TraceTestSnapshotCallTarget>> pdb_snapshot_call_targets;
+        // Direct and indirect call candidates need the same bounded receiver type as root functions. Parse the full
+        // PDB lazily once because many snapshots have no imported member callees to normalize.
+        const auto pdb_snapshot_target_for = [&](std::uint64_t relative_entry)
+            -> const core::contracts::TraceTestSnapshotCallTarget* {
+            // Resolves `relative_entry` to the cached, bounded TTD ABI projection. The returned pointer remains valid
+            // until this snapshot extraction finishes; unsupported or absent targets return null.
+            telemetry::Span member_abi_span{"rpc.trace_test_snapshot.pdb_member_target",
+                                            telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
+            if (!pdb_snapshot_call_targets) {
+                pdb_snapshot_call_targets = snapshot_pdb_call_targets(binary, module, query_state_.preferred_image_base,
+                                                                      std::nullopt, nullptr, true);
+                member_abi_span.attribute("recode.trace_test_snapshot.pdb_candidate_count",
+                                          static_cast<std::int64_t>(pdb_snapshot_call_targets->size()));
+            }
+            const auto found = std::ranges::find_if(*pdb_snapshot_call_targets, [&](const auto& candidate) {
+                return candidate.identity.relative_entry == relative_entry;
+            });
+            if (found == pdb_snapshot_call_targets->end()) {
+                member_abi_span.result("no_supported_target");
+                return nullptr;
+            }
+            if (!found->parameter_types.empty() && found->parameter_types.front().kind == core::DataTypeKind::pointer)
+                member_abi_span.attribute("recode.trace_test_snapshot.pdb_receiver_extent",
+                                          static_cast<std::int64_t>(found->parameter_types.front().pointee_size));
+            member_abi_span.result("identity_matched");
+            return &*found;
+        };
         for (const auto& instruction : instructions) {
             const bool is_direct_call = instruction.flow.kind == core::FlowKind::call ||
                                         instruction.flow.kind == core::FlowKind::conditional_call;
@@ -1267,7 +1313,17 @@ private:
             // A direct callee can have a rendered/recovered C prototype without an analyzer-persisted signature.
             auto callee_signature = effective_function_signature(*callee).value_or(core::FunctionSignature{});
             std::vector<core::contracts::TraceTestSnapshotAbiType> callee_parameter_types;
-            if (!callee_signature.parameters.empty()) {
+            const auto* pdb_member_target = callee_signature.source == "pdb" && callee_signature.this_call
+                                                ? pdb_snapshot_target_for(callee_rva)
+                                                : nullptr;
+            if (callee_signature.source == "pdb" && callee_signature.this_call && !pdb_member_target)
+                continue;
+            if (pdb_member_target) {
+                // The canonical report signature describes `this` with an opaque named pointee. The identity-matched
+                // PDB target keeps that receiver's bounded object extent for TTD's pointer proof.
+                callee_signature = pdb_member_target->signature;
+                callee_parameter_types = pdb_member_target->parameter_types;
+            } else if (!callee_signature.parameters.empty()) {
                 callee_parameter_types.reserve(callee_signature.parameters.size());
                 for (const auto& parameter : callee_signature.parameters)
                     callee_parameter_types.push_back(type_for(parameter.type.value()));
@@ -1328,7 +1384,9 @@ private:
             }
             if (callee_parameter_types.size() != callee_signature.parameters.size())
                 continue;
-            const auto callee_return_type = type_for(callee_signature.return_type.value());
+            const auto callee_return_type = pdb_member_target != nullptr
+                                                ? pdb_member_target->return_type
+                                                : type_for(callee_signature.return_type.value());
             included_callees.insert(callee_rva);
             call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
                 .identity = {module, callee_rva},
@@ -1521,16 +1579,33 @@ private:
                     });
                     continue;
                 }
+                const auto* pdb_member_target = candidate.signature->source == "pdb" &&
+                                                        candidate.signature->this_call
+                                                    ? pdb_snapshot_target_for(candidate_rva)
+                                                    : nullptr;
+                if (candidate.signature->source == "pdb" && candidate.signature->this_call &&
+                    !pdb_member_target)
+                    continue;
                 std::vector<core::contracts::TraceTestSnapshotAbiType> candidate_parameter_types;
-                candidate_parameter_types.reserve(candidate.signature->parameters.size());
-                for (const auto& parameter : candidate.signature->parameters)
-                    candidate_parameter_types.push_back(type_for(parameter.type.value()));
+                auto candidate_signature = *candidate.signature;
+                if (pdb_member_target != nullptr) {
+                    // Use the TTD-only PDB projection for member receivers; canonical signatures remain richer for
+                    // reports, but their named forward declarations do not carry a proven object extent.
+                    candidate_signature = pdb_member_target->signature;
+                    candidate_parameter_types = pdb_member_target->parameter_types;
+                } else {
+                    candidate_parameter_types.reserve(candidate.signature->parameters.size());
+                    for (const auto& parameter : candidate.signature->parameters)
+                        candidate_parameter_types.push_back(type_for(parameter.type.value()));
+                }
                 included_callees.insert(candidate_rva);
                 call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
                     .identity = {module, candidate_rva},
-                    .signature = *candidate.signature,
+                    .signature = std::move(candidate_signature),
                     .parameter_types = std::move(candidate_parameter_types),
-                    .return_type = type_for(candidate.signature->return_type.value()),
+                    .return_type = pdb_member_target != nullptr
+                                       ? pdb_member_target->return_type
+                                       : type_for(candidate.signature->return_type.value()),
                 });
             }
         }

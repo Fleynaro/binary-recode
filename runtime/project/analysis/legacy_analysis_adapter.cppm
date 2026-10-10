@@ -857,6 +857,9 @@ public:
         result.signature.return_type = *return_type;
         result.signature.calling_convention =
             core::CallingConvention{function.calling_convention, compiler_spec_id};
+        // The legacy PDB adapter marks instance members with Ghidra's __thiscall convention after restoring their
+        // hidden receiver, so retain that semantic bit in the canonical ABI model as well.
+        result.signature.this_call = function.calling_convention == "__thiscall";
         result.signature.variadic = function.variadic;
         result.signature.no_return = function.no_return;
         result.signature.source = "pdb";

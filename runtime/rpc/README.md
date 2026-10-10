@@ -145,7 +145,9 @@ reconstruction remains part of event/history storage.
   snapshot cases use checked-in per-executable TTD fixtures through the production
   dispatcher, including unknown-type object fields proven by the p-code ABI
   boundary. They require the Microsoft Replay API on Windows; they do not drive
-  the VS Code UI or extension host.
+  the VS Code UI or extension host. PDB-backed member roots and resolved direct
+  calls carry a bounded receiver extent from the matching PDB; dynamic virtual
+  candidates keep a minimal synthetic receiver bound to support derived objects.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes
   and removes one per-instance discovery record. The listener binds to

@@ -78,12 +78,16 @@ struct PdbMemberFunctionSignature {
     std::uint32_t return_type_index{};
     /// Readable return type spelling, including pointer and qualifier syntax where supported.
     std::string return_type;
+    /// Readable hidden receiver spelling from the LF_MFUNCTION this-pointer type index.
+    std::string this_type;
     /// Ordered explicit parameter spellings; the LF_MFUNCTION record identifies the hidden receiver separately.
     std::vector<std::string> parameter_types;
     /// CodeView calling-convention spelling; Win64 callers still use the unified x64 register ABI.
     std::string calling_convention;
     /// Whether the final argument-list entry uses CodeView's variadic sentinel.
     bool variadic{};
+    /// Whether CodeView marks this member as an instance constructor, including virtual-base constructors.
+    bool constructor{};
     /// Whether this-pointer adjustment is nonzero and therefore needs thunk-specific treatment.
     bool has_this_adjustment{};
 };
@@ -1169,10 +1173,11 @@ procedure_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32
     return std::pair{return_type + " " + calling_convention(callconv), arguments};
 }
 
-/// Builds one bounded member-function prototype from the CodeView method and argument-list records.
+/// Builds one bounded member-function prototype from the CodeView method, receiver, and argument-list records.
 /// @param nodes Parsed TPI nodes retained for this synchronous PDB read.
 /// @param index LF_MFUNCTION type index referenced by an S_GPROC32 or S_LPROC32 symbol.
-/// @return Return/parameter spellings and hidden-receiver evidence, or no value for unsupported/truncated records.
+/// @return Return, receiver, and parameter spellings with constructor/adjustment evidence, or no value for
+/// unsupported or truncated records.
 [[nodiscard]] std::optional<PdbMemberFunctionSignature>
 member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index) {
     const auto iterator = nodes.find(index);
@@ -1190,7 +1195,6 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
     const auto parameter_count = reader.u16();
     const auto argument_list = reader.u32();
     const auto this_adjust = reader.u32();
-    static_cast<void>(attributes);
     if (!return_index || !class_index || !this_index || !callconv || !parameter_count || !argument_list || !this_adjust ||
         *parameter_count > 0x10000U)
         return std::nullopt;
@@ -1199,11 +1203,19 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
     signature.class_type_index = *class_index;
     signature.return_type_index = *return_index;
     signature.calling_convention = calling_convention(*callconv);
-    signature.has_this_adjustment = static_cast<std::int32_t>(*this_adjust) != 0;
     std::set<std::uint32_t> visiting;
     signature.class_type = describe_type(nodes, *class_index, visiting);
     visiting.clear();
     signature.return_type = describe_type(nodes, *return_index, visiting);
+    visiting.clear();
+    signature.this_type = describe_type(nodes, *this_index, visiting);
+    // FunctionMsAttributes decodes bit 1 as an instance constructor and bit 2 as a constructor with virtual bases;
+    // Ghidra treats either as a constructor and derives its result from the receiver pointer.
+    constexpr std::uint8_t instance_constructor_flag{1U << 1U};
+    constexpr std::uint8_t virtual_base_constructor_flag{1U << 2U};
+    signature.constructor =
+        (*attributes & (instance_constructor_flag | virtual_base_constructor_flag)) != 0U;
+    signature.has_this_adjustment = static_cast<std::int32_t>(*this_adjust) != 0;
     const auto arguments = nodes.find(*argument_list);
     if (arguments == nodes.end() || arguments->second.leaf != 0x1201U)
         return std::nullopt;
@@ -1432,25 +1444,50 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         if (!context.functions().contains(*address))
             summary.functions_created += context.create_function(*address, symbol.name);
         summary.function_names_promoted += context.set_function_name(*address, symbol.name);
-        if (const auto signature = pdb.procedure_abi_signature(symbol.type_index);
-            signature && !signature->return_type.empty() && signature->return_type != "unknown" &&
-            !signature->return_type.starts_with("undefined") &&
-            std::ranges::all_of(signature->parameter_types, [](const auto& type) {
-                return !type.empty() && type != "unknown" && !type.starts_with("undefined");
-            })) {
+        const auto has_supported_spelling = [](std::string_view type) {
+            return !type.empty() && type != "unknown" && !type.starts_with("undefined") &&
+                   !type.starts_with("type_0x");
+        };
+        const auto apply_signature = [&](std::string_view calling_convention, std::string_view return_type,
+                                         std::span<const std::string> explicit_parameter_types, bool variadic,
+                                         std::string_view receiver_type = {}) {
+            if (!has_supported_spelling(return_type) ||
+                (receiver_type.size() != 0U && !has_supported_spelling(receiver_type)) ||
+                !std::ranges::all_of(explicit_parameter_types, has_supported_spelling))
+                return;
+
             std::vector<FunctionParameter> parameters;
-            parameters.reserve(signature->parameter_types.size());
-            for (std::size_t index = 0; index < signature->parameter_types.size(); ++index) {
+            parameters.reserve(explicit_parameter_types.size() + (receiver_type.empty() ? 0U : 1U));
+            if (!receiver_type.empty()) {
+                // CodeView stores `this` outside LF_ARGLIST; materialize it first so the AMD64 register ABI and
+                // generated declaration agree on RCX before the method's explicit RDX/R8/... parameters.
+                FunctionParameter receiver;
+                receiver.name = "this";
+                receiver.type = receiver_type;
+                parameters.push_back(std::move(receiver));
+            }
+            for (std::size_t index = 0U; index < explicit_parameter_types.size(); ++index) {
                 FunctionParameter parameter;
                 parameter.name = "param_" + std::to_string(index + 1U);
-                parameter.type = signature->parameter_types[index];
+                parameter.type = explicit_parameter_types[index];
                 parameters.push_back(std::move(parameter));
             }
-            if (context.set_function_signature(*address, signature->calling_convention, signature->return_type,
-                                               std::move(parameters), signature->variadic, true,
-                                               SymbolSource::imported)) {
+            if (context.set_function_signature(*address, std::string{calling_convention}, std::string{return_type},
+                                               std::move(parameters), variadic, true, SymbolSource::imported))
                 ++summary.function_signatures_applied;
+        };
+
+        if (const auto member = pdb.member_function_signature(symbol.type_index)) {
+            // Ghidra maps LF_MFUNCTION's receiver to __thiscall and uses its pointer type as a constructor result.
+            // Adjusted receivers need thunk-specific lowering, so leave those existing signatures untouched.
+            if (!member->has_this_adjustment && has_supported_spelling(member->this_type)) {
+                const auto& return_type = member->constructor ? member->this_type : member->return_type;
+                apply_signature("__thiscall", return_type, member->parameter_types, member->variadic,
+                                member->this_type);
             }
+        } else if (const auto procedure = pdb.procedure_abi_signature(symbol.type_index)) {
+            apply_signature(procedure->calling_convention, procedure->return_type, procedure->parameter_types,
+                            procedure->variadic);
         }
         if (symbol.no_return) {
             // A debug record's explicit non-returning attribute is independent of whether the function name is known.

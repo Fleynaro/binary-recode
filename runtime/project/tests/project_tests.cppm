@@ -1326,8 +1326,8 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
     runtime->shutdown();
 }
 
-/// Verifies promoted output is rejected when the compatibility adapter reopens bytes that differ from the session PE.
-/// Verifies imported PDB prototypes map to canonical types without changing the project's intentional integer aliases.
+/// Verifies imported PDB prototypes, including the hidden receiver on `__thiscall` members, map to canonical types
+/// without changing the project's intentional integer aliases or accepting incomplete signatures.
 TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFailsClosed) {
     /// Builds the standard descriptors that the project seeds before analysis begins.
     const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
@@ -1372,6 +1372,23 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
     ASSERT_NE(pointer, converted->synthesized_types.end());
     EXPECT_EQ(pointer->second.element_type, "type.void");
     EXPECT_EQ(pointer->second.size, 8U);
+
+    // Member PDB signatures arrive with an explicit receiver row for display, while the canonical flag tells ABI
+    // consumers that this first row is the implicit C++ object pointer.
+    auto member = imported;
+    member.calling_convention = "__thiscall";
+    member.return_type = "Asset *";
+    member.parameters = {recode::analyzer::FunctionParameter{"this", "Asset *", {}, 0U, 8U, false},
+                         recode::analyzer::FunctionParameter{"param_1", "unsigned int", {}, 0U, 4U, false}};
+    const auto converted_member = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        member, known_types, 8U, "windows-x64");
+    ASSERT_TRUE(converted_member);
+    EXPECT_TRUE(converted_member->signature.this_call);
+    EXPECT_EQ(converted_member->signature.calling_convention.name, "__thiscall");
+    ASSERT_EQ(converted_member->signature.parameters.size(), 2U);
+    EXPECT_EQ(converted_member->signature.parameters.front().name, "this");
+    EXPECT_EQ(converted_member->signature.parameters.front().type, converted_member->signature.return_type);
+    EXPECT_EQ(converted_member->signature.parameters.back().type.value(), "type.uint4");
 
     // An unsupported by-value spelling must reject the whole prototype rather than emit a misleading partial ABI.
     imported.parameters.push_back(recode::analyzer::FunctionParameter{"opaque", "unmapped_value_type", "R8", 0,

@@ -33,8 +33,9 @@ Snapshot ABI boundary coverage is in
 - **Partial scheduling adaptation:** The PDB analyzer stores the explicit function attribute; the event-driven no-return analyzer consumes the resulting PDB-symbol event to apply `CALL_RETURN` overrides and rebuild caller bodies. The native split makes those call-flow side effects explicit rather than relying on a direct PDB-to-listing mutation.
 - **Partial provider coverage:** The raw universal PDB parser exposes the procedure flag. The DIA projection currently does not expose that CodeView bit and records it as false, so explicit PDB no-return evidence depends on the raw provider being selected.
 - **Intentionally different:** The RPC profile exposes an optional `functionRvas` setting to limit procedure creation during focused analysis; the original Ghidra analyzer imports its full selected PDB procedure set. An empty filter preserves the full native import behavior, and the filter does not change data-name import or PDB parsing.
-- **Partial:** Supported ordinary `LF_PROCEDURE` signatures are published as imported function prototypes after identity validation. PDB parameter names are unavailable in the parsed records, so stable `param_N` names are synthesized; storage locations remain the responsibility of ABI analysis. Signatures with unsupported or incomplete type spellings are skipped. `LF_MFUNCTION` signatures remain TTD-only, and general structure, union, enum, and inferred global-storage application remain deferred.
-- **Partial canonical projection:** [`runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) carries supported imported prototypes into canonical function snapshots. Existing primitive aliases are reused, pointer descriptors are stable, unknown named pointees are opaque, unsupported by-value spellings reject the whole prototype, and an existing user-authored signature wins. The conversion is unit-tested in [`runtime/project/tests/project_tests.cppm`](../../../runtime/project/tests/project_tests.cppm); wrapper metadata is verified after real report generation in [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../../../runtime/rpc/tests/backend_service_integration_tests.cppm). Aggregate layout import and recovered storage remain pending.
+- **Complete within the supported prototype scope:** Identity-matched ordinary `LF_PROCEDURE` and eligible `LF_MFUNCTION` records are published as imported function prototypes. Member signatures restore the hidden receiver before explicit arguments, map receiver-bearing records to `__thiscall`, and use the receiver pointer as the return type for CodeView-marked constructors. PDB parameter names are unavailable, so the receiver is named `this` and explicit parameters use stable `param_N` names; storage locations remain the responsibility of ABI analysis. Unsupported or incomplete type spellings and nonzero receiver adjustments are skipped. General structure, union, enum, and inferred global-storage application remain deferred.
+- **Partial snapshot ABI adaptation:** Runtime snapshot creation uses the exact PDB class extent for a root or resolved direct member call so its explicit `this` parameter can pass the bounded pointer validator. Dynamically dispatched member candidates retain a one-byte synthetic receiver bound because the runtime object's derived size may exceed the candidate's static class. This is TTD-only; canonical report prototypes still retain the richer receiver type, and no aggregate layout is imported into project state.
+- **Partial canonical projection:** [`runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) carries supported imported prototypes into canonical function snapshots and retains `this_call` for member ABI consumers. Existing primitive aliases are reused, pointer descriptors are stable, unknown named pointees are opaque, unsupported by-value spellings reject the whole prototype, and an existing user-authored signature wins. The conversion is unit-tested in [`runtime/project/tests/project_tests.cppm`](../../../runtime/project/tests/project_tests.cppm); member metadata is checked after real analyzer application and report generation in [`tests/analyzer_global_integration_tests.cppm`](../tests/analyzer_global_integration_tests.cppm) and [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../../../runtime/rpc/tests/backend_service_integration_tests.cppm). Aggregate layout import and recovered storage remain pending.
 - **Partial:** Type records not listed above are rejected or omitted rather than guessed. Line tables, FPO data, locals, source files, and edit-and-continue records are not yet represented by the current native model.
 
 ## Design Decisions
@@ -42,9 +43,14 @@ Snapshot ABI boundary coverage is in
 The parser preserves section/offset/type-index provenance so applications can
 match records to the loaded PE image. Bounds checks reject corrupt stream
 lengths and page references. Ordinary procedure parameters keep their PDB types
-and receive synthesized stable names, while storage is intentionally left
-empty because CodeView TPI signatures describe types, not the decompiler's
-recovered storage locations; storage must come from ABI analysis.
+and receive synthesized stable names. Member-function types also retain their
+separate receiver pointer and constructor attributes. For a receiver-bearing
+method, application prepends a `this` parameter and selects `__thiscall`; for a
+constructor, it follows `AbstractFunctionTypeApplier.setReturnType` and uses
+the receiver pointer as the result type, matching Ghidra's conversion of a raw
+CodeView `void` constructor result. Storage is intentionally left empty because
+CodeView TPI signatures describe types, not the decompiler's recovered storage
+locations; storage must come from ABI analysis.
 For a same-image TTD call boundary, the consumer first verifies the PE's RSDS
 GUID and age against a sibling PDB selected by the embedded PDB basename. An
 LF_PROCEDURE record describes explicit parameters for an ordinary function;
@@ -94,9 +100,12 @@ Original Ghidra source paths are relative to `$GHIDRA_SOURCE_DIR`; repository pa
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/ProcedureFlags.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/AbstractProcedureStartMsSymbol.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java`
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/AbstractFunctionTypeApplier.java`
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/MemberFunctionTypeApplier.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/LabelSymbolApplier.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/MemberFunctionMsType.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/AbstractMemberFunctionMsType.java`
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/FunctionMsAttributes.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/ProcedureMsType.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/AbstractProcedureMsType.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/PrimitiveMsType.java`

@@ -13,12 +13,17 @@ can be represented independently from the target architecture.
 
 The analyzer applies function and global variable names with `imported` source
 priority and also imports the explicit CodeView `CV_PROCFLAGS.IsNoReturn` bit
-from procedure records. For ordinary procedures, it also applies supported
+from procedure records. For ordinary procedures, it applies supported
 `LF_PROCEDURE` return types, argument types, calling conventions, and variadic
-state with `imported` signature priority. CodeView does not carry parameter
-names or recovered machine storage in these records, so the analyzer supplies
-stable `param_N` names and leaves storage to ABI recovery. Unsupported or
-incomplete type spellings are skipped instead of replacing existing facts.
+state with `imported` signature priority. For `LF_MFUNCTION` methods, it adds
+the hidden receiver from the CodeView `this` pointer type before explicit
+arguments and uses `__thiscall`; for constructors it follows Ghidra by using
+that receiver pointer as the result type even when CodeView stores raw `void`.
+CodeView does not carry parameter names or recovered machine storage in these
+records, so the analyzer names the receiver `this`, supplies stable `param_N`
+names for explicit arguments, and leaves storage to ABI recovery. Unsupported,
+incomplete, or receiver-adjusted member signatures are skipped instead of
+replacing existing facts.
 The `functionRvas` analysis
 setting can restrict procedure creation to exact PE-relative entry addresses;
 an empty setting retains the complete import behavior, and data symbols remain
@@ -27,19 +32,21 @@ RSDS GUID/age or NB10 signature/age match against a valid CodeView reference in
 the loaded PE. Missing, unsupported, or mismatched identity evidence fails the
 analyzer without applying names, procedure attributes, or bookmarks. This lets
 focused analysis and integration tests avoid disassembling every static-library
-procedure in a large PDB. The raw
-reader also exposes bounded `LF_PROCEDURE` and `LF_MFUNCTION` return, parameter,
-and calling-convention evidence to same-image TTD snapshot ABI recovery. That
-consumer adds the hidden Windows x64 receiver only for member records and
-validates concrete positional storage for ordinary functions and methods. The
-analyzer does not publish the general TPI aggregate graph, member-function
-signatures, parameter names, or inferred global storage to the shared project
-model. During project promotion, the legacy adapter carries supported ordinary
-procedure signatures into the canonical function snapshot and creates stable
-pointer descriptors for pointer arguments; unavailable pointee layouts remain
-opaque. The DIA-backed analyzer does not expose the CodeView procedure flag and
-therefore contributes no-return=false metadata; procedure ABI facts come from
-the raw CodeView provider.
+procedure in a large PDB. The raw reader also exposes bounded `LF_PROCEDURE`
+and `LF_MFUNCTION` return, parameter, and calling-convention evidence to
+same-image TTD snapshot ABI recovery. That consumer validates concrete
+positional storage for ordinary functions and methods. For an exact root or
+resolved direct method call it uses the identity-matched PDB class extent for
+the explicit receiver; virtual candidates retain a minimal receiver extent so
+a derived runtime object is not rejected by its static base-class size. The
+analyzer does not publish the general TPI aggregate graph or inferred global
+storage to the shared project model. During project promotion, the legacy adapter carries
+supported ordinary and member signatures into the canonical function snapshot,
+including the `this_call` semantic bit, and creates stable pointer descriptors
+for pointer arguments; unavailable pointee layouts remain opaque. The DIA-backed
+analyzer does not expose the CodeView procedure flag and therefore contributes
+no-return=false metadata; procedure ABI facts come from the raw CodeView
+provider.
 
 ## Navigation
 

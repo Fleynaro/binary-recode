@@ -2957,6 +2957,64 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
             << address;
     }
 
+    // Re-generate the representative member reports through the public RPC selector so tests compare persisted,
+    // canonical prototypes rather than only the temporary analyzer context.
+    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view, std::string_view>, 3>
+        member_signature_expectations{{
+            {"0x140001070", "demangle_fixture::Calculator::add", "Calculator",
+             "int4 __thiscall demangle_fixture::Calculator::add(demangle_fixture::Calculator* this, int4 param_1, "
+             "int4 param_2)"},
+            {"0x140001E90", "engine::Asset::Asset", "Asset",
+             "engine::Asset* __thiscall engine::Asset::Asset(engine::Asset* this, uint4 param_1)"},
+            {"0x140002090", "engine::Entity::kind", "Entity",
+             "int1* __thiscall engine::Entity::kind(engine::Entity* this)"},
+        }};
+    JsonValue::Array member_function_ids;
+    for (const auto& [address, expected_name, receiver_type, expected_signature] : member_signature_expectations) {
+        static_cast<void>(receiver_type);
+        const auto report = std::ranges::find_if(qsort_report, [&](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == address;
+        });
+        ASSERT_NE(report, qsort_report.end()) << address;
+        EXPECT_NE(report->at("name").string().find(expected_name), std::string::npos) << address;
+        EXPECT_NE(report->at("markdown").string().find(std::string{"- **Signature:** `"} +
+                                                        std::string{expected_signature} + "`"),
+                  std::string::npos)
+            << address;
+        member_function_ids.emplace_back(report->at("functionId"));
+    }
+    const auto member_reports = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue{std::move(member_function_ids)}}}));
+    ASSERT_EQ(member_reports.at("generatedFunctionCount").integer(),
+              static_cast<std::int64_t>(member_signature_expectations.size()))
+        << member_reports.stringify();
+    for (const auto& [address, expected_name, receiver_type, expected_signature] : member_signature_expectations) {
+        const auto report = std::ranges::find_if(
+            member_reports.at("reports").array(), [&](const JsonValue& candidate) {
+                return candidate.at("entryAddress").string() == address;
+            });
+        ASSERT_NE(report, member_reports.at("reports").array().end()) << address;
+        const auto& markdown = report->at("markdown").string();
+        EXPECT_NE(markdown.find(std::string{"# Function `"} + std::string{expected_name}), std::string::npos)
+            << address << "\n" << markdown;
+        EXPECT_NE(markdown.find(std::string{"- **Signature:** `"} + std::string{expected_signature} + "`"),
+                  std::string::npos)
+            << address << "\n" << markdown;
+        EXPECT_NE(markdown.find("- **Calling convention:** `__thiscall`"), std::string::npos)
+            << address << "\n" << markdown;
+        EXPECT_NE(markdown.find(std::string{receiver_type} + "* this"), std::string::npos)
+            << address << "\n" << markdown;
+        const auto decompiled = markdown.find("## Decompiled C");
+        ASSERT_NE(decompiled, std::string::npos) << address;
+        const auto c_body = std::string_view{markdown}.substr(decompiled);
+        if (address == "0x140001070")
+            EXPECT_NE(c_body.find("param_1 + param_2"), std::string_view::npos) << markdown;
+        else if (address == "0x140001E90")
+            EXPECT_NE(c_body.find("return this;"), std::string_view::npos) << markdown;
+        else
+            EXPECT_NE(c_body.find("return (int1*)"), std::string_view::npos) << markdown;
+    }
+
     // Re-request only abort's affected call chain so the regression checks the RPC selector path and its oracle-visible
     // boundaries after no-return analysis has repaired previously truncated callers.
     const std::array<std::string_view, 4> abort_chain_addresses{

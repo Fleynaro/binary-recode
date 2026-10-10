@@ -443,8 +443,8 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_FALSE(has_overlapping_functions(context));
 }
 
-/// Verifies PDB application preserves the returning CRT path and creates the three imported jump wrappers as ordinary
-/// local functions with the same one-instruction extents reported by Ghidra.
+/// Verifies PDB application preserves returning CRT and member-function contracts, including hidden receivers and
+/// constructor results, while creating the three imported jump wrappers as ordinary local functions.
 TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrapperContracts) {
     auto context = load_report_fixture();
     configure_complete_pipeline(context);
@@ -479,6 +479,39 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
         EXPECT_EQ(function->calling_convention, "__cdecl") << expected_name;
         EXPECT_EQ(function->signature_source, SymbolSource::imported) << expected_name;
     }
+
+    // LF_MFUNCTION stores the receiver outside LF_ARGLIST; the imported signature must restore it before explicit
+    // parameters so downstream x64 rendering and decompilation model the same positional ABI as Ghidra.
+    const auto* add = context.function_at(0x140001070ULL);
+    ASSERT_NE(add, nullptr);
+    EXPECT_EQ(add->return_type, "int");
+    EXPECT_EQ(add->calling_convention, "__thiscall");
+    ASSERT_EQ(add->parameters.size(), 3U);
+    EXPECT_EQ(add->parameters[0].name, "this");
+    EXPECT_NE(add->parameters[0].type.find("Calculator"), std::string::npos);
+    EXPECT_NE(add->parameters[0].type.find('*'), std::string::npos);
+    EXPECT_EQ(add->parameters[1].type, "int");
+    EXPECT_EQ(add->parameters[2].type, "int");
+    EXPECT_EQ(add->signature_source, SymbolSource::imported);
+
+    // CodeView stores a constructor's raw return as void, but its constructor flag requires Ghidra's receiver-pointer
+    // result type to preserve the callable constructor contract in the native function signature.
+    const auto* asset_constructor = context.function_at(0x140001E90ULL);
+    ASSERT_NE(asset_constructor, nullptr);
+    EXPECT_EQ(asset_constructor->return_type, "engine::Asset *");
+    EXPECT_EQ(asset_constructor->calling_convention, "__thiscall");
+    ASSERT_EQ(asset_constructor->parameters.size(), 2U);
+    EXPECT_EQ(asset_constructor->parameters[0].name, "this");
+    EXPECT_EQ(asset_constructor->parameters[0].type, "engine::Asset *");
+    EXPECT_EQ(asset_constructor->parameters[1].type, "unsigned int");
+
+    const auto* entity_kind = context.function_at(0x140002090ULL);
+    ASSERT_NE(entity_kind, nullptr);
+    EXPECT_EQ(entity_kind->return_type, "char *");
+    EXPECT_EQ(entity_kind->calling_convention, "__thiscall");
+    ASSERT_EQ(entity_kind->parameters.size(), 1U);
+    EXPECT_EQ(entity_kind->parameters[0].name, "this");
+    EXPECT_EQ(entity_kind->parameters[0].type, "engine::Entity *");
 
     constexpr Address getptd_entry = 0x1400070E8ULL;
     ASSERT_NE(context.function_at(getptd_entry), nullptr);

@@ -671,6 +671,42 @@ TEST(TraceTestSnapshotAbi, KeepsAnExplicitReceiverAtItsExistingPositionalSlot) {
     EXPECT_EQ(signature.parameters[1].storage[0].offset, 16U);
 }
 
+/// Verifies a PDB-sized explicit receiver keeps its resolved object extent when snapshot normalization makes it positional.
+TEST(TraceTestSnapshotAbi, PreservesPdbObjectExtentForExplicitMemberReceiver) {
+    using namespace recode::core;
+    FunctionSignature signature{
+        .parameters = {FunctionParameter{.name = "this", .type = DataTypeId{"undefined8"}, .ordinal = 0U},
+                       FunctionParameter{.name = "value", .type = DataTypeId{"type.int4"}, .ordinal = 1U}},
+        .calling_convention = CallingConvention{"windows-x64", {}},
+        .this_call = true,
+    };
+    std::vector<contracts::TraceTestSnapshotAbiType> parameter_types{
+        contracts::TraceTestSnapshotAbiType{.kind = DataTypeKind::pointer,
+                                            .size = 8U,
+                                            .pointee_kind = DataTypeKind::structure,
+                                            .pointee_size = 24U,
+                                            .pointee_alignment = 8U,
+                                            .pointee_fingerprint = "pdb.engine::Entity"},
+        contracts::TraceTestSnapshotAbiType{.kind = DataTypeKind::signed_integer,
+                                            .size = 4U,
+                                            .signed_value = true},
+    };
+
+    normalize_windows_x64_implicit_this(signature, parameter_types);
+
+    ASSERT_EQ(signature.parameters.size(), 2U);
+    ASSERT_EQ(parameter_types.size(), 2U);
+    EXPECT_FALSE(signature.this_call);
+    EXPECT_EQ(signature.calling_convention.name, "windows-x64");
+    EXPECT_EQ(signature.parameters[0].name, "this");
+    EXPECT_EQ(signature.parameters[0].ordinal, 0U);
+    EXPECT_EQ(parameter_types[0].kind, DataTypeKind::pointer);
+    EXPECT_EQ(parameter_types[0].pointee_size, 24U);
+    EXPECT_EQ(parameter_types[0].pointee_fingerprint, "pdb.engine::Entity");
+    EXPECT_EQ(signature.parameters[1].name, "value");
+    EXPECT_EQ(signature.parameters[1].ordinal, 1U);
+}
+
 /// Verifies the RPC ABI label accepts x64 receiver/default spellings but preserves conventions outside that contract.
 TEST(TraceTestSnapshotAbi, NormalizesOnlySupportedWindowsX64CallingConventions) {
     EXPECT_EQ(normalize_windows_x64_calling_convention(64U, "__thiscall", false), "windows-x64");

@@ -1857,6 +1857,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
     ASSERT_FALSE(target.at("snapshotFiles").array().empty()) << target.stringify();
 
     bool matched_script_asset_size = false;
+    std::string object_call_snapshot_details;
     for (const auto& snapshot_name : target.at("snapshotFiles").array()) {
         auto snapshot_path = std::filesystem::path{snapshot_name.string()};
         if (!snapshot_path.is_absolute())
@@ -1871,6 +1872,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
         if (arguments.size() != 1U || arguments.front().at("kind").string() != "object_pointer" ||
             !snapshot.at("inputs").array().empty() || mock_calls.size() != 1U)
             continue;
+        // Retain one candidate so a future ABI mismatch reports concrete arguments and mock effects.
+        if (object_call_snapshot_details.empty())
+            object_call_snapshot_details = snapshot.stringify();
         const auto& mock = mock_calls.front();
         const auto& mock_arguments = mock.at("arguments").array();
         const auto& effects = mock.at("effects").array();
@@ -1884,9 +1888,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
             effects.front().at("path").at("root").at("callArgumentIndex").integer() != 0 ||
             effects.front().at("path").at("byteOffset").integer() != 16 ||
             !snapshot_bytes_equal(effects.front().at("bytes"), {0, 16, 0, 0}) ||
-            mock.at("result").at("typeFingerprint").string() != "type.undefined1" ||
-            !snapshot_bytes_equal(mock.at("result").at("bytes"), {2}) ||
-            snapshot.at("expectedReturn").at("typeFingerprint").string() != "type.int4" ||
+            mock.at("result").at("typeFingerprint").string() != "type.uint4" ||
+            !snapshot_bytes_equal(mock.at("result").at("bytes"), {2, 0, 0, 0}) ||
+            snapshot.at("expectedReturn").at("typeFingerprint").string() != "type.uint4" ||
             !snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {2, 16, 0, 0}))
             continue;
         matched_script_asset_size = true;
@@ -1894,7 +1898,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
     }
     EXPECT_TRUE(matched_script_asset_size)
         << "No engine::ScriptAsset::size snapshot matched the engine::Asset::size result and its object-relative "
-           "mock effect";
+           "mock effect. First object-call snapshot: "
+        << object_call_snapshot_details;
 #endif
 }
 
@@ -2442,7 +2447,7 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleEntityUpdate) 
         << snapshot_debug_details("engine::Entity::update");
 }
 
-/// The Asset::size scenario checks that a method receiver and its size result are captured with the expected object layout.
+/// The Asset::size scenario checks that its receiver object and PDB-proven unsigned result keep their source widths.
 TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleAssetSize) {
     EXPECT_TRUE(has_matching_snapshot("engine::Asset::size", [](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
@@ -2450,9 +2455,9 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleAssetSize) {
                arguments.front().at("object").at("offset").integer() == 0 &&
                snapshot_has_memory_record(snapshot, "inputs", "function_argument", 0, "", 0, 8, {1}) &&
                snapshot.at("mockCalls").array().empty() &&
-               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined1" &&
-               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {1});
-    })) << "No engine::Asset::size snapshot matched its one-byte input and undefined1 return";
+                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.uint4" &&
+                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {1, 0, 0, 0});
+    })) << "No engine::Asset::size snapshot matched its object input and uint4 return";
 }
 
 /// The callback_mask scenario checks that callback invocations and their scalar effects survive snapshot capture.
@@ -2526,9 +2531,9 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleScriptAssetSiz
                effect_path.at("steps").is_array() && effect_path.at("steps").array().empty() &&
                effects.front().at("path").at("byteOffset").integer() == 16 &&
                snapshot_bytes_equal(effects.front().at("bytes"), {0, 16, 0, 0}) &&
-               mock.at("result").at("typeFingerprint").string() == "type.undefined1" &&
-               snapshot_bytes_equal(mock.at("result").at("bytes"), {2}) &&
-               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
+                mock.at("result").at("typeFingerprint").string() == "type.uint4" &&
+                snapshot_bytes_equal(mock.at("result").at("bytes"), {2, 0, 0, 0}) &&
+                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.uint4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {2, 16, 0, 0});
     })) << "No engine::ScriptAsset::size snapshot matched its engine::Asset::size mock result and object effect";
 }

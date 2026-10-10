@@ -123,7 +123,8 @@ TEST(PdbUniversal, RejectsMalformedAndUnsupportedCodeViewIdentity) {
     EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&invalid, 1U}));
 }
 
-/// Verifies that LF_MFUNCTION records retain class receiver identity and explicit arguments for snapshot ABI recovery.
+/// Verifies that LF_MFUNCTION records retain the hidden receiver, explicit arguments, and constructor flags needed by
+/// both snapshot ABI recovery and imported project prototypes.
 TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     const auto parsed =
         recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
@@ -135,11 +136,14 @@ TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     const auto update = parsed->member_function_signature(update_symbol->type_index);
     ASSERT_TRUE(update);
     EXPECT_NE(update->class_type.find("Player"), std::string::npos);
+    EXPECT_NE(update->this_type.find("Player"), std::string::npos);
+    EXPECT_NE(update->this_type.find('*'), std::string::npos);
     EXPECT_EQ(update->return_type, "int");
     ASSERT_EQ(update->parameter_types.size(), 1U);
     EXPECT_EQ(update->parameter_types.front(), "int");
     EXPECT_EQ(update->calling_convention, "__cdecl");
     EXPECT_FALSE(update->variadic);
+    EXPECT_FALSE(update->constructor);
     EXPECT_FALSE(update->has_this_adjustment);
 
     const auto kind_symbol = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
@@ -149,7 +153,21 @@ TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     const auto kind = parsed->member_function_signature(kind_symbol->type_index);
     ASSERT_TRUE(kind);
     EXPECT_NE(kind->return_type.find('*'), std::string::npos);
+    EXPECT_NE(kind->this_type.find("Player"), std::string::npos);
     EXPECT_TRUE(kind->parameter_types.empty());
+
+    const auto constructor_symbol = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "engine::Asset::Asset";
+    });
+    ASSERT_NE(constructor_symbol, parsed->symbols.end());
+    const auto constructor = parsed->member_function_signature(constructor_symbol->type_index);
+    ASSERT_TRUE(constructor);
+    EXPECT_TRUE(constructor->constructor);
+    EXPECT_EQ(constructor->return_type, "void");
+    EXPECT_NE(constructor->this_type.find("Asset"), std::string::npos);
+    EXPECT_NE(constructor->this_type.find('*'), std::string::npos);
+    ASSERT_EQ(constructor->parameter_types.size(), 1U);
+    EXPECT_EQ(constructor->parameter_types.front(), "unsigned int");
 }
 
 /// Verifies ordinary exported callbacks keep explicit LF_PROCEDURE ABI data for indirect-call target recovery.
