@@ -152,6 +152,43 @@ TEST(AnalyzerPipelineTest, KnownNoReturnOptionIsIndependent) {
                              [](const Bookmark& bookmark) { return bookmark.category == "Non-Returning Function"; }));
 }
 
+/// Applies an explicit PDB procedure no-return attribute and repairs calls before target-only propagation runs.
+TEST(AnalyzerPipelineTest, PdbNoReturnMetadataRepairsCallers) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address target = 0x140010080;
+    constexpr Address call = 0x140010100;
+    constexpr Address fallthrough = call + 5U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "pdb_no_return_target"));
+    auto call_instruction = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+    call_instruction.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(call_instruction)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(call, "caller_of_pdb_no_return_target"));
+    ASSERT_TRUE(context.add_reference(Reference{call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                fallthrough, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_pdb_symbol(
+        PdbSymbolRecord{target, "pdb_no_return_target", {}, "function", 1U, true, false, true}));
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // PDB flags remain authoritative even with name matching disabled; the call edge is cut before the caller pass.
+    ASSERT_NE(context.function_at(target), nullptr);
+    EXPECT_TRUE(context.function_at(target)->no_return);
+    const auto call_reference = std::find_if(context.references().begin(), context.references().end(),
+                                             [&](const Reference& reference) { return reference.source == call; });
+    ASSERT_NE(call_reference, context.references().end());
+    EXPECT_EQ(call_reference->flow_override, FlowOverride::call_return);
+    EXPECT_TRUE(analyzer.descriptor().triggers.contains(EventKind::pdb_symbol_added));
+}
+
 /// Verifies discovered evidence follows the decoded fall-through chain beyond the old 256-instruction cutoff.
 TEST(AnalyzerPipelineTest, DiscoversNoReturnFromIndicatorBeyondFormerScanLimit) {
     auto context = load_fixture("non_returning_functions_discovered");

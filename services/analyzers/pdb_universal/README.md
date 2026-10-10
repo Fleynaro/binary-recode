@@ -6,21 +6,25 @@ stream, TPI records, DBI module streams, and CodeView procedure, data, public,
 and COFF-group records. It does not shell out to `llvm-pdbutil`, DIA, or a fake
 function-name list.
 
-The analyzer currently applies only function and global variable names to the
-shared model with `imported` source priority. The `functionRvas` analysis
+The analyzer applies function and global variable names with `imported` source
+priority and also imports the explicit CodeView `CV_PROCFLAGS.IsNoReturn` bit
+from procedure records. The `functionRvas` analysis
 setting can restrict procedure creation to exact PE-relative entry addresses;
 an empty setting retains the complete import behavior, and data symbols remain
 available in either mode. Before applying any PDB records, it requires an exact
 RSDS GUID/age or NB10 signature/age match against a valid CodeView reference in
 the loaded PE. Missing, unsupported, or mismatched identity evidence fails the
-analyzer without applying names or bookmarks. This lets focused analysis and integration tests
-avoid disassembling every static-library procedure in a large PDB. The raw
+analyzer without applying names, procedure attributes, or bookmarks. This lets
+focused analysis and integration tests avoid disassembling every static-library
+procedure in a large PDB. The raw
 reader also exposes bounded `LF_PROCEDURE` and `LF_MFUNCTION` return, parameter,
 and calling-convention evidence to same-image TTD snapshot ABI recovery. That
 consumer adds the hidden Windows x64 receiver only for member records and
 validates concrete positional storage for ordinary functions and methods. The
 analyzer still does not apply PDB types, function signatures, parameters, or
-storage descriptions to the shared project model.
+storage descriptions to the shared project model. The DIA-backed analyzer does
+not expose the CodeView procedure flag and therefore contributes no-return=false
+metadata; this behavior comes from the raw CodeView provider.
 
 ## Navigation
 

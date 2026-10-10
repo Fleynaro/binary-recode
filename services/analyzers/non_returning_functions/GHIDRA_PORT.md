@@ -20,6 +20,12 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   and the indicator check walks the listing fall-through chain without a fixed instruction-count limit.
 - `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NoReturnFunctionAnalyzer.java`
   supplies known no-return name loading and application.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java`
+  copies `AbstractProcedureStartMsSymbol`'s `ProcedureFlags.doesNotReturn()` value into the imported function.
+  The native raw-PDB parser and applicator implementing this input are documented in
+  [`../pdb_universal/GHIDRA_PORT.md`](../pdb_universal/GHIDRA_PORT.md).
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/ProcedureFlags.java`
+  defines the PDB procedure attributes consumed by the symbol applier.
 - `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/CallFixupAnalyzer.java`
   supplies the call-fixup matching and flow-repair contract.
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/pcode/FunctionPrototype.java`
@@ -33,6 +39,11 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   are normalized against the configured no-return set; discovered state uses the configurable independent-caller
   threshold; recognized evidence marks the target, applies `CALL_RETURN` to incoming call references, and rebuilds
   affected caller bodies.
+- **Complete for explicit raw-PDB procedure metadata:** a PDB function record with `no_return=true` is authoritative
+  even when known-name matching is disabled. The native PDB phase stores that fact and emits a PDB-symbol event;
+  this analyzer consumes it to apply `CALL_RETURN` to incoming calls and rebuild their callers before continuing
+  target-only propagation. A focused unit test checks the call-flow repair, and a real PDB-backed integration test
+  protects the six oracle-marked functions plus the separate returning `__vcrt_getptd` path.
 - **Complete for supplied call-fixup rules:** `CallFixupInstallerAnalyzer` records the matched fixup name and its
   supplied fall-through property on the native function. The discovered no-return analyzer skips that function as
   a heuristic evidence target when the call-fixup explicitly falls through. The transitive all-calls-no-return pass
@@ -85,6 +96,8 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   Data references whose producer supplies no access classification are intentionally ignored for this indicator.
   Processor-specific flow collections and finer listing code-unit distinctions remain pending. The native graph walk uses its computed simple blocks but
   does not reproduce every `SimpleBlockModel` flow classification or destination iterator edge case.
+- **Partial provider coverage:** explicit no-return metadata is parsed from the raw CodeView PDB procedure flags.
+  The DIA-backed PDB projection currently does not expose this flag and cannot provide the same authoritative fact.
 - **Behavioral difference:** `UD2` and `debugbreak` text are accepted by the native helper across its currently
   modeled processors, while the inspected Java indicator path has explicit x86 `INT3` handling and additional
   architecture-independent listing/reference indicators. Exact architecture-aware parity remains pending.

@@ -544,8 +544,9 @@ void PdbMsdiaAnalyzer::analyze(AnalysisContext& context, std::span<const Analysi
         }
         ++mapped_symbols;
         const std::string kind = symbol.function ? "function" : "data";
+        // The DIA projection supplies names and extents here but does not expose CodeView's procedure no-return bit.
         records_added += context.add_pdb_symbol(
-            PdbSymbolRecord{symbol.virtual_address, symbol.name, {}, kind, symbol.length, symbol.function, false});
+            PdbSymbolRecord{symbol.virtual_address, symbol.name, {}, kind, symbol.length, symbol.function, false, false});
         static_cast<void>(context.add_symbol(
             SymbolRecord{symbol.virtual_address, {}, symbol.name, {}, kind, false, true, SymbolSource::imported}));
         if (symbol.function) {

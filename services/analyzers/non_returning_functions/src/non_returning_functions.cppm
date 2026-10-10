@@ -398,7 +398,7 @@ AnalyzerDescriptor NonReturningFunctionsAnalyzer::descriptor() const {
     return {"Non-Returning Functions - Discovered",
             302,
             {EventKind::code_added, EventKind::external_added, EventKind::external_changed, EventKind::reference_added,
-             EventKind::function_added, EventKind::flow_changed},
+             EventKind::function_added, EventKind::pdb_symbol_added, EventKind::flow_changed},
             {}};
 }
 
@@ -624,6 +624,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     std::size_t below_threshold_targets{};
     std::size_t threshold_met_targets{};
     std::size_t no_return_retractions{};
+    std::size_t pdb_no_return_targets{};
     std::size_t fixed_point_passes{};
     std::size_t fixed_point_markings{};
     std::size_t caller_repair_targets{};
@@ -672,6 +673,23 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             repair_callers(context, symbol.iat_address);
             ++caller_repair_targets;
         }
+    }
+    // CodeView procedure records can carry an explicit non-returning flag even when no catalog name is available.
+    // Apply these facts after PDB symbol events and repair callers before heuristic propagation consumes their flow.
+    for (const auto& symbol : context.pdb_symbols()) {
+        if (cancellation.is_cancelled()) {
+            cancelled = cancellation.is_cancelled();
+            break;
+        }
+        if (!symbol.function || !symbol.no_return)
+            continue;
+        if (context.function_at(symbol.address) == nullptr) {
+            continue;
+        }
+        static_cast<void>(context.set_function_no_return(symbol.address, true));
+        repair_callers(context, symbol.address);
+        ++pdb_no_return_targets;
+        ++caller_repair_targets;
     }
     // Earlier event batches may infer no-return from a partial walk; recheck saved witnesses against current call flow.
     no_return_retractions += reconcile_inferred_no_return(context, known_names, cancellation);
@@ -863,6 +881,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     span.attribute("recode.analyzer.below_threshold_targets", static_cast<std::int64_t>(below_threshold_targets));
     span.attribute("recode.analyzer.threshold_met_targets", static_cast<std::int64_t>(threshold_met_targets));
     span.attribute("recode.analyzer.no_return_retractions", static_cast<std::int64_t>(no_return_retractions));
+    span.attribute("recode.analyzer.pdb_no_return_target_count", static_cast<std::int64_t>(pdb_no_return_targets));
     span.attribute("recode.analyzer.fixed_point_passes", static_cast<std::int64_t>(fixed_point_passes));
     span.attribute("recode.analyzer.fixed_point_markings", static_cast<std::int64_t>(fixed_point_markings));
     span.attribute("recode.analyzer.caller_repair_targets", static_cast<std::int64_t>(caller_repair_targets));

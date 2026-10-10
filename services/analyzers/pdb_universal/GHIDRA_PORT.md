@@ -3,7 +3,7 @@
 ## Scope
 
 The implementation follows `Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbUniversalAnalyzer.java`,
-`PdbAnalyzer.java`, `PdbAnalyzerCommon.java`, and the raw reader classes under
+`PdbAnalyzer.java`, `PdbAnalyzerCommon.java`, the symbol appliers, and the raw reader classes under
 `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/`.
 The checked-in behavior is exercised by
 [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm) against
@@ -27,9 +27,12 @@ Snapshot ABI boundary coverage is in
 - **Complete:** TPI structures, unions, enums, field lists, pointers, arrays, procedures, and argument lists used by the fixture.
 - **Partial:** `LF_PROCEDURE` return/explicit parameter spellings, source calling convention, and variadic sentinel are exposed through `PdbFile::procedure_abi_signature`; `LF_MFUNCTION` additionally exposes class identity and `this` adjustment through `PdbFile::member_function_signature`. The TTD consumer accepts only RSDS identity-matched, executable same-image functions whose scalar or one-level pointer shapes are supported by its Windows x64 validator. End-to-end validation of callbacks and virtual member targets is pending; aggregates by value, nested/function pointers, variadics, adjusted `this`, and non-RSDS identity formats remain unsupported.
 - **Complete:** DBI module symbol streams and the DBI global/public symbol stream for procedure, data, public, and COFF-group records.
-- **Partial:** Native application of PDB procedure names, global data names, and the identity bookmark. PDB-created function bodies are disassembled only when needed to represent a named procedure.
+- **Complete within the supported symbol scope:** Native application of PDB procedure names, global data names, the identity bookmark, and the positive `CV_PROCFLAGS.IsNoReturn` procedure attribute. Procedure bodies are disassembled only when needed to represent a named procedure.
+- **Complete:** Procedure `IsNoReturn` is read from the CodeView procedure-record flag byte (bit 3) and retained while duplicate public/procedure records are coalesced. This mirrors `FunctionSymbolApplier.isNonReturning()` and `LabelSymbolApplier.isNonReturning()` in the original PDB applicator.
+- **Partial scheduling adaptation:** The PDB analyzer stores the explicit function attribute; the event-driven no-return analyzer consumes the resulting PDB-symbol event to apply `CALL_RETURN` overrides and rebuild caller bodies. The native split makes those call-flow side effects explicit rather than relying on a direct PDB-to-listing mutation.
+- **Partial provider coverage:** The raw universal PDB parser exposes the procedure flag. The DIA projection currently does not expose that CodeView bit and records it as false, so explicit PDB no-return evidence depends on the raw provider being selected.
 - **Intentionally different:** The RPC profile exposes an optional `functionRvas` setting to limit procedure creation during focused analysis; the original Ghidra analyzer imports its full selected PDB procedure set. An empty filter preserves the full native import behavior, and the filter does not change data-name import or PDB parsing.
-- **Intentionally different:** TPI records and procedure signatures remain read-only parser metadata and are not published into the project model. The TTD snapshot consumer uses identity-matched ordinary or member signatures only to form bounded call ABI candidates; the PDB analyzer still restores function and global names only. Parameter names, general signatures, structures, unions, enums, and inferred global storage remain deferred.
+- **Intentionally different:** TPI records and procedure signatures remain read-only parser metadata and are not published into the project model. The TTD snapshot consumer uses identity-matched ordinary or member signatures only to form bounded call ABI candidates. The PDB analyzer imports procedure/global names and explicit procedure no-return flags, while parameter names, general signatures, structures, unions, enums, and inferred global storage remain deferred.
 - **Partial:** Type records not listed above are rejected or omitted rather than guessed. Line tables, FPO data, locals, source files, and edit-and-continue records are not yet represented by the current native model.
 
 ## Design Decisions
@@ -64,10 +67,15 @@ Those records are parsed only where they can be represented faithfully and are
 documented as pending rather than discarded as if parity existed.
 
 PDB-created function and global names carry imported source priority in the
-shared native model, so later analysis names cannot silently replace them. This
-mirrors Ghidra's `SourceType.IMPORTED` precedence. Type/signature application,
-original database persistence, source-line records, and every other PDB markup
-family remain outside the current port.
+shared native model, so later analysis names cannot silently replace them. The
+explicit no-return attribute is monotonic across duplicate providers: a
+names-only record cannot clear a positive procedure flag. This preserves the
+CodeView fact when DBI module and global/public streams contain aliases for the
+same address and spelling. Ghidra applies procedure flags from its PDB symbol
+appliers; the separate native no-return analyzer then repairs callers after the
+event-driven PDB phase. Type/signature application, original database
+persistence, source-line records, and every other PDB markup family remain
+outside the current port.
 
 ## Original References
 
@@ -76,12 +84,21 @@ family remain outside the current port.
 - [`PdbParser.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbParser.java)
 - [`PdbNewDebugInfo.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbNewDebugInfo.java)
 - [`SymbolRecords.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/SymbolRecords.java)
+- [`ProcedureFlags.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/ProcedureFlags.java)
+- [`AbstractProcedureStartMsSymbol.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/AbstractProcedureStartMsSymbol.java)
+- [`FunctionSymbolApplier.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java)
+- [`LabelSymbolApplier.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/LabelSymbolApplier.java)
 - [`MemberFunctionMsType.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/MemberFunctionMsType.java)
 - [`AbstractMemberFunctionMsType.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/AbstractMemberFunctionMsType.java)
 - [`ProcedureMsType.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/ProcedureMsType.java)
 - [`AbstractProcedureMsType.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/AbstractProcedureMsType.java)
 - [`src/pdb_universal.cppm`](src/pdb_universal.cppm)
 - [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm)
+- [`analyzer_context.cppm` PDB-symbol storage and metadata upgrades](../shared/src/analyzer_context.cppm)
+- [`analyzer_types.cppm` PDB symbol model](../shared/src/analyzer_types.cppm)
+- [`non_returning_functions.cppm` call-flow repair for imported PDB flags](../non_returning_functions/src/non_returning_functions.cppm)
+- [`analyzer_global_integration_tests.cppm` real-fixture validation](../tests/analyzer_global_integration_tests.cppm)
+- [`backend_service_integration_tests.cppm` RPC report assertions](../../../runtime/rpc/tests/backend_service_integration_tests.cppm)
 - [`pe_loader.cppm` CodeView directory values](../../pe_loader/src/pe_loader.cppm)
 - [`CMakeLists.txt`](CMakeLists.txt)
 - [`README.md`](README.md)

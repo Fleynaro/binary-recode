@@ -64,7 +64,7 @@ and raw parsing in
 Universal reads raw PDB files without XML and schedules function-internals and final
 reporting work. The report labels PDB-derived symbols, functions, data types, and
 program properties explicitly; it never treats source-level expectations as observed
-results. The shared [`../pdb_validation.py`](../pdb_validation.py) compares the PE's
+results. The shared [`pdb_validation.py`](../../../shared/test_support/pdb_validation.py) compares the PE's
 CodeView GUID or signature and age with the selected PDB before analysis. Unlike MSDIA,
 Universal is Java/platform-independent, although it still may expose version-dependent
 applicator details.

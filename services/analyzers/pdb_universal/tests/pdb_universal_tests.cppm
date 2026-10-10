@@ -173,6 +173,30 @@ TEST(PdbUniversal, ParsesX64ProcedureAbiEvidence) {
     }
 }
 
+/// Verifies CodeView procedure flags retain explicit non-returning metadata for the six oracle-disputed runtime entries.
+TEST(PdbUniversal, ParsesNoReturnProcedureFlags) {
+    const auto parsed =
+        recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+
+    // LLVM's CodeView ProcSymFlags defines IsNoReturn as CV_PROCFLAGS bit 3; these fixture records set that bit.
+    constexpr std::array<std::string_view, 6> no_return_names{
+        "shutdown_engine", "_invoke_watson", "_exit", "__std_terminate", "_CxxThrowException", "__report_gsfailure"};
+    for (const std::string_view name : no_return_names) {
+        const auto symbol = std::ranges::find_if(parsed->symbols, [name](const auto& candidate) {
+            return candidate.function && candidate.name == name;
+        });
+        ASSERT_NE(symbol, parsed->symbols.end()) << name;
+        EXPECT_TRUE(symbol->no_return) << name;
+    }
+
+    const auto returning_callback = std::ranges::find_if(parsed->symbols, [](const auto& candidate) {
+        return candidate.function && candidate.name == "callback_add";
+    });
+    ASSERT_NE(returning_callback, parsed->symbols.end());
+    EXPECT_FALSE(returning_callback->no_return);
+}
+
 /// Verifies that malformed input fails with a diagnostic instead of being treated as a name-only PDB.
 TEST(PdbUniversal, RejectsNonPdbInput) {
     const auto parsed = recode::pdb::universal::PdbReader::parse(

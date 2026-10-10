@@ -2879,6 +2879,32 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     EXPECT_NE(getptd_markdown.find("- **Body ranges:** `0x1400070E8-0x1400070FF`"), std::string::npos);
     EXPECT_NE(getptd_markdown.find("- **No return:** `false`"), std::string::npos);
 
+    // Select every oracle-disputed PDB procedure together so the RPC path verifies imported CodeView flags in its
+    // serialized function reports, not only in the analyzer's in-memory context.
+    const std::array<std::string_view, 6> pdb_no_return_addresses{
+        "0x140001890", "0x14000299C", "0x14000327C", "0x140006138", "0x140008CA8", "0x140008D50"};
+    JsonValue::Array pdb_no_return_function_ids;
+    for (const std::string_view address : pdb_no_return_addresses) {
+        const auto report = std::ranges::find_if(qsort_report, [&](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == address;
+        });
+        ASSERT_NE(report, qsort_report.end()) << address;
+        pdb_no_return_function_ids.emplace_back(report->at("functionId"));
+    }
+    const auto pdb_no_return_selected = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue{std::move(pdb_no_return_function_ids)}}}));
+    ASSERT_EQ(pdb_no_return_selected.at("generatedFunctionCount").integer(),
+              static_cast<std::int64_t>(pdb_no_return_addresses.size()))
+        << pdb_no_return_selected.stringify();
+    for (const std::string_view address : pdb_no_return_addresses) {
+        const auto report = std::ranges::find_if(
+            pdb_no_return_selected.at("reports").array(), [&](const JsonValue& candidate) {
+                return candidate.at("entryAddress").string() == address;
+            });
+        ASSERT_NE(report, pdb_no_return_selected.at("reports").array().end()) << address;
+        EXPECT_NE(report->at("markdown").string().find("- **No return:** `true`"), std::string::npos) << address;
+    }
+
     // Re-request only abort's affected call chain so the regression checks the RPC selector path and its oracle-visible
     // boundaries after no-return analysis has repaired previously truncated callers.
     const std::array<std::string_view, 4> abort_chain_addresses{

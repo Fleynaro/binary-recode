@@ -473,6 +473,16 @@ TEST(AnalyzerGlobalIntegrationTest, GetptdReturningPathDoesNotBecomeNoReturn) {
     EXPECT_EQ(return_instruction->second.instruction.flow.kind, sleigh_runtime::FlowKind::return_op);
     EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, getptd));
     EXPECT_FALSE(getptd.no_return);
+
+    // The paired PDB marks these six runtime functions as non-returning in their CodeView procedure records; their
+    // imported flags must survive the later PDB phase without changing the separate returning __vcrt_getptd path.
+    constexpr std::array<Address, 6> pdb_no_return_entries{
+        0x140001890ULL, 0x14000299CULL, 0x14000327CULL, 0x140006138ULL, 0x140008CA8ULL, 0x140008D50ULL};
+    for (const Address entry : pdb_no_return_entries) {
+        const auto* function = context.function_at(entry);
+        ASSERT_NE(function, nullptr) << std::format("0x{:X}", entry);
+        EXPECT_TRUE(function->no_return) << std::format("0x{:X} {}", entry, function->name);
+    }
 }
 
 } // namespace
