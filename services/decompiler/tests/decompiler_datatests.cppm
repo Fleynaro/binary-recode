@@ -1154,6 +1154,68 @@ TEST(DecompilerDatatests, ProviderVariadicFunctionSignature) {
     expect_contains(result.c_source, "...");
 }
 
+/// Keeps observed call arguments when an imported target has no-return evidence but no imported parameter signature.
+TEST(DecompilerDatatests, NoReturnVariadicImportPreservesCallArguments) {
+    const std::uint64_t entry = 0x40b180;
+    const std::uint64_t target = 0x430000;
+    const std::vector<std::uint8_t> bytes{
+        0xb9, 0x2a, 0x00, 0x00, 0x00,                         // mov ecx, 42
+        0x48, 0xb8, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, target
+        0xff, 0xd0,                                           // call rax
+    };
+    PrototypeDescription prototype = make_prototype("__cdecl", "void", std::nullopt, {});
+    prototype.no_return = true;
+    prototype.variadic = true;
+    ProviderContext metadata = make_metadata(
+        {{entry, "noreturn_import_root", ""}, {target, "ExitProcess", ""}},
+        {integer_type("uint32", 4, false)}, {{target, prototype}});
+    FlowDescription flow;
+    flow.indirect_call_targets.push_back(IndirectCallTargetDescription{entry + 15U, target});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "noreturn_import_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    const std::string_view body = generated_function_body(result.c_source, "noreturn_import_root");
+    expect_contains(body, "ExitProcess(");
+    expect_excludes(body, "ExitProcess()");
+    expect_excludes(body, "halt_missing()");
+}
+
+/// Uses the known Windows exit-code slot to keep a 32-bit ExitProcess argument from widening to a pointer-sized cast.
+TEST(DecompilerDatatests, NoReturnExitProcessPrototypeKeepsUintArgumentWidth) {
+    const std::uint64_t entry = 0x40b1c0;
+    const std::uint64_t target = 0x430000;
+    const std::vector<std::uint8_t> bytes{
+        0xb9, 0x2a, 0x00, 0x00, 0x00,                         // mov ecx, 42
+        0x48, 0xb8, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, target
+        0xff, 0xd0,                                           // call rax
+    };
+    PrototypeDescription prototype = make_prototype(
+        "__cdecl", "void", std::nullopt,
+        {PrototypeParameterDescription{"uExitCode", "uint4", Storage{"register", 8U, 4U}}});
+    prototype.no_return = true;
+    auto metadata = make_metadata(
+        {{entry, "exit_process_root", ""}, {target, "ExitProcess", ""}},
+        {integer_type("uint4", 4, false)}, {{target, prototype}});
+    FlowDescription flow;
+    flow.indirect_call_targets.push_back(IndirectCallTargetDescription{entry + 15U, target});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "exit_process_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    const std::string_view body = generated_function_body(result.c_source, "exit_process_root");
+    expect_contains(body, "ExitProcess(");
+    expect_excludes(body, "ExitProcess()");
+    expect_excludes(body, "ExitProcess((uint8)");
+    expect_excludes(body, "halt_missing()");
+}
+
 /// Verifies native prototype metadata preserves an indirect logical value stored behind its ABI pointer.
 /// Original contract: Ghidra `ParameterPieces::indirectstorage` marks storage as a pointer to the true parameter.
 TEST(DecompilerDatatests, ProviderIndirectStorageParameter) {

@@ -177,6 +177,68 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
     EXPECT_TRUE(identify_imported_tail_calls(std::array{other_space_jump}, imports, code_space).empty());
 }
 
+/// Names a CALLIND only when its pointer is copied from an exact imported slot and honors its persisted no-return edge.
+TEST(DecompilerServicePrototypeProvider, IdentifiesImportedIndirectCallsAndNoReturnReferences) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t call_site = 0x14000189AU;
+    constexpr std::uint64_t iat_slot = 0x14000C028U;
+    const core::StorageLocation target_value{"unique", 0x75000U, 8U};
+
+    core::DecodedInstruction call;
+    call.address = call_site;
+    call.mnemonic = "CALL";
+    call.flow.kind = core::FlowKind::indirect_call;
+    call.pcode.push_back(core::PcodeOp{core::PcodeOpcode::copy, target_value,
+                                       {core::StorageLocation{code_space, iat_slot, 8U}}});
+    call.pcode.push_back(core::PcodeOp{core::PcodeOpcode::call_ind, std::nullopt, {target_value}});
+
+    core::Symbol import;
+    import.address = core::Address{code_space, iat_slot};
+    import.name = "ExitProcess";
+    import.kind = core::SymbolKind::external;
+    import.source = core::SymbolSource::import;
+
+    const std::array<core::Symbol, 1> imports{import};
+    const auto target = identify_imported_indirect_call(call, imports, code_space);
+    ASSERT_TRUE(target);
+    EXPECT_EQ(target->call_address, call_site);
+    ASSERT_TRUE(target->imported_symbol.address);
+    EXPECT_EQ(target->imported_symbol.address->offset, iat_slot);
+    EXPECT_EQ(target->imported_symbol.name, "ExitProcess");
+
+    core::Reference no_return_reference;
+    no_return_reference.source = core::Address{code_space, call_site};
+    no_return_reference.target = core::Address{code_space, iat_slot};
+    no_return_reference.kind = core::ReferenceKind::computed_call;
+    no_return_reference.flow_override =
+        core::FlowOverride{core::Address{code_space, call_site}, "call_return", core::Address{code_space, iat_slot}};
+    const std::array<core::Reference, 1> no_return_references{no_return_reference};
+    EXPECT_TRUE(imported_call_is_non_returning(no_return_references, call_site, iat_slot, code_space, false,
+                                               std::nullopt));
+
+    auto returning_reference = no_return_reference;
+    returning_reference.flow_override.reset();
+    EXPECT_FALSE(imported_call_is_non_returning(std::array{returning_reference}, call_site, iat_slot, code_space, false,
+                                                std::nullopt));
+    auto wrong_target_reference = no_return_reference;
+    wrong_target_reference.target = core::Address{code_space, iat_slot + 8U};
+    EXPECT_FALSE(imported_call_is_non_returning(std::array{wrong_target_reference}, call_site, iat_slot, code_space,
+                                                false, std::nullopt));
+    EXPECT_TRUE(imported_call_is_non_returning(std::span<const core::Reference>{}, call_site, iat_slot, code_space, true,
+                                               call_site));
+    EXPECT_FALSE(imported_call_is_non_returning(std::span<const core::Reference>{}, call_site, iat_slot, code_space, true,
+                                                call_site + 1U));
+    EXPECT_FALSE(imported_call_is_non_returning(std::span<const core::Reference>{}, call_site, iat_slot, code_space, false,
+                                                call_site));
+
+    auto non_import = import;
+    non_import.source = core::SymbolSource::analysis;
+    EXPECT_FALSE(identify_imported_indirect_call(call, std::array{non_import}, code_space));
+    auto register_indirect_call = call;
+    register_indirect_call.pcode.front().inputs.front().space = core::AddressSpaceId{"register"};
+    EXPECT_FALSE(identify_imported_indirect_call(register_indirect_call, imports, code_space));
+}
+
 /// Keeps statically addressed indirect-branch operands dynamic so read-only folding cannot turn pointer cells into constants.
 TEST(DecompilerServiceMemoryProvider, IdentifiesIndirectBranchStorageSlots) {
     const core::AddressSpaceId code_space{"ram"};

@@ -3031,9 +3031,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     EXPECT_NE(getptd_markdown.find("- **No return:** `false`"), std::string::npos);
 
     // Select every oracle-disputed PDB procedure together so the RPC path verifies imported CodeView flags in its
-    // serialized function reports, not only in the analyzer's in-memory context.
-    const std::array<std::string_view, 6> pdb_no_return_addresses{
-        "0x140001890", "0x14000299C", "0x14000327C", "0x140006138", "0x140008CA8", "0x140008D50"};
+    // serialized function reports, not only in the analyzer's in-memory context. The two ExitProcess callers also
+    // prove that an exact imported terminal CALLIND retains its observed argument and no-return status without
+    // borrowing the caller ABI.
+    const std::array<std::string_view, 7> pdb_no_return_addresses{
+        "0x140001890", "0x14000299C", "0x1400031E8", "0x14000327C", "0x140006138", "0x140008CA8", "0x140008D50"};
     JsonValue::Array pdb_no_return_function_ids;
     for (const std::string_view address : pdb_no_return_addresses) {
         const auto report = std::ranges::find_if(qsort_report, [&](const JsonValue& candidate) {
@@ -3047,6 +3049,18 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     ASSERT_EQ(pdb_no_return_selected.at("generatedFunctionCount").integer(),
               static_cast<std::int64_t>(pdb_no_return_addresses.size()))
         << pdb_no_return_selected.stringify();
+    for (const std::string_view address : {std::string_view{"0x140001890"}, std::string_view{"0x1400031E8"}}) {
+        const auto report = std::ranges::find_if(pdb_no_return_selected.at("reports").array(), [&](const JsonValue& row) {
+            return row.at("entryAddress").string() == address;
+        });
+        ASSERT_NE(report, pdb_no_return_selected.at("reports").array().end()) << address;
+        const auto& markdown = report->at("markdown").string();
+        EXPECT_EQ(markdown.find("Function flows out of bounds"), std::string::npos) << markdown;
+        EXPECT_EQ(markdown.find("halt_missing()"), std::string::npos) << markdown;
+        EXPECT_NE(markdown.find("ExitProcess("), std::string::npos) << markdown;
+        EXPECT_EQ(markdown.find("ExitProcess()"), std::string::npos) << markdown;
+        EXPECT_EQ(markdown.find("ExitProcess((uint8)"), std::string::npos) << markdown;
+    }
     for (const std::string_view address : pdb_no_return_addresses) {
         const auto report = std::ranges::find_if(
             pdb_no_return_selected.at("reports").array(), [&](const JsonValue& candidate) {

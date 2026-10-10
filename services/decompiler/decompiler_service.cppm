@@ -272,6 +272,8 @@ struct ImportedTailCallTarget {
     std::uint64_t call_address{};
     /// Project import symbol whose address identifies the exact IAT slot.
     core::Symbol imported_symbol;
+    /// Whether an exact project reference or the terminal owner-function fact proves no-return behavior.
+    bool no_return{};
 };
 
 /// Records bounded aggregate evidence used to resolve imported tail branches for one decompilation request.
@@ -381,13 +383,95 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
                 ++evidence->matching_import_slot_count;
             if (!observed_call_sites.emplace(instruction.address, branch_target.offset).second)
                 continue;
-            result.push_back(ImportedTailCallTarget{instruction.address, imported_symbol->second});
+            result.push_back(ImportedTailCallTarget{instruction.address, imported_symbol->second, false});
         }
     }
     return result;
 }
 
-/// Exposes only the imports proven to be exact tail-jump targets in the root body.
+/// Resolves an indirect call only when its CALLIND input is a COPY of an exact imported IAT cell.
+/// @param instruction Decoded indirect-call instruction with its ordered p-code operations.
+/// @param symbols Project symbols whose imported external entries identify PE IAT slots.
+/// @param code_space Address space shared by executable code and PE import slots.
+/// @return The exact imported slot and symbol, or no value when the call target is not a direct IAT load.
+[[nodiscard]] std::optional<ImportedTailCallTarget>
+identify_imported_indirect_call(const core::DecodedInstruction& instruction,
+                                std::span<const core::Symbol> symbols,
+                                const core::AddressSpaceId& code_space) {
+    if (instruction.flow.kind != core::FlowKind::indirect_call)
+        return std::nullopt;
+
+    // CALLIND consumes the pointer value, not the IAT cell address. Follow only an in-instruction COPY
+    // definition so register-indirect calls and computed function pointers remain unresolved.
+    std::vector<std::pair<core::StorageLocation, core::StorageLocation>> copied_values;
+    for (const auto& operation : instruction.pcode) {
+        if (operation.opcode == core::PcodeOpcode::copy && operation.output && operation.inputs.size() == 1U)
+            copied_values.emplace_back(*operation.output, operation.inputs.front());
+        if (operation.opcode != core::PcodeOpcode::call_ind || operation.inputs.size() != 1U)
+            continue;
+        const auto source = std::ranges::find_if(copied_values.rbegin(), copied_values.rend(), [&](const auto& definition) {
+            return definition.first == operation.inputs.front();
+        });
+        if (source == copied_values.rend() || source->second.space != code_space || source->second.size == 0U ||
+            source->second.size != operation.inputs.front().size)
+            continue;
+        const auto imported_symbol = std::ranges::find_if(symbols, [&](const core::Symbol& symbol) {
+            return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
+                   symbol.address && symbol.address->space == code_space &&
+                   symbol.address->offset == source->second.offset && !symbol.name.empty();
+        });
+        if (imported_symbol != symbols.end())
+            return ImportedTailCallTarget{instruction.address, *imported_symbol, false};
+    }
+    return std::nullopt;
+}
+
+/// Tests whether captured project references classify one exact imported call as non-returning.
+/// @param references References produced by the candidate call instruction.
+/// @param call_address Address of the indirect call instruction.
+/// @param imported_slot Exact IAT address resolved from the call's p-code.
+/// @param code_space Address space shared by the call and import slot.
+/// @param function_no_return Whether the owning function has an authoritative no-return fact.
+/// @param terminal_instruction Optional final instruction address in the owning function body.
+/// @return True for an exact `call_return` reference or a terminal import call in a no-return function.
+[[nodiscard]] bool imported_call_is_non_returning(std::span<const core::Reference> references,
+                                                  std::uint64_t call_address, std::uint64_t imported_slot,
+                                                  const core::AddressSpaceId& code_space, bool function_no_return,
+                                                  std::optional<std::uint64_t> terminal_instruction) {
+    const bool explicit_call_fact = std::ranges::any_of(references, [&](const core::Reference& reference) {
+        if (reference.source != core::Address{code_space, call_address} || !reference.target ||
+            reference.target->space != code_space || reference.target->offset != imported_slot ||
+            !reference.flow_override || reference.flow_override->kind != "call_return")
+            return false;
+        return reference.kind == core::ReferenceKind::conditional_call ||
+               reference.kind == core::ReferenceKind::unconditional_call ||
+               reference.kind == core::ReferenceKind::computed_call || reference.kind == core::ReferenceKind::external;
+    });
+    // Some project revisions retain the no-return function flag and clipped body but not the external call edge's
+    // override. A final IAT call in that already-authoritative body is the only safe callsite fallback: earlier calls
+    // such as GetCurrentProcess inside an exit routine must keep their returning behavior.
+    const bool terminal_function_fact = function_no_return && terminal_instruction && call_address == *terminal_instruction;
+    return explicit_call_fact || terminal_function_fact;
+}
+
+/// Tests whether the project has already classified an exact indirect import call as non-returning.
+/// @param query Revision-pinned project view supplying the call's persisted reference facts.
+/// @param call_address Address of the indirect call instruction.
+/// @param imported_slot Exact IAT address resolved from the call's p-code.
+/// @param code_space Address space shared by the call and import slot.
+/// @param function_no_return Whether the owning function has an authoritative no-return fact.
+/// @param terminal_instruction Optional final instruction address in the owning function body.
+/// @return True for an exact `call_return` reference or a terminal import call in a no-return function.
+[[nodiscard]] bool imported_call_is_non_returning(const core::contracts::IProjectQuery& query,
+                                                  std::uint64_t call_address, std::uint64_t imported_slot,
+                                                  const core::AddressSpaceId& code_space, bool function_no_return,
+                                                  std::optional<std::uint64_t> terminal_instruction) {
+    const auto references = query.references_from(core::Address{code_space, call_address});
+    return imported_call_is_non_returning(references, call_address, imported_slot, code_space, function_no_return,
+                                          terminal_instruction);
+}
+
+/// Exposes exact imported tail jumps and indirect calls proven by the root body's p-code and references.
 class QueryImportedTailCallProvider final : public recode::decompiler::SymbolProvider {
 public:
     /// Resolves the root's captured indirect jumps against imports from the same immutable query.
@@ -410,31 +494,54 @@ public:
                 continue;
             scoped_instructions.push_back(std::addressof(instruction));
         }
-        evidence_.root_instruction_count = scoped_instructions.size();
-        // The root signature represents an import ABI only for a one-instruction IAT wrapper. A larger routine can
-        // end in a tail jump whose imported target has a different argument contract, so keep that case unresolved.
-        if (scoped_instructions.size() != 1U)
-            return;
-        const auto& instruction = *scoped_instructions.front();
-        if (instruction.flow.kind != core::FlowKind::indirect_branch || instruction.mnemonic.empty() ||
-            (instruction.mnemonic.front() != 'J' && instruction.mnemonic.front() != 'j'))
-            return;
-        ++evidence_.candidate_jump_count;
-        std::vector<core::DecodedInstruction> indirect_jumps;
-        // Project snapshots may intentionally omit p-code to keep event records small. Decode only the wrapper
-        // indirect jump so exact IAT evidence remains available without re-decoding the function body.
-        auto decoded = pcode->decode(instruction.key.address.offset);
-        if (decoded) {
-            ++evidence_.decoded_jump_count;
-            evidence_.decoded_pcode_operation_count += decoded->pcode.size();
-            // A cached p-code decode omits listing flow metadata, so restore the already pinned flow identity.
-            decoded->address = instruction.key.address.offset;
-            decoded->mnemonic = instruction.mnemonic;
-            decoded->flow.kind = instruction.flow.kind;
-            indirect_jumps.push_back(std::move(*decoded));
-        }
         const auto symbols = query->symbols();
-        targets_ = identify_imported_tail_calls(indirect_jumps, symbols, address_space_, &evidence_);
+        evidence_.root_instruction_count = scoped_instructions.size();
+        const std::optional<std::uint64_t> terminal_instruction =
+            scoped_instructions.empty()
+                ? std::nullopt
+                : std::optional<std::uint64_t>{scoped_instructions.back()->key.address.offset};
+        if (scoped_instructions.size() == 1U) {
+            const auto& instruction = *scoped_instructions.front();
+            // The root signature is a valid import ABI only for a one-instruction IAT wrapper. Larger routines
+            // preserve their independently recovered inputs instead of borrowing the export's prototype.
+            if (instruction.flow.kind == core::FlowKind::indirect_branch && !instruction.mnemonic.empty() &&
+                (instruction.mnemonic.front() == 'J' || instruction.mnemonic.front() == 'j')) {
+                ++evidence_.candidate_jump_count;
+                std::vector<core::DecodedInstruction> indirect_jumps;
+                // Project snapshots intentionally omit p-code to keep events small; decode only this wrapper jump.
+                auto decoded = pcode->decode(instruction.key.address.offset);
+                if (decoded) {
+                    ++evidence_.decoded_jump_count;
+                    evidence_.decoded_pcode_operation_count += decoded->pcode.size();
+                    // A cached p-code decode omits listing flow metadata, so restore the pinned flow identity.
+                    decoded->address = instruction.key.address.offset;
+                    decoded->mnemonic = instruction.mnemonic;
+                    decoded->flow.kind = instruction.flow.kind;
+                    indirect_jumps.push_back(std::move(*decoded));
+                }
+                targets_ = identify_imported_tail_calls(indirect_jumps, symbols, address_space_, &evidence_);
+            }
+        }
+
+        // A regular CALLIND can be named without borrowing an ABI: exact CALLIND <- COPY(IAT slot) evidence
+        // identifies the export, while a persisted callreturn reference independently supplies no-return status.
+        for (const auto* instruction : scoped_instructions) {
+            if (instruction->flow.kind != core::FlowKind::indirect_call)
+                continue;
+            auto decoded = pcode->decode(instruction->key.address.offset);
+            if (!decoded)
+                continue;
+            decoded->address = instruction->key.address.offset;
+            decoded->mnemonic = instruction->mnemonic;
+            decoded->flow.kind = instruction->flow.kind;
+            auto target = identify_imported_indirect_call(*decoded, symbols, address_space_);
+            if (!target)
+                continue;
+            target->no_return = imported_call_is_non_returning(
+                *query, instruction->key.address.offset, target->imported_symbol.address->offset, address_space_,
+                root.no_return, terminal_instruction);
+            indirect_calls_.push_back(std::move(*target));
+        }
     }
 
     /// Returns a provider-owned function identity at a previously verified IAT slot.
@@ -443,17 +550,26 @@ public:
     [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
     symbol_at(std::uint64_t address) const override {
         const auto target = target_at(address);
-        if (!target)
-            return std::nullopt;
-        return function_symbol(*target);
+        if (target)
+            return function_symbol(*target);
+        const auto call = std::ranges::find_if(indirect_calls_, [&](const ImportedTailCallTarget& candidate) {
+            return candidate.imported_symbol.address && candidate.imported_symbol.address->offset == address;
+        });
+        return call == indirect_calls_.end() ? std::nullopt : std::optional{function_symbol(*call)};
     }
 
-    /// Returns one named function symbol per import slot proven by this root's tail jumps.
+    /// Returns one named function symbol per import slot proven by this root's indirect transfers.
     /// @return Address-ordered native function symbols without importing unrelated PE names into the decompiler.
     [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> symbols() const override {
         std::vector<recode::decompiler::SymbolDescription> result;
         std::set<std::uint64_t> seen_slots;
         for (const auto& target : targets_) {
+            if (!target.imported_symbol.address ||
+                !seen_slots.insert(target.imported_symbol.address->offset).second)
+                continue;
+            result.push_back(function_symbol(target));
+        }
+        for (const auto& target : indirect_calls_) {
             if (!target.imported_symbol.address ||
                 !seen_slots.insert(target.imported_symbol.address->offset).second)
                 continue;
@@ -477,6 +593,33 @@ public:
     /// @return Immutable instruction/target pairs captured from the pinned project query.
     [[nodiscard]] const std::vector<ImportedTailCallTarget>& targets() const noexcept {
         return targets_;
+    }
+
+    /// Returns exact imported CALLIND edges recovered in the root body.
+    /// @return Immutable call-site and import-slot mappings with analyzer no-return evidence.
+    [[nodiscard]] const std::vector<ImportedTailCallTarget>& indirect_calls() const noexcept {
+        return indirect_calls_;
+    }
+
+    /// Checks whether an imported slot has a verified non-returning CALLIND edge in this root.
+    /// @param address Native data-space offset of the queried IAT slot.
+    /// @return True when a matching imported call has explicit no-return or terminal function evidence.
+    [[nodiscard]] bool is_non_returning_import(std::uint64_t address) const noexcept {
+        return std::ranges::any_of(indirect_calls_, [&](const ImportedTailCallTarget& target) {
+            return target.no_return && target.imported_symbol.address &&
+                   target.imported_symbol.address->offset == address;
+        });
+    }
+
+    /// Returns the imported symbol whose exact CALLIND edge carries no-return evidence.
+    /// @param address Native data-space offset of the queried IAT slot.
+    /// @return Stable project symbol, or null when the slot has no verified no-return call edge.
+    [[nodiscard]] const core::Symbol* non_returning_symbol_at(std::uint64_t address) const noexcept {
+        const auto found = std::ranges::find_if(indirect_calls_, [&](const ImportedTailCallTarget& target) {
+            return target.no_return && target.imported_symbol.address &&
+                   target.imported_symbol.address->offset == address;
+        });
+        return found == indirect_calls_.end() ? nullptr : std::addressof(found->imported_symbol);
     }
 
     /// Returns aggregate project evidence used to resolve the current root's imports.
@@ -503,6 +646,8 @@ private:
     core::AddressSpaceId address_space_;
     /// Verified call-site/slot mappings, immutable for the native decompilation request.
     std::vector<ImportedTailCallTarget> targets_;
+    /// Root-bounded CALLIND targets whose import identity and no-return evidence were resolved independently.
+    std::vector<ImportedTailCallTarget> indirect_calls_;
     /// Aggregate evidence retained to make failed import matches diagnosable without logging binary contents.
     ImportedTailCallEvidence evidence_;
 };
@@ -660,23 +805,42 @@ public:
     prototype_at(std::uint64_t address) const override {
         const bool is_root = root_.key.entry.space == address_space_ && root_.key.entry.offset == address;
         const bool is_imported_tail_target = imported_tail_calls_ && imported_tail_calls_->target_at(address);
+        const bool is_non_returning_import = imported_tail_calls_ && imported_tail_calls_->is_non_returning_import(address);
         // The explicit root snapshot is already revision-bound and remains usable even for standalone callers
         // without a project-wide query service. An import reached only by this root's unconditional tail jump has
         // the wrapper's declared ABI, so reusing that exact signature preserves arguments and return behavior.
         const auto found = is_root || is_imported_tail_target
                                ? std::optional{root_}
                                : query_ ? query_->function_at(core::Address{address_space_, address}) : std::nullopt;
-        if (!found) {
+        if (!found && !is_non_returning_import) {
             record_prototype_query(address, std::nullopt);
             return std::nullopt;
         }
         recode::decompiler::PrototypeDescription result;
-        result.no_return = found->no_return;
+        result.no_return = is_non_returning_import || (found && found->no_return);
         // A non-returning analyzer fact remains useful without a full signature.
-        if (!found->signature) {
+        if (!found || !found->signature) {
             if (!result.no_return) {
                 record_prototype_query(address, std::nullopt);
                 return std::nullopt;
+            }
+            // No-return-only import facts do not describe a fixed ABI. Mark their prototype variadic with no fixed
+            // parameters so native call analysis retains observed register arguments instead of dropping them.
+            result.variadic = is_non_returning_import;
+            if (is_non_returning_import && imported_tail_calls_) {
+                const auto* imported_symbol = imported_tail_calls_->non_returning_symbol_at(address);
+                if (imported_symbol && imported_symbol->name == "ExitProcess") {
+                    // ExitProcess has one Windows UINT argument. A precise 32-bit RCX slot matches the Win32 API
+                    // contract and avoids widening the observed exit code through an unknown variadic signature.
+                    const auto rcx = std::ranges::find(architecture_.registers, "RCX",
+                                                       &recode::decompiler::RegisterDescription::name);
+                    if (rcx != architecture_.registers.end() && rcx->location.size >= 4U) {
+                        result.variadic = false;
+                        result.parameters.push_back(recode::decompiler::PrototypeParameterDescription{
+                            "uExitCode", "uint4",
+                            recode::decompiler::Storage{rcx->location.space, rcx->location.offset, 4U}});
+                    }
+                }
             }
             record_prototype_query(address, result);
             return result;
@@ -887,6 +1051,11 @@ public:
                 description.flow_overrides.push_back(
                     recode::decompiler::FlowOverrideDescription{target.call_address, "callreturn"});
             }
+            // CALLIND through an exact imported slot is named without changing its machine flow. In particular,
+            // no-return is carried by the prototype provider, while returning calls retain their call-site CFG.
+            for (const auto& target : imported_tail_calls_->indirect_calls())
+                description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
+                    target.call_address, target.imported_symbol.address->offset});
         }
         return description.flow_overrides.empty() && description.indirect_call_targets.empty()
                    ? std::nullopt
@@ -1134,6 +1303,15 @@ public:
                 provider_project, legacy_pcode, address_space, request.function);
             span.attribute("recode.decompiler.imported_tail_targets",
                            static_cast<std::int64_t>(imported_tail_calls->targets().size()));
+            span.attribute("recode.decompiler.imported_indirect_call_target_count",
+                           static_cast<std::int64_t>(imported_tail_calls->indirect_calls().size()));
+            // Report aggregate counts so imported call addresses do not become high-cardinality span attributes.
+            const auto imported_no_return_call_count = std::ranges::count_if(
+                imported_tail_calls->indirect_calls(), [](const ImportedTailCallTarget& target) {
+                    return target.no_return;
+                });
+            span.attribute("recode.decompiler.imported_indirect_no_return_call_count",
+                           static_cast<std::int64_t>(imported_no_return_call_count));
             const auto& imported_tail_evidence = imported_tail_calls->evidence();
             span.attribute("recode.decompiler.imported_tail_root_instruction_count",
                            static_cast<std::int64_t>(imported_tail_evidence.root_instruction_count));

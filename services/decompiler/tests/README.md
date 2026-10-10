@@ -92,10 +92,13 @@ variadic and indirect-storage flags, and an explicit miss for a different functi
 [`ReCode::DecompilerService`](../CMakeLists.txt) for this service-boundary coverage.
 
 The same provider adapter tests prove that an indirect unconditional jump resolves only when its `BRANCHIND` operand
-matches a project symbol classified as an imported external. The embedded native datatest checks the imported API
-name, the wrapper's argument list, and the returned call value. The RPC integration case regenerates the three PE IAT
-wrapper reports through `function/reports/generate` and checks their PDB prototypes, named imported calls, argument
-forwarding, result propagation, and absence of the unresolved-indirect-jump warning.
+matches a project symbol classified as an imported external. They also verify `CALLIND <- COPY(IAT slot)` matching
+and prefer a matching persisted `call_return` reference; the terminal-call fallback requires an already no-return
+function and the imported call to be its final instruction. The embedded
+native datatest checks the imported API name, the wrapper's argument list, and the returned call value. The RPC
+integration case regenerates PE IAT wrapper reports and the selected `shutdown_engine` and
+`exit_or_terminate_process` reports through `function/reports/generate`; it checks PDB prototypes, named imported calls,
+argument forwarding, result propagation, and absence of unresolved-indirect-jump or false out-of-bounds warnings.
 
 [`provider_contract_tests.cppm`](provider_contract_tests.cppm) covers production-boundary regressions:
 fixed p-code arity is rejected before native operand indexing, and a non-default address space survives
