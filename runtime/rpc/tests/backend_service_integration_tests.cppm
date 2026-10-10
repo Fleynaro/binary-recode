@@ -818,13 +818,15 @@ protected:
         ASSERT_TRUE(setup_error_.empty()) << setup_error_;
     }
 
-    /// Uses the expanded static-CRT image only for snapshot creation cases that consume its paired TTD recording.
+    /// Uses the expanded static-CRT image for TTD snapshot cases and the full analyzer-report oracle fixture.
     /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
     /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
     static void select_fixture_for_current_test() {
         const auto* current_test = ::testing::UnitTest::GetInstance()->current_test_info();
         const bool needs_snapshot_fixture =
-            current_test != nullptr && std::string_view{current_test->name()}.starts_with("SnapshotCreation");
+            current_test != nullptr &&
+            (std::string_view{current_test->name()}.starts_with("SnapshotCreation") ||
+             std::string_view{current_test->name()}.starts_with("FunctionReportGeneration"));
         const auto& desired_fixture = needs_snapshot_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
             return;
@@ -837,6 +839,9 @@ protected:
                     throw std::runtime_error("project/close did not close the current fixture");
             }
             fixture_path_ = desired_fixture;
+            // Analysis state belongs to the selected input image, so fixture changes must invalidate the suite cache.
+            analyzed_ = false;
+            analysis_error_.clear();
         } catch (const std::exception& error) {
             setup_error_ = "Unable to select the integration fixture for the current test: " + std::string(error.what());
         } catch (...) {
@@ -2774,6 +2779,135 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << pdb_only_global->stringify();
 
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
+}
+
+/// Verifies batch report selection and writes ten native Markdown artifacts for direct oracle comparison.
+TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesTenOracleStyleFiles) {
+    const auto catalog = service().handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    std::vector<const JsonValue*> selected_analyzers;
+    for (const auto& analyzer : catalog.array()) {
+        const auto& analyzer_id = analyzer.at("id").string();
+        // Match the shared RPC fixture policy: DIA requires a machine-registered COM server and has separate tests.
+        if (analyzer_id == "pdb-msdia")
+            continue;
+        analyzer_ids.emplace_back(analyzer_id);
+        selected_analyzers.push_back(std::addressof(analyzer));
+    }
+    ASSERT_FALSE(analyzer_ids.empty()) << "The native analyzer catalog returned no selectable analyzers";
+
+    const auto analysis = start_analysis_when_idle(object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+
+    const auto reports = service().handle("function/reports/generate", object({{"limit", std::int64_t{10}}}));
+    ASSERT_EQ(reports.at("generatedFunctionCount").integer(), 10) << reports.stringify();
+    ASSERT_GE(reports.at("totalLocalFunctionCount").integer(), 10) << reports.stringify();
+    ASSERT_EQ(reports.at("functionOrder").string(), "entryAddressAscending");
+    ASSERT_EQ(reports.at("reports").array().size(), 10U);
+
+    // Explicit selectors are ordered by function entry, not by caller array order, before applying the limit.
+    const auto& first_page = reports.at("reports").array();
+    const auto selected = service().handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue::Array{first_page[1].at("functionId"), first_page[0].at("functionId")}},
+                {"limit", std::int64_t{1}}}));
+    ASSERT_EQ(selected.at("generatedFunctionCount").integer(), 1);
+    EXPECT_EQ(selected.at("reports").array().front().at("functionId").string(),
+              first_page[0].at("functionId").string());
+
+    const auto report_directory = std::filesystem::path{RECODE_RUNTIME_RPC_TEST_SOURCE_DIR} / "reports" /
+                                  "native-function-report-generation";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(report_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << "Could not create report directory: " << filesystem_error.message();
+
+    // Remove only prior function documents owned by this test so stale addresses cannot look like current output.
+    for (std::filesystem::directory_iterator entry{report_directory, filesystem_error}, end;
+         !filesystem_error && entry != end; entry.increment(filesystem_error)) {
+        if (!entry->is_regular_file(filesystem_error) || filesystem_error)
+            break;
+        const auto filename = entry->path().filename().string();
+        if (filename.starts_with("FUN_") && entry->path().extension() == ".md") {
+            std::filesystem::remove(entry->path(), filesystem_error);
+            if (filesystem_error)
+                break;
+        }
+    }
+    ASSERT_FALSE(filesystem_error) << "Could not prepare report directory: " << filesystem_error.message();
+
+    const auto workspace = service().handle("workspace/load", object({}));
+    const auto& image = workspace.at("image");
+    std::size_t instruction_total{};
+    std::size_t pcode_total{};
+    std::ostringstream summary;
+    summary << "# Native function report generation\n\n"
+            << "## Input and analysis\n\n"
+            << "- Executable: `services/analyzers/tests/data/test_analyzers_integration.exe`\n"
+            << "- Architecture: `" << image.at("architecture").string() << "`\n"
+            << "- Image base: `" << image.at("imageBase").string() << "`\n"
+            << "- Image end: `" << image.at("imageEnd").string() << "`\n"
+            << "- Backend version: `" << workspace.at("backendVersion").string() << "`\n"
+            << "- Analysis status: `" << analysis.at("status").string() << "`\n"
+            << "- Local functions in project: `" << reports.at("totalLocalFunctionCount").integer() << "`\n"
+            << "- Reports generated: `" << reports.at("generatedFunctionCount").integer() << "`\n"
+            << "- Function order: entry address ascending\n"
+            << "- Explicit per-analyzer settings: none; analyzer catalog defaults apply\n"
+            << "- `pdb-msdia` was omitted because it requires machine-registered DIA COM and has dedicated tests.\n\n"
+            << "## Selected analyzers\n\n";
+    for (const auto* analyzer : selected_analyzers) {
+        summary << "- `" << analyzer->at("id").string() << "` - " << analyzer->at("name").string() << "\n";
+        for (const auto& setting : analyzer->at("settings").array())
+            summary << "  - `" << setting.at("id").string() << "` default: `"
+                    << setting.at("defaultValue").stringify() << "`\n";
+    }
+
+    summary << "\n## Generated functions\n\n"
+            << "| # | Name | Entry address | Original instructions | P-code operations | Report |\n"
+            << "| ---: | --- | --- | ---: | ---: | --- |\n";
+    std::uint64_t previous_entry{};
+    bool first_report = true;
+    for (std::size_t index = 0; index < first_page.size(); ++index) {
+        const auto& report = first_page[index];
+        const auto address = report.at("entryAddress").string();
+        const auto numeric_entry = std::stoull(address, nullptr, 0);
+        ASSERT_TRUE(first_report || previous_entry < numeric_entry)
+            << "Function report order does not match PyGhidra address ordering: " << address;
+        first_report = false;
+        previous_entry = numeric_entry;
+
+        const auto filename = std::format("FUN_{:X}.md", numeric_entry);
+        const auto markdown = report.at("markdown").string();
+        EXPECT_NE(markdown.find("# Function "), std::string::npos) << filename;
+        EXPECT_NE(markdown.find("## Function information"), std::string::npos) << filename;
+        EXPECT_NE(markdown.find("<details>"), std::string::npos) << filename;
+        EXPECT_NE(markdown.find("## Decompiled C"), std::string::npos) << filename;
+        EXPECT_EQ(markdown.find("**Comment:**"), std::string::npos) << filename;
+
+        const auto report_path = report_directory / filename;
+        std::ofstream output{report_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(output) << "Could not open report file: " << report_path.string();
+        output.write(markdown.data(), static_cast<std::streamsize>(markdown.size()));
+        output.close();
+        ASSERT_TRUE(output) << "Could not finish report file: " << report_path.string();
+
+        instruction_total += static_cast<std::size_t>(report.at("originalInstructionCount").integer());
+        pcode_total += static_cast<std::size_t>(report.at("pcodeOperationCount").integer());
+        summary << "| " << index + 1U << " | `" << report.at("name").string() << "` | `" << address << "` | "
+                << report.at("originalInstructionCount").integer() << " | "
+                << report.at("pcodeOperationCount").integer() << " | [`" << filename << "`](" << filename << ") |\n";
+    }
+    summary << "\n- Original instructions across these reports: `" << instruction_total << "`\n"
+            << "- P-code operations across these reports: `" << pcode_total << "`\n"
+            << "- The function Markdown is generated by the native backend and is intended for direct comparison with "
+               "the corresponding PyGhidra oracle files.\n";
+
+    const auto summary_path = report_directory / "SUMMARY.md";
+    const auto summary_text = summary.str();
+    std::ofstream summary_output{summary_path, std::ios::binary | std::ios::trunc};
+    ASSERT_TRUE(summary_output) << "Could not open summary file: " << summary_path.string();
+    summary_output.write(summary_text.data(), static_cast<std::streamsize>(summary_text.size()));
+    summary_output.close();
+    ASSERT_TRUE(summary_output) << "Could not finish summary file: " << summary_path.string();
 }
 
 /// Verifies function summaries, address ownership, CFG edges, bounded instructions, dependencies, and decompilation.

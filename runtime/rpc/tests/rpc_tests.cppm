@@ -212,6 +212,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"function/get"},
         std::string_view{"function/prototype/search"},
         std::string_view{"function/prototype/set"},
+        std::string_view{"function/reports/generate"},
         std::string_view{"function/resolveAddress"},
         std::string_view{"highPcode/get"},
         std::string_view{"hypothesis/aggregate/build"},

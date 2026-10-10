@@ -258,6 +258,12 @@ reconstruction remains part of event/history storage.
   placeholders (`undefined`, `undefined1`, `undefined2`, `undefined4`, and `undefined8`) are
   projected as editable unknown types so signature recovery can retain the
   decompiler's parameter list until a user assigns more specific types.
+- `function/reports/generate` renders native Markdown snapshots for selected
+  functions or all local project functions. It sorts by entry address, applies
+  an optional limit after sorting, and returns function metadata, low P-code,
+  and decompiled C alongside the report text; the RPC integration test writes
+  ten example reports and a run summary under
+  [`tests/reports/native-function-report-generation`](tests/reports/native-function-report-generation).
 - The `recode-backend` target is composed by the parent runtime CMake file and
   starts both transports: stdin/stdout remains the extension's framed RPC
   channel, and HTTP remains available to local agents for the process lifetime.

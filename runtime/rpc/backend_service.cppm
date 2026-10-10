@@ -674,6 +674,8 @@ public:
             return EventsRpcService::facets(project_state_.facade);
         if (method == "function/get")
             return function_rpc_service().function_get(params);
+        if (method == "function/reports/generate")
+            return function_rpc_service().function_reports_generate(params);
         if (method == "function/candidates")
             return function_rpc_service().function_candidates(params);
         if (method == "function/candidate/select")
@@ -3636,6 +3638,25 @@ private:
             .function_summary = [this](const core::FunctionSnapshot& function) { return function_summary(function); },
             .function_metadata = [this](const core::FunctionSnapshot& function) { return function_metadata(function); },
             .instruction_dto = [this](const core::Instruction& instruction) { return instruction_dto(instruction); },
+            .low_pcode_operations = [this](const core::Instruction& instruction) {
+                // Stored low P-Code is authoritative; decoding only fills older snapshots that retained bytes alone.
+                if (!instruction.pcode.operations.empty())
+                    return instruction.pcode.operations;
+                if (!project_state_.facade || instruction.bytes.empty())
+                    return std::vector<core::PcodeOp>{};
+                const core::contracts::DecodeRequest request{instruction.key.address, instruction.bytes,
+                                                             instruction_processor_context()};
+                const auto decoded = project_state_.facade->decode_instruction(request);
+                if (!decoded) {
+                    // Keep one undecodable instruction local to its report while leaving a bounded diagnostic trace.
+                    telemetry::log(telemetry::Severity::warning, "analysis",
+                                   "Function report instruction has no decodable low P-Code",
+                                   std::array{telemetry::Field{"recode.error.code",
+                                                               std::string{"instruction_decode_failed"}}});
+                    return std::vector<core::PcodeOp>{};
+                }
+                return decoded->pcode;
+            },
             .parse_address = [](std::string_view address) { return parse_address(address); },
             .address_string = [](const core::Address& address) { return address_string(address); },
             .project_id = project_state_.descriptor.id,
