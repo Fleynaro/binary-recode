@@ -2984,6 +2984,27 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         return address == "0x140002292" || address == "0x140002578";
     }));
 
+    // Low p-code proves this bounded mask-indexed table even though its callback entries are outside the root body.
+    // A second pass must include only complete, type-compatible target bodies and preserve their return expressions.
+    const auto invoke_callback = std::ranges::find_if(qsort_report, [](const JsonValue& report) {
+        return report.at("entryAddress").string() == "0x140001290";
+    });
+    ASSERT_NE(invoke_callback, qsort_report.end());
+    const auto invoke_callback_selected = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue::Array{invoke_callback->at("functionId")}}}));
+    ASSERT_EQ(invoke_callback_selected.at("generatedFunctionCount").integer(), 1)
+        << invoke_callback_selected.stringify();
+    ASSERT_EQ(invoke_callback_selected.at("reports").array().size(), 1U);
+    const auto& invoke_callback_markdown = invoke_callback_selected.at("reports").array().front().at("markdown").string();
+    EXPECT_EQ(invoke_callback_markdown.find("Function flows out of bounds"), std::string::npos)
+        << invoke_callback_markdown;
+    EXPECT_EQ(invoke_callback_markdown.find("halt_missing()"), std::string::npos) << invoke_callback_markdown;
+    EXPECT_NE(invoke_callback_markdown.find("param_2 + 0x11"), std::string::npos) << invoke_callback_markdown;
+    EXPECT_NE(invoke_callback_markdown.find("param_2 << 3"), std::string::npos) << invoke_callback_markdown;
+    EXPECT_NE(invoke_callback_markdown.find("0xffa5a5a5"), std::string::npos) << invoke_callback_markdown;
+    EXPECT_NE(invoke_callback_markdown.find("param_2"), std::string::npos) << invoke_callback_markdown;
+    EXPECT_NE(invoke_callback_markdown.find("return"), std::string::npos) << invoke_callback_markdown;
+
     // The IAT value at this helper's first tail jump can resemble a one-entry switch table; it must not extend the
     // helper body to another function and create a synthetic out-of-bounds halt absent from the Ghidra report.
     const auto fls_get_value = std::ranges::find_if(qsort_report, [](const JsonValue& report) {

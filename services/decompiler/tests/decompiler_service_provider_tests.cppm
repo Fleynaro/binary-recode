@@ -239,6 +239,139 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesImportedIndirectCallsAndNoRet
     EXPECT_FALSE(identify_imported_indirect_call(register_indirect_call, imports, code_space));
 }
 
+/// Allows CALL_RETURN only when every exact computed-jump edge names a compatible returning function outside the root.
+TEST(DecompilerServiceFlowProvider, RequiresCompleteCompatibleIndirectTailTargets) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t root_entry = 0x140001290U;
+    constexpr std::uint64_t branch_address = 0x1400012A2U;
+    const std::array<std::uint64_t, 3> target_addresses{0x1400010E0U, 0x1400010F0U, 0x140001100U};
+
+    core::FunctionSnapshot root;
+    root.key.entry = core::Address{code_space, root_entry};
+    root.body.add(core::AddressRange{core::Address{code_space, root_entry},
+                                     core::Address{code_space, branch_address}});
+    root.signature = core::FunctionSignature{};
+    root.signature->return_type = core::DataTypeId{"type.test.uint"};
+
+    core::Instruction branch;
+    branch.key.address = core::Address{code_space, branch_address};
+    branch.mnemonic = "JMP RAX";
+    branch.flow.kind = core::FlowKind::indirect_branch;
+
+    std::vector<core::Reference> references;
+    std::vector<core::FunctionSnapshot> target_functions;
+    for (const std::uint64_t target_address : target_addresses) {
+        core::Reference reference;
+        reference.source = branch.key.address;
+        reference.target = core::Address{code_space, target_address};
+        reference.kind = core::ReferenceKind::computed_jump;
+        references.push_back(std::move(reference));
+
+        core::FunctionSnapshot target;
+        target.key.entry = core::Address{code_space, target_address};
+        target.body.add(core::AddressRange{target.key.entry,
+                                           core::Address{code_space, target_address + 2U}});
+        target.signature = core::FunctionSignature{};
+        target.signature->return_type = root.signature->return_type;
+        target_functions.push_back(std::move(target));
+    }
+
+    EXPECT_TRUE(has_compatible_indirect_tail_targets(root, branch, references, target_functions, code_space));
+
+    // An analyzer that missed any destination must not turn only a subset into a call-return edge.
+    target_functions.pop_back();
+    EXPECT_FALSE(has_compatible_indirect_tail_targets(root, branch, references, target_functions, code_space));
+    target_functions.push_back(core::FunctionSnapshot{});
+    target_functions.back().key.entry = core::Address{code_space, target_addresses.back()};
+    target_functions.back().body.add(core::AddressRange{target_functions.back().key.entry,
+                                                        core::Address{code_space, target_addresses.back() + 2U}});
+    target_functions.back().signature = core::FunctionSignature{};
+    target_functions.back().signature->return_type = core::DataTypeId{"type.test.pointer"};
+    EXPECT_FALSE(has_compatible_indirect_tail_targets(root, branch, references, target_functions, code_space));
+
+    // A branch that remains inside its function is a local switch edge, not a tail transfer.
+    auto local_branch_references = references;
+    local_branch_references.front().target = root.key.entry;
+    EXPECT_FALSE(has_compatible_indirect_tail_targets(root, branch, local_branch_references, target_functions,
+                                                      code_space));
+
+    auto non_returning_root = root;
+    non_returning_root.no_return = true;
+    EXPECT_FALSE(has_compatible_indirect_tail_targets(non_returning_root, branch, references, target_functions,
+                                                      code_space));
+    auto non_indirect_branch = branch;
+    non_indirect_branch.flow.kind = core::FlowKind::branch;
+    EXPECT_FALSE(has_compatible_indirect_tail_targets(root, non_indirect_branch, references, target_functions,
+                                                      code_space));
+}
+
+/// Recovers an exact bounded function-pointer table only when its mask and loaded pointer reach one indirect jump.
+TEST(DecompilerServiceFlowProvider, IdentifiesMaskedIndexedFunctionPointerTables) {
+    constexpr std::uint64_t table_base = 0x140013A00U;
+    constexpr std::uint64_t branch_address = 0x1400012A2U;
+    const core::StorageLocation table_base_register{"register", 0x08U, 8U};
+    const core::StorageLocation selector_register{"register", 0x00U, 4U};
+    const core::StorageLocation scaled_selector{"unique", 0x100U, 8U};
+    const core::StorageLocation indexed_address{"unique", 0x108U, 8U};
+    const core::StorageLocation loaded_target{"unique", 0x110U, 8U};
+
+    core::DecodedInstruction table_base_instruction;
+    table_base_instruction.address = 0x140001292U;
+    table_base_instruction.mnemonic = "LEA";
+    table_base_instruction.assembly = "LEA RCX,[callback_table]";
+    table_base_instruction.pcode.push_back(core::PcodeOp{core::PcodeOpcode::copy, table_base_register,
+                                                         {core::StorageLocation{"const", table_base, 8U}}});
+
+    core::DecodedInstruction selector_mask_instruction;
+    selector_mask_instruction.address = 0x140001299U;
+    selector_mask_instruction.mnemonic = "AND EAX,0x3";
+    selector_mask_instruction.pcode.push_back(core::PcodeOp{
+        core::PcodeOpcode::int_and, selector_register,
+        {selector_register, core::StorageLocation{"const", 3U, 4U}}});
+
+    core::DecodedInstruction indexed_load_instruction;
+    indexed_load_instruction.address = 0x14000129CU;
+    indexed_load_instruction.mnemonic = "MOV RAX,[RCX+RAX*8]";
+    indexed_load_instruction.pcode.push_back(core::PcodeOp{core::PcodeOpcode::int_mult, scaled_selector,
+                                                           {selector_register, core::StorageLocation{"const", 8U, 8U}}});
+    indexed_load_instruction.pcode.push_back(core::PcodeOp{core::PcodeOpcode::int_add, indexed_address,
+                                                           {table_base_register, scaled_selector}});
+    indexed_load_instruction.pcode.push_back(core::PcodeOp{core::PcodeOpcode::load, loaded_target, {indexed_address},
+                                                           core::AddressSpaceId{"ram"}});
+    indexed_load_instruction.pcode.push_back(core::PcodeOp{core::PcodeOpcode::copy,
+                                                           core::StorageLocation{"register", 0x00U, 8U},
+                                                           {loaded_target}});
+
+    core::DecodedInstruction indirect_jump;
+    indirect_jump.address = branch_address;
+    indirect_jump.mnemonic = "JMP RAX";
+    indirect_jump.pcode.push_back(core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt,
+                                                {core::StorageLocation{"register", 0x00U, 8U}}});
+
+    const std::array instructions{table_base_instruction, selector_mask_instruction, indexed_load_instruction,
+                                  indirect_jump};
+    const auto table = identify_indexed_function_pointer_table(instructions);
+
+    ASSERT_TRUE(table);
+    EXPECT_EQ(table->base_address, table_base);
+    EXPECT_EQ(table->entry_count, 4U);
+    EXPECT_EQ(table->branch_address, branch_address);
+    EXPECT_EQ(table->branch_mnemonic, "JMP RAX");
+
+    auto unrelated_mask = selector_mask_instruction;
+    unrelated_mask.pcode.front().output = core::StorageLocation{"register", 0x20U, 4U};
+    const std::array missing_selector_dependency{table_base_instruction, unrelated_mask, indexed_load_instruction,
+                                                 indirect_jump};
+    EXPECT_FALSE(identify_indexed_function_pointer_table(missing_selector_dependency));
+
+    // Stored low-p-code snapshots can omit flow metadata, but an ordinary BRANCH is still not an indirect jump.
+    auto ordinary_branch = indirect_jump;
+    ordinary_branch.pcode.front().opcode = core::PcodeOpcode::branch;
+    const std::array direct_branch{table_base_instruction, selector_mask_instruction, indexed_load_instruction,
+                                   ordinary_branch};
+    EXPECT_FALSE(identify_indexed_function_pointer_table(direct_branch));
+}
+
 /// Keeps statically addressed indirect-branch operands dynamic so read-only folding cannot turn pointer cells into constants.
 TEST(DecompilerServiceMemoryProvider, IdentifiesIndirectBranchStorageSlots) {
     const core::AddressSpaceId code_space{"ram"};

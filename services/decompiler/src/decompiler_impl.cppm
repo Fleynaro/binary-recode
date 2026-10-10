@@ -3386,13 +3386,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             body_data.followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
             return;
         }
-        // One flow pass preserves cross-region branches while exact membership keeps every gap undecoded.
+        // Start at the declared entry even when an auxiliary tail-dispatch block sorts before it; exact ranges still
+        // permit reachable cross-region flow while preventing the lower-address block from becoming a false entry.
         ghidra::vector<ghidra::FlowRange> native_ranges;
         native_ranges.reserve(body.body_ranges.size());
         for (const auto& range : body.body_ranges)
             native_ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, range.start),
                                                        ghidra::Address(code_space, range.end_exclusive)});
-        body_data.followFlow(native_ranges.front().start, native_ranges.back().end_exclusive, native_ranges);
+        body_data.followFlow(ghidra::Address(code_space, body.entry), native_ranges.back().end_exclusive, native_ranges);
     };
 
     {

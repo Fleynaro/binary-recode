@@ -1006,6 +1006,343 @@ private:
     mutable bool conflicting_assumptions_{};
 };
 
+/// Accepts only a complete indirect dispatch whose targets are compatible returning functions outside the root body.
+/// @param root Returning function whose control flow contains the dispatch.
+/// @param instruction Exact indirect-branch instruction under consideration.
+/// @param references Computed-jump edges representing every destination in the dispatch.
+/// @param candidate_functions Function snapshots resolved from those edges.
+/// @param code_space Address space shared by the root and its code targets.
+/// @return True only when every unique destination is a concrete returning function with the same result type.
+[[nodiscard]] bool has_compatible_indirect_tail_targets(const core::FunctionSnapshot& root,
+                                                        const core::Instruction& instruction,
+                                                        std::span<const core::Reference> references,
+                                                        std::span<const core::FunctionSnapshot> candidate_functions,
+                                                        const core::AddressSpaceId& code_space) {
+    if (instruction.key.address.space != code_space || instruction.flow.kind != core::FlowKind::indirect_branch ||
+        instruction.mnemonic.empty() || (instruction.mnemonic.front() != 'J' && instruction.mnemonic.front() != 'j') ||
+        !root.body.contains(instruction.key.address) || !root.signature || root.no_return ||
+        root.signature->no_return)
+        return false;
+
+    std::set<std::uint64_t> target_entries;
+    for (const auto& reference : references) {
+        if (reference.source != instruction.key.address || reference.kind != core::ReferenceKind::computed_jump)
+            continue;
+        if (!reference.target || reference.target->space != code_space || root.body.contains(*reference.target))
+            return false;
+        target_entries.insert(reference.target->offset);
+    }
+    if (target_entries.empty())
+        return false;
+
+    for (const std::uint64_t target_entry : target_entries) {
+        const core::Address target_address{code_space, target_entry};
+        const auto target = std::ranges::find(candidate_functions, target_address,
+                                              [](const core::FunctionSnapshot& function) {
+                                                  return function.key.entry;
+                                              });
+        // Borrowing target instructions is safe only when all destinations return through the root's existing ABI.
+        if (target == candidate_functions.end() || target->external || target->no_return || target->body.empty() ||
+            !target->signature || target->signature->no_return ||
+            target->signature->return_type != root.signature->return_type)
+            return false;
+    }
+    return true;
+}
+
+/// Resolves recovered table destinations that are separate, compatible returning function bodies.
+/// @param query Immutable project snapshot used to resolve the branch instruction and target functions.
+/// @param root Function whose first decompilation pass recovered the computed branch table.
+/// @param tables Complete jump tables reported by that first pass.
+/// @param code_space Address space shared by the function and its code targets.
+/// @return Unique target functions whose complete table is safe to include as temporary flow blocks.
+[[nodiscard]] std::vector<core::FunctionSnapshot> recovered_tail_dispatch_functions(
+    const std::shared_ptr<const core::contracts::IProjectQuery>& query, const core::FunctionSnapshot& root,
+    std::span<const recode::decompiler::RecoveredJumpTableDescription> tables,
+    const core::AddressSpaceId& code_space) {
+    std::vector<core::FunctionSnapshot> result;
+    if (!query || root.body.empty() || !root.signature)
+        return result;
+
+    for (const auto& table : tables) {
+        const core::Address branch_address{code_space, table.branch_address};
+        if (!root.body.contains(branch_address) ||
+            (!root.instruction_starts.empty() &&
+             std::ranges::find(root.instruction_starts, table.branch_address) == root.instruction_starts.end()))
+            continue;
+        const auto instruction = query->instruction_at(branch_address);
+        if (!instruction)
+            continue;
+
+        std::set<std::uint64_t> target_entries;
+        std::vector<core::Reference> references;
+        std::vector<core::FunctionSnapshot> candidate_functions;
+        for (const std::uint64_t target_entry : table.target_addresses) {
+            if (!target_entries.insert(target_entry).second)
+                continue;
+            core::Reference reference;
+            reference.source = branch_address;
+            reference.target = core::Address{code_space, target_entry};
+            reference.kind = core::ReferenceKind::computed_jump;
+            references.push_back(std::move(reference));
+            if (auto target = query->function_at(core::Address{code_space, target_entry}))
+                candidate_functions.push_back(std::move(*target));
+        }
+        // Partial, local, imported, or ABI-incompatible tables must retain the ordinary bounded decompilation.
+        if (!has_compatible_indirect_tail_targets(root, *instruction, references, candidate_functions, code_space))
+            continue;
+        result.insert(result.end(), std::make_move_iterator(candidate_functions.begin()),
+                      std::make_move_iterator(candidate_functions.end()));
+    }
+
+    std::ranges::sort(result, {}, [](const core::FunctionSnapshot& function) { return function.key.entry; });
+    result.erase(std::unique(result.begin(), result.end(), [](const auto& left, const auto& right) {
+                     return left.key.entry == right.key.entry;
+                 }),
+                 result.end());
+    return result;
+}
+
+/// Identifies one bounded mask-indexed table of function pointers used by an indirect tail branch.
+struct IndexedFunctionPointerTable {
+    /// Address of the first pointer-sized table slot.
+    std::uint64_t base_address{};
+    /// Exact slot count proved by a power-of-two selector mask.
+    std::size_t entry_count{};
+    /// Address of the indirect branch that consumes one loaded table entry.
+    std::uint64_t branch_address{};
+    /// Mnemonic of the p-code instruction proving the branch is an indirect jump.
+    std::string branch_mnemonic;
+};
+
+/// Holds bounded recognition stages so a failed table probe is observable without logging addresses or bytes.
+struct IndexedFunctionPointerRecognition {
+    /// Number of indirect branch operations found in decoded root instructions.
+    std::size_t indirect_branch_count{};
+    /// Number of loads proven to feed one of those indirect branches.
+    std::size_t branch_loaded_value_count{};
+    /// Number of branch-reaching loads whose address depends on a bounded selector mask.
+    std::size_t masked_load_count{};
+    /// Number of masked loads whose address also depends on a direct LEA table base.
+    std::size_t table_base_match_count{};
+};
+
+/// Records whether indexed table evidence remained complete through memory reads and function validation.
+struct IndexedTailDispatchEvidence {
+    /// Recognition stages completed by low-level p-code analysis.
+    IndexedFunctionPointerRecognition recognition;
+    /// Whether the p-code pattern produced an exact bounded table shape.
+    bool table_shape_recognized{};
+    /// Whether the exact bounded table byte range was read successfully.
+    bool table_memory_read_succeeded{};
+    /// Whether the indirect branch address resolved to a persisted instruction snapshot.
+    bool branch_instruction_found{};
+    /// Bounded number of table entries derived from the selector mask.
+    std::size_t table_entry_count{};
+    /// Unique table entries resolved to project function snapshots.
+    std::size_t target_function_count{};
+    /// Whether every unique target passed the returning-function and ABI checks.
+    bool complete_compatible_targets{};
+};
+
+/// Finds the reaching p-code definition of a value and checks whether it depends on one exact source varnode.
+/// @param operations Address-ordered p-code operations within the bounded function body.
+/// @param before Exclusive operation position that bounds the backwards search.
+/// @param value Current varnode whose reaching definition is followed.
+/// @param source Exact value whose dependency is being tested.
+/// @param visiting Values already followed on this path, used to stop cyclic register definitions.
+/// @return True when the latest definition of `value` depends on `source` before the selected operation.
+[[nodiscard]] bool pcode_value_depends_on(std::span<const core::PcodeOp* const> operations, std::size_t before,
+                                          const core::StorageLocation& value,
+                                          const core::StorageLocation& source,
+                                          std::vector<core::StorageLocation>& visiting) {
+    if (value == source)
+        return true;
+    if (std::ranges::find(visiting, value) != visiting.end())
+        return false;
+    visiting.push_back(value);
+    for (std::size_t cursor = before; cursor > 0U; --cursor) {
+        const auto& operation = *operations[cursor - 1U];
+        if (!operation.output || *operation.output != value)
+            continue;
+        bool depends_on_source = false;
+        for (const auto& input : operation.inputs)
+            if (pcode_value_depends_on(operations, cursor - 1U, input, source, visiting)) {
+                depends_on_source = true;
+                break;
+            }
+        visiting.pop_back();
+        return depends_on_source;
+    }
+    visiting.pop_back();
+    return false;
+}
+
+/// Finds a direct table base, bounded index mask, indexed memory load, and consuming indirect branch.
+/// @param instructions Decoded root-body instructions emitted by the first native decompilation pass.
+/// @param recognition Optional bounded stage counters used to explain why a safe table could not be recovered.
+/// @return Exact table shape only when its loaded value reaches an indirect branch and its mask bounds the index.
+[[nodiscard]] std::optional<IndexedFunctionPointerTable> identify_indexed_function_pointer_table(
+    std::span<const recode::decompiler::Instruction> instructions,
+    IndexedFunctionPointerRecognition* recognition = nullptr) {
+    std::vector<const core::PcodeOp*> operations;
+    std::vector<std::uint64_t> operation_addresses;
+    std::vector<const recode::decompiler::Instruction*> operation_instructions;
+    std::vector<const recode::decompiler::Instruction*> ordered_instructions;
+    ordered_instructions.reserve(instructions.size());
+    for (const auto& instruction : instructions)
+        ordered_instructions.push_back(std::addressof(instruction));
+    std::ranges::sort(ordered_instructions, {}, [](const auto* instruction) { return instruction->address; });
+    for (const auto* instruction : ordered_instructions) {
+        for (const auto& operation : instruction->pcode) {
+            operations.push_back(std::addressof(operation));
+            operation_addresses.push_back(instruction->address);
+            operation_instructions.push_back(instruction);
+        }
+    }
+
+    std::vector<std::size_t> branch_operations;
+    for (std::size_t index = 0; index < operations.size(); ++index)
+        if (operations[index]->opcode == core::PcodeOpcode::branch_ind) {
+            // A reused listing p-code snapshot may carry an empty decoded-flow field; BRANCHIND itself is the exact
+            // control-transfer proof and survives that projection without guessing from its printed operands.
+            branch_operations.push_back(index);
+            if (recognition)
+                ++recognition->indirect_branch_count;
+        }
+    if (branch_operations.empty())
+        return std::nullopt;
+
+    for (auto branch_iterator = branch_operations.rbegin(); branch_iterator != branch_operations.rend();
+         ++branch_iterator) {
+        const std::size_t branch_index = *branch_iterator;
+        const auto& branch = *operations[branch_index];
+        if (branch.inputs.empty())
+            continue;
+        for (std::size_t load_index = branch_index; load_index > 0U; --load_index) {
+            const auto& load = *operations[load_index - 1U];
+            if (load.opcode != core::PcodeOpcode::load || !load.output || load.inputs.empty())
+                continue;
+            std::vector<core::StorageLocation> branch_path;
+            if (!pcode_value_depends_on(operations, branch_index, branch.inputs.front(), *load.output, branch_path))
+                continue;
+            if (recognition)
+                ++recognition->branch_loaded_value_count;
+
+            const auto& load_address = load.inputs.back();
+            for (std::size_t mask_index = load_index - 1U; mask_index > 0U; --mask_index) {
+                const auto& mask = *operations[mask_index - 1U];
+                if (mask.opcode != core::PcodeOpcode::int_and || !mask.output || mask.inputs.size() != 2U)
+                    continue;
+                const auto constant = std::ranges::find_if(mask.inputs, [](const core::StorageLocation& input) {
+                    return input.space.name() == "const";
+                });
+                if (constant == mask.inputs.end() || constant->offset >= 64U)
+                    continue;
+                const std::uint64_t entry_count = constant->offset + 1U;
+                // A bounded mask gives an exact power-of-two extent; cap it to prevent table reads from becoming an
+                // unbounded scan when arbitrary arithmetic constants happen to resemble selectors.
+                if (entry_count < 2U || entry_count > 64U || !std::has_single_bit(entry_count))
+                    continue;
+                std::vector<core::StorageLocation> mask_path;
+                if (!pcode_value_depends_on(operations, load_index - 1U, load_address, *mask.output, mask_path))
+                    continue;
+                if (recognition)
+                    ++recognition->masked_load_count;
+
+                for (std::size_t lea_index = load_index - 1U; lea_index > 0U; --lea_index) {
+                    const auto* instruction = operation_instructions[lea_index - 1U];
+                    if (!instruction ||
+                        (instruction->mnemonic != "LEA" && instruction->mnemonic != "lea" &&
+                         !instruction->assembly.starts_with("LEA ") && !instruction->assembly.starts_with("lea ")))
+                        continue;
+                    const auto& lea = *operations[lea_index - 1U];
+                    if (lea.opcode != core::PcodeOpcode::copy || !lea.output ||
+                        lea.output->space.name() != "register" || lea.inputs.size() != 1U ||
+                        lea.inputs.front().space.name() != "const")
+                        continue;
+                    std::vector<core::StorageLocation> base_path;
+                    if (!pcode_value_depends_on(operations, load_index - 1U, load_address, *lea.output, base_path))
+                        continue;
+                    if (recognition)
+                        ++recognition->table_base_match_count;
+                    return IndexedFunctionPointerTable{lea.inputs.front().offset,
+                                                        static_cast<std::size_t>(entry_count),
+                                                        operation_addresses[branch_index],
+                                                        operation_instructions[branch_index]->mnemonic};
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+/// Resolves the exact bounded table discovered in p-code to returning function snapshots.
+/// @param query Immutable project snapshot used to resolve the branch and table destinations.
+/// @param memory Bounded project memory provider used to read the exact indexed table extent.
+/// @param root Function whose first pass emitted the table-consuming indirect jump.
+/// @param instructions First-pass root instructions used to establish table base, index mask, and data flow.
+/// @param code_space Address space containing both the table destinations and function bodies.
+/// @param pointer_size Pointer width in bytes; table decoding rejects widths unsupported by this reader.
+/// @param evidence Bounded recognition and resolution stages recorded for request telemetry.
+/// @return Complete compatible target functions, or an empty set when any table fact is incomplete or unsafe.
+[[nodiscard]] std::vector<core::FunctionSnapshot> indexed_tail_dispatch_functions(
+    const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+    const std::shared_ptr<const recode::decompiler::MemoryProvider>& memory, const core::FunctionSnapshot& root,
+    std::span<const recode::decompiler::Instruction> instructions, const core::AddressSpaceId& code_space,
+    std::uint32_t pointer_size, IndexedTailDispatchEvidence& evidence) {
+    std::vector<core::FunctionSnapshot> result;
+    if (!query || !memory || pointer_size == 0U || pointer_size > sizeof(std::uint64_t))
+        return result;
+    const auto table = identify_indexed_function_pointer_table(instructions, &evidence.recognition);
+    if (table) {
+        evidence.table_shape_recognized = true;
+        evidence.table_entry_count = table->entry_count;
+    }
+    if (!table || table->entry_count > std::numeric_limits<std::size_t>::max() / pointer_size)
+        return result;
+    const std::size_t byte_count = table->entry_count * pointer_size;
+    if (table->base_address > std::numeric_limits<std::uint64_t>::max() - (byte_count - 1U))
+        return result;
+    const auto bytes = memory->read(table->base_address, byte_count);
+    if (!bytes || bytes->size() != byte_count)
+        return result;
+    evidence.table_memory_read_succeeded = true;
+
+    const core::Address branch_address{code_space, table->branch_address};
+    auto instruction = query->instruction_at(branch_address);
+    if (!instruction)
+        return result;
+    evidence.branch_instruction_found = true;
+    // ContractPcodeProvider reuses stored low p-code without reconstructing optional decoded flow metadata, so the
+    // proven BRANCHIND needs its flow kind restored only in this temporary validation snapshot.
+    instruction->flow.kind = core::FlowKind::indirect_branch;
+    if (!table->branch_mnemonic.empty())
+        instruction->mnemonic = table->branch_mnemonic;
+    std::vector<core::Reference> references;
+    std::set<std::uint64_t> target_entries;
+    for (std::size_t index = 0; index < table->entry_count; ++index) {
+        std::uint64_t target_entry{};
+        for (std::size_t byte = 0; byte < pointer_size; ++byte)
+            target_entry |= static_cast<std::uint64_t>((*bytes)[index * pointer_size + byte]) << (byte * 8U);
+        if (!target_entries.insert(target_entry).second)
+            continue;
+        core::Reference reference;
+        reference.source = branch_address;
+        reference.target = core::Address{code_space, target_entry};
+        reference.kind = core::ReferenceKind::computed_jump;
+        references.push_back(std::move(reference));
+        if (auto target = query->function_at(core::Address{code_space, target_entry}))
+            result.push_back(std::move(*target));
+    }
+    evidence.target_function_count = result.size();
+    evidence.complete_compatible_targets =
+        has_compatible_indirect_tail_targets(root, *instruction, references, result, code_space);
+    if (!evidence.complete_compatible_targets)
+        result.clear();
+    return result;
+}
+
 /// Marks bounded direct calls and verified IAT tail jumps for native flow analysis.
 class QueryFlowProvider final : public recode::decompiler::FlowProvider {
 public:
@@ -1353,7 +1690,7 @@ public:
                                                                       imported_tail_calls);
             // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
             // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
-            recode::decompiler::Decompiler native{architecture, std::move(native_context)};
+            recode::decompiler::Decompiler native{architecture, native_context};
             const auto ranges = request.function.body.ranges();
             if (ranges.empty()) {
                 span.fail("Function body is empty");
@@ -1380,7 +1717,95 @@ public:
                 native_function.body_ranges = candidate_body_ranges;
                 native_function.instruction_starts = candidate_instruction_starts;
             }
-            const auto result = native.decompile(native_function);
+            auto result = native.decompile(native_function);
+            std::vector<core::FunctionSnapshot> tail_dispatch_functions;
+            IndexedTailDispatchEvidence indexed_tail_evidence;
+            tail_dispatch_functions = recovered_tail_dispatch_functions(
+                provider_project, request.function, result.recovered_jump_tables, address_space);
+            if (tail_dispatch_functions.empty())
+                tail_dispatch_functions = indexed_tail_dispatch_functions(
+                    provider_project, legacy_memory, request.function, result.raw_instructions, address_space,
+                    architecture.pointer_size, indexed_tail_evidence);
+            span.attribute("recode.decompiler.recovered_tail_dispatch_target_count",
+                           static_cast<std::int64_t>(tail_dispatch_functions.size()));
+            span.attribute("recode.decompiler.indexed_tail_indirect_branch_count",
+                           static_cast<std::int64_t>(indexed_tail_evidence.recognition.indirect_branch_count));
+            span.attribute("recode.decompiler.indexed_tail_branch_loaded_value_count",
+                           static_cast<std::int64_t>(indexed_tail_evidence.recognition.branch_loaded_value_count));
+            span.attribute("recode.decompiler.indexed_tail_masked_load_count",
+                           static_cast<std::int64_t>(indexed_tail_evidence.recognition.masked_load_count));
+            span.attribute("recode.decompiler.indexed_tail_table_base_match_count",
+                           static_cast<std::int64_t>(indexed_tail_evidence.recognition.table_base_match_count));
+            span.attribute("recode.decompiler.indexed_tail_table_shape_recognized",
+                           static_cast<std::int64_t>(indexed_tail_evidence.table_shape_recognized));
+            span.attribute("recode.decompiler.indexed_tail_table_memory_read_succeeded",
+                           static_cast<std::int64_t>(indexed_tail_evidence.table_memory_read_succeeded));
+            span.attribute("recode.decompiler.indexed_tail_branch_instruction_found",
+                           static_cast<std::int64_t>(indexed_tail_evidence.branch_instruction_found));
+            span.attribute("recode.decompiler.indexed_tail_table_entry_count",
+                           static_cast<std::int64_t>(indexed_tail_evidence.table_entry_count));
+            span.attribute("recode.decompiler.indexed_tail_target_function_count",
+                           static_cast<std::int64_t>(indexed_tail_evidence.target_function_count));
+            span.attribute("recode.decompiler.indexed_tail_complete_compatible_targets",
+                           static_cast<std::int64_t>(indexed_tail_evidence.complete_compatible_targets));
+            std::size_t expanded_tail_body_range_count{};
+            if (!tail_dispatch_functions.empty()) {
+                auto expanded_function = native_function;
+                std::vector<recode::decompiler::FunctionCodeRange> expanded_ranges;
+                std::vector<std::uint64_t> expanded_instruction_starts;
+                bool all_instruction_starts_exact = !request.function.instruction_starts.empty();
+                const auto append_snapshot_ranges = [&](const core::FunctionSnapshot& function) {
+                    for (const auto& range : function.body.ranges()) {
+                        if (range.end.offset == std::numeric_limits<std::uint64_t>::max())
+                            return false;
+                        expanded_ranges.push_back(
+                            recode::decompiler::FunctionCodeRange{range.start.offset, range.end.offset + 1U});
+                    }
+                    if (function.instruction_starts.empty()) {
+                        all_instruction_starts_exact = false;
+                    } else {
+                        expanded_instruction_starts.insert(expanded_instruction_starts.end(),
+                                                           function.instruction_starts.begin(),
+                                                           function.instruction_starts.end());
+                    }
+                    return !function.body.empty();
+                };
+
+                bool ranges_valid = append_snapshot_ranges(request.function);
+                for (const auto& target : tail_dispatch_functions)
+                    ranges_valid = append_snapshot_ranges(target) && ranges_valid;
+                std::ranges::sort(expanded_ranges, {}, &recode::decompiler::FunctionCodeRange::start);
+                for (std::size_t index = 0; index < expanded_ranges.size(); ++index) {
+                    const auto& range = expanded_ranges[index];
+                    ranges_valid = range.start < range.end_exclusive &&
+                                   (index == 0U || expanded_ranges[index - 1U].end_exclusive <= range.start) &&
+                                   ranges_valid;
+                }
+                if (ranges_valid && !expanded_ranges.empty()) {
+                    expanded_function.end = expanded_ranges.back().end_exclusive;
+                    expanded_function.body_ranges = std::move(expanded_ranges);
+                    if (all_instruction_starts_exact) {
+                        std::ranges::sort(expanded_instruction_starts);
+                        expanded_instruction_starts.erase(
+                            std::unique(expanded_instruction_starts.begin(), expanded_instruction_starts.end()),
+                            expanded_instruction_starts.end());
+                        expanded_function.instruction_starts = std::move(expanded_instruction_starts);
+                    } else {
+                        expanded_function.instruction_starts.clear();
+                    }
+                    expanded_tail_body_range_count = expanded_function.body_ranges.size() -
+                                                     request.function.body.ranges().size();
+                    // The second pass starts at the original entry but permits exact callback ranges as switch
+                    // blocks, matching Ghidra's recovered tail-dispatch flow without changing saved body ownership.
+                    recode::decompiler::Decompiler expanded_native{architecture, native_context};
+                    auto expanded_result = expanded_native.decompile(expanded_function);
+                    // Only source rendering borrows callback bodies. Keep provenance, CFG, and graph evidence from the
+                    // first pass so the root candidate remains exactly bounded to its own persisted body.
+                    result.c_source = std::move(expanded_result.c_source);
+                }
+            }
+            span.attribute("recode.decompiler.recovered_tail_body_range_count",
+                           static_cast<std::int64_t>(expanded_tail_body_range_count));
             const auto prototype_assumptions = prototype_provider->captured_prototype_assumptions();
             if (!prototype_assumptions) {
                 span.fail("Prototype assumptions changed during one immutable decompilation request");

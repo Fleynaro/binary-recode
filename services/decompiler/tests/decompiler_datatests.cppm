@@ -3965,6 +3965,47 @@ TEST(DecompilerDatatests, PortedCallReturnOverrideWithChildBody) {
     expect_excludes(result.c_source, "goto");
 }
 
+/// Starts disjoint flow at the declared entry when an auxiliary reachable block sorts at a lower address.
+TEST(DecompilerDatatests, StartsDisjointFlowAtDeclaredEntry) {
+    const std::uint64_t target = 0x486000;
+    const std::uint64_t entry = target + 0x10U;
+    std::vector<Instruction> instructions{
+        Instruction{target,
+                    1,
+                    "constant",
+                    "constant",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::copy),
+                      Storage{"register", 0, 4},
+                      {Storage{"const", 0x2a, 4}}}}},
+        Instruction{target + 1U,
+                    1,
+                    "return",
+                    "return",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op),
+                      std::nullopt,
+                      {Storage{"register", 0, 4}}}}},
+        Instruction{entry,
+                    1,
+                    "branch",
+                    "branch",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::branch),
+                      std::nullopt,
+                      {Storage{"ram", target, 8}}}}},
+    };
+    ProviderContext metadata;
+    metadata.pcode = std::make_shared<ScriptedPcodeProvider>(std::move(instructions));
+    metadata.memory = std::make_shared<SparseMemory>(target, std::vector<std::uint8_t>{0});
+    Decompiler decompiler{make_x86_64_architecture(), std::move(metadata)};
+    FunctionDescription function{"lower_tail_target", entry, entry + 1U};
+    function.body_ranges = {{target, target + 2U}, {entry, entry + 1U}};
+
+    const DecompilationResult result = decompiler.decompile(function);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "return 0x2a");
+    expect_excludes(result.c_source, "Function flows out of bounds");
+}
+
 /// Exercises the call-fixup input context used by injectoverride: the payload
 /// copies the concrete call argument rather than a hard-coded register name.
 /// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/injectoverride.xml`.
