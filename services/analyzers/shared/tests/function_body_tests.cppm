@@ -114,6 +114,38 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
     EXPECT_FALSE(context.functions().at(0x140002200ULL).body.contains(0x14000244CULL));
 }
 
+/// Verifies PDB-named one-instruction wrappers around imported APIs survive function creation without inventing a
+/// local target function for an IAT slot that belongs to non-executable data.
+TEST(AnalysisContextFunctionCreationTest, CreatesOrdinaryFunctionsForImportedJumpStubs) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    constexpr std::array<std::pair<Address, std::string_view>, 3> import_stubs{{
+        {0x140003C8CULL, "__acrt_FlsGetValue"},
+        {0x140003CA0ULL, "__acrt_FlsSetValue"},
+        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx"},
+    }};
+    for (const auto& [entry, name] : import_stubs) {
+        // These wrapper instructions jump through named IAT slots, so a target-function requirement would reject a
+        // valid local procedure merely because the imported API has no in-image code body.
+        ASSERT_TRUE(std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
+                                [&](const ExternalSymbol& symbol) {
+                                    return symbol.name == name.substr(std::string_view{"__acrt_"}.size());
+                                })) << name;
+        ASSERT_TRUE(context.create_function(entry, std::string{name})) << name;
+        const auto* function = context.function_at(entry);
+        ASSERT_NE(function, nullptr) << name;
+        EXPECT_EQ(function->name, name);
+        EXPECT_FALSE(function->thunk) << name;
+        EXPECT_EQ(function->instruction_starts.size(), 1U) << name;
+        ASSERT_EQ(function->body_ranges.size(), 1U) << name;
+        EXPECT_EQ(function->body_ranges.front(), (AddressRange{entry, entry + 6U})) << name;
+    }
+}
+
 /// Verifies a stronger pre-existing memory reference retains its origin while later analysis refines access direction.
 TEST(AnalysisContextReferenceTest, EnrichesStrongerReferenceAccessWithoutReplacingIt) {
     auto context = load_shared_fixture("function_body");

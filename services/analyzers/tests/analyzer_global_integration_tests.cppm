@@ -443,8 +443,9 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_FALSE(has_overlapping_functions(context));
 }
 
-/// Verifies the real CRT conditional abort path keeps its reachable return edge during no-return inference.
-TEST(AnalyzerGlobalIntegrationTest, GetptdReturningPathDoesNotBecomeNoReturn) {
+/// Verifies PDB application preserves the returning CRT path and creates the three imported jump wrappers as ordinary
+/// local functions with the same one-instruction extents reported by Ghidra.
+TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrapperContracts) {
     auto context = load_report_fixture();
     configure_complete_pipeline(context);
     auto pdb_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
@@ -460,6 +461,20 @@ TEST(AnalyzerGlobalIntegrationTest, GetptdReturningPathDoesNotBecomeNoReturn) {
         result.errors.begin(), result.errors.end(), std::string{},
         [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
     EXPECT_TRUE(result.errors.empty());
+
+    constexpr std::array<std::pair<Address, std::string_view>, 3> import_stubs{{
+        {0x140003C8CULL, "__acrt_FlsGetValue"},
+        {0x140003CA0ULL, "__acrt_FlsSetValue"},
+        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx"},
+    }};
+    for (const auto& [entry, expected_name] : import_stubs) {
+        const auto* function = context.function_at(entry);
+        ASSERT_NE(function, nullptr) << expected_name;
+        EXPECT_EQ(function->name, expected_name);
+        EXPECT_FALSE(function->thunk) << expected_name;
+        EXPECT_EQ(function->instruction_starts.size(), 1U) << expected_name;
+        EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{entry, entry + 6U}})) << expected_name;
+    }
 
     constexpr Address getptd_entry = 0x1400070E8ULL;
     ASSERT_NE(context.function_at(getptd_entry), nullptr);

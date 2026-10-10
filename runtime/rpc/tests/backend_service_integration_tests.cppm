@@ -2781,7 +2781,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
-/// Verifies PDB-aligned batch reports, chained qsort body ownership, and snapshot-test event-store isolation.
+/// Verifies PDB-aligned batch reports, chained qsort body ownership, explicit no-return flags, imported jump-wrapper
+/// reports, and snapshot-test event-store isolation.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleStyleFiles) {
     // The report test selects the PDB-backed snapshot fixture; closing the shared service on every exit gives later
     // focused snapshot analyses a fresh event store instead of reusing this all-analyzer run's listing identities.
@@ -2903,6 +2904,47 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
             });
         ASSERT_NE(report, pdb_no_return_selected.at("reports").array().end()) << address;
         EXPECT_NE(report->at("markdown").string().find("- **No return:** `true`"), std::string::npos) << address;
+    }
+
+    // Select the three IAT jump wrappers by their freshly analyzed function IDs so the dedicated RPC path verifies
+    // their oracle-visible names, ordinary-function classification, and exact seven-byte bodies.
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 3> import_stub_expectations{{
+        {"0x140003C8C", "__acrt_FlsGetValue"},
+        {"0x140003CA0", "__acrt_FlsSetValue"},
+        {"0x140003CA8", "__acrt_InitializeCriticalSectionEx"},
+    }};
+    JsonValue::Array import_stub_function_ids;
+    for (const auto& [address, expected_name] : import_stub_expectations) {
+        const auto report = std::ranges::find_if(qsort_report, [&](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == address;
+        });
+        ASSERT_NE(report, qsort_report.end()) << address;
+        EXPECT_EQ(report->at("name").string(), expected_name);
+        import_stub_function_ids.emplace_back(report->at("functionId"));
+    }
+    const auto import_stub_selected = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue{std::move(import_stub_function_ids)}}}));
+    ASSERT_EQ(import_stub_selected.at("generatedFunctionCount").integer(),
+              static_cast<std::int64_t>(import_stub_expectations.size()))
+        << import_stub_selected.stringify();
+    for (const auto& [address, expected_name] : import_stub_expectations) {
+        const auto report = std::ranges::find_if(
+            import_stub_selected.at("reports").array(), [&](const JsonValue& candidate) {
+                return candidate.at("entryAddress").string() == address;
+            });
+        ASSERT_NE(report, import_stub_selected.at("reports").array().end()) << address;
+        const auto& markdown = report->at("markdown").string();
+        EXPECT_NE(markdown.find(std::string{"# Function `"} + std::string{expected_name} + "` at `" +
+                                std::string{address} + "`"),
+                  std::string::npos)
+            << address;
+        EXPECT_NE(markdown.find("- **Function kind:** `ordinary`"), std::string::npos) << address;
+        EXPECT_NE(markdown.find("- **Thunk:** `false`"), std::string::npos) << address;
+        EXPECT_NE(markdown.find(std::string{"- **Body ranges:** `"} + std::string{address} + "-" +
+                                (address == "0x140003C8C" ? "0x140003C92" :
+                                 address == "0x140003CA0" ? "0x140003CA6" : "0x140003CAE") + "`"),
+                  std::string::npos)
+            << address;
     }
 
     // Re-request only abort's affected call chain so the regression checks the RPC selector path and its oracle-visible

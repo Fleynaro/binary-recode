@@ -5,16 +5,16 @@
 This comparison uses reports for `services/analyzers/tests/data/test_analyzers_integration.exe`:
 
 - Oracle: [`tests/ghidra_analysis_oracle/data/report/analyzers_integration/SUMMARY.md`](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/SUMMARY.md), generated with Ghidra 12.1.3 on 2026-10-10. It records 356 local functions and input SHA-256 `0eb606fc5b1ffbeb8aae32a240ce764c8cf731deefb6a31afc3c7f23db9e5532`.
-- Current native baseline: [`runtime/rpc/tests/reports/native-function-report-generation/SUMMARY.md`](../runtime/rpc/tests/reports/native-function-report-generation/SUMMARY.md), generated through `function/reports/generate` with `pdb-universal.pdbPath` set to the adjacent fixture PDB. It records 353 local functions after preserving duplicate CodeView procedure records and their attributes.
+- Current native baseline: [`runtime/rpc/tests/reports/native-function-report-generation/SUMMARY.md`](../runtime/rpc/tests/reports/native-function-report-generation/SUMMARY.md), generated through `function/reports/generate` with `pdb-universal.pdbPath` set to the adjacent fixture PDB. It records 356 local functions after preserving duplicate CodeView procedure records and treating imports as external thunk targets.
 - The PDB sidecar exists beside the executable. The report-generation test omits `pdb-msdia` because it requires machine-registered DIA COM and has separate tests.
 
-The current comparison has 356 Ghidra functions, 353 native functions, 353 shared entry addresses, 3 oracle-only entries, and no native-only entries. Across shared reports, 5 entries differ in both body-range strings and instruction counts. Names differ at 104 entries; none remain address-generated `FUN_*` names. All 353 native reports contain non-empty Decompiled C sections after comments and includes are removed. A scan found `halt_missing()` placeholders in 15 reports; this is a review signal for incomplete control flow, not a count of confirmed behavioral failures. All six previously differing no-return flags now match the oracle.
+The current comparison has 356 Ghidra functions, 356 native functions, 356 shared entry addresses, and no oracle-only or native-only entries. Across shared reports, 5 entries differ in both body-range strings and instruction counts. Names differ at 104 entries; none remain address-generated `FUN_*` names. All 356 native reports contain non-empty Decompiled C sections after comments and includes are removed. A scan found `halt_missing()` placeholders in 15 reports; this is a review signal for incomplete control flow, not a count of confirmed behavioral failures. All six previously differing no-return flags now match the oracle.
 
 The report treats `int4` and `uint8` spellings as intentional project choices, per the user instruction. Signature text differences and namespace qualification differences are not defects by themselves.
 
 ## Input Alignment Correction
 
-The initial native report-generation test selected pdb-universal without a `pdbPath`, so the analyzer exited with `path_missing` while Ghidra found the adjacent PDB automatically. That first corpus recorded 340 native functions, 18 oracle-only entries, and 295 name differences among shared addresses. Passing the adjacent PDB explicitly produced 351 functions and 7 oracle-only entries, including all four highlighted virtual `kind()` implementations. The chained-unwind fix removed two qsort fragments, leaving 349 functions. The current PDB parser correction prevents `S_PUB32` aliases from replacing same-address `S_GPROC32` records during deduplication; four formerly missing CRT procedures are now created/named from their procedure records, and native `FUN_*` names have dropped from 65 to zero.
+The initial native report-generation test selected pdb-universal without a `pdbPath`, so the analyzer exited with `path_missing` while Ghidra found the adjacent PDB automatically. That first corpus recorded 340 native functions, 18 oracle-only entries, and 295 name differences among shared addresses. Passing the adjacent PDB explicitly produced 351 functions and 7 oracle-only entries, including all four highlighted virtual `kind()` implementations. The chained-unwind fix removed two qsort fragments, leaving 349 functions. The PDB parser correction prevents `S_PUB32` aliases from replacing same-address `S_GPROC32` records during deduplication; four formerly missing CRT procedures are now created/named from their procedure records, and native `FUN_*` names have dropped from 65 to zero. The import-thunk fix now creates the remaining three procedures from PDB symbols without trying to decode their non-executable IAT slots, bringing the native count to 356.
 
 ## Prioritized Findings
 
@@ -32,9 +32,11 @@ Compare the [oracle qsort report](../tests/ghidra_analysis_oracle/data/report/an
 
 Before the fix, `0x140002B38` stopped after two instructions because no-return inference treated an undecoded fallthrough in executable memory as conclusive boundary evidence. The analyzer now defers that evidence until executable code has been decoded. The PDB procedure flag for `_exit` is also preserved, so the regenerated native `abort` body now has the same 20 instructions and body range as Ghidra, and includes the handler, processor-support, fault-reporting, and `_exit(3)` paths. Its no-return flag is false, matching the oracle. Compare the [oracle abort report](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140002B38.md) and [regenerated native abort report](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140002B38.md).
 
-### High - H1 (partially resolved): Three oracle functions remain absent
+### High - H1 (resolved): Three PDB-named import wrappers were rejected during function creation
 
-The current native corpus lacks three oracle entries. Four of the earlier seven one-to-two-instruction CRT helpers are now present after the PDB parser retained their `S_GPROC32` function records rather than deduplicating them away in favor of `S_PUB32` aliases. The remaining three entries still leave code ranges and call targets without reports; exact ranges and links are in the [oracle-only table](#oracle-only-entries). This remaining set is not explained by the missing PDB path or public/procedure alias collision, so trace its records through function identification, external symbol knowledge, and discovery policy before adding address-specific rules.
+The three PDB procedures at `0x140003C8C`, `0x140003CA0`, and `0x140003CA8` were parsed and mapped correctly, but `AnalysisContext::create_function` recognized each `JMP [IAT]` as a thunk and recursively required a local function at the IAT slot. Since that slot contains external import data rather than executable code, creation failed. Function creation now recognizes a resolved imported-symbol slot as an external target, avoids recursing into it, and keeps these wrappers as ordinary functions, matching Ghidra's `thunk=false` classification. The analyzer unit test, full PDB-backed integration test, and selected `function/reports/generate` assertions cover the three seven-byte bodies.
+
+All three reports now exist with the exact oracle entry address, function name, one-instruction count, body range, ordinary kind, and `thunk=false`. The C text remains materially incomplete because native decompilation still emits `void_t f(void)` and an unnamed indirect IAT call; this residual is tracked under H6.
 
 ### High - H2: `update_entity` loses indirect-call arguments
 
@@ -63,6 +65,14 @@ This resolves metadata and caller-flow parity, but it does not finish C reconstr
 
 The function has the same three decoded instructions and body range in both reports, and its no-return metadata now matches. Ghidra resolves the indirect call at `0x140001890` to `ExitProcess(engine_state)`; native C emits a call through `DAT_14000c028`, then reports an out-of-bounds self-flow and substitutes `halt_missing()`. This remains a concrete behavior-recovery gap despite the corrected function flag. Compare the [oracle shutdown_engine report](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140001890.md) with the [native shutdown_engine report](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140001890.md).
 
+### High - H6: PDB-named import wrappers still lose their call ABI and imported target in C
+
+The three recovered wrappers now have correct names and seven-byte bodies, but their native C remains `void_t ... (void)` and performs an unnamed, zero-argument indirect call through `DAT_14000c0d8`, `DAT_14000c0e0`, or `DAT_14000c0e8`. Ghidra instead renders a pointer-returning `FlsGetValue(ulong)`, an integer-returning `FlsSetValue(ulong, void *)`, and an integer-returning `InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION *, ulong, ulong)`. The disagreement is about absent argument/return flow and unresolved IAT names, not typedef spelling. Compare the [native FlsGetValue](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140003C8C.md), [native FlsSetValue](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140003CA0.md), and [native InitializeCriticalSectionEx](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140003CA8.md) reports with their [oracle counterparts](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003C8C.md), [oracle FlsSetValue](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003CA0.md), and [oracle InitializeCriticalSectionEx](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003CA8.md). A follow-up should carry supported CodeView procedure ABI evidence into function/decompiler state and resolve these IAT operands to external import identities.
+
+### High - H7: `_fflush_nolock` no longer ties its callee argument to the checked stream pointer
+
+The current regenerated native C checks `param_1` for null and reads a field at `param_1 + 0x14`, but passes `in_XMM0_Qa` as the first argument to `__acrt_stdio_flush_nolock`. The oracle passes the same `_iobuf * param_1` value to the callee and the later stream operations. The previous native snapshot passed `param_1` to that call, so the output changed when the three new function entries were added even though `_fflush_nolock`'s body range and instruction count did not change. Its return and argument types remain unresolved as well. Compare the [oracle `_fflush_nolock`](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140009BD8.md) with the [current native report](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140009BD8.md); source analysis must determine whether the register-based value reflects another valid call contract or a genuine decompiler regression before adjusting this output.
+
 ### Medium - M1: Body ranges and instruction coverage differ at 5 shared entries
 
 The appendix records the 5 shared entries whose body-range string and original-instruction count both differ. The largest losses are `memcpy` (303 vs 204) and `memset` (150 vs 110); `switch_mode` has 25 vs 9 instructions because native body ownership excludes the inline jump-table gap. The range/count differences for `_invalid_parameter_internal`, `abort`, `raise`, and `FindHandler<__FrameHandler3>` resolved after the PDB function names and no-return flow became available. Two remaining guard-dispatch entries still differ by one byte or one instruction.
@@ -75,17 +85,21 @@ The current native names differ from the oracle at 104 shared addresses, down fr
 
 `switch_mode` has an oracle range of `0x1400011E0-0x140001230`, while native analysis reports code ranges `0x1400011E0-0x1400011FA` and `0x14000122B-0x140001230`; native C still reconstructs all eight cases and the default result. The gap contains the inline jump table, so this is a body ownership/listing convention discrepancy pending closer comparison, not evidence that the switch behavior is absent.
 
-## Oracle-Only Entries
+## Previously Oracle-Only Entries (Now Recovered)
+
+All entries below are now present in the native corpus with matching addresses, names, body ranges, and instruction counts. Their C-level ABI and import-call differences remain tracked separately under H6.
 
 | Address | Oracle name | Oracle body range | Oracle instructions | Report |
 | --- | --- | --- | ---: | --- |
-| `0x140003C8C` | `__acrt_FlsGetValue` | `0x140003C8C-0x140003C92` | 1 | [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003C8C.md) |
-| `0x140003CA0` | `__acrt_FlsSetValue` | `0x140003CA0-0x140003CA6` | 1 | [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003CA0.md) |
-| `0x140003CA8` | `__acrt_InitializeCriticalSectionEx` | `0x140003CA8-0x140003CAE` | 1 | [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003CA8.md) |
+| `0x140003C8C` | `__acrt_FlsGetValue` | `0x140003C8C-0x140003C92` | 1 | [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003C8C.md), [native](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140003C8C.md) |
+| `0x140003CA0` | `__acrt_FlsSetValue` | `0x140003CA0-0x140003CA6` | 1 | [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003CA0.md), [native](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140003CA0.md) |
+| `0x140003CA8` | `__acrt_InitializeCriticalSectionEx` | `0x140003CA8-0x140003CAE` | 1 | [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003CA8.md), [native](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140003CA8.md) |
 
 ## Native-Only Entries
 
 There are no native-only entry addresses after chained qsort rows were folded into their parent function. The two previous entries, 0x140002292 and 0x140002578, were fragments inside the oracle qsort body and are now absent from the regenerated native corpus.
+
+There are also no current oracle-only entries: the native and Ghidra inventories now both contain 356 functions. The three addresses in the resolved-entry table above previously lacked native functions.
 
 ## Shared-Entry Range / Instruction Differences
 
@@ -110,15 +124,17 @@ Every row below differs in both the body-range string and the original-instructi
 
 ## Next Actions
 
-1. Trace the three remaining oracle-only CRT functions to an analyzer or symbol-discovery gap, and add a generalized regression before considering entry-specific policy.
-2. Repair ABI argument recovery for the indirect calls in `update_entity` and compare the regenerated decompilation with Ghidra.
-3. Improve `memset` and `memcpy` control-flow recovery, then triage the remaining `halt_missing()` reports; include `shutdown_engine`'s unresolved indirect `ExitProcess` call.
-4. Investigate the remaining 5 range/count differences, prioritizing `memcpy` and `memset` before small guard-dispatch boundary deltas.
-5. Review the 104 name-only differences without changing the intentional `int4`/`uint8` typedefs.
+1. Carry CodeView procedure ABI metadata and PE IAT import identities into the decompiler so the three recovered CRT wrappers regain their arguments, return values, and call names (H6).
+2. Repair ABI argument recovery for the indirect calls in `update_entity` and compare the regenerated decompilation with Ghidra (H2).
+3. Improve `memset` and `memcpy` control-flow recovery, then triage the remaining `halt_missing()` reports; include `shutdown_engine`'s unresolved indirect `ExitProcess` call (H3/H5).
+4. Trace `_fflush_nolock`'s changed call argument through low P-code, parameter identity, and analyzer events; keep or revert the generated change based on that evidence (H7).
+5. Investigate the remaining 5 range/count differences, prioritizing `memcpy` and `memset` before small guard-dispatch boundary deltas.
+6. Review the 104 name-only differences without changing the intentional `int4`/`uint8` typedefs.
 
 ## Validation Performed for This Report
 
-- Parsed the current generated corpus after the PDB metadata fix: 356 oracle reports, 353 native reports, 353 shared entry addresses, 3 oracle-only addresses, and no native-only addresses. Four of the seven prior missing entries have matching native reports.
+- Parsed the current generated corpus after the import-thunk fix: 356 oracle reports, 356 native reports, 356 shared entry addresses, and no oracle-only or native-only addresses. All seven prior missing entries now have native reports.
 - Compared shared report headers after regeneration: 5 entries differ in body ranges and instruction counts; 104 names differ and no native names remain address-generated `FUN_*`; all no-return flags match. Empty native C bodies remain at 0; 15 reports contain `halt_missing()`.
-- The focused RPC report-generation integration test regenerated all reports through `function/reports/generate`, then selected the six PDB no-return function IDs and asserted `No return: true` for each. `__vcrt_getptd` remains `No return: false`; native `abort` now has the same range and 20 instructions as Ghidra. Native qsort still matches the oracle ranges and 263 original instructions; reports for its two chained fragments remain absent.
+- The focused RPC report-generation integration test regenerated all reports through `function/reports/generate`, selected all six PDB no-return functions, and selected the three newly recovered import wrappers by their fresh function IDs. The wrappers' Markdown names, ordinary kind, `thunk=false`, and exact seven-byte bodies match the oracle. Their decompiled C still loses ABI and import-target details. `__vcrt_getptd` remains `No return: false`; native `abort` now has the same range and 20 instructions as Ghidra. Native qsort still matches the oracle ranges and 263 original instructions; reports for its two chained fragments remain absent.
+- The generated corpus also adds caller/callee links to six affected reports. `_fflush_nolock` retains its exact range and count but its C call argument changed from `param_1` to `in_XMM0_Qa`; this unclassified C-level difference is documented as H7 for follow-up.
 - The execution report records the build/test commands and durations for PE, analyzer, project, and RPC validation.

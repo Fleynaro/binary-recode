@@ -877,7 +877,13 @@ public:
         }
 
         const auto thunk_target = simple_thunk_target(entry);
-        if (thunk_target && *thunk_target != entry) {
+        // An import-address-table slot names an external function but contains no local instruction stream. Ghidra
+        // keeps IAT jump wrappers as ordinary local functions, so their creation must not recurse into the slot.
+        const bool thunk_target_is_import =
+            thunk_target && std::ranges::any_of(external_symbols_, [&](const ExternalSymbol& symbol) {
+                return symbol.iat_address == *thunk_target;
+            });
+        if (thunk_target && *thunk_target != entry && !thunk_target_is_import) {
             if (!instructions_.contains(*thunk_target)) {
                 static_cast<void>(disassemble_flow(*thunk_target));
             }
@@ -1044,7 +1050,7 @@ public:
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
         assign_body_from_starts(*this, function, std::move(new_starts));
-        if (thunk_target && *thunk_target != entry) {
+        if (thunk_target && *thunk_target != entry && !thunk_target_is_import) {
             function.thunk = true;
             function.thunk_target = thunk_target;
         }
