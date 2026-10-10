@@ -107,6 +107,21 @@ private:
     return end_of(function);
 }
 
+/// Reports whether an address lies inside the complete provider body envelope.
+/// @param function Function whose disjoint body fragments establish the admissible address span.
+/// @param address Candidate switch destination to validate before it changes body ownership.
+/// @return True when the address is between the first and last body bytes, including gaps between fragments.
+[[nodiscard]] bool lies_in_body_envelope(const Function& function, Address address) {
+    if (!function.body_ranges.empty()) {
+        const auto first = std::ranges::min_element(function.body_ranges, {}, &AddressRange::start);
+        const auto last = std::ranges::max_element(function.body_ranges, {}, &AddressRange::end);
+        return address >= first->start && address <= last->end;
+    }
+    if (function.provider_end)
+        return address >= function.entry && address <= *function.provider_end;
+    return function.body.contains(address);
+}
+
 /// Runs native flow and switch recovery up to the interval containing one indirect branch.
 /// @param context Accumulated instruction and memory providers.
 /// @param function Function identity and analyzed body intervals.
@@ -137,7 +152,9 @@ private:
     if (recovered != result.recovered_jump_tables.end()) {
         std::vector<Address> targets;
         for (const Address target : recovered->target_addresses)
-            if (context.image().is_executable(target))
+            // A load from an IAT cell can look like a one-entry jump table. Accept executable destinations only
+            // within this function's complete body envelope so an imported tail call cannot claim another function.
+            if (context.image().is_executable(target) && lies_in_body_envelope(function, target))
                 targets.push_back(target);
         return targets;
     }
@@ -147,10 +164,7 @@ private:
     std::vector<Address> targets;
     for (const auto& instruction : result.raw_instructions) {
         if (instruction.address == function.entry || instruction.address == branch ||
-            !blocks.contains(instruction.address))
-            continue;
-        if (!function.body.empty() && !function.body.contains(instruction.address) &&
-            !context.image().find_memory_region(instruction.address))
+            !blocks.contains(instruction.address) || !lies_in_body_envelope(function, instruction.address))
             continue;
         targets.push_back(instruction.address);
     }
@@ -169,7 +183,7 @@ private:
             const auto second = context.decode(candidate + first->length);
             if (!second || second->flow.kind != sleigh_runtime::FlowKind::return_op)
                 continue;
-            if (context.image().is_executable(candidate))
+            if (context.image().is_executable(candidate) && lies_in_body_envelope(function, candidate))
                 decoded_targets.push_back(candidate);
             if (expected_case_count != 0U && decoded_targets.size() >= expected_case_count)
                 break;

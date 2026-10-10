@@ -24,18 +24,19 @@ namespace runtime = recode::runtime;
 /// Bridges canonical memory reads to the native decompiler LoadImage contract.
 class LegacyMemoryProvider final : public recode::decompiler::MemoryProvider {
 public:
-    /// Retains immutable image reads and exact IAT exclusions for one decompiler task.
+    /// Retains immutable image reads and dynamic pointer-cell exclusions for one decompiler task.
     /// @param memory Canonical memory source used by native LoadImage reads.
     /// @param address_space Address space shared by the function body and mapped image.
-    /// @param import_slots Addresses of import cells whose contents must remain symbolic.
-    /// @param pointer_size Width of each import cell in bytes.
+    /// @param dynamic_pointer_slots Import or indirect-branch cells whose contents must remain symbolic.
+    /// @param pointer_size Width of each dynamic cell in bytes.
     LegacyMemoryProvider(std::shared_ptr<const core::contracts::IMemoryProvider> memory,
-                         core::AddressSpaceId address_space, std::vector<std::uint64_t> import_slots,
+                         core::AddressSpaceId address_space, std::vector<std::uint64_t> dynamic_pointer_slots,
                          std::uint32_t pointer_size)
         : memory_(std::move(memory)), address_space_(std::move(address_space)),
-          import_slots_(std::move(import_slots)), pointer_size_(pointer_size) {
-        std::ranges::sort(import_slots_);
-        import_slots_.erase(std::unique(import_slots_.begin(), import_slots_.end()), import_slots_.end());
+          dynamic_pointer_slots_(std::move(dynamic_pointer_slots)), pointer_size_(pointer_size) {
+        std::ranges::sort(dynamic_pointer_slots_);
+        dynamic_pointer_slots_.erase(std::unique(dynamic_pointer_slots_.begin(), dynamic_pointer_slots_.end()),
+                                     dynamic_pointer_slots_.end());
     }
 
     /// Reads a native ram range through the canonical provider.
@@ -74,23 +75,24 @@ public:
                 !region.permissions.readable || region.permissions.writable || range.end.offset < range.start.offset ||
                 range.end.offset - range.start.offset == std::numeric_limits<std::uint64_t>::max())
                 continue;
-            // Import address-table cells often share a read-only PE region with constants, but their loaded bytes are
-            // unresolved external references rather than immutable scalar values. Leave only those cells dynamic.
+            // Import and indirect-jump pointer cells share read-only PE regions with constants, but their values
+            // describe runtime control flow rather than immutable scalars. Keep those exact cells symbolic.
             std::uint64_t next = range.start.offset;
             bool exhausted = false;
-            for (const std::uint64_t import_slot : import_slots_) {
-                if (pointer_size_ == 0U || import_slot > std::numeric_limits<std::uint64_t>::max() - (pointer_size_ - 1U))
+            for (const std::uint64_t pointer_slot : dynamic_pointer_slots_) {
+                if (pointer_size_ == 0U ||
+                    pointer_slot > std::numeric_limits<std::uint64_t>::max() - (pointer_size_ - 1U))
                     continue;
-                const std::uint64_t import_end = import_slot + pointer_size_ - 1U;
-                if (import_end < next || import_slot > range.end.offset)
+                const std::uint64_t pointer_end = pointer_slot + pointer_size_ - 1U;
+                if (pointer_end < next || pointer_slot > range.end.offset)
                     continue;
-                if (import_slot > next)
-                    append_range(next, std::min(range.end.offset, import_slot - 1U));
-                if (import_end >= range.end.offset) {
+                if (pointer_slot > next)
+                    append_range(next, std::min(range.end.offset, pointer_slot - 1U));
+                if (pointer_end >= range.end.offset) {
                     exhausted = true;
                     break;
                 }
-                next = std::max(next, import_end + 1U);
+                next = std::max(next, pointer_end + 1U);
             }
             if (!exhausted && next <= range.end.offset)
                 append_range(next, range.end.offset);
@@ -101,9 +103,9 @@ public:
 private:
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     core::AddressSpaceId address_space_;
-    /// Sorted import cells omitted from readonly propagation even when their section is non-writable.
-    std::vector<std::uint64_t> import_slots_;
-    /// Native pointer width used to exclude each exact import cell.
+    /// Sorted import and indirect-branch cells omitted from readonly propagation even in non-writable sections.
+    std::vector<std::uint64_t> dynamic_pointer_slots_;
+    /// Native pointer width used to exclude each exact control-flow pointer cell.
     std::uint32_t pointer_size_{};
 };
 
@@ -297,6 +299,33 @@ struct ImportedTailCallEvidence final {
     /// BRANCHIND operations whose exact slot matches a named import.
     std::size_t matching_import_slot_count{};
 };
+
+/// Finds data-space slots whose values feed an unconditional indirect branch.
+/// @param instructions Root-body instructions captured from the immutable project query.
+/// @param code_space Address space shared by code and statically addressed PE data slots.
+/// @return Sorted unique offsets that must stay symbolic during immutable-memory propagation.
+[[nodiscard]] std::vector<std::uint64_t>
+identify_indirect_branch_storage_slots(std::span<const core::Instruction> instructions,
+                                       const core::AddressSpaceId& code_space) {
+    std::vector<std::uint64_t> result;
+    for (const auto& instruction : instructions) {
+        if (instruction.flow.kind == core::FlowKind::indirect_branch && instruction.flow.indirect_target &&
+            instruction.flow.indirect_target->space == code_space)
+            result.push_back(instruction.flow.indirect_target->offset);
+
+        // Some project snapshots retain BRANCHIND p-code but omit the decoder's indirect-target summary. The p-code
+        // operand is still exact evidence for a statically addressed slot, so preserve that cell as dynamic too.
+        for (const auto& operation : instruction.pcode.operations) {
+            if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty() ||
+                operation.inputs.front().space != code_space)
+                continue;
+            result.push_back(operation.inputs.front().offset);
+        }
+    }
+    std::ranges::sort(result);
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
 
 /// Finds indirect unconditional jumps whose p-code names an exact imported IAT cell.
 /// @param instructions Decoded instructions in the root function body.
@@ -1026,13 +1055,51 @@ public:
                     ? make_native_architecture(*request.providers.architecture)
                     : default_native_architecture();
             std::vector<std::uint64_t> import_slots;
+            std::vector<std::uint64_t> indirect_branch_slots;
             if (provider_project) {
                 for (const auto& symbol : provider_project->symbols()) {
                     if (symbol.source == core::SymbolSource::import && symbol.kind == core::SymbolKind::external &&
                         symbol.address && symbol.address->space == address_space)
                         import_slots.push_back(symbol.address->offset);
                 }
+                if (!request.function.body.empty()) {
+                    const auto body_instructions = provider_project->instructions_in(request.function.body);
+                    std::vector<core::Instruction> scoped_instructions;
+                    scoped_instructions.reserve(body_instructions.size());
+                    for (const auto& instruction : body_instructions) {
+                        if (!request.function.instruction_starts.empty() &&
+                            std::ranges::find(request.function.instruction_starts,
+                                              instruction.key.address.offset) ==
+                                request.function.instruction_starts.end())
+                            continue;
+                        scoped_instructions.push_back(instruction);
+                        // Durable listing events keep the indirect-branch kind but omit its exact operand and p-code.
+                        // Decode only those already-classified sites to recover the slot without re-decoding the body.
+                        if (instruction.flow.kind == core::FlowKind::indirect_branch &&
+                            !instruction.flow.indirect_target && instruction.pcode.operations.empty() &&
+                            request.providers.pcode && !instruction.bytes.values().empty()) {
+                            core::contracts::DecodeRequest decode_request;
+                            decode_request.address = instruction.key.address;
+                            decode_request.bytes = instruction.bytes;
+                            decode_request.context = x86_64_processor_context();
+                            auto decoded = request.providers.pcode->decode(decode_request);
+                            if (decoded) {
+                                decoded->address = instruction.key.address.offset;
+                                scoped_instructions.push_back(
+                                    core::materialize_decoded_instruction(*decoded, instruction.key.address));
+                            }
+                        }
+                    }
+                    indirect_branch_slots = identify_indirect_branch_storage_slots(scoped_instructions, address_space);
+                }
             }
+            // Exact indirect-jump operands are mutable control-flow inputs even when their PE section is read-only.
+            // Leaving them symbolic prevents one stored code pointer from becoming a false in-function branch.
+            import_slots.insert(import_slots.end(), indirect_branch_slots.begin(), indirect_branch_slots.end());
+            std::ranges::sort(import_slots);
+            import_slots.erase(std::unique(import_slots.begin(), import_slots.end()), import_slots.end());
+            span.attribute("recode.decompiler.indirect_branch_storage_slot_count",
+                           static_cast<std::int64_t>(indirect_branch_slots.size()));
             auto legacy_memory = std::make_shared<LegacyMemoryProvider>(provider_memory, address_space,
                                                                         std::move(import_slots),
                                                                         architecture.pointer_size);

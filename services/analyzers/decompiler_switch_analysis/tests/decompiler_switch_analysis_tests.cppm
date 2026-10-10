@@ -15,9 +15,17 @@ namespace {
 /// Supplies analyzed PE bytes to a direct native decompiler probe in switch recovery tests.
 class AnalysisContextMemory final : public recode::decompiler::MemoryProvider {
 public:
-    /// Borrows the image for the synchronous decompilation call.
+    /// Borrows the image for the synchronous decompilation call and optionally exposes immutable PE sections.
     /// @param context Analysis context that owns the mapped PE image.
-    explicit AnalysisContextMemory(const recode::analyzer::AnalysisContext& context) : context_(context) {}
+    /// @param expose_readonly Whether mapped readable, non-writable image ranges should be constant-propagated.
+    /// @param dynamic_pointer_slots Read-only pointer cells whose runtime control-flow values must stay unresolved.
+    explicit AnalysisContextMemory(const recode::analyzer::AnalysisContext& context, bool expose_readonly = false,
+                                   std::vector<std::uint64_t> dynamic_pointer_slots = {})
+        : context_(context), expose_readonly_(expose_readonly), dynamic_pointer_slots_(std::move(dynamic_pointer_slots)) {
+        std::ranges::sort(dynamic_pointer_slots_);
+        dynamic_pointer_slots_.erase(std::unique(dynamic_pointer_slots_.begin(), dynamic_pointer_slots_.end()),
+                                     dynamic_pointer_slots_.end());
+    }
 
     /// Reads the requested preferred-image interval without changing image state.
     /// @param address First virtual address to read.
@@ -30,9 +38,52 @@ public:
                      : std::unexpected(recode::decompiler::ProviderError{bytes.error().message});
     }
 
+    /// Exposes immutable PE ranges to reproduce the service's read-only propagation contract.
+    /// @return Readable non-writable mapped ranges, or an empty list when the test keeps memory dynamic.
+    [[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_ranges() const override {
+        std::vector<recode::decompiler::MemoryRangeDescription> ranges;
+        if (!expose_readonly_)
+            return ranges;
+        for (const auto& region : context_.image().memory_regions()) {
+            if (!region.readable || region.writable || region.size == 0U ||
+                region.start > std::numeric_limits<std::uint64_t>::max() - (region.size - 1U))
+                continue;
+            const std::uint64_t region_end = region.start + region.size - 1U;
+            const auto append_range = [&](std::uint64_t first, std::uint64_t last) {
+                if (last >= first)
+                    ranges.push_back(
+                        recode::decompiler::MemoryRangeDescription{"ram", first, last - first + 1U});
+            };
+            std::uint64_t next = region.start;
+            bool exhausted = false;
+            for (const std::uint64_t pointer_slot : dynamic_pointer_slots_) {
+                constexpr std::uint64_t pointer_size = 8U;
+                if (pointer_slot > std::numeric_limits<std::uint64_t>::max() - (pointer_size - 1U))
+                    continue;
+                const std::uint64_t pointer_end = pointer_slot + pointer_size - 1U;
+                if (pointer_end < next || pointer_slot > region_end)
+                    continue;
+                if (pointer_slot > next)
+                    append_range(next, std::min(region_end, pointer_slot - 1U));
+                if (pointer_end >= region_end) {
+                    exhausted = true;
+                    break;
+                }
+                next = std::max(next, pointer_end + 1U);
+            }
+            if (!exhausted && next <= region_end)
+                append_range(next, region_end);
+        }
+        return ranges;
+    }
+
 private:
     /// Borrowed PE image source used for all reads during one test invocation.
     const recode::analyzer::AnalysisContext& context_;
+    /// Keeps immutable-byte propagation opt-in so unrelated recovery tests retain dynamic memory by default.
+    bool expose_readonly_{};
+    /// Excludes exact indirect pointer cells from immutable propagation like the RPC decompiler adapter does.
+    std::vector<std::uint64_t> dynamic_pointer_slots_;
 };
 
 /// Supplies production Sleigh p-code to a direct native decompiler probe in switch recovery tests.
@@ -167,6 +218,70 @@ TEST(DecompilerSwitchAnalysis, RecoversMemsetCaseBlocksFromNativeJumpTable) {
                                                        0x140005CF0ULL, 0x140005CD3ULL};
     for (const auto target : expected)
         EXPECT_TRUE(function->body.contains(target)) << std::hex << target;
+}
+
+/// Verifies that an executable IAT destination outside a function's body envelope is not adopted as a switch case.
+TEST(DecompilerSwitchAnalysis, DoesNotClaimExternalTailCallAsSwitchCase) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().decompiler_switch_analysis = true;
+    constexpr recode::analyzer::Address entry = 0x140008A1CULL;
+    constexpr recode::analyzer::Address branch = 0x140008A4FULL;
+    constexpr recode::analyzer::Address external_tail_target = 0x14000B400ULL;
+    ASSERT_GT(context.disassemble_flow(entry), 0U);
+    if (context.function_at(entry) == nullptr)
+        ASSERT_TRUE(context.create_function(entry, "__vcrt_FlsGetValue"));
+    ASSERT_NE(context.function_at(entry), nullptr);
+
+    const auto* function_before_recovery = context.function_at(entry);
+    const auto body_end_range = std::ranges::max_element(function_before_recovery->body_ranges, {},
+                                                        [](const auto& range) { return range.end; });
+    const auto body_end = function_before_recovery->body_ranges.empty()
+                              ? function_before_recovery->provider_end.value_or(entry)
+                              : body_end_range->end;
+    std::vector<std::uint64_t> dynamic_pointer_slots;
+    for (const auto& [instruction_address, record] : context.instructions()) {
+        const bool belongs_to_body = std::ranges::any_of(function_before_recovery->body_ranges,
+                                                         [instruction_address](const auto& range) {
+                                                             return range.contains(instruction_address);
+                                                         });
+        if (!belongs_to_body || record.instruction.flow.kind != sleigh_runtime::FlowKind::indirect_branch ||
+            !record.instruction.flow.target || record.instruction.flow.target->space.name() != "ram")
+            continue;
+        dynamic_pointer_slots.push_back(record.instruction.flow.target->offset);
+    }
+    recode::decompiler::FunctionDescription description;
+    description.name = function_before_recovery->name;
+    description.entry = entry;
+    description.end = body_end + 1U;
+    // Read-only propagation is what exposes the stale native exit target in this fixture, so reproduce the runtime
+    // provider while leaving the indirect branch cells symbolic as the service does.
+    recode::decompiler::Decompiler frontend(recode::decompiler::make_x86_64_architecture(),
+                                             std::make_shared<AnalysisContextPcode>(context),
+                                             std::make_shared<AnalysisContextMemory>(context, true,
+                                                                                     std::move(dynamic_pointer_slots)));
+    const auto initial_decompilation = frontend.decompile(description);
+    EXPECT_EQ(initial_decompilation.c_source.find("Function flows out of bounds"), std::string::npos)
+        << initial_decompilation.c_source;
+    EXPECT_EQ(initial_decompilation.c_source.find("halt_missing()"), std::string::npos)
+        << initial_decompilation.c_source;
+
+    recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    const recode::analyzer::AnalysisEvent function_added{recode::analyzer::EventKind::function_added, {entry}, 1U,
+                                                         false};
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_FALSE(function->switch_recovered);
+    EXPECT_FALSE(function->body.contains(external_tail_target));
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [branch, external_tail_target](const auto& reference) {
+        return reference.source == branch && reference.target == external_tail_target;
+    }));
 }
 
 /// Verifies that one unsupported integration body cannot escape switch

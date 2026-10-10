@@ -177,4 +177,43 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
     EXPECT_TRUE(identify_imported_tail_calls(std::array{other_space_jump}, imports, code_space).empty());
 }
 
+/// Keeps statically addressed indirect-branch operands dynamic so read-only folding cannot turn pointer cells into constants.
+TEST(DecompilerServiceMemoryProvider, IdentifiesIndirectBranchStorageSlots) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::Instruction first_jump;
+    first_jump.flow.kind = core::FlowKind::indirect_branch;
+    first_jump.flow.indirect_target = core::StorageLocation{"ram", 0x14000C1E8U, 8U};
+    core::Instruction duplicate_jump;
+    duplicate_jump.flow.kind = core::FlowKind::indirect_branch;
+    duplicate_jump.flow.indirect_target = core::StorageLocation{"ram", 0x14000C170U, 8U};
+    core::Instruction repeated_jump;
+    repeated_jump.flow.kind = core::FlowKind::indirect_branch;
+    repeated_jump.flow.indirect_target = core::StorageLocation{"ram", 0x14000C1E8U, 8U};
+    core::Instruction direct_branch;
+    direct_branch.flow.kind = core::FlowKind::branch;
+    direct_branch.flow.indirect_target = core::StorageLocation{"ram", 0x14000C100U, 8U};
+    core::Instruction register_jump;
+    register_jump.flow.kind = core::FlowKind::indirect_branch;
+    register_jump.flow.indirect_target = core::StorageLocation{"register", 0x80U, 8U};
+    core::Instruction unresolved_jump;
+    unresolved_jump.flow.kind = core::FlowKind::indirect_branch;
+    core::Instruction pcode_only_jump;
+    pcode_only_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch_ind, std::nullopt, {core::StorageLocation{"ram", 0x14000C1A0U, 8U}}});
+    core::Instruction persisted_jump;
+    persisted_jump.flow.kind = core::FlowKind::indirect_branch;
+    core::DecodedInstruction decoded_jump;
+    decoded_jump.flow.kind = core::FlowKind::indirect_branch;
+    decoded_jump.flow.target = core::StorageLocation{"ram", 0x14000C1B0U, 8U};
+    decoded_jump.pcode.push_back(
+        core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt, {core::StorageLocation{"ram", 0x14000C1B0U, 8U}}});
+    const auto redecoded_jump = core::materialize_decoded_instruction(
+        decoded_jump, core::Address{code_space, 0x140008A4FU});
+
+    const std::array instructions{first_jump, duplicate_jump, repeated_jump, direct_branch, register_jump,
+                                  unresolved_jump, pcode_only_jump, persisted_jump, redecoded_jump};
+    EXPECT_EQ(identify_indirect_branch_storage_slots(instructions, code_space),
+              (std::vector<std::uint64_t>{0x14000C170U, 0x14000C1A0U, 0x14000C1B0U, 0x14000C1E8U}));
+}
+
 } // namespace recode::services::decompiler::tests

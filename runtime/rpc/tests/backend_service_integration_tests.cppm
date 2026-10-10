@@ -2984,6 +2984,26 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         return address == "0x140002292" || address == "0x140002578";
     }));
 
+    // The IAT value at this helper's first tail jump can resemble a one-entry switch table; it must not extend the
+    // helper body to another function and create a synthetic out-of-bounds halt absent from the Ghidra report.
+    const auto fls_get_value = std::ranges::find_if(qsort_report, [](const JsonValue& report) {
+        return report.at("entryAddress").string() == "0x140008A1C";
+    });
+    ASSERT_NE(fls_get_value, qsort_report.end());
+    const auto& fls_get_value_markdown = fls_get_value->at("markdown").string();
+    EXPECT_EQ(fls_get_value_markdown.find("Function flows out of bounds"), std::string::npos)
+        << fls_get_value_markdown;
+    EXPECT_EQ(fls_get_value_markdown.find("halt_missing()"), std::string::npos) << fls_get_value_markdown;
+    const auto fls_get_value_selected = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue::Array{fls_get_value->at("functionId")}}}));
+    ASSERT_EQ(fls_get_value_selected.at("generatedFunctionCount").integer(), 1)
+        << fls_get_value_selected.stringify();
+    ASSERT_EQ(fls_get_value_selected.at("reports").array().size(), 1U);
+    const auto& fls_get_value_selected_markdown =
+        fls_get_value_selected.at("reports").array().front().at("markdown").string();
+    EXPECT_EQ(fls_get_value_selected_markdown.find("halt_missing()"), std::string::npos)
+        << fls_get_value_selected_markdown;
+
     // A read-only PE constant used as a float operand must fold to its numeric value before C rendering.
     const auto combine = std::ranges::find_if(qsort_report, [](const JsonValue& report) {
         return report.at("entryAddress").string() == "0x1400010C0";
