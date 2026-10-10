@@ -22,6 +22,11 @@ The event modules define persistent state-change payload construction and the ap
   while explicitly omitting body ranges, instruction starts, and basic blocks.
   It lets compatibility metadata remain writable after function-body authority
   moves to hypotheses without making a metadata edit a competing body claim.
+- `SymbolStateChanged` schema v2 persists address space, external identity,
+  symbol kind, primary status, provenance, source priority, and superseded ID so
+  reopened projects retain the distinctions used by import and PDB consumers.
+  The projection still reads v1 rows; because that schema omitted classification,
+  legacy `import-` and `pdb-` identities restore their known import/data roles.
 - [`events.cppm`](events.cppm) is the aggregate import used by runtime persistence and projection code.
 
 Events contain enough value data to rebuild projections without invoking services. The binary physical framing is implemented in [`../../runtime/event_store`](../../runtime/event_store).

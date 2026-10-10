@@ -1,7 +1,7 @@
-// Module purpose: This module verifies worker context propagation, event commit and replay, retained-payload closure,
-// event-backed hypothesis support and scoped SameType snapshot queries, exact project-model read currentness,
-// projection persistence, torn-tail recovery after injected write faults and abrupt child-process termination, and
-// trigger coalescing across runtime boundaries.
+// Module purpose: This module verifies worker context and event replay contracts, including symbol classification and
+// import provenance; retained-payload closure; event-backed hypothesis support and scoped SameType snapshots; exact
+// project-model read currentness; projection persistence; torn-tail recovery after injected write faults and abrupt
+// child-process termination; and trigger coalescing across runtime boundaries.
 module;
 
 #include <gtest/gtest.h>
@@ -2769,6 +2769,83 @@ TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     EXPECT_EQ(rebuilt->checkpoint(), projection->checkpoint());
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies symbol classification and provenance survive event replay, including import rows from the legacy schema.
+TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) {
+    const core::ProjectId project_id{"symbol-event-replay"};
+    core::Symbol imported;
+    imported.id = core::EntityId{"import-17"};
+    imported.address = core::Address{core::AddressSpaceId{"ram"}, 0x14000C0D8U};
+    imported.external_identity = "KERNEL32.dll!FlsGetValue";
+    imported.name = "FlsGetValue";
+    imported.namespace_name = "KERNEL32.dll";
+    imported.kind = core::SymbolKind::external;
+    imported.primary = true;
+    imported.source = core::SymbolSource::import;
+    imported.source_priority = 4;
+    imported.supersedes_symbol_id = core::EntityId{"import-previous"};
+
+    const auto draft = core::events::symbol_state_changed(
+        project_id, imported, core::CorrelationId{"symbol-event-replay-correlation"});
+    EXPECT_EQ(draft.schema_version, core::events::symbol_event_schema_version);
+    const auto event = make_projection_test_envelope(draft, 1U, "symbol-import-v2");
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    ASSERT_TRUE(projection->apply(event));
+    const auto projected_symbols = projection->symbols();
+    const auto projected = std::ranges::find_if(projected_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-17"};
+    });
+    ASSERT_NE(projected, projected_symbols.end());
+    EXPECT_EQ(projected->address, imported.address);
+    EXPECT_EQ(projected->external_identity, imported.external_identity);
+    EXPECT_EQ(projected->name, imported.name);
+    EXPECT_EQ(projected->namespace_name, imported.namespace_name);
+    EXPECT_EQ(projected->kind, imported.kind);
+    EXPECT_EQ(projected->primary, imported.primary);
+    EXPECT_EQ(projected->source, imported.source);
+    EXPECT_EQ(projected->source_priority, imported.source_priority);
+    EXPECT_EQ(projected->supersedes_symbol_id, imported.supersedes_symbol_id);
+
+    // Rebuilding from the durable envelope is the path used after project reopen, so it must keep the same contract.
+    auto replayed = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const std::array replay_events{event};
+    ASSERT_TRUE(replayed->rebuild(replay_events));
+    const auto replayed_symbols = replayed->symbols();
+    const auto replayed_import = std::ranges::find_if(replayed_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-17"};
+    });
+    ASSERT_NE(replayed_import, replayed_symbols.end());
+    EXPECT_EQ(replayed_import->kind, imported.kind);
+    EXPECT_EQ(replayed_import->source, imported.source);
+    EXPECT_EQ(replayed_import->address, imported.address);
+    EXPECT_EQ(replayed_import->external_identity, imported.external_identity);
+    EXPECT_EQ(replayed_import->supersedes_symbol_id, imported.supersedes_symbol_id);
+
+    // Existing project logs use v1 payloads without classification; the stable PE import ID recovers its known role.
+    core::events::EventDraft legacy_draft = draft;
+    legacy_draft.aggregate_id = "import-legacy";
+    legacy_draft.idempotency_key = "symbol-import-v1";
+    legacy_draft.schema_version = 1U;
+    legacy_draft.payload = core::events::encode_fields({{"id", "import-legacy"},
+                                                        {"address", std::to_string(imported.address->offset)},
+                                                        {"name", imported.name},
+                                                        {"namespace", imported.namespace_name},
+                                                        {"priority", std::to_string(imported.source_priority)}});
+    const auto legacy_event = make_projection_test_envelope(std::move(legacy_draft), 1U, "symbol-import-v1");
+    auto legacy_projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    ASSERT_TRUE(legacy_projection->apply(legacy_event));
+    const auto legacy_symbols = legacy_projection->symbols();
+    const auto restored_legacy_import = std::ranges::find_if(legacy_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-legacy"};
+    });
+    ASSERT_NE(restored_legacy_import, legacy_symbols.end());
+    EXPECT_EQ(restored_legacy_import->kind, core::SymbolKind::external);
+    EXPECT_EQ(restored_legacy_import->source, core::SymbolSource::import);
+    EXPECT_TRUE(restored_legacy_import->primary);
+    ASSERT_TRUE(restored_legacy_import->address);
+    EXPECT_EQ(restored_legacy_import->address->space, core::AddressSpaceId{"ram"});
+    EXPECT_EQ(restored_legacy_import->address->offset, imported.address->offset);
 }
 
 /// Verifies one captured project query keeps model rows and its hypothesis revision fixed across later commits.

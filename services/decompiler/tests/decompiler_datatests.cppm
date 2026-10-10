@@ -1677,6 +1677,38 @@ TEST(DecompilerDatatests, PortedDeindirectTargetOverride) {
     expect_contains(result.c_source, "realfunc");
 }
 
+/// Verifies an imported indirect tail branch uses its supplied function identity and ABI prototype for C output.
+TEST(DecompilerDatatests, PortedImportedTailBranchPreservesNameArgumentsAndResult) {
+    const std::uint64_t entry = 0x420100;
+    const std::uint64_t iat_slot = 0x430000;
+    const std::vector<Instruction> instructions{
+        Instruction{entry,
+                    6,
+                    "jmp",
+                    "qword ptr [iat]",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::branch_ind), std::nullopt,
+                      {Storage{"ram", iat_slot, 8}}}}},
+    };
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4},
+                       {PrototypeParameterDescription{"index", "int32", Storage{"register", 8, 4}}});
+    ProviderContext metadata = make_metadata({{entry, "import_wrapper", ""}, {iat_slot, "FlsGetValue", ""}},
+                                             {integer_type("int32", 4, true)},
+                                             {{entry, prototype}, {iat_slot, prototype}});
+    FlowDescription flow;
+    flow.indirect_call_targets.push_back(IndirectCallTargetDescription{entry, iat_slot});
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+
+    const DecompilationResult result =
+        decompile_scripted(entry, 6, instructions, "import_wrapper", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "iVar1 = FlsGetValue(index)");
+    expect_contains(result.c_source, "return iVar1");
+}
+
 /// Exercises destination and jump-table records through native flow metadata.
 /// Original sources: `switchind.xml`, `switchmask.xml`, and `switchmulti.xml`;
 /// the explicit table keeps this provider plumbing regression independent of

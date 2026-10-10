@@ -2781,8 +2781,103 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
-/// Verifies PDB-aligned batch reports, chained qsort body ownership, explicit no-return flags, imported jump-wrapper
-/// reports, and snapshot-test event-store isolation.
+/// Verifies that a PDB-backed IAT wrapper report resolves the import name and forwards its ABI arguments and result.
+TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedTailWrapperCalls) {
+    // The report scenario selects the expanded PDB fixture; this guard leaves shared tests with a clean event store.
+    const auto close_shared_project = [this](void*) noexcept {
+        try {
+            if (service().handle("project/status", object({})).at("state").string() == "open")
+                static_cast<void>(service().handle("project/close", object({})));
+        } catch (...) {
+            // Cleanup must not hide an assertion or RPC failure from the imported-tail regression.
+        }
+    };
+    // The custom deleter only closes the shared service; the non-null fixture pointer is a borrowed lifetime token.
+    const std::unique_ptr<void, decltype(close_shared_project)> close_shared_project_on_exit{this,
+                                                                                           close_shared_project};
+
+    const auto catalog = service().handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array()) {
+        const auto& analyzer_id = analyzer.at("id").string();
+        // The report fixture's supported PDB path avoids making this regression depend on registered DIA COM.
+        if (analyzer_id != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer_id);
+    }
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    const auto analysis = start_analysis_when_idle(
+        object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
+                {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+
+    // The matching project symbol and BRANCHIND input are the two canonical facts the decompiler adapter combines.
+    const auto import_results = service().handle(
+        "search/global", object({{"query", "FlsGetValue"}, {"filter", "functions"}, {"requestId", "h6-import"}}));
+    const auto import_symbol = std::ranges::find_if(import_results.at("results").array(), [](const JsonValue& row) {
+        return row.at("name").string() == "FlsGetValue" && row.at("category").string() == "import";
+    });
+    ASSERT_NE(import_symbol, import_results.at("results").array().end()) << import_results.stringify();
+    EXPECT_EQ(import_symbol->at("navigation").at("address").string(), "0x14000C0D8");
+    const auto image = service().handle("workspace/load", object({})).at("image").at("imageId").string();
+    const auto wrapper_instruction = service().handle(
+        "instructions/get", object({{"imageId", image}, {"startAddress", "0x140003C8C"},
+                                    {"endAddress", "0x140003C8C"}}));
+    ASSERT_EQ(wrapper_instruction.at("instructions").array().size(), 1U) << wrapper_instruction.stringify();
+    const auto& wrapper_pcode = wrapper_instruction.at("instructions").array().front().at("pcode").array();
+    ASSERT_EQ(wrapper_pcode.size(), 1U) << wrapper_instruction.stringify();
+    EXPECT_NE(wrapper_pcode.front().at("text").string().find("BRANCHIND ram[0x14000c0d8]"), std::string::npos)
+        << wrapper_instruction.stringify();
+
+    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> expectations{{
+        {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl __acrt_FlsGetValue(uint8 param_1)"},
+        {"0x140003CA0", "FlsSetValue(param_1,param_2)",
+         "int4 __cdecl __acrt_FlsSetValue(uint8 param_1, void_t* param_2)"},
+        {"0x140003CA8", "InitializeCriticalSectionEx(param_1,param_2,param_3)",
+         "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint8 param_2, "
+         "uint8 param_3)"},
+    }};
+    JsonValue::Array function_ids;
+    for (const auto& expectation : expectations)
+        function_ids.emplace_back(function_id_at_entry(std::get<0>(expectation)));
+
+    // Selecting only these functions guarantees fresh decompilation requests and keeps the test independent of the
+    // much larger whole-corpus report-generation batch.
+    const auto generated =
+        service().handle("function/reports/generate", object({{"functionIds", JsonValue{std::move(function_ids)}}}));
+    ASSERT_EQ(generated.at("generatedFunctionCount").integer(), 3) << generated.stringify();
+    for (const auto& [address, expected_call, expected_signature] : expectations) {
+        const auto report = std::ranges::find_if(generated.at("reports").array(), [&](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == address;
+        });
+        ASSERT_NE(report, generated.at("reports").array().end()) << address;
+        const auto& markdown = report->at("markdown").string();
+        EXPECT_NE(markdown.find(std::string{"- **Signature:** `"} + std::string{expected_signature} + "`"),
+                  std::string::npos)
+            << address << "\n" << markdown;
+        const auto call_offset = markdown.find(expected_call);
+        ASSERT_NE(call_offset, std::string::npos) << address << "\n" << markdown;
+        EXPECT_NE(markdown.find("return", call_offset + expected_call.size()), std::string::npos)
+            << "The imported call result must remain connected to the wrapper's return value: " << address << "\n"
+            << markdown;
+        EXPECT_EQ(markdown.find("WARNING: Treating indirect jump as call"), std::string::npos)
+            << address << "\n" << markdown;
+    }
+
+    // This larger function ends in an imported tail branch, but its own zero-parameter ABI is not TerminateProcess's
+    // ABI. Its two values must remain sourced from the caller body until an imported prototype is available.
+    const auto watson = service().handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x14000299C")}}}));
+    ASSERT_EQ(watson.at("generatedFunctionCount").integer(), 1) << watson.stringify();
+    ASSERT_EQ(watson.at("reports").array().size(), 1U);
+    const auto& watson_markdown = watson.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(watson_markdown.find("(*DAT_14000c080)(xVar3,0xc0000417)"), std::string::npos) << watson_markdown;
+    EXPECT_EQ(watson_markdown.find("TerminateProcess("), std::string::npos) << watson_markdown;
+}
+
+/// Verifies PDB-aligned reports, exact flow ownership, imported tail-call names and arguments, and event-store isolation.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleStyleFiles) {
     // The report test selects the PDB-backed snapshot fixture; closing the shared service on every exit gives later
     // focused snapshot analyses a fresh event store instead of reusing this all-analyzer run's listing identities.
@@ -2827,6 +2922,16 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     ASSERT_EQ(reports.at("functionOrder").string(), "entryAddressAscending");
     ASSERT_EQ(reports.at("reports").array().size(),
               static_cast<std::size_t>(reports.at("totalLocalFunctionCount").integer()));
+
+    // The root ABI is reused for a resolved import only by one-instruction wrappers; a larger root retains the
+    // independently recovered inputs to its indirect TerminateProcess call.
+    const auto watson = std::ranges::find_if(reports.at("reports").array(), [](const JsonValue& report) {
+        return report.at("entryAddress").string() == "0x14000299C";
+    });
+    ASSERT_NE(watson, reports.at("reports").array().end());
+    const auto& watson_markdown = watson->at("markdown").string();
+    EXPECT_NE(watson_markdown.find("(*DAT_14000c080)(xVar3,0xc0000417)"), std::string::npos) << watson_markdown;
+    EXPECT_EQ(watson_markdown.find("TerminateProcess("), std::string::npos) << watson_markdown;
 
     // The PE fixture stores qsort's cold body and cookie epilogue as chained unwind rows; the native report must
     // preserve them as one function, retain its separate branch-reachable regions, and avoid fragment functions.
@@ -2906,17 +3011,19 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         EXPECT_NE(report->at("markdown").string().find("- **No return:** `true`"), std::string::npos) << address;
     }
 
-    // Select the three IAT jump wrappers so this RPC path verifies their PDB prototypes as well as body identity.
-    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3>
+    // Select the three IAT jump wrappers so reports verify the PDB ABI and the imported call's name and arguments.
+    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view, std::string_view>, 3>
         import_stub_expectations{{
-            {"0x140003C8C", "__acrt_FlsGetValue", "void_t* __cdecl __acrt_FlsGetValue(uint8 param_1)"},
-            {"0x140003CA0", "__acrt_FlsSetValue", "int4 __cdecl __acrt_FlsSetValue(uint8 param_1, void_t* param_2)"},
+            {"0x140003C8C", "__acrt_FlsGetValue", "void_t* __cdecl __acrt_FlsGetValue(uint8 param_1)",
+             "FlsGetValue(param_1)"},
+            {"0x140003CA0", "__acrt_FlsSetValue", "int4 __cdecl __acrt_FlsSetValue(uint8 param_1, void_t* param_2)",
+             "FlsSetValue(param_1,param_2)"},
             {"0x140003CA8", "__acrt_InitializeCriticalSectionEx",
              "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint8 param_2, "
-             "uint8 param_3)"},
+             "uint8 param_3)", "InitializeCriticalSectionEx(param_1,param_2,param_3)"},
     }};
     JsonValue::Array import_stub_function_ids;
-    for (const auto& [address, expected_name, expected_signature] : import_stub_expectations) {
+    for (const auto& [address, expected_name, expected_signature, expected_call] : import_stub_expectations) {
         const auto report = std::ranges::find_if(qsort_report, [&](const JsonValue& candidate) {
             return candidate.at("entryAddress").string() == address;
         });
@@ -2933,7 +3040,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     ASSERT_EQ(import_stub_selected.at("generatedFunctionCount").integer(),
               static_cast<std::int64_t>(import_stub_expectations.size()))
         << import_stub_selected.stringify();
-    for (const auto& [address, expected_name, expected_signature] : import_stub_expectations) {
+    for (const auto& [address, expected_name, expected_signature, expected_call] : import_stub_expectations) {
         const auto report = std::ranges::find_if(
             import_stub_selected.at("reports").array(), [&](const JsonValue& candidate) {
                 return candidate.at("entryAddress").string() == address;
@@ -2942,6 +3049,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         const auto& markdown = report->at("markdown").string();
         EXPECT_NE(markdown.find(std::string{"- **Signature:** `"} + std::string{expected_signature} + "`"),
                   std::string::npos)
+            << address << "\n" << markdown;
+        EXPECT_NE(markdown.find(expected_call), std::string::npos) << address << "\n" << markdown;
+        EXPECT_EQ(markdown.find("WARNING: Treating indirect jump as call"), std::string::npos)
             << address << "\n" << markdown;
         EXPECT_NE(markdown.find("- **Calling convention:** `__cdecl`"), std::string::npos) << address;
         EXPECT_NE(markdown.find(std::string{"# Function `"} + std::string{expected_name} + "` at `" +

@@ -1,5 +1,5 @@
-// Module purpose: This test module verifies that canonical function signatures are projected into the native
-// decompiler prototype provider without losing storage-piece order or prototype behavior flags.
+// Module purpose: This test module verifies that canonical function signatures and exact import-tail evidence are
+// projected into native decompiler providers without losing ABI storage order or call-target identity.
 module;
 
 #include <gtest/gtest.h>
@@ -71,6 +71,47 @@ TEST(DecompilerServicePrototypeProvider, PreservesRootSignatureStorageAndBehavio
     EXPECT_EQ((*captured)[0].prototype->parameters[0].storage_pieces, signature.parameters[0].storage);
     EXPECT_FALSE((*captured)[1].prototype);
     EXPECT_EQ((*captured)[1].function_address.offset, 0x2000U);
+}
+
+/// Keeps import recovery restricted to an unconditional indirect jump through an exact imported IAT slot.
+TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTailJumps) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t call_site = 0x140003C8CU;
+    constexpr std::uint64_t iat_slot = 0x14000C0D8U;
+
+    core::DecodedInstruction jump;
+    jump.address = call_site;
+    jump.mnemonic = "JMP";
+    jump.flow.kind = core::FlowKind::indirect_branch;
+    jump.pcode.push_back(core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt,
+                                       {core::StorageLocation{"ram", iat_slot, 8U}}});
+
+    core::Symbol import;
+    import.address = core::Address{code_space, iat_slot};
+    import.name = "FlsGetValue";
+    import.kind = core::SymbolKind::external;
+    import.source = core::SymbolSource::import;
+
+    const std::array<core::DecodedInstruction, 1> instructions{jump};
+    const std::array<core::Symbol, 1> imports{import};
+    const auto targets = identify_imported_tail_calls(instructions, imports, code_space);
+    ASSERT_EQ(targets.size(), 1U);
+    EXPECT_EQ(targets.front().call_address, call_site);
+    ASSERT_TRUE(targets.front().imported_symbol.address);
+    EXPECT_EQ(targets.front().imported_symbol.address->offset, iat_slot);
+    EXPECT_EQ(targets.front().imported_symbol.name, "FlsGetValue");
+
+    auto non_import = import;
+    non_import.source = core::SymbolSource::analysis;
+    EXPECT_TRUE(identify_imported_tail_calls(instructions, std::array{non_import}, code_space).empty());
+
+    auto non_jump = jump;
+    non_jump.flow.kind = core::FlowKind::indirect_call;
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{non_jump}, imports, code_space).empty());
+
+    auto other_space_jump = jump;
+    other_space_jump.pcode.front().inputs.front().space = core::AddressSpaceId{"other"};
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{other_space_jump}, imports, code_space).empty());
 }
 
 } // namespace recode::services::decompiler::tests

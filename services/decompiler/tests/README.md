@@ -91,6 +91,12 @@ ordered split parameter and return storage, scalar parameter storage, calling co
 variadic and indirect-storage flags, and an explicit miss for a different function address; a native datatest verifies that the indirect-storage flag reaches native parameter modeling. The shared `decompiler_tests` target links
 [`ReCode::DecompilerService`](../CMakeLists.txt) for this service-boundary coverage.
 
+The same provider adapter tests prove that an indirect unconditional jump resolves only when its `BRANCHIND` operand
+matches a project symbol classified as an imported external. The embedded native datatest checks the imported API
+name, the wrapper's argument list, and the returned call value. The RPC integration case regenerates the three PE IAT
+wrapper reports through `function/reports/generate` and checks their PDB prototypes, named imported calls, argument
+forwarding, result propagation, and absence of the unresolved-indirect-jump warning.
+
 [`provider_contract_tests.cppm`](provider_contract_tests.cppm) covers production-boundary regressions:
 fixed p-code arity is rejected before native operand indexing, and a non-default address space survives
 the backward-compatible `MemoryProvider` API and `ProviderLoadImage` path.

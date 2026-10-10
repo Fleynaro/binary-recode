@@ -212,6 +212,220 @@ private:
     core::FunctionSnapshot root_;
 };
 
+/// Identifies one bounded tail jump that targets a named PE import-address-table slot.
+struct ImportedTailCallTarget {
+    /// Instruction address whose indirect branch transfers control to the import slot.
+    std::uint64_t call_address{};
+    /// Project import symbol whose address identifies the exact IAT slot.
+    core::Symbol imported_symbol;
+};
+
+/// Records bounded aggregate evidence used to resolve imported tail branches for one decompilation request.
+struct ImportedTailCallEvidence final {
+    /// Recorded root instruction starts that lie within the function's exact body bounds.
+    std::size_t root_instruction_count{};
+    /// Root instructions that are indirect unconditional jumps and need target resolution.
+    std::size_t candidate_jump_count{};
+    /// Candidate jumps successfully decoded through the shared p-code provider.
+    std::size_t decoded_jump_count{};
+    /// P-code operations returned for candidate jumps by the provider used for native decompilation.
+    std::size_t decoded_pcode_operation_count{};
+    /// All symbols visible from the project query supplied to this request.
+    std::size_t project_symbol_count{};
+    /// Project symbols whose provenance is the PE import loader, regardless of their current kind.
+    std::size_t import_source_symbol_count{};
+    /// Project symbols classified as external, regardless of their current provenance.
+    std::size_t external_kind_symbol_count{};
+    /// Project symbols that identify named external imports.
+    std::size_t imported_symbol_count{};
+    /// Named imports addressable in the root's code/data space.
+    std::size_t same_space_import_count{};
+    /// BRANCHIND operations present in the decoded candidate jumps.
+    std::size_t branch_indirect_count{};
+    /// BRANCHIND operations whose exact slot matches a named import.
+    std::size_t matching_import_slot_count{};
+};
+
+/// Finds indirect unconditional jumps whose p-code names an exact imported IAT cell.
+/// @param instructions Decoded instructions in the root function body.
+/// @param symbols Project symbols available in the same pinned query revision.
+/// @param code_space Address space containing the root and import-slot offsets.
+/// @param evidence Optional aggregate sink that records why a candidate did or did not match an import.
+/// @return One target record per distinct call-site/IAT-slot pair, in instruction order.
+[[nodiscard]] std::vector<ImportedTailCallTarget>
+identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructions,
+                             std::span<const core::Symbol> symbols,
+                             const core::AddressSpaceId& code_space,
+                             ImportedTailCallEvidence* evidence = nullptr) {
+    std::map<std::uint64_t, core::Symbol> imported_symbols_by_slot;
+    for (const auto& symbol : symbols) {
+        if (evidence != nullptr) {
+            ++evidence->project_symbol_count;
+            evidence->import_source_symbol_count += symbol.source == core::SymbolSource::import ? 1U : 0U;
+            evidence->external_kind_symbol_count += symbol.kind == core::SymbolKind::external ? 1U : 0U;
+        }
+        if (symbol.kind != core::SymbolKind::external || symbol.source != core::SymbolSource::import)
+            continue;
+        if (evidence != nullptr)
+            ++evidence->imported_symbol_count;
+        if (!symbol.address || symbol.name.empty())
+            continue;
+        if (symbol.address->space != code_space)
+            continue;
+        if (evidence != nullptr)
+            ++evidence->same_space_import_count;
+        imported_symbols_by_slot.try_emplace(symbol.address->offset, symbol);
+    }
+    if (imported_symbols_by_slot.empty())
+        return {};
+
+    std::vector<ImportedTailCallTarget> result;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> observed_call_sites;
+    for (const auto& instruction : instructions) {
+        if (instruction.flow.kind != core::FlowKind::indirect_branch || instruction.mnemonic.empty() ||
+            (instruction.mnemonic.front() != 'J' && instruction.mnemonic.front() != 'j'))
+            continue;
+        for (const auto& operation : instruction.pcode) {
+            if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty())
+                continue;
+            if (evidence != nullptr)
+                ++evidence->branch_indirect_count;
+            const auto& branch_target = operation.inputs.front();
+            if (branch_target.space.name() != code_space.name())
+                continue;
+            const auto imported_symbol = imported_symbols_by_slot.find(branch_target.offset);
+            if (imported_symbol == imported_symbols_by_slot.end())
+                continue;
+            if (evidence != nullptr)
+                ++evidence->matching_import_slot_count;
+            if (!observed_call_sites.emplace(instruction.address, branch_target.offset).second)
+                continue;
+            result.push_back(ImportedTailCallTarget{instruction.address, imported_symbol->second});
+        }
+    }
+    return result;
+}
+
+/// Exposes only the imports proven to be exact tail-jump targets in the root body.
+class QueryImportedTailCallProvider final : public recode::decompiler::SymbolProvider {
+public:
+    /// Resolves the root's captured indirect jumps against imports from the same immutable query.
+    /// @param query Project view that owns the root's instructions and PE import symbols.
+    /// @param pcode Provider that supplies persisted p-code or decodes missing evidence from the root instruction.
+    /// @param address_space Code/data address space used by this native x86-64 image.
+    /// @param root Function snapshot whose exact body bounds restrict import resolution.
+    QueryImportedTailCallProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
+                                  std::shared_ptr<recode::decompiler::PcodeProvider> pcode,
+                                  core::AddressSpaceId address_space, core::FunctionSnapshot root)
+        : address_space_(std::move(address_space)) {
+        if (!query || !pcode || root.body.empty())
+            return;
+        std::vector<const core::Instruction*> scoped_instructions;
+        const auto body_instructions = query->instructions_in(root.body);
+        for (const auto& instruction : body_instructions) {
+            if ((!root.instruction_starts.empty() &&
+                 std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
+                     root.instruction_starts.end()))
+                continue;
+            scoped_instructions.push_back(std::addressof(instruction));
+        }
+        evidence_.root_instruction_count = scoped_instructions.size();
+        // The root signature represents an import ABI only for a one-instruction IAT wrapper. A larger routine can
+        // end in a tail jump whose imported target has a different argument contract, so keep that case unresolved.
+        if (scoped_instructions.size() != 1U)
+            return;
+        const auto& instruction = *scoped_instructions.front();
+        if (instruction.flow.kind != core::FlowKind::indirect_branch || instruction.mnemonic.empty() ||
+            (instruction.mnemonic.front() != 'J' && instruction.mnemonic.front() != 'j'))
+            return;
+        ++evidence_.candidate_jump_count;
+        std::vector<core::DecodedInstruction> indirect_jumps;
+        // Project snapshots may intentionally omit p-code to keep event records small. Decode only the wrapper
+        // indirect jump so exact IAT evidence remains available without re-decoding the function body.
+        auto decoded = pcode->decode(instruction.key.address.offset);
+        if (decoded) {
+            ++evidence_.decoded_jump_count;
+            evidence_.decoded_pcode_operation_count += decoded->pcode.size();
+            // A cached p-code decode omits listing flow metadata, so restore the already pinned flow identity.
+            decoded->address = instruction.key.address.offset;
+            decoded->mnemonic = instruction.mnemonic;
+            decoded->flow.kind = instruction.flow.kind;
+            indirect_jumps.push_back(std::move(*decoded));
+        }
+        const auto symbols = query->symbols();
+        targets_ = identify_imported_tail_calls(indirect_jumps, symbols, address_space_, &evidence_);
+    }
+
+    /// Returns a provider-owned function identity at a previously verified IAT slot.
+    /// @param address Native data-space offset queried by the function loader.
+    /// @return Bare imported export name at a verified slot, or no symbol for unrelated addresses.
+    [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
+    symbol_at(std::uint64_t address) const override {
+        const auto target = target_at(address);
+        if (!target)
+            return std::nullopt;
+        return function_symbol(*target);
+    }
+
+    /// Returns one named function symbol per import slot proven by this root's tail jumps.
+    /// @return Address-ordered native function symbols without importing unrelated PE names into the decompiler.
+    [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> symbols() const override {
+        std::vector<recode::decompiler::SymbolDescription> result;
+        std::set<std::uint64_t> seen_slots;
+        for (const auto& target : targets_) {
+            if (!target.imported_symbol.address ||
+                !seen_slots.insert(target.imported_symbol.address->offset).second)
+                continue;
+            result.push_back(function_symbol(target));
+        }
+        std::ranges::sort(result, {}, &recode::decompiler::SymbolDescription::address);
+        return result;
+    }
+
+    /// Returns the imported-tail target for one IAT slot, if the root proved that call boundary.
+    /// @param address Native data-space offset of the queried IAT slot.
+    /// @return Stable target owned by this provider, or null when the address is not a verified import.
+    [[nodiscard]] const ImportedTailCallTarget* target_at(std::uint64_t address) const noexcept {
+        const auto found = std::ranges::find_if(targets_, [&](const ImportedTailCallTarget& target) {
+            return target.imported_symbol.address && target.imported_symbol.address->offset == address;
+        });
+        return found == targets_.end() ? nullptr : std::addressof(*found);
+    }
+
+    /// Returns all verified call-site to IAT-slot edges for native flow recovery.
+    /// @return Immutable instruction/target pairs captured from the pinned project query.
+    [[nodiscard]] const std::vector<ImportedTailCallTarget>& targets() const noexcept {
+        return targets_;
+    }
+
+    /// Returns aggregate project evidence used to resolve the current root's imports.
+    /// @return Bounded counts for body instructions, candidate decodes, matching imports, and call sites.
+    [[nodiscard]] const ImportedTailCallEvidence& evidence() const noexcept {
+        return evidence_;
+    }
+
+private:
+    /// Converts a PE import identity into the unqualified external function name expected in C output.
+    /// @param target Verified call-site/IAT relation supplying the imported symbol name and slot.
+    /// @return Native function symbol description keyed by the IAT slot address.
+    [[nodiscard]] static recode::decompiler::SymbolDescription
+    function_symbol(const ImportedTailCallTarget& target) {
+        return recode::decompiler::SymbolDescription{
+            .address = target.imported_symbol.address->offset,
+            .name = target.imported_symbol.name,
+            .kind = recode::decompiler::SymbolKind::function,
+            .space = target.imported_symbol.address->space.name(),
+        };
+    }
+
+    /// Address space shared by the function entry and matching import table slots.
+    core::AddressSpaceId address_space_;
+    /// Verified call-site/slot mappings, immutable for the native decompilation request.
+    std::vector<ImportedTailCallTarget> targets_;
+    /// Aggregate evidence retained to make failed import matches diagnosable without logging binary contents.
+    ImportedTailCallEvidence evidence_;
+};
+
 /// Owns one revision's type descriptors and direct lookup indexes, built once and shared read-only by requests.
 struct ProjectTypeSnapshot final {
     std::map<std::string, core::DataTypeDescriptor> by_id;
@@ -339,19 +553,26 @@ public:
     /// @param query Project view used to resolve prototypes for other functions.
     /// @param address_space Code address space interpreted by native decompiler providers.
     /// @param root Function snapshot whose own prototype must not be borrowed from another same-entry body.
+    /// @param imported_tail_calls Verified import slots whose ABI is inherited from this one-instruction wrapper.
     QueryPrototypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
-                           core::AddressSpaceId address_space, core::FunctionSnapshot root)
-        : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)) {}
+                           core::AddressSpaceId address_space, core::FunctionSnapshot root,
+                           std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls = {})
+        : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
+          imported_tail_calls_(std::move(imported_tail_calls)) {}
 
-    /// Returns the current projected signature for a function entry.
+    /// Returns the current projected signature for a function entry or a verified imported tail-call target.
+    /// @param address Function entry or verified IAT slot queried by the native prototype loader.
+    /// @return The revision-bound function ABI, or no prototype when this request has no matching signature.
     [[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
     prototype_at(std::uint64_t address) const override {
         const bool is_root = root_.key.entry.space == address_space_ && root_.key.entry.offset == address;
+        const bool is_imported_tail_target = imported_tail_calls_ && imported_tail_calls_->target_at(address);
         // The explicit root snapshot is already revision-bound and remains usable even for standalone callers
-        // without a project-wide query service.
-        const auto found = is_root  ? std::optional{root_}
-                           : query_ ? query_->function_at(core::Address{address_space_, address})
-                                    : std::nullopt;
+        // without a project-wide query service. An import reached only by this root's unconditional tail jump has
+        // the wrapper's declared ABI, so reusing that exact signature preserves arguments and return behavior.
+        const auto found = is_root || is_imported_tail_target
+                               ? std::optional{root_}
+                               : query_ ? query_->function_at(core::Address{address_space_, address}) : std::nullopt;
         if (!found) {
             record_prototype_query(address, std::nullopt);
             return std::nullopt;
@@ -463,6 +684,8 @@ private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::AddressSpaceId address_space_;
     core::FunctionSnapshot root_;
+    /// Verified import slots whose one-instruction wrapper supplies their call ABI.
+    std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls_;
     /// Serializes provider callbacks because the native engine may query call prototypes from worker threads.
     mutable std::mutex assumptions_mutex_;
     /// Distinct provider results keyed by address for deterministic fingerprint input.
@@ -471,43 +694,63 @@ private:
     mutable bool conflicting_assumptions_{};
 };
 
-/// Marks direct jumps into known function entries as bounded tail calls for native flow analysis.
+/// Marks bounded direct calls and verified IAT tail jumps for native flow analysis.
 class QueryFlowProvider final : public recode::decompiler::FlowProvider {
 public:
-    /// Retains the immutable query and exact root body used to construct overrides.
+    /// Retains the immutable query and root-scoped import evidence used to construct overrides.
     /// @param query Project view used to resolve known callees.
     /// @param address_space Code address space interpreted by native decompiler providers.
     /// @param root Function snapshot whose body determines the in-scope flow overrides.
+    /// @param imported_tail_calls Root-bounded mappings from indirect jump sites to exact PE import slots.
     QueryFlowProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, core::AddressSpaceId address_space,
-                      core::FunctionSnapshot root)
-        : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)) {}
+                      core::FunctionSnapshot root,
+                      std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls = {})
+        : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
+          imported_tail_calls_(std::move(imported_tail_calls)) {}
 
-    /// Returns CALL_RETURN overrides for direct jump destinations that name known functions.
+    /// Returns call flow corrections for direct callees and exact imported tail-jump targets.
+    /// @param address Function entry queried by the native flow loader.
+    /// @return Root-scoped call targets and CALL_RETURN overrides, or no value when none apply.
     [[nodiscard]] std::optional<recode::decompiler::FlowDescription> flow_at(std::uint64_t address) const override {
-        if (!query_)
-            return std::nullopt;
-        const auto root = root_.key.entry.space == address_space_ && root_.key.entry.offset == address
-                              ? std::optional{root_}
-                              : query_->function_at(core::Address{address_space_, address});
+        const bool is_request_root = root_.key.entry.space == address_space_ && root_.key.entry.offset == address;
+        const auto root = is_request_root ? std::optional{root_}
+                          : query_      ? query_->function_at(core::Address{address_space_, address})
+                                        : std::nullopt;
         if (!root)
             return std::nullopt;
         recode::decompiler::FlowDescription description;
-        for (const auto& instruction : query_->instructions_in(root->body)) {
-            if (instruction.mnemonic.empty() || instruction.mnemonic.front() != 'J' || !instruction.flow.target ||
-                instruction.flow.kind == core::FlowKind::indirect_branch ||
-                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root->key.entry)
-                continue;
-            if (query_->function_at(*instruction.flow.target))
-                description.flow_overrides.push_back(
-                    recode::decompiler::FlowOverrideDescription{instruction.key.address.offset, "callreturn"});
+        if (query_) {
+            for (const auto& instruction : query_->instructions_in(root->body)) {
+                if (instruction.mnemonic.empty() || instruction.mnemonic.front() != 'J' ||
+                    !instruction.flow.target || instruction.flow.kind == core::FlowKind::indirect_branch ||
+                    instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root->key.entry)
+                    continue;
+                if (query_->function_at(*instruction.flow.target))
+                    description.flow_overrides.push_back(
+                        recode::decompiler::FlowOverrideDescription{instruction.key.address.offset, "callreturn"});
+            }
         }
-        return description.flow_overrides.empty() ? std::nullopt : std::optional{std::move(description)};
+        // A JMP through a PE IAT slot is a tail call: converting it to CALL_RETURN gives the native analyzer a
+        // returning call edge while preserving the machine-level transfer at the wrapper's end.
+        if (is_request_root && imported_tail_calls_) {
+            for (const auto& target : imported_tail_calls_->targets()) {
+                description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
+                    target.call_address, target.imported_symbol.address->offset});
+                description.flow_overrides.push_back(
+                    recode::decompiler::FlowOverrideDescription{target.call_address, "callreturn"});
+            }
+        }
+        return description.flow_overrides.empty() && description.indirect_call_targets.empty()
+                   ? std::nullopt
+                   : std::optional{std::move(description)};
     }
 
 private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::AddressSpaceId address_space_;
     core::FunctionSnapshot root_;
+    /// Immutable import evidence is only applied to the captured root, never another function's same query.
+    std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls_;
 };
 
 /// Adapts project query/memory values to the native decompiler provider frontend.
@@ -596,6 +839,8 @@ public:
     }
 
     /// Runs the existing native flow/SSA/C printer pipeline synchronously.
+    /// @param request Exact function snapshot and provider overrides captured for this decompilation.
+    /// @return Complete native decompilation, listing fallback, or a diagnostic when neither path can run.
     [[nodiscard]] core::Result<core::Decompilation>
     decompile_now(const core::contracts::DecompileRequest& request) override {
         const auto function_id = request.function.key.entity.value();
@@ -689,16 +934,44 @@ public:
                 request.providers.architecture && !request.providers.architecture->registers.empty()
                     ? make_native_architecture(*request.providers.architecture)
                     : default_native_architecture();
+            const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
+                provider_project, legacy_pcode, address_space, request.function);
+            span.attribute("recode.decompiler.imported_tail_targets",
+                           static_cast<std::int64_t>(imported_tail_calls->targets().size()));
+            const auto& imported_tail_evidence = imported_tail_calls->evidence();
+            span.attribute("recode.decompiler.imported_tail_root_instruction_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.root_instruction_count));
+            span.attribute("recode.decompiler.imported_tail_candidate_jump_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.candidate_jump_count));
+            span.attribute("recode.decompiler.imported_tail_decoded_jump_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.decoded_jump_count));
+            span.attribute("recode.decompiler.imported_tail_decoded_pcode_operation_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.decoded_pcode_operation_count));
+            span.attribute("recode.decompiler.imported_tail_project_symbol_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.project_symbol_count));
+            span.attribute("recode.decompiler.imported_tail_import_source_symbol_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.import_source_symbol_count));
+            span.attribute("recode.decompiler.imported_tail_external_kind_symbol_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.external_kind_symbol_count));
+            span.attribute("recode.decompiler.imported_tail_import_symbol_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.imported_symbol_count));
+            span.attribute("recode.decompiler.imported_tail_same_space_import_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.same_space_import_count));
+            span.attribute("recode.decompiler.imported_tail_branch_indirect_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.branch_indirect_count));
+            span.attribute("recode.decompiler.imported_tail_matching_slot_count",
+                           static_cast<std::int64_t>(imported_tail_evidence.matching_import_slot_count));
             recode::decompiler::ProviderContext native_context;
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
+            native_context.symbols = imported_tail_calls;
             native_context.types = std::make_shared<QueryTypeProvider>(project_type_snapshot());
-            const auto prototype_provider =
-                std::make_shared<QueryPrototypeProvider>(provider_project, address_space, request.function);
+            const auto prototype_provider = std::make_shared<QueryPrototypeProvider>(
+                provider_project, address_space, request.function, imported_tail_calls);
             native_context.prototypes = prototype_provider;
             native_context.functions = std::make_shared<QueryFunctionProvider>(provider_project, request.function);
-            native_context.flow =
-                std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function);
+            native_context.flow = std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function,
+                                                                      imported_tail_calls);
             // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
             // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
             recode::decompiler::Decompiler native{architecture, std::move(native_context)};
