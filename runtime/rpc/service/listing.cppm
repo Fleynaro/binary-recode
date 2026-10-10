@@ -30,6 +30,8 @@ struct ListingRpcContext final {
     const std::vector<ListingRow>& listing_rows;
     /// Instruction locations indexed for listing lookup.
     const std::vector<std::size_t>& instruction_positions;
+    /// Instruction addresses indexed in order for logarithmic containing-instruction lookup.
+    const std::map<core::Address, std::size_t>& instruction_index_by_address;
     /// Identity of the binary image loaded into the project.
     const std::string& image_id;
     /// Version of listing state associated with this snapshot.
@@ -63,6 +65,7 @@ struct ListingRpcContext final {
     /// @param active_symbols Projected symbols used to build the listing response.
     /// @param active_rows Listing rows captured for the active project revision.
     /// @param active_instruction_positions Index from instruction addresses to listing positions.
+    /// @param active_instruction_index_by_address Ordered index from instruction addresses to instruction positions.
     /// @param active_image_id Identity of the binary image currently loaded in the project.
     /// @param active_listing_version Listing version captured for this request.
     /// @param active_bookmarks Bookmark values captured from the project projection.
@@ -80,6 +83,7 @@ struct ListingRpcContext final {
         const std::vector<core::FunctionSnapshot>& active_functions,
         const std::vector<core::Instruction>& active_instructions, const std::vector<core::Symbol>& active_symbols,
         const std::vector<ListingRow>& active_rows, const std::vector<std::size_t>& active_instruction_positions,
+        const std::map<core::Address, std::size_t>& active_instruction_index_by_address,
         const std::string& active_image_id, const std::uint64_t& active_listing_version,
         JsonValue::Array& active_bookmarks, JsonValue::Array& active_breakpoints, JsonValue& active_settings,
         std::uint64_t& active_marker_sequence, std::uint64_t& active_service_timestamp,
@@ -90,7 +94,8 @@ struct ListingRpcContext final {
         std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_formatter,
         std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> breakpoint_synchronizer)
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
-          listing_rows(active_rows), instruction_positions(active_instruction_positions), image_id(active_image_id),
+          listing_rows(active_rows), instruction_positions(active_instruction_positions),
+          instruction_index_by_address(active_instruction_index_by_address), image_id(active_image_id),
           listing_version(active_listing_version), bookmarks(active_bookmarks), breakpoints(active_breakpoints),
           settings(active_settings), marker_sequence(active_marker_sequence),
           service_timestamp(active_service_timestamp), validate_image(std::move(image_validator)),
@@ -132,33 +137,56 @@ public:
                                                                   context_.symbols);
     }
 
-    /// Returns the listing position containing an address, preferring a
-    /// selectable instruction when the address is an exact function entry.
-    /// @param address Address whose listing position is requested.
+    /// Resolves an exact row or containing instruction without scanning every listing entry.
+    /// @param address Address whose listing position is requested; function-entry instructions remain selectable.
+    /// @return The exact data/instruction row, containing instruction, or standalone function header position; empty if
+    /// no listing row owns the address.
     [[nodiscard]] std::optional<std::size_t> listing_position(const core::Address& address) const {
-        for (std::size_t position = 0; position < context_.listing_rows.size(); ++position) {
-            const auto& row = context_.listing_rows[position];
-            if (row.function_header)
+        const auto first_at_or_after = std::ranges::lower_bound(
+            context_.listing_rows, address, std::ranges::less{},
+            [this](const ListingRow& row) { return listing_row_address(row); });
+        std::optional<std::size_t> standalone_header_position;
+        for (auto row_it = first_at_or_after; row_it != context_.listing_rows.end(); ++row_it) {
+            if (listing_row_address(*row_it) != address)
+                break;
+            const auto position = static_cast<std::size_t>(row_it - context_.listing_rows.begin());
+            if (row_it->function_header) {
+                // Keep the prior fallback for functions that have a header but no selectable instruction row.
+                if (!standalone_header_position.has_value()) standalone_header_position = position;
                 continue;
-            if (row.data_row) {
-                if (row.symbol_index < context_.symbols.size() && context_.symbols[row.symbol_index].address == address)
+            }
+            if (row_it->data_row) {
+                if (row_it->symbol_index < context_.symbols.size() &&
+                    context_.symbols[row_it->symbol_index].address == address)
                     return position;
                 continue;
             }
-            if (row.instruction_index >= context_.instructions.size())
+            if (row_it->instruction_index >= context_.instructions.size())
                 continue;
-            const auto& instruction = context_.instructions[row.instruction_index];
+            const auto& instruction = context_.instructions[row_it->instruction_index];
             const auto start = instruction.key.address.offset;
-            const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
-            if (instruction.key.address.space == address.space && address.offset >= start && address.offset < end)
+            const auto length = std::max<std::uint64_t>(instruction.length, 1U);
+            if (instruction.key.address.space == address.space && address.offset >= start &&
+                address.offset - start < length)
                 return position;
         }
-        for (std::size_t position = 0; position < context_.listing_rows.size(); ++position) {
-            const auto& row = context_.listing_rows[position];
-            if (row.function_header && row.function_index < context_.functions.size() &&
-                context_.functions[row.function_index].key.entry == address)
-                return position;
-        }
+        if (standalone_header_position.has_value()) return standalone_header_position;
+
+        // An in-instruction address has no exact listing row; the ordered instruction map finds its predecessor.
+        auto instruction_it = context_.instruction_index_by_address.upper_bound(address);
+        if (instruction_it == context_.instruction_index_by_address.begin()) return std::nullopt;
+        --instruction_it;
+        const auto instruction_index = instruction_it->second;
+        if (instruction_index >= context_.instructions.size() ||
+            instruction_index >= context_.instruction_positions.size())
+            return std::nullopt;
+        const auto& instruction = context_.instructions[instruction_index];
+        const auto start = instruction.key.address.offset;
+        const auto length = std::max<std::uint64_t>(instruction.length, 1U);
+        const auto position = context_.instruction_positions[instruction_index];
+        if (instruction.key.address.space == address.space && address.offset >= start &&
+            address.offset - start < length && position < context_.listing_rows.size())
+            return position;
         return std::nullopt;
     }
 
@@ -286,16 +314,23 @@ public:
 
     /// Resolves a real instruction address through the sorted listing index.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return The logical listing row owning the requested address, or a bounded invalid-parameter error.
     [[nodiscard]] JsonValue listing_resolve_position(const JsonValue& params) const {
+        telemetry::Span span{"rpc.listing.resolve_position", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(context_.listing_rows.size()));
         context_.validate_image(params);
         const auto address = context_.parse_address(required_string(params, "address"));
         const auto position = listing_position(address);
-        if (!position)
+        if (!position) {
+            span.result("address_not_found");
             throw RpcError{-32602, "Address does not identify a listing entry"};
+        }
         const auto& row = context_.listing_rows[*position];
         const auto resolved_address = row.function_header ? context_.functions[row.function_index].key.entry
                                       : row.data_row      ? *context_.symbols[row.symbol_index].address
                                                           : context_.instructions[row.instruction_index].key.address;
+        span.result("position_resolved");
         return object(
             {{"imageId", context_.image_id},
              {"position", static_cast<std::int64_t>(*position)},
