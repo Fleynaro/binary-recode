@@ -13,6 +13,10 @@ Each of the eleven machine-code real-function tests writes its own complete Engl
 
 The two `DecompilerLowPcode` cases at the beginning of [`decompiler_integration_tests.cppm`](decompiler_integration_tests.cppm) pass hand-authored `recode::core::low_pcode` operations through `ScriptedPcodeProvider` directly to the decompiler, without constructing a `SleighPcodeProvider`. They cover typed arithmetic and canonical `LOAD`/`STORE` memory operands, verify normal native C output, and use separate complete Markdown goldens that print the direct Low P-Code input and make the Sleigh bypass explicit.
 
+`DecompilerTelemetry` uses a shared warning-parity assertion over generated C comments, required WARN logs, typed `decompiler.diagnostic` span events, function/address identity, stable codes, and reconciled output/render counts. Its deterministic fixtures cover out-of-bounds flow, configured instruction-limit truncation, an unimplemented instruction, a bad instruction reached during native flow, and the C printer's cast-suppression warning. A separate indirect-branch fixture checks that failed jump-table recovery retains a bounded mode and reason on its stage span. The service-provider fixtures also verify a missing memory contract emits one ERROR on a failed request span, invalid architecture setup produces a failed listing fallback with distinct request and initialization span outcomes, callback rejection records a failed completion span and one required ERROR, and cancellation at publication returns a cancelled result without invoking the callback. In-memory telemetry capture buffers are propagated with the queued test context so these assertions observe worker-thread records after the task joins.
+
+`DecompilerTelemetry.StageSpansExposeFunctionComplexity` runs a straight-line function with provenance enabled and captures finished spans in memory. It checks pre/post-structure graph stages, type-summary attributes, p-code operation-count profiles, and timed native/render/materialization boundaries without asserting unstable duration thresholds.
+
 [`decompiler_report_generator.cppm`](decompiler_report_generator.cppm) owns the deterministic report renderer, provider-input projection, basic-block construction, P-Code graph, Markdown normalization, and per-test golden comparison.
 
 [`decompiler_test_support.cppm`](decompiler_test_support.cppm) contains the shared test-only
@@ -132,3 +136,7 @@ their predecessor edge slots. This guards against reconstructing SSA routes from
 conflating decoded and optimized block identities. The same native case verifies that CBRANCH edges
 retain their exact condition Varnode, Ghidra true-output classification, Boolean-flip flag, and
 fall-through flag while tolerating terminators omitted from the alive PcodeOp stream.
+
+The decompiler integration tests also capture the returned indirect-branch recovery mode and recovered case count from a synthetic switch. This keeps the branch-level telemetry contract covered with a real native recovery path. The no-return call fixture also checks a bounded DEBUG flow-decision event with its stable category.
+
+Focused stage-span coverage avoids timing thresholds and checks straight-line complexity, switch recovery, an irreducible three-entry state machine, a hidden-return/type-heavy call graph, and a real ARM32 function decoded through `ARM8_le.sla`. Each shape asserts stage presence or count consistency so regressions remain deterministic across machines.

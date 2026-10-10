@@ -9,6 +9,7 @@ export module decompiler_integration_tests;
 import decompiler;
 import decompiler.report.generator;
 import recode.decompiler;
+import recode.runtime.telemetry;
 import sleigh_runtime;
 import std;
 
@@ -23,6 +24,7 @@ namespace recode::decompiler::tests {
 
 using namespace recode::decompiler::test_support;
 namespace report = recode::decompiler::report;
+namespace telemetry = recode::runtime::telemetry;
 namespace low_pcode = recode::core::low_pcode;
 using PcodeOp = recode::core::PcodeOp;
 using StorageLocation = recode::core::StorageLocation;
@@ -233,6 +235,110 @@ run_advanced_low_pcode(std::uint64_t entry, AdvancedLowPcodeProgram program, std
         ADD_FAILURE() << "Direct Low P-Code decompilation failed: " << error.what();
     }
     return std::nullopt;
+}
+
+/// Converts a telemetry field into readable text for stable diagnostic parity assertions.
+/// @param fields Captured structured fields emitted by a required log or typed span event.
+/// @param key Semantic attribute name to resolve.
+/// @return String value, canonical Boolean/integer text, or empty text when the field is absent.
+[[nodiscard]] static std::string telemetry_field_text(const std::vector<telemetry::Field>& fields,
+                                                       std::string_view key) {
+    const auto found = std::ranges::find_if(fields, [key](const telemetry::Field& field) { return field.key == key; });
+    if (found == fields.end())
+        return {};
+    return std::visit(
+        [](const auto& value) {
+            using Value = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<Value, std::string>)
+                return value;
+            else if constexpr (std::is_same_v<Value, bool>)
+                return std::string{value ? "true" : "false"};
+            else
+                return std::to_string(value);
+        },
+        found->value);
+}
+
+/// Verifies that one visible warning comment has matching required WARN log and typed span evidence.
+/// @param run Completed native output containing the warning comments and final reconciliation counters.
+/// @param diagnostics Synchronous capture of required logs and diagnostic span events from this run.
+/// @param warning_text Exact warning body emitted in the generated C comment.
+/// @param diagnostic_code Stable diagnostic code attached to the warning.
+/// @param function_name Bounded function identity expected on the log and event.
+/// @param function_address Human-readable function entry expected on the log and event.
+/// @param diagnostic_address Human-readable warning address, or the function entry when omitted.
+static void expect_output_warning_parity(const AdvancedLowPcodeRun& run,
+                                        const telemetry::DiagnosticCaptureScope& diagnostics,
+                                        std::string_view warning_text, std::string_view diagnostic_code,
+                                        std::string_view function_name, std::string_view function_address,
+                                        std::string_view diagnostic_address = {}) {
+    const std::string_view expected_diagnostic_address =
+        diagnostic_address.empty() ? function_address : diagnostic_address;
+    EXPECT_NE(run.result.c_source.find(warning_text), std::string::npos);
+    EXPECT_GT(run.result.output_warning_comment_count, 0U);
+    EXPECT_GT(run.result.rendered_warning_comment_count, 0U);
+    EXPECT_EQ(run.result.rendered_warning_comment_count, run.result.output_warning_comment_count);
+    EXPECT_EQ(run.result.warning_capture_failure_count, 0U);
+    EXPECT_EQ(run.result.diagnostic_reconciliation_mismatch_count, 0U);
+
+    const bool warning_logged = std::ranges::any_of(diagnostics.logs(), [&](const auto& log) {
+        return log.component == "decompiler" && log.severity == telemetry::Severity::warning &&
+               log.message == warning_text && telemetry_field_text(log.fields, "recode.diagnostic.code") == diagnostic_code &&
+               telemetry_field_text(log.fields, "recode.function.name") == function_name &&
+               telemetry_field_text(log.fields, "recode.function.address").find(function_address) != std::string::npos &&
+               telemetry_field_text(log.fields, "recode.decompiler.address").find(expected_diagnostic_address) !=
+                   std::string::npos;
+    });
+    EXPECT_TRUE(warning_logged);
+
+    const bool warning_event_recorded = std::ranges::any_of(diagnostics.span_events(), [&](const auto& event) {
+        return event.name == "decompiler.diagnostic" &&
+               telemetry_field_text(event.fields, "recode.diagnostic.code") == diagnostic_code &&
+               telemetry_field_text(event.fields, "recode.diagnostic.message") == warning_text &&
+               telemetry_field_text(event.fields, "recode.function.name") == function_name &&
+               telemetry_field_text(event.fields, "recode.decompiler.address").find(expected_diagnostic_address) !=
+                   std::string::npos;
+    });
+    EXPECT_TRUE(warning_event_recorded);
+}
+
+/// Checks a representative work-shape profile without imposing timing thresholds on native analysis.
+/// @param spans Completed span records captured while one function passed through native flow, structuring, and C output.
+static void expect_native_stage_profile(const telemetry::SpanCaptureScope& spans) {
+    const auto find_span = [&](std::string_view name) -> const telemetry::CapturedSpanRecord* {
+        const auto found = std::ranges::find(spans.spans(), name, &telemetry::CapturedSpanRecord::name);
+        return found == spans.spans().end() ? nullptr : &*found;
+    };
+    const auto find_integer_attribute = [](const telemetry::CapturedSpanRecord& span, std::string_view key)
+        -> const std::int64_t* {
+        const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        if (found == span.attributes.end())
+            return nullptr;
+        return std::get_if<std::int64_t>(&found->value);
+    };
+    const auto* raw_flow = find_span("decompiler.flow.raw_pcode");
+    const auto* cfg = find_span("decompiler.flow.cfg");
+    const auto* structure = find_span("decompiler.control_flow.structure");
+    const auto* render = find_span("decompiler.c_render");
+    ASSERT_NE(raw_flow, nullptr);
+    ASSERT_NE(cfg, nullptr);
+    ASSERT_NE(structure, nullptr);
+    ASSERT_NE(render, nullptr);
+    const auto* instruction_count = find_integer_attribute(*raw_flow, "recode.decompiler.flow.instruction_count");
+    const auto* operation_count = find_integer_attribute(*raw_flow, "recode.decompiler.flow.raw_operation_count");
+    const auto* block_count = find_integer_attribute(*cfg, "recode.decompiler.flow.block_count");
+    const auto* edge_count = find_integer_attribute(*cfg, "recode.decompiler.flow.edge_count");
+    ASSERT_NE(instruction_count, nullptr);
+    ASSERT_NE(operation_count, nullptr);
+    ASSERT_NE(block_count, nullptr);
+    ASSERT_NE(edge_count, nullptr);
+    EXPECT_GT(*instruction_count, 0);
+    EXPECT_GT(*operation_count, 0);
+    EXPECT_GT(*block_count, 0);
+    EXPECT_GE(*edge_count, 0);
+    EXPECT_GE(raw_flow->duration_ms, 0.0);
+    EXPECT_GE(structure->duration_ms, 0.0);
+    EXPECT_GE(render->duration_ms, 0.0);
 }
 
 
@@ -656,6 +762,7 @@ static void advanced_return(AdvancedLowPcodeProgram& program, StorageLocation va
 
 /// Tests an irreducible component that can be entered at A, B or C and exits only after its budget runs out.
 TEST(DecompilerLowPcode, AdvancedIrreducibleThreeEntryStateMachine) {
+    telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t entry = 0x8000;
     const auto r = advanced_reg;
     const auto k = advanced_const;
@@ -710,12 +817,20 @@ TEST(DecompilerLowPcode, AdvancedIrreducibleThreeEntryStateMachine) {
         advanced_common_types());
     const auto run = run_advanced_low_pcode(entry, std::move(p), "irreducible_state_machine", std::move(metadata));
     ASSERT_TRUE(run);
+    expect_native_stage_profile(spans);
     expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedIrreducibleThreeEntryStateMachine",
                                      "irreducible_state_machine",
                                      "A three-entry irreducible Low P-Code loop with a wrapping state and bounded exit.",
                                      {"irreducible_state_machine", "return"});
     expect_raw_opcode(run->result, PcodeOpcode::cbranch, 8);
     expect_raw_opcode(run->result, PcodeOpcode::int_mult, 1);
+
+    // Irreducible control flow is a representative expensive structuring shape even when timings are too noisy to gate.
+    const bool structure_stage_recorded = std::ranges::any_of(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "decompiler.control_flow.structure";
+        });
+    EXPECT_TRUE(structure_stage_recorded);
 }
 
 /// Verifies cyclic three-value heritage across two distinct loop latches.
@@ -1562,14 +1677,31 @@ TEST(DecompilerLowPcode, AdvancedSignedSparseSwitchFallthroughInsideLoop) {
                              {"seed", "uint32", 0x20, 4}}),
         std::move(types), {}, {table_symbol});
     providers.memory = std::make_shared<SparseMemory>(0, std::move(image));
+    telemetry::SpanCaptureScope spans;
     const auto run = run_advanced_low_pcode(entry, std::move(p), "dispatch_codes", std::move(providers));
     ASSERT_TRUE(run);
+    expect_native_stage_profile(spans);
     expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedSignedSparseSwitchFallthroughInsideLoop",
                                      "dispatch_codes",
                                      "A signed sparse indirect switch shares destinations and exits an enclosing loop.",
                                      {"dispatch_codes", "switch", "case -3"});
     expect_raw_opcode(run->result, PcodeOpcode::branch_ind, 1);
     expect_raw_opcode(run->result, PcodeOpcode::int_sext, 1);
+
+    const auto jump_table_span = std::ranges::find(
+        spans.spans(), "decompiler.jump_table_recovery", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(jump_table_span, spans.spans().end());
+    const auto recovery_mode = std::ranges::find(jump_table_span->attributes,
+                                                 "recode.decompiler.jump_table.recovery_mode",
+                                                 &telemetry::Field::key);
+    ASSERT_NE(recovery_mode, jump_table_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&recovery_mode->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&recovery_mode->value), "recovered");
+    const auto case_count = std::ranges::find(jump_table_span->attributes,
+                                              "recode.decompiler.jump_table.case_count", &telemetry::Field::key);
+    ASSERT_NE(case_count, jump_table_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&case_count->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&case_count->value), 0);
 }
 
 /// Joins two hidden-structure-return calls, preserves frame state across them, and terminates one route via no-return.
@@ -1577,6 +1709,8 @@ TEST(DecompilerLowPcode, AdvancedSignedSparseSwitchFallthroughInsideLoop) {
 /// pre-call scalar and pointer from frame slots, then combines the returned fields with the post-call input value.
 /// The fatal branch is followed by an intentionally unreachable write so the no-return edge is observable.
 TEST(DecompilerLowPcode, AdvancedHiddenStructureReturnJoinWithNoReturnExit) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t entry = 0x9c00;
     constexpr std::uint64_t make_zero_address = 0xa500;
     constexpr std::uint64_t make_one_address = 0xa600;
@@ -1695,6 +1829,7 @@ TEST(DecompilerLowPcode, AdvancedHiddenStructureReturnJoinWithNoReturnExit) {
                                                {"choose", "uint8_t", 0x20, 1}}),
                           std::move(types), callees, symbols));
     ASSERT_TRUE(run);
+    expect_native_stage_profile(spans);
     expect_advanced_low_pcode_report(*run, "DirectLowPcodeAdvancedHiddenStructureReturnJoinWithNoReturnExit",
                                      "joined_return",
                                      "Conditional hidden structure returns share a join while fatal exits remain terminal.",
@@ -1702,9 +1837,310 @@ TEST(DecompilerLowPcode, AdvancedHiddenStructureReturnJoinWithNoReturnExit) {
     EXPECT_EQ(run->result.c_source.find("forbidden_sink"), std::string::npos);
     expect_raw_opcode(run->result, PcodeOpcode::call, 3);
     expect_raw_opcode(run->result, PcodeOpcode::int_sext, 2);
+
+    // The hidden-return fixture exercises type recovery on a larger ABI-driven graph than the single-op baseline.
+    const bool type_summary_recorded = std::ranges::any_of(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "decompiler.type_recovery.summary";
+        });
+    EXPECT_TRUE(type_summary_recorded);
+
+    // The no-return edge is a bounded native recovery decision, so retain its readable category as a DEBUG span event.
+    const bool no_return_decision_recorded = std::ranges::any_of(diagnostics.span_events(), [](const auto& event) {
+        if (event.name != "decompiler.flow.decision")
+            return false;
+        const auto kind = std::ranges::find_if(event.fields, [](const telemetry::Field& field) {
+            return field.key == "recode.decompiler.flow.decision.kind";
+        });
+        const auto severity = std::ranges::find_if(event.fields, [](const telemetry::Field& field) {
+            return field.key == "recode.log.severity";
+        });
+        return kind != event.fields.end() && std::get_if<std::string>(&kind->value) != nullptr &&
+               *std::get_if<std::string>(&kind->value) == "no_return_call" && severity != event.fields.end() &&
+               std::get_if<std::string>(&severity->value) != nullptr &&
+               *std::get_if<std::string>(&severity->value) == "DEBUG";
+    });
+    EXPECT_TRUE(no_return_decision_recorded);
 }
 
-/// Verifies the entire provider contract and the native engine's raw-flow path.
+/// Verifies that a warning written into generated C survives the configured log floor and has a typed span event.
+TEST(DecompilerTelemetry, OutputFlowWarningHasRequiredLogAndSpanEvent) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    AdvancedLowPcodeProgram program{0x100};
+    program.add(low_pcode::BRANCH(low_pcode::constant(0x5000, 8)), "branch_out_of_function");
+
+    // The destination is outside the one-instruction body, forcing the native flow-recovery warning path.
+    const auto run = run_advanced_low_pcode(0x100, std::move(program), "out_of_bounds_telemetry", {});
+    ASSERT_TRUE(run.has_value());
+    expect_output_warning_parity(*run, diagnostics, "WARNING: Function flows out of bounds", "flow.out_of_bounds",
+                                 "out_of_bounds_telemetry", "0x100");
+}
+
+/// Verifies a configured instruction cap emits the exact truncation warning through every required channel.
+TEST(DecompilerTelemetry, TruncatedFlowWarningHasRequiredLogAndSpanEvent) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    AdvancedLowPcodeProgram program{0x120};
+    program.branch("body");
+    program.label("body");
+    advanced_return(program, advanced_const(7, 4));
+    ProviderContext providers;
+    providers.analysis_options.maximum_instructions = 1;
+    providers.analysis_options.instruction_limit_error = false;
+
+    const auto run = run_advanced_low_pcode(0x120, std::move(program), "truncated_flow_telemetry", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_output_warning_parity(*run, diagnostics,
+                                 "WARNING: Exceeded maximum allowable instructions: Some flow is truncated",
+                                 "flow.instruction_limit", "truncated_flow_telemetry", "0x120");
+}
+
+/// Verifies an unimplemented instruction recovered as an artificial halt has a matching warning comment and telemetry.
+TEST(DecompilerTelemetry, UnimplementedInstructionWarningHasRequiredLogAndSpanEvent) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    constexpr std::uint64_t entry = 0x130;
+    const auto decode_count = std::make_shared<std::atomic_uint>();
+    auto provider = std::make_shared<CallbackPcodeProvider>([decode_count, entry](std::uint64_t address)
+                                                                -> std::expected<Instruction, ProviderError> {
+        if (address == entry && decode_count->fetch_add(1) == 1U) {
+            throw ghidra::UnimplError("Test provider cannot translate this instruction", 1);
+        }
+        return Instruction{address, 1, "LOW_PCODE", "fallback_return", {low_pcode::RETURN(advanced_const(0, 8))}};
+    });
+    ProviderContext providers;
+    providers.pcode = std::move(provider);
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    Decompiler decompiler(advanced_low_pcode_architecture(), providers);
+
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"unimplemented_telemetry", entry, entry + 1});
+    const AdvancedLowPcodeRun run{std::move(providers), result, entry, 1};
+    expect_output_warning_parity(run, diagnostics, "WARNING: Control flow encountered unimplemented instructions",
+                                 "flow.unimplemented_instruction", "unimplemented_telemetry", "0x130");
+}
+
+/// Verifies a provider decode failure inside the claimed function body becomes a bad-instruction warning, not a silent gap.
+TEST(DecompilerTelemetry, BadInstructionWarningHasRequiredLogAndSpanEvent) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    constexpr std::uint64_t entry = 0x160;
+    const auto entry_decode_count = std::make_shared<std::atomic_uint>();
+    ProviderContext providers;
+    providers.pcode = std::make_shared<CallbackPcodeProvider>([entry_decode_count, entry](std::uint64_t address)
+                                                                  -> std::expected<Instruction, ProviderError> {
+        if (address == entry) {
+            if (entry_decode_count->fetch_add(1) == 1U) {
+                return std::unexpected(ProviderError{"Synthetic decode failure while native flow follows the function"});
+            }
+            return Instruction{address, 1, "LOW_PCODE", "branch_to_missing_instruction",
+                               {low_pcode::BRANCH(advanced_const(entry + 2))}};
+        }
+        return Instruction{address, 1, "LOW_PCODE", "fallback_return", {low_pcode::RETURN(advanced_const(0, 8))}};
+    });
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0, 0, 0});
+    Decompiler decompiler(advanced_low_pcode_architecture(), providers);
+
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"bad_instruction_telemetry", entry, entry + 3});
+    const AdvancedLowPcodeRun run{std::move(providers), result, entry, 1};
+    expect_output_warning_parity(run, diagnostics, "WARNING: Control flow encountered bad instruction data",
+                                 "flow.bad_instruction_data", "bad_instruction_telemetry", "0x160");
+}
+
+/// Verifies an indirect transfer with no recoverable target table records its bounded recovery mode and reason.
+TEST(DecompilerTelemetry, FailedJumpTableRecoveryHasBoundedModeAndStageSpan) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x170;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(advanced_effect(PcodeOpcode::branch_ind, {advanced_const(0x9000)}), "unresolved_indirect_branch");
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "failed_jump_table_telemetry", {});
+    ASSERT_TRUE(run.has_value());
+    const auto recovery_span =
+        std::ranges::find(spans.spans(), "decompiler.jump_table_recovery", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(recovery_span, spans.spans().end());
+    const auto mode = std::ranges::find(recovery_span->attributes, "recode.decompiler.jump_table.recovery_mode",
+                                        &telemetry::Field::key);
+    ASSERT_NE(mode, recovery_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&mode->value), nullptr);
+    EXPECT_NE(*std::get_if<std::string>(&mode->value), "recovered");
+    const auto reason = std::ranges::find(recovery_span->attributes, "recode.decompiler.jump_table.recovery_reason",
+                                          &telemetry::Field::key);
+    ASSERT_NE(reason, recovery_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&reason->value), nullptr);
+    EXPECT_FALSE(std::get<std::string>(reason->value).empty());
+    EXPECT_GE(recovery_span->duration_ms, 0.0);
+}
+
+/// Verifies a read-only jump table whose final target is unavailable emits the native table-truncation warning.
+TEST(DecompilerTelemetry, TruncatedJumpTableWarningHasRequiredLogAndSpanEvent) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    constexpr std::uint64_t entry = 0x180000;
+    constexpr std::size_t case_count = 3;
+    JumpTableFixture fixture = make_jump_table_fixture(entry, case_count, false, false);
+    // Keep the dispatch table discoverable as immutable data, then make its last target fall outside loaded memory.
+    const std::uint64_t out_of_image_target = entry + 0x20000;
+    write_fixture_u64(fixture.image, 0x200U + 2U * sizeof(std::uint64_t), out_of_image_target);
+    SymbolDescription table_symbol;
+    table_symbol.address = entry + 0x200U;
+    table_symbol.name = "switch_targets";
+    table_symbol.kind = SymbolKind::data;
+    table_symbol.size = static_cast<std::uint32_t>(case_count * sizeof(std::uint64_t));
+    table_symbol.read_only = true;
+    auto metadata = make_metadata({table_symbol}, {}, {});
+
+    const DecompilationResult result = decompile_embedded(entry, std::move(fixture.image), fixture.function_size,
+                                                          "truncated_jump_table_telemetry", std::move(metadata));
+    SCOPED_TRACE(result.c_source);
+    std::string diagnostic_log_summary;
+    for (const auto& log : diagnostics.logs()) {
+        diagnostic_log_summary +=
+            log.message + " | function=" + telemetry_field_text(log.fields, "recode.function.name") +
+            " | function_address=" + telemetry_field_text(log.fields, "recode.function.address") +
+            " | diagnostic_address=" + telemetry_field_text(log.fields, "recode.decompiler.address") +
+            " | code=" + telemetry_field_text(log.fields, "recode.diagnostic.code") + "\n";
+    }
+    SCOPED_TRACE(diagnostic_log_summary);
+    const AdvancedLowPcodeRun run{ProviderContext{}, result, entry, 0};
+    expect_output_warning_parity(run, diagnostics,
+                                 "WARNING (jumptable): Sanity check requires truncation of jumptable",
+                                 "jump_table.table_truncated", "truncated_jump_table_telemetry", "0x180000",
+                                 "0x180006");
+    expect_output_warning_parity(run, diagnostics,
+                                 "WARNING: Could not find normalized switch variable to match jumptable",
+                                 "jump_table.normalized_variable_missing", "truncated_jump_table_telemetry", "0x180000",
+                                 "0x180006");
+}
+
+/// Verifies the C printer's cast-suppression warning is a required WARN diagnostic, not TRACE-only output.
+TEST(DecompilerTelemetry, PrinterWarningHasRequiredLogAndSpanEvent) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    AdvancedLowPcodeProgram program{0x140};
+    advanced_return(program, advanced_const(9, 4));
+    ProviderContext providers;
+    providers.analysis_options.disable_cast_printing = true;
+
+    const auto run = run_advanced_low_pcode(0x140, std::move(program), "printer_warning_telemetry", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_output_warning_parity(*run, diagnostics, "DISPLAY WARNING: Type casts are NOT being printed",
+                                 "printer.type_casts_disabled", "printer_warning_telemetry", "0x140");
+}
+
+/// Verifies a malformed provider instruction yields one typed required ERROR before the native exception escapes.
+TEST(DecompilerTelemetry, ProviderContractFailureHasRequiredError) {
+    telemetry::DiagnosticCaptureScope diagnostics;
+    telemetry::SpanCaptureScope spans;
+    auto provider = invalid_opcode_provider();
+    auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0x90});
+    Decompiler decompiler(test_architecture(), provider, memory);
+    EXPECT_THROW(decompiler.decompile(FunctionDescription{"invalid_opcode_telemetry", 0, 1}), std::runtime_error);
+
+    // Match the stable provider failure code because native exception wording can vary by invalid instruction.
+    const auto has_provider_error = [](const std::vector<telemetry::Field>& fields) {
+        const auto code = std::ranges::find_if(fields, [](const telemetry::Field& field) {
+            return field.key == "recode.diagnostic.code";
+        });
+        return code != fields.end() && std::get_if<std::string>(&code->value) != nullptr &&
+               *std::get_if<std::string>(&code->value) == "provider_instruction_invalid";
+    };
+    EXPECT_TRUE(std::ranges::any_of(diagnostics.logs(), [&](const auto& log) {
+        return log.component == "decompiler" && log.severity == telemetry::Severity::error &&
+               has_provider_error(log.fields);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(diagnostics.span_events(), [&](const auto& event) {
+        return event.name == "decompiler.diagnostic.provider_contract" && has_provider_error(event.fields);
+    }));
+    const auto provider_error_count = std::ranges::count_if(diagnostics.logs(), [&](const auto& log) {
+        return log.component == "decompiler" && log.severity == telemetry::Severity::error &&
+               has_provider_error(log.fields);
+    });
+    EXPECT_EQ(provider_error_count, 1);
+    const auto native_span = std::ranges::find(spans.spans(), "decompiler.native", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(native_span, spans.spans().end());
+    EXPECT_EQ(native_span->outcome, "error");
+}
+
+/// Verifies one ordinary native decompilation emits timed stage spans with matching graph and IR counts.
+TEST(DecompilerTelemetry, StageSpansExposeFunctionComplexity) {
+    telemetry::SpanCaptureScope spans;
+    auto provider = single_instruction_provider();
+    auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0x90});
+    Decompiler decompiler(test_architecture(), provider, memory);
+    FunctionDescription function{"stage_span_telemetry", 0, 1};
+    function.capture_provenance = true;
+
+    const DecompilationResult result = decompiler.decompile(function);
+
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    ASSERT_FALSE(spans.spans().empty());
+    EXPECT_EQ(spans.truncated_span_count(), 0U);
+    // Resolve a captured stage by its stable name to keep later assertions focused on span contracts.
+    const auto find_span = [&](std::string_view name) -> const telemetry::CapturedSpanRecord* {
+        const auto found = std::ranges::find(spans.spans(), name, &telemetry::CapturedSpanRecord::name);
+        return found == spans.spans().end() ? nullptr : &*found;
+    };
+    // Resolve the first bounded attribute value without relying on serialization order.
+    const auto find_attribute = [](const telemetry::CapturedSpanRecord& span, std::string_view key)
+        -> const telemetry::Field* {
+        const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        return found == span.attributes.end() ? nullptr : &*found;
+    };
+    const auto* native_span = find_span("decompiler.native");
+    const auto* raw_flow_span = find_span("decompiler.flow.raw_pcode");
+    const auto* cfg_span = find_span("decompiler.flow.cfg");
+    const auto* action_span = find_span("decompiler.native_action_pipeline");
+    const auto* type_span = find_span("decompiler.type_recovery.summary");
+    const auto* artifact_span = find_span("decompiler.graph_ast_provenance");
+    const auto* render_span = find_span("decompiler.c_render");
+    const auto* markup_span = find_span("decompiler.markup_render");
+    ASSERT_NE(native_span, nullptr);
+    ASSERT_NE(raw_flow_span, nullptr);
+    ASSERT_NE(cfg_span, nullptr);
+    ASSERT_NE(action_span, nullptr);
+    ASSERT_NE(type_span, nullptr);
+    ASSERT_NE(artifact_span, nullptr);
+    ASSERT_NE(render_span, nullptr);
+    ASSERT_NE(markup_span, nullptr);
+    EXPECT_GE(native_span->duration_ms, 0.0);
+    EXPECT_GE(cfg_span->duration_ms, 0.0);
+    const auto* flowed_instructions =
+        find_attribute(*raw_flow_span, "recode.decompiler.flow.instruction_count");
+    ASSERT_NE(flowed_instructions, nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&flowed_instructions->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&flowed_instructions->value),
+              static_cast<std::int64_t>(result.raw_instructions.size()));
+    const auto* processor_family = find_attribute(*raw_flow_span, "recode.decompiler.processor_family");
+    const auto* input_size_bucket = find_attribute(*raw_flow_span, "recode.decompiler.input_size_bucket");
+    ASSERT_NE(processor_family, nullptr);
+    ASSERT_NE(input_size_bucket, nullptr);
+    ASSERT_NE(std::get_if<std::string>(&processor_family->value), nullptr);
+    ASSERT_NE(std::get_if<std::string>(&input_size_bucket->value), nullptr);
+    // The readable dimensions are deliberately finite so they can safely label performance histograms.
+    EXPECT_EQ(*std::get_if<std::string>(&processor_family->value), "x86");
+    EXPECT_EQ(*std::get_if<std::string>(&input_size_bucket->value), "1-16");
+    ASSERT_NE(find_attribute(*cfg_span, "recode.decompiler.flow.block_count"), nullptr);
+    ASSERT_NE(find_attribute(*cfg_span, "recode.decompiler.flow.live_operation_count"), nullptr);
+    ASSERT_NE(find_attribute(*type_span, "recode.decompiler.type.unknown_fallback_count"), nullptr);
+    const auto* graph_phase = find_attribute(*artifact_span, "recode.decompiler.graph.phase");
+    ASSERT_NE(graph_phase, nullptr);
+    ASSERT_NE(std::get_if<std::string>(&graph_phase->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&graph_phase->value), "post_structuring");
+    ASSERT_NE(find_attribute(*artifact_span, "recode.decompiler.high_pcode.operation_count"), nullptr);
+    ASSERT_NE(find_attribute(*artifact_span, "recode.decompiler.graph.edge_count"), nullptr);
+    EXPECT_NE(result.c_source.find("stage_span_telemetry"), std::string::npos);
+
+    // At least one leaf action must expose both ends of its p-code count so the captured profile is measurable.
+    const bool action_profile_has_operation_counts = std::ranges::any_of(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "decompiler.action_group")
+                return false;
+            return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key.ends_with(".pcode_operation_count_before");
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                       return field.key.ends_with(".pcode_operation_count_after");
+                   });
+        });
+    EXPECT_TRUE(action_profile_has_operation_counts);
+}
+
+/// Verifies provider p-code and decoded flow artifacts remain available after the observability contract is applied.
+/// This exercises the full provider contract and the native engine's raw-flow path.
 TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
     try {
         auto provider = single_instruction_provider();

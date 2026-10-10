@@ -21,6 +21,31 @@ namespace runtime = recode::runtime;
     return core::ProcessorContext{{{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}}};
 }
 
+/// Aggregates memory-provider work without recording per-read events or binary contents.
+struct MemoryProviderStatistics final {
+    /// Number of native memory read requests made through this adapter.
+    std::uint64_t read_count{};
+    /// Number of bytes requested from immutable project memory.
+    std::uint64_t requested_byte_count{};
+    /// Number of bytes successfully supplied to native memory reads.
+    std::uint64_t returned_byte_count{};
+    /// Number of read requests that returned a provider error.
+    std::uint64_t failed_read_count{};
+    /// Number of volatile ranges returned to the native architecture.
+    std::uint64_t volatile_range_count{};
+    /// Number of represented bytes across returned volatile ranges.
+    std::uint64_t volatile_byte_count{};
+};
+
+/// Formats an unsigned function offset for human-readable telemetry without signed narrowing.
+/// @param offset Function address offset to render.
+/// @return Lowercase `0x`-prefixed hexadecimal address text.
+[[nodiscard]] std::string hex_offset(std::uint64_t offset) {
+    std::ostringstream text;
+    text << "0x" << std::hex << offset;
+    return text.str();
+}
+
 /// Bridges canonical memory reads to the native decompiler LoadImage contract.
 class LegacyMemoryProvider final : public recode::decompiler::MemoryProvider {
 public:
@@ -32,10 +57,16 @@ public:
     /// Reads a native ram range through the canonical provider.
     [[nodiscard]] std::expected<std::vector<std::uint8_t>, recode::decompiler::ProviderError>
     read(std::uint64_t address, std::size_t size) const override {
+        saturating_add(read_count_, 1U);
+        saturating_add(requested_byte_count_, static_cast<std::uint64_t>(size));
         auto bytes = memory_->read(core::Address{address_space_, address}, size);
-        if (!bytes)
+        if (!bytes) {
+            saturating_add(failed_read_count_, 1U);
             return std::unexpected(recode::decompiler::ProviderError{bytes.error().message});
-        return bytes->values();
+        }
+        auto values = bytes->values();
+        saturating_add(returned_byte_count_, static_cast<std::uint64_t>(values.size()));
+        return values;
     }
 
     /// Promotes canonical volatile ranges into the native memory-provider representation.
@@ -44,15 +75,80 @@ public:
         for (const auto& range : memory_->volatile_ranges()) {
             if (range.start.space != address_space_)
                 continue;
+            saturating_add(volatile_range_count_, 1U);
+            if (range.end.offset < range.start.offset ||
+                range.end.offset - range.start.offset == std::numeric_limits<std::uint64_t>::max())
+                throw std::invalid_argument("Provider volatile memory range is empty or not representable");
+            const std::uint64_t range_size = range.end.offset - range.start.offset + 1U;
+            saturating_add(volatile_byte_count_, range_size);
             result.push_back(recode::decompiler::MemoryRangeDescription{range.start.space.name(), range.start.offset,
-                                                                        range.end.offset - range.start.offset + 1U});
+                                                                        range_size});
         }
         return result;
     }
 
+    /// Copies request and volatile-range counters for one completed native pass.
+    /// @return Aggregate immutable memory work without any requested bytes or contents.
+    [[nodiscard]] MemoryProviderStatistics statistics() const noexcept {
+        return MemoryProviderStatistics{read_count_.load(std::memory_order_relaxed),
+                                        requested_byte_count_.load(std::memory_order_relaxed),
+                                        returned_byte_count_.load(std::memory_order_relaxed),
+                                        failed_read_count_.load(std::memory_order_relaxed),
+                                        volatile_range_count_.load(std::memory_order_relaxed),
+                                        volatile_byte_count_.load(std::memory_order_relaxed)};
+    }
+
 private:
+    /// Adds a count without wrapping long-lived request statistics at the unsigned limit.
+    /// @param counter Aggregate changed by the provider operation.
+    /// @param amount Nonnegative increment whose overflow should saturate.
+    static void saturating_add(std::atomic<std::uint64_t>& counter, std::uint64_t amount) noexcept {
+        std::uint64_t current = counter.load(std::memory_order_relaxed);
+        for (;;) {
+            const std::uint64_t next = current > std::numeric_limits<std::uint64_t>::max() - amount
+                                           ? std::numeric_limits<std::uint64_t>::max()
+                                           : current + amount;
+            if (counter.compare_exchange_weak(current, next, std::memory_order_relaxed))
+                return;
+        }
+    }
+
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     core::AddressSpaceId address_space_;
+    /// Aggregate immutable memory reads observed during this request.
+    mutable std::atomic<std::uint64_t> read_count_{};
+    /// Requested bytes are counted without inspecting or exporting their values.
+    mutable std::atomic<std::uint64_t> requested_byte_count_{};
+    /// Supplied memory byte total after successful immutable provider reads.
+    mutable std::atomic<std::uint64_t> returned_byte_count_{};
+    /// Failed provider reads that forced native load handling to retain unknown memory.
+    mutable std::atomic<std::uint64_t> failed_read_count_{};
+    /// Volatile range descriptions installed on the native architecture.
+    mutable std::atomic<std::uint64_t> volatile_range_count_{};
+    /// Total covered bytes declared volatile by the provider.
+    mutable std::atomic<std::uint64_t> volatile_byte_count_{};
+};
+
+/// Counts bounded p-code source choices made for one service request.
+struct PcodeProviderStatistics final {
+    /// Number of native decode requests received by the adapter.
+    std::uint64_t decode_request_count{};
+    /// Number of instructions reused from a project snapshot with p-code.
+    std::uint64_t project_snapshot_hit_count{};
+    /// Number of project instructions that were missing or had no p-code.
+    std::uint64_t project_snapshot_miss_count{};
+    /// Number of requests rejected because candidate evidence did not include the address.
+    std::uint64_t candidate_evidence_rejected_count{};
+    /// Number of fallback memory reads attempted for decoder input.
+    std::uint64_t memory_read_count{};
+    /// Number of fallback memory reads that failed.
+    std::uint64_t memory_read_failure_count{};
+    /// Number of shared-decoder fallbacks attempted after project p-code misses.
+    std::uint64_t decoder_fallback_count{};
+    /// Number of decoder fallbacks that returned an instruction.
+    std::uint64_t decoder_success_count{};
+    /// Number of decoder fallbacks that returned a failure.
+    std::uint64_t decoder_failure_count{};
 };
 
 /// Adapts the core decoder contract to the native decompiler p-code provider.
@@ -81,14 +177,18 @@ public:
     /// @return Reused or newly decoded instruction, or a bounded diagnostic when evidence is unavailable.
     [[nodiscard]] std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError>
     decode(std::uint64_t address) const override {
+        decode_request_count_.fetch_add(1U, std::memory_order_relaxed);
         for (const auto& range : candidate_body_ranges_)
             if (range.start <= address && address < range.end_exclusive &&
-                !std::ranges::binary_search(candidate_instruction_starts_, address))
+                !std::ranges::binary_search(candidate_instruction_starts_, address)) {
+                candidate_evidence_rejected_count_.fetch_add(1U, std::memory_order_relaxed);
                 return std::unexpected(recode::decompiler::ProviderError{
                     "Candidate decompilation requested an instruction without captured body evidence"});
+            }
         if (query_) {
             if (auto instruction = query_->instruction_at(core::Address{address_space_, address});
                 instruction && !instruction->pcode.operations.empty()) {
+                project_snapshot_hit_count_.fetch_add(1U, std::memory_order_relaxed);
                 core::DecodedInstruction decoded;
                 decoded.address = address;
                 decoded.length = instruction->length;
@@ -100,19 +200,43 @@ public:
                 normalize_memory_selectors(decoded);
                 return decoded;
             }
+            project_snapshot_miss_count_.fetch_add(1U, std::memory_order_relaxed);
         }
+        memory_read_count_.fetch_add(1U, std::memory_order_relaxed);
         auto bytes = memory_->read(core::Address{address_space_, address}, 16);
-        if (!bytes)
+        if (!bytes) {
+            memory_read_failure_count_.fetch_add(1U, std::memory_order_relaxed);
             return std::unexpected(recode::decompiler::ProviderError{bytes.error().message});
+        }
         core::contracts::DecodeRequest request;
         request.address = core::Address{address_space_, address};
         request.bytes = std::move(*bytes);
         request.context = x86_64_processor_context();
+        decoder_fallback_count_.fetch_add(1U, std::memory_order_relaxed);
         auto decoded = decoder_->decode(request);
-        if (!decoded)
+        if (!decoded) {
+            decoder_failure_count_.fetch_add(1U, std::memory_order_relaxed);
             return std::unexpected(recode::decompiler::ProviderError{decoded.error().message});
+        }
+        decoder_success_count_.fetch_add(1U, std::memory_order_relaxed);
         normalize_memory_selectors(*decoded);
         return *decoded;
+    }
+
+    /// Returns aggregate source and fallback counts after native body decoding completes.
+    /// @return A snapshot of project reuse, evidence rejection, memory read, and decoder outcomes.
+    [[nodiscard]] PcodeProviderStatistics statistics() const noexcept {
+        return PcodeProviderStatistics{
+            decode_request_count_.load(std::memory_order_relaxed),
+            project_snapshot_hit_count_.load(std::memory_order_relaxed),
+            project_snapshot_miss_count_.load(std::memory_order_relaxed),
+            candidate_evidence_rejected_count_.load(std::memory_order_relaxed),
+            memory_read_count_.load(std::memory_order_relaxed),
+            memory_read_failure_count_.load(std::memory_order_relaxed),
+            decoder_fallback_count_.load(std::memory_order_relaxed),
+            decoder_success_count_.load(std::memory_order_relaxed),
+            decoder_failure_count_.load(std::memory_order_relaxed),
+        };
     }
 
 private:
@@ -135,6 +259,64 @@ private:
     std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges_;
     /// Sorted instruction starts captured as immutable evidence for the candidate body.
     std::vector<std::uint64_t> candidate_instruction_starts_;
+    /// Number of p-code requests observed at this provider boundary.
+    mutable std::atomic<std::uint64_t> decode_request_count_{};
+    /// Number of project p-code snapshots reused without a decoder fallback.
+    mutable std::atomic<std::uint64_t> project_snapshot_hit_count_{};
+    /// Number of absent or p-code-empty project snapshots.
+    mutable std::atomic<std::uint64_t> project_snapshot_miss_count_{};
+    /// Number of requests blocked by exact candidate instruction evidence.
+    mutable std::atomic<std::uint64_t> candidate_evidence_rejected_count_{};
+    /// Number of memory reads used to seed shared-decoder fallbacks.
+    mutable std::atomic<std::uint64_t> memory_read_count_{};
+    /// Number of memory reads that could not provide decoder bytes.
+    mutable std::atomic<std::uint64_t> memory_read_failure_count_{};
+    /// Number of shared-decoder fallbacks attempted after project lookup.
+    mutable std::atomic<std::uint64_t> decoder_fallback_count_{};
+    /// Number of shared-decoder fallbacks that succeeded.
+    mutable std::atomic<std::uint64_t> decoder_success_count_{};
+    /// Number of shared-decoder fallbacks that failed.
+    mutable std::atomic<std::uint64_t> decoder_failure_count_{};
+};
+
+/// Counts the safety filters applied while discovering direct child bodies.
+struct FunctionDiscoveryStatistics final {
+    /// Number of root instructions skipped because candidate evidence excluded them.
+    std::uint64_t instruction_evidence_excluded_count{};
+    /// Number of indirect call or branch targets deliberately left unresolved.
+    std::uint64_t indirect_target_skipped_count{};
+    /// Number of recursive edges back to the root function skipped.
+    std::uint64_t root_recursion_skipped_count{};
+    /// Number of direct targets without a known child function.
+    std::uint64_t child_function_missing_count{};
+    /// Number of child functions with no usable body.
+    std::uint64_t child_body_empty_count{};
+    /// Number of child bodies rejected because they conflict with candidate instruction evidence.
+    std::uint64_t conflicting_evidence_skipped_count{};
+    /// Number of child bodies containing an indirect branch and therefore excluded.
+    std::uint64_t indirect_dispatcher_skipped_count{};
+    /// Number of repeated function targets collapsed into one child body.
+    std::uint64_t duplicate_target_count{};
+    /// Number of child bodies accepted by all discovery filters.
+    std::uint64_t child_body_accepted_count{};
+    /// Number of accepted snapshots later rejected because native half-open ranges cannot be represented.
+    std::uint64_t unsafe_range_skipped_count{};
+};
+
+/// Counts project-flow override decisions without emitting an event for each instruction.
+struct FlowProviderStatistics final {
+    /// Direct jump candidates examined for a possible call-return override.
+    std::uint64_t direct_jump_candidate_count{};
+    /// Call-return overrides accepted for known project functions.
+    std::uint64_t accepted_override_count{};
+    /// Indirect control-flow operations skipped because their targets are not statically known.
+    std::uint64_t indirect_transfer_skipped_count{};
+    /// Direct jump candidates that had no recovered target address.
+    std::uint64_t missing_target_count{};
+    /// Direct jumps to the root function skipped to avoid self-recursion rewrites.
+    std::uint64_t root_recursion_skipped_count{};
+    /// Direct targets that did not resolve to a project function.
+    std::uint64_t unknown_function_target_count{};
 };
 
 /// Supplies directly called function bodies while keeping indirect child dispatchers opaque.
@@ -154,14 +336,28 @@ public:
         for (const auto& instruction : query_->instructions_in(root_.body)) {
             if (!root_.instruction_starts.empty() &&
                 std::ranges::find(root_.instruction_starts, instruction.key.address.offset) ==
-                    root_.instruction_starts.end())
+                    root_.instruction_starts.end()) {
+                instruction_evidence_excluded_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
+            }
             if (!instruction.flow.target || instruction.flow.kind == core::FlowKind::indirect_branch ||
-                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root_.key.entry)
+                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root_.key.entry) {
+                if (instruction.flow.kind == core::FlowKind::indirect_branch ||
+                    instruction.flow.kind == core::FlowKind::indirect_call)
+                    indirect_target_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                else if (instruction.flow.target && *instruction.flow.target == root_.key.entry)
+                    root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
+            }
             auto child = query_->function_at(*instruction.flow.target);
-            if (!child || child->body.empty())
+            if (!child) {
+                child_function_missing_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
+            }
+            if (child->body.empty()) {
+                child_body_empty_count_.fetch_add(1U, std::memory_order_relaxed);
+                continue;
+            }
             const auto child_instructions = query_->instructions_in(child->body);
             // A legacy child body that claims a different instruction inside the pinned root range cannot safely be
             // combined with the candidate; leave that call unresolved instead of borrowing the conflicting bytes.
@@ -170,13 +366,22 @@ public:
                     return root_.body.contains(child_instruction.key.address) &&
                            std::ranges::find(root_.instruction_starts, child_instruction.key.address.offset) ==
                                root_.instruction_starts.end();
-                }))
+                })) {
+                conflicting_evidence_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
+            }
             if (std::ranges::any_of(child_instructions, [](const auto& candidate) {
                     return candidate.flow.kind == core::FlowKind::indirect_branch;
-                }))
+                })) {
+                indirect_dispatcher_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
-            callees.try_emplace(child->key.entry, std::move(*child));
+            }
+            const auto [unused, inserted] = callees.try_emplace(child->key.entry, std::move(*child));
+            static_cast<void>(unused);
+            if (!inserted)
+                duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
+            else
+                child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
         }
         std::vector<recode::decompiler::FunctionDescription> result;
         result.reserve(callees.size());
@@ -184,8 +389,10 @@ public:
             static_cast<void>(unused);
             const auto maximum = std::ranges::max_element(function.body.ranges(), {},
                                                           [](const auto& range) { return range.end.offset; });
-            if (maximum->end.offset == std::numeric_limits<std::uint64_t>::max())
+            if (maximum->end.offset == std::numeric_limits<std::uint64_t>::max()) {
+                unsafe_range_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
+            }
             recode::decompiler::FunctionDescription description{function.name, function.key.entry.offset,
                                                                 maximum->end.offset + 1U};
             bool ranges_representable = true;
@@ -197,8 +404,10 @@ public:
                 description.body_ranges.push_back(
                     recode::decompiler::FunctionCodeRange{range.start.offset, range.end.offset + 1U});
             }
-            if (!ranges_representable)
+            if (!ranges_representable) {
+                unsafe_range_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
+            }
             description.instruction_starts.reserve(function.instruction_starts.size());
             for (const auto start : function.instruction_starts)
                 description.instruction_starts.push_back(start);
@@ -207,9 +416,46 @@ public:
         return result;
     }
 
+    /// Returns aggregate discovery decisions after native function inventory setup.
+    /// @return Counts of accepted child bodies and each bounded exclusion reason.
+    [[nodiscard]] FunctionDiscoveryStatistics statistics() const noexcept {
+        return FunctionDiscoveryStatistics{
+            instruction_evidence_excluded_count_.load(std::memory_order_relaxed),
+            indirect_target_skipped_count_.load(std::memory_order_relaxed),
+            root_recursion_skipped_count_.load(std::memory_order_relaxed),
+            child_function_missing_count_.load(std::memory_order_relaxed),
+            child_body_empty_count_.load(std::memory_order_relaxed),
+            conflicting_evidence_skipped_count_.load(std::memory_order_relaxed),
+            indirect_dispatcher_skipped_count_.load(std::memory_order_relaxed),
+            duplicate_target_count_.load(std::memory_order_relaxed),
+            child_body_accepted_count_.load(std::memory_order_relaxed),
+            unsafe_range_skipped_count_.load(std::memory_order_relaxed),
+        };
+    }
+
 private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::FunctionSnapshot root_;
+    /// Number of project instructions outside exact candidate instruction evidence.
+    mutable std::atomic<std::uint64_t> instruction_evidence_excluded_count_{};
+    /// Number of indirect call or branch targets withheld from body discovery.
+    mutable std::atomic<std::uint64_t> indirect_target_skipped_count_{};
+    /// Number of calls back to the root function excluded from child inventory.
+    mutable std::atomic<std::uint64_t> root_recursion_skipped_count_{};
+    /// Number of direct target addresses without a function snapshot.
+    mutable std::atomic<std::uint64_t> child_function_missing_count_{};
+    /// Number of child function snapshots without a non-empty body.
+    mutable std::atomic<std::uint64_t> child_body_empty_count_{};
+    /// Number of child bodies conflicting with exact candidate evidence.
+    mutable std::atomic<std::uint64_t> conflicting_evidence_skipped_count_{};
+    /// Number of child bodies with unsupported indirect dispatcher branches.
+    mutable std::atomic<std::uint64_t> indirect_dispatcher_skipped_count_{};
+    /// Number of duplicate function targets collapsed by the ordered map.
+    mutable std::atomic<std::uint64_t> duplicate_target_count_{};
+    /// Number of unique child bodies that passed discovery filters.
+    mutable std::atomic<std::uint64_t> child_body_accepted_count_{};
+    /// Number of child bodies whose inclusive ranges cannot become native half-open intervals.
+    mutable std::atomic<std::uint64_t> unsafe_range_skipped_count_{};
 };
 
 /// Owns one revision's type descriptors and direct lookup indexes, built once and shared read-only by requests.
@@ -493,18 +739,57 @@ public:
             return std::nullopt;
         recode::decompiler::FlowDescription description;
         for (const auto& instruction : query_->instructions_in(root->body)) {
-            if (instruction.mnemonic.empty() || instruction.mnemonic.front() != 'J' || !instruction.flow.target ||
-                instruction.flow.kind == core::FlowKind::indirect_branch ||
-                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root->key.entry)
+            if (instruction.flow.kind == core::FlowKind::indirect_branch ||
+                instruction.flow.kind == core::FlowKind::indirect_call) {
+                indirect_transfer_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
-            if (query_->function_at(*instruction.flow.target))
+            }
+            if (instruction.mnemonic.empty() || instruction.mnemonic.front() != 'J')
+                continue;
+            direct_jump_candidate_count_.fetch_add(1U, std::memory_order_relaxed);
+            if (!instruction.flow.target) {
+                missing_target_count_.fetch_add(1U, std::memory_order_relaxed);
+                continue;
+            }
+            if (*instruction.flow.target == root->key.entry) {
+                root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                continue;
+            }
+            if (query_->function_at(*instruction.flow.target)) {
                 description.flow_overrides.push_back(
                     recode::decompiler::FlowOverrideDescription{instruction.key.address.offset, "callreturn"});
+                accepted_override_count_.fetch_add(1U, std::memory_order_relaxed);
+            } else {
+                unknown_function_target_count_.fetch_add(1U, std::memory_order_relaxed);
+            }
         }
         return description.flow_overrides.empty() ? std::nullopt : std::optional{std::move(description)};
     }
 
+    /// Returns the bounded decisions made while constructing project-derived call-return overrides.
+    /// @return Candidate, accepted, and excluded target counts for this request.
+    [[nodiscard]] FlowProviderStatistics statistics() const noexcept {
+        return FlowProviderStatistics{direct_jump_candidate_count_.load(std::memory_order_relaxed),
+                                      accepted_override_count_.load(std::memory_order_relaxed),
+                                      indirect_transfer_skipped_count_.load(std::memory_order_relaxed),
+                                      missing_target_count_.load(std::memory_order_relaxed),
+                                      root_recursion_skipped_count_.load(std::memory_order_relaxed),
+                                      unknown_function_target_count_.load(std::memory_order_relaxed)};
+    }
+
 private:
+    /// Direct jump instructions considered for CALL_RETURN substitution.
+    mutable std::atomic<std::uint64_t> direct_jump_candidate_count_{};
+    /// Project-known function targets accepted as CALL_RETURN overrides.
+    mutable std::atomic<std::uint64_t> accepted_override_count_{};
+    /// Indirect transfers excluded before target lookup.
+    mutable std::atomic<std::uint64_t> indirect_transfer_skipped_count_{};
+    /// Direct jump candidates without a recoverable target.
+    mutable std::atomic<std::uint64_t> missing_target_count_{};
+    /// Root recursion edges excluded to prevent self-call misclassification.
+    mutable std::atomic<std::uint64_t> root_recursion_skipped_count_{};
+    /// Direct targets that do not name known project functions.
+    mutable std::atomic<std::uint64_t> unknown_function_target_count_{};
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::AddressSpaceId address_space_;
     core::FunctionSnapshot root_;
@@ -546,16 +831,34 @@ public:
               core::contracts::WorkPriority priority, bool wait_for_capacity) {
         const auto function_id = request.function.key.entity.value();
         const auto function_address = static_cast<std::int64_t>(request.function.key.entry.offset);
+        const std::string function_address_hex = hex_offset(request.function.key.entry.offset);
         telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
         span.attribute("recode.function.id", function_id);
         span.attribute("recode.function.address", function_address);
+        span.attribute("recode.decompiler.request_mode", request.body_hypothesis ? "candidate_body" : "ordinary");
+        span.attribute("recode.decompiler.priority", static_cast<std::int64_t>(priority));
+        span.attribute("recode.decompiler.wait_for_capacity", wait_for_capacity);
+        span.attribute("recode.decompiler.completion_handler_present", completion_handler != nullptr);
+        const auto queued_at = std::chrono::steady_clock::now();
         const auto captured_context = telemetry::capture_context(context.operation_id);
         auto submitted = pool_->submit(
             context.project, priority,
             // Queued cancellations are useful lifecycle diagnostics; native hot paths stay aggregate-only.
             [this, request = std::move(request), completion_handler = std::move(completion_handler), function_id,
-             function_address](core::contracts::CancellationToken token) mutable {
+             function_address, function_address_hex, queued_at](core::contracts::CancellationToken token) mutable {
+                telemetry::Span queue_wait_span{"decompiler.queue_wait", telemetry::current_operation_id(),
+                                                telemetry::SpanKind::internal, "decompiler"};
+                const double queue_wait_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queued_at).count();
+                queue_wait_span.attribute("recode.decompiler.queue_wait_ms", queue_wait_ms);
+                queue_wait_span.attribute("recode.function.id", function_id);
+                queue_wait_span.attribute("recode.function.address", function_address);
+                queue_wait_span.attribute("recode.function.address_hex", function_address_hex);
                 if (token.stop_requested()) {
+                    queue_wait_span.result("cancelled_before_start");
+                    queue_wait_span.event("decompiler.cancelled", std::array{
+                        telemetry::Field{"recode.decompiler.stage", std::string{"queue_wait"}},
+                        telemetry::Field{"recode.decompiler.cancellation_observed", true}});
                     telemetry::log(telemetry::Severity::debug, "decompiler",
                                    "Decompilation cancelled before native analysis",
                                    std::array{telemetry::Field{"recode.function.id", function_id},
@@ -563,7 +866,29 @@ public:
                     return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::cancelled, "Decompilation was cancelled before native analysis"))};
                 }
+                queue_wait_span.result("ready");
                 auto result = decompile_now(request);
+                if (token.stop_requested() &&
+                    !(result && completion_handler && result->status == core::DecompilationStatus::complete)) {
+                    telemetry::Span cancellation_span{"decompiler.cancellation", telemetry::current_operation_id(),
+                                                      telemetry::SpanKind::internal, "decompiler"};
+                    cancellation_span.attribute("recode.function.id", function_id);
+                    cancellation_span.attribute("recode.function.address", function_address);
+                    cancellation_span.attribute("recode.decompiler.stage", "after_native_execution");
+                    cancellation_span.attribute("recode.decompiler.native_result_available", static_cast<bool>(result));
+                    cancellation_span.event("decompiler.cancelled", std::array{
+                        telemetry::Field{"recode.decompiler.stage", std::string{"after_native_execution"}},
+                        telemetry::Field{"recode.decompiler.cancellation_observed", true},
+                        telemetry::Field{"recode.decompiler.result_preserved", true}});
+                    cancellation_span.result(result ? "observed_after_result_preserved" : "observed_after_native_error");
+                    telemetry::log(telemetry::Severity::debug, "decompiler",
+                                   "Cancellation arrived after native decompilation completed",
+                                   std::array{telemetry::Field{"recode.function.id", function_id},
+                                              telemetry::Field{"recode.function.address", function_address},
+                                              telemetry::Field{"recode.decompiler.stage",
+                                                               std::string{"after_native_execution"}},
+                                              telemetry::Field{"recode.decompiler.result_preserved", true}});
+                }
                 if (!result || !completion_handler || result->status != core::DecompilationStatus::complete)
                     return result;
 
@@ -572,23 +897,112 @@ public:
                 telemetry::Span completion_span{"decompiler.completion", telemetry::current_operation_id(),
                                                 telemetry::SpanKind::internal, "decompiler"};
                 completion_span.attribute("recode.hypothesis.candidate_decompile", request.body_hypothesis.has_value());
+                completion_span.attribute("recode.decompiler.result_status", "complete");
                 if (token.stop_requested()) {
+                    completion_span.event("decompiler.cancelled", std::array{
+                        telemetry::Field{"recode.decompiler.stage", std::string{"completion_publication"}},
+                        telemetry::Field{"recode.decompiler.cancellation_observed", true}});
                     completion_span.result("cancelled");
                     return core::Result<core::Decompilation>{std::unexpected(
                         core::Error::make(core::DiagnosticCode::cancelled,
                                           "Candidate decompilation was cancelled before graph publication"))};
                 }
-                const auto published = completion_handler(*result);
-                if (!published) {
-                    completion_span.fail("Decompilation completion handler rejected the native result");
-                    return core::Result<core::Decompilation>{std::unexpected(published.error())};
+                const auto publication_started_at = std::chrono::steady_clock::now();
+                try {
+                    const auto published = completion_handler(*result);
+                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
+                                                              std::chrono::steady_clock::now() - publication_started_at)
+                                                              .count();
+                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
+                    if (!published) {
+                        completion_span.attribute("recode.decompiler.publication_result", "rejected");
+                        completion_span.fail("Decompilation completion handler rejected the native result");
+                        const std::array fields{
+                            telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_failed"}},
+                            telemetry::Field{"recode.diagnostic.message",
+                                             std::string{"Decompilation completion handler rejected the native result"}},
+                            telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
+                            telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
+                            telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
+                            telemetry::Field{"recode.error.code",
+                                             std::string{core::diagnostic_code_name(published.error().code)}},
+                            telemetry::Field{"recode.function.id", function_id},
+                            telemetry::Field{"recode.function.address", function_address},
+                            telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
+                        };
+                        completion_span.event("decompiler.diagnostic", fields);
+                        telemetry::log_required(telemetry::Severity::error, "decompiler",
+                                                "Decompilation completion handler rejected the native result", fields);
+                        return core::Result<core::Decompilation>{std::unexpected(published.error())};
+                    }
+                } catch (const std::exception&) {
+                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
+                                                              std::chrono::steady_clock::now() - publication_started_at)
+                                                              .count();
+                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
+                    completion_span.attribute("recode.decompiler.publication_result", "exception");
+                    const std::array fields{
+                        telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_exception"}},
+                        telemetry::Field{"recode.diagnostic.message",
+                                         std::string{"Decompilation completion handler raised an exception"}},
+                        telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
+                        telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
+                        telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
+                        telemetry::Field{"recode.error.exception_class", std::string{"std::exception"}},
+                        telemetry::Field{"recode.function.id", function_id},
+                        telemetry::Field{"recode.function.address", function_address},
+                        telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
+                    };
+                    completion_span.event("decompiler.diagnostic", fields);
+                    completion_span.fail("Decompilation completion handler raised an exception");
+                    telemetry::log_required(telemetry::Severity::error, "decompiler",
+                                            "Decompilation completion handler raised an exception", fields);
+                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Decompilation completion handler raised an exception"))};
+                } catch (...) {
+                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
+                                                              std::chrono::steady_clock::now() - publication_started_at)
+                                                              .count();
+                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
+                    completion_span.attribute("recode.decompiler.publication_result", "unknown_exception");
+                    const std::array fields{
+                        telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_exception"}},
+                        telemetry::Field{"recode.diagnostic.message",
+                                         std::string{"Decompilation completion handler raised an unknown exception"}},
+                        telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
+                        telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
+                        telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
+                        telemetry::Field{"recode.error.exception_class", std::string{"unknown"}},
+                        telemetry::Field{"recode.function.id", function_id},
+                        telemetry::Field{"recode.function.address", function_address},
+                        telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
+                    };
+                    completion_span.event("decompiler.diagnostic", fields);
+                    completion_span.fail("Decompilation completion handler raised an unknown exception");
+                    telemetry::log_required(telemetry::Severity::error, "decompiler",
+                                            "Decompilation completion handler raised an unknown exception", fields);
+                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Decompilation completion handler raised an unknown exception"))};
                 }
+                completion_span.attribute("recode.decompiler.publication_result", "published");
                 completion_span.result("completed");
                 return result;
             },
             captured_context, wait_for_capacity);
         if (!submitted) {
             span.fail("Decompiler worker queue rejected the request");
+            telemetry::log_required(
+                telemetry::Severity::error, "decompiler", "Decompiler worker queue rejected the request",
+                std::array{telemetry::Field{"recode.diagnostic.code", std::string{"worker_queue_rejected"}},
+                           telemetry::Field{"recode.diagnostic.message",
+                                            std::string{"Decompiler worker queue rejected the request"}},
+                           telemetry::Field{"recode.diagnostic.scope", std::string{"request_queue"}},
+                           telemetry::Field{"recode.diagnostic.origin", std::string{"worker_pool"}},
+                           telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
+                           telemetry::Field{"recode.function.id", function_id},
+                           telemetry::Field{"recode.function.address_hex", function_address_hex}});
             throw std::runtime_error(submitted.error().message);
         }
         span.result("queued");
@@ -604,15 +1018,93 @@ public:
                              "decompiler"};
         span.attribute("recode.function.id", function_id);
         span.attribute("recode.function.address", function_address);
+        span.attribute("recode.function.address_hex", hex_offset(request.function.key.entry.offset));
+        span.attribute("recode.function.address_readable",
+                       request.function.key.entry.space.name() + ":" + hex_offset(request.function.key.entry.offset));
+        span.attribute("recode.decompiler.request_mode", request.body_hypothesis ? "candidate_body" : "ordinary");
+        span.attribute("recode.decompiler.requested_text", request.include_text);
+        span.attribute("recode.decompiler.requested_control_flow", request.include_control_flow);
+        span.attribute("recode.decompiler.requested_provenance", true);
+        span.attribute("recode.decompiler.requested_markup", true);
+        span.attribute("recode.decompiler.requested_signature", false);
+        span.attribute("recode.decompiler.requested_candidate_hypothesis", request.body_hypothesis.has_value());
+        span.attribute("recode.decompiler.body_range_count",
+                       static_cast<std::int64_t>(request.function.body.ranges().size()));
+        span.attribute("recode.decompiler.instruction_start_count",
+                       static_cast<std::int64_t>(request.function.instruction_starts.size()));
+        std::uint64_t requested_body_bytes{};
+        bool requested_body_bytes_overflow{};
+        for (const auto& range : request.function.body.ranges()) {
+            if (range.end.offset < range.start.offset) {
+                requested_body_bytes_overflow = true;
+                continue;
+            }
+            const std::uint64_t difference = range.end.offset - range.start.offset;
+            if (difference == std::numeric_limits<std::uint64_t>::max() ||
+                requested_body_bytes > std::numeric_limits<std::uint64_t>::max() - (difference + 1U)) {
+                requested_body_bytes = std::numeric_limits<std::uint64_t>::max();
+                requested_body_bytes_overflow = true;
+            } else if (!requested_body_bytes_overflow) {
+                requested_body_bytes += difference + 1U;
+            }
+        }
+        const auto bounded_body_bytes = std::min<std::uint64_t>(
+            requested_body_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+        span.attribute("recode.decompiler.body_byte_count", static_cast<std::int64_t>(bounded_body_bytes));
+        span.attribute("recode.decompiler.body_byte_count_saturated",
+                       requested_body_bytes_overflow || bounded_body_bytes != requested_body_bytes);
+        span.attribute("recode.decompiler.exact_candidate_evidence", request.body_hypothesis.has_value());
+        span.attribute("recode.decompiler.provider.memory_present",
+                       request.providers.memory != nullptr || memory_ != nullptr);
+        span.attribute("recode.decompiler.provider.pcode_present", request.providers.pcode != nullptr);
+        span.attribute("recode.decompiler.provider.architecture_present", request.providers.architecture != nullptr);
+        span.attribute("recode.decompiler.provider.project_present",
+                       request.providers.project != nullptr || query_ != nullptr);
+        span.attribute("recode.decompiler.provider.requested_decoder_present", request.providers.pcode != nullptr);
+        span.attribute("recode.decompiler.provider.requested_memory_present",
+                       request.providers.memory != nullptr || memory_ != nullptr);
+        span.attribute("recode.decompiler.provider.requested_project_present",
+                       request.providers.project != nullptr || query_ != nullptr);
+        span.attribute("recode.decompiler.provider.symbols_via_project_query",
+                       request.providers.project != nullptr || query_ != nullptr);
+        span.attribute("recode.decompiler.provider.types_via_project_query",
+                       request.providers.project != nullptr || query_ != nullptr);
+        if (request.providers.architecture) {
+            const auto& architecture = *request.providers.architecture;
+            span.attribute("recode.decompiler.architecture.language_id", architecture.language_id.substr(0, 128));
+            span.attribute("recode.decompiler.architecture.compiler_spec_id",
+                           architecture.compiler_spec_id.substr(0, 128));
+            span.attribute("recode.decompiler.architecture.architecture_id",
+                           architecture.architecture_id.substr(0, 128));
+            span.attribute("recode.decompiler.architecture.code_space", architecture.code_space.name());
+            span.attribute("recode.decompiler.architecture.data_space", architecture.data_space.name());
+            span.attribute("recode.decompiler.architecture.pointer_size",
+                           static_cast<std::int64_t>(architecture.pointer_size));
+            span.attribute("recode.decompiler.architecture.register_count",
+                           static_cast<std::int64_t>(architecture.registers.size()));
+            span.attribute("recode.decompiler.architecture.space_count",
+                           static_cast<std::int64_t>(architecture.spaces.size()));
+            span.attribute("recode.decompiler.architecture.big_endian", architecture.big_endian);
+        }
+        const bool metric_architecture_selected =
+            request.providers.architecture && !request.providers.architecture->registers.empty();
+        if (!metric_architecture_selected)
+            span.attribute("recode.decompiler.architecture.name", "x86_64");
+        span.attribute("recode.decompiler.requested_artifacts",
+                       request.include_text ? "c_source,high_pcode,raw_instructions" : "high_pcode,raw_instructions");
         // Keep request validation errors useful without logging binary or provider payloads.
+        telemetry::RequiredErrorCaptureScope request_required_error_capture;
         const auto log_failure = [&](std::string_view error_code) {
-            telemetry::log(telemetry::Severity::error, "decompiler", "Decompilation could not start",
-                           std::array{telemetry::Field{"recode.function.id", function_id},
-                                      telemetry::Field{"recode.function.address", function_address},
-                                      telemetry::Field{"recode.error.code", std::string{error_code}}});
+            telemetry::log_required(telemetry::Severity::error, "decompiler", "Decompilation could not start",
+                                    std::array{telemetry::Field{"recode.diagnostic.code", std::string{error_code}},
+                                               telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
+                                               telemetry::Field{"recode.function.id", function_id},
+                                               telemetry::Field{"recode.function.address_hex",
+                                                                hex_offset(request.function.key.entry.offset)}});
         };
         // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
-        const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage) {
+        const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage,
+                                                       std::string_view exception_class) {
             auto result = fallback(request, std::move(diagnostic));
             const bool fallback_returned = static_cast<bool>(result);
             span.event("native_decompiler_failed");
@@ -625,25 +1117,39 @@ public:
                 span.fail("Native decompilation and listing fallback both failed");
             }
             const bool unexpected_native_failure = failure_stage == "exception" || failure_stage == "unknown";
-            const auto severity = fallback_returned && !unexpected_native_failure ? telemetry::Severity::warning
-                                                                                  : telemetry::Severity::error;
+            const auto severity = fallback_returned && request_required_error_capture.observed()
+                                      ? telemetry::Severity::warning
+                                      : telemetry::Severity::error;
             const std::string_view message =
                 fallback_returned ? (unexpected_native_failure
                                          ? "Unexpected native failure; listing fallback returned with failed status"
                                          : "Native decompilation failed; listing fallback returned with failed status")
                                   : "Native decompilation and listing fallback both failed";
-            telemetry::log(
-                severity, "decompiler", message,
-                std::array{telemetry::Field{"recode.function.id", function_id},
-                           telemetry::Field{"recode.function.address", function_address},
-                           telemetry::Field{"recode.decompiler.failure_stage", std::string{failure_stage}},
-                           telemetry::Field{"recode.decompiler.output_status",
-                                            fallback_returned ? std::string{"failed"} : std::string{"unavailable"}},
-                           telemetry::Field{"recode.result",
-                                            fallback_returned ? std::string{"fallback"} : std::string{"error"}},
-                           telemetry::Field{"recode.error.code",
-                                            fallback_returned ? std::string{"native_decompilation_failed_with_fallback"}
-                                                              : std::string{"native_and_listing_fallback_failed"}}});
+            const std::string user_diagnostic = result && !result->diagnostics.empty()
+                                                    ? result->diagnostics.front().message
+                                                    : message.data();
+            const std::array diagnostic_fields{
+                telemetry::Field{"recode.diagnostic.code",
+                                 fallback_returned ? std::string{"native_decompilation_failed_with_fallback"}
+                                                   : std::string{"native_and_listing_fallback_failed"}},
+                telemetry::Field{"recode.diagnostic.message", user_diagnostic},
+                telemetry::Field{"recode.diagnostic.scope", std::string{"decompiler_request"}},
+                telemetry::Field{"recode.diagnostic.origin", std::string{failure_stage}},
+                telemetry::Field{"recode.diagnostic.severity",
+                                 severity == telemetry::Severity::warning ? std::string{"WARN"}
+                                                                          : std::string{"ERROR"}},
+                telemetry::Field{"recode.diagnostic.recoverable", fallback_returned},
+                telemetry::Field{"recode.error.exception_class", std::string{exception_class}},
+                telemetry::Field{"recode.function.id", function_id},
+                telemetry::Field{"recode.function.address", function_address},
+                telemetry::Field{"recode.decompiler.failure_stage", std::string{failure_stage}},
+                telemetry::Field{"recode.decompiler.output_status",
+                                 fallback_returned ? std::string{"failed"} : std::string{"unavailable"}},
+                telemetry::Field{"recode.result", fallback_returned ? std::string{"fallback"}
+                                                                      : std::string{"error"}},
+            };
+            span.event("decompiler.diagnostic", diagnostic_fields);
+            telemetry::log_required(severity, "decompiler", message, diagnostic_fields);
             return result;
         };
 
@@ -671,6 +1177,7 @@ public:
                 for (const auto& range : request.function.body.ranges()) {
                     if (range.end.offset == std::numeric_limits<std::uint64_t>::max()) {
                         span.fail("Candidate body range exceeds the native exclusive address bound");
+                        log_failure("candidate_body_address_overflow");
                         return std::unexpected(
                             core::Error::make(core::DiagnosticCode::invalid_argument,
                                               "Candidate body range is too close to the native address-space limit"));
@@ -685,10 +1192,30 @@ public:
             auto legacy_pcode = std::make_shared<ContractPcodeProvider>(
                 request.providers.pcode, provider_memory, provider_project, address_space, candidate_body_ranges,
                 candidate_instruction_starts);
-            const auto architecture =
-                request.providers.architecture && !request.providers.architecture->registers.empty()
-                    ? make_native_architecture(*request.providers.architecture)
-                    : default_native_architecture();
+            const bool provider_architecture_selected =
+                request.providers.architecture && !request.providers.architecture->registers.empty();
+            telemetry::Span architecture_prepare_span{"decompiler.architecture.prepare",
+                                                      telemetry::current_operation_id(),
+                                                      telemetry::SpanKind::internal, "decompiler"};
+            architecture_prepare_span.attribute("recode.function.address_hex",
+                                                  hex_offset(request.function.key.entry.offset));
+            architecture_prepare_span.attribute("recode.decompiler.architecture.source",
+                                                  provider_architecture_selected ? "provider" : "default_x86_64");
+            auto architecture = provider_architecture_selected
+                                    ? make_native_architecture(*request.providers.architecture)
+                                    : default_native_architecture();
+            architecture_prepare_span.attribute("recode.decompiler.architecture.name", architecture.name);
+            architecture_prepare_span.attribute("recode.decompiler.architecture.code_space", architecture.code_space);
+            architecture_prepare_span.attribute("recode.decompiler.architecture.data_space", architecture.data_space);
+            architecture_prepare_span.attribute("recode.decompiler.architecture.pointer_size",
+                                                  static_cast<std::int64_t>(architecture.pointer_size));
+            architecture_prepare_span.attribute("recode.decompiler.architecture.calling_convention",
+                                                  architecture.default_calling_convention);
+            architecture_prepare_span.attribute("recode.decompiler.architecture.space_count",
+                                                  static_cast<std::int64_t>(architecture.spaces.size()));
+            architecture_prepare_span.attribute("recode.decompiler.architecture.register_count",
+                                                  static_cast<std::int64_t>(architecture.registers.size()));
+            architecture_prepare_span.result(provider_architecture_selected ? "provider_selected" : "default_selected");
             recode::decompiler::ProviderContext native_context;
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
@@ -696,12 +1223,22 @@ public:
             const auto prototype_provider =
                 std::make_shared<QueryPrototypeProvider>(provider_project, address_space, request.function);
             native_context.prototypes = prototype_provider;
-            native_context.functions = std::make_shared<QueryFunctionProvider>(provider_project, request.function);
-            native_context.flow =
+            const auto function_provider =
+                std::make_shared<QueryFunctionProvider>(provider_project, request.function);
+            native_context.functions = function_provider;
+            const auto flow_provider =
                 std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function);
+            native_context.flow = flow_provider;
             // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
             // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
+            telemetry::Span architecture_initialize_span{"decompiler.architecture.initialize",
+                                                        telemetry::current_operation_id(),
+                                                        telemetry::SpanKind::internal, "decompiler"};
+            architecture_initialize_span.attribute("recode.decompiler.architecture.name", architecture.name);
+            architecture_initialize_span.attribute("recode.decompiler.architecture.selection",
+                                                   provider_architecture_selected ? "provider" : "default_x86_64");
             recode::decompiler::Decompiler native{architecture, std::move(native_context)};
+            architecture_initialize_span.result("initialized");
             const auto ranges = request.function.body.ranges();
             if (ranges.empty()) {
                 span.fail("Function body is empty");
@@ -729,13 +1266,147 @@ public:
                 native_function.instruction_starts = candidate_instruction_starts;
             }
             const auto result = native.decompile(native_function);
+            const PcodeProviderStatistics pcode_statistics = legacy_pcode->statistics();
+            const FunctionDiscoveryStatistics function_statistics = function_provider->statistics();
+            const FlowProviderStatistics flow_statistics = flow_provider->statistics();
+            const MemoryProviderStatistics memory_statistics = legacy_memory->statistics();
+            span.attribute("recode.decompiler.provider.decode_request_count",
+                           static_cast<std::int64_t>(pcode_statistics.decode_request_count));
+            span.attribute("recode.decompiler.provider.project_snapshot_hit_count",
+                           static_cast<std::int64_t>(pcode_statistics.project_snapshot_hit_count));
+            span.attribute("recode.decompiler.provider.project_snapshot_miss_count",
+                           static_cast<std::int64_t>(pcode_statistics.project_snapshot_miss_count));
+            span.attribute("recode.decompiler.provider.candidate_evidence_rejected_count",
+                           static_cast<std::int64_t>(pcode_statistics.candidate_evidence_rejected_count));
+            span.attribute("recode.decompiler.provider.memory_read_count",
+                           static_cast<std::int64_t>(pcode_statistics.memory_read_count));
+            span.attribute("recode.decompiler.provider.memory_read_failure_count",
+                           static_cast<std::int64_t>(pcode_statistics.memory_read_failure_count));
+            span.attribute("recode.decompiler.provider.decoder_fallback_count",
+                           static_cast<std::int64_t>(pcode_statistics.decoder_fallback_count));
+            span.attribute("recode.decompiler.provider.decoder_success_count",
+                           static_cast<std::int64_t>(pcode_statistics.decoder_success_count));
+            span.attribute("recode.decompiler.provider.decoder_failure_count",
+                           static_cast<std::int64_t>(pcode_statistics.decoder_failure_count));
+            span.attribute("recode.decompiler.provider.child_instruction_evidence_excluded_count",
+                           static_cast<std::int64_t>(function_statistics.instruction_evidence_excluded_count));
+            span.attribute("recode.decompiler.provider.indirect_target_skipped_count",
+                           static_cast<std::int64_t>(function_statistics.indirect_target_skipped_count));
+            span.attribute("recode.decompiler.provider.root_recursion_skipped_count",
+                           static_cast<std::int64_t>(function_statistics.root_recursion_skipped_count));
+            span.attribute("recode.decompiler.provider.child_function_missing_count",
+                           static_cast<std::int64_t>(function_statistics.child_function_missing_count));
+            span.attribute("recode.decompiler.provider.child_body_empty_count",
+                           static_cast<std::int64_t>(function_statistics.child_body_empty_count));
+            span.attribute("recode.decompiler.provider.conflicting_evidence_skipped_count",
+                           static_cast<std::int64_t>(function_statistics.conflicting_evidence_skipped_count));
+            span.attribute("recode.decompiler.provider.indirect_dispatcher_skipped_count",
+                           static_cast<std::int64_t>(function_statistics.indirect_dispatcher_skipped_count));
+            span.attribute("recode.decompiler.provider.duplicate_target_count",
+                           static_cast<std::int64_t>(function_statistics.duplicate_target_count));
+            span.attribute("recode.decompiler.provider.child_body_accepted_count",
+                           static_cast<std::int64_t>(function_statistics.child_body_accepted_count));
+            span.attribute("recode.decompiler.provider.unsafe_range_skipped_count",
+                           static_cast<std::int64_t>(function_statistics.unsafe_range_skipped_count));
+            span.attribute("recode.decompiler.provider.flow.direct_jump_candidate_count",
+                           static_cast<std::int64_t>(flow_statistics.direct_jump_candidate_count));
+            span.attribute("recode.decompiler.provider.flow.accepted_callreturn_override_count",
+                           static_cast<std::int64_t>(flow_statistics.accepted_override_count));
+            span.attribute("recode.decompiler.provider.flow.indirect_transfer_skipped_count",
+                           static_cast<std::int64_t>(flow_statistics.indirect_transfer_skipped_count));
+            span.attribute("recode.decompiler.provider.flow.missing_target_count",
+                           static_cast<std::int64_t>(flow_statistics.missing_target_count));
+            span.attribute("recode.decompiler.provider.flow.root_recursion_skipped_count",
+                           static_cast<std::int64_t>(flow_statistics.root_recursion_skipped_count));
+            span.attribute("recode.decompiler.provider.flow.unknown_function_target_count",
+                           static_cast<std::int64_t>(flow_statistics.unknown_function_target_count));
+            span.attribute("recode.decompiler.provider.memory.read_count",
+                           static_cast<std::int64_t>(memory_statistics.read_count));
+            span.attribute("recode.decompiler.provider.memory.requested_byte_count",
+                           static_cast<std::int64_t>(memory_statistics.requested_byte_count));
+            span.attribute("recode.decompiler.provider.memory.returned_byte_count",
+                           static_cast<std::int64_t>(memory_statistics.returned_byte_count));
+            span.attribute("recode.decompiler.provider.memory.failed_read_count",
+                           static_cast<std::int64_t>(memory_statistics.failed_read_count));
+            span.attribute("recode.decompiler.provider.memory.volatile_range_count",
+                           static_cast<std::int64_t>(memory_statistics.volatile_range_count));
+            span.attribute("recode.decompiler.provider.memory.volatile_byte_count",
+                           static_cast<std::int64_t>(memory_statistics.volatile_byte_count));
+            span.attribute("recode.decompiler.provider.source",
+                           pcode_statistics.decoder_fallback_count == 0U ? "project_snapshot"
+                           : pcode_statistics.project_snapshot_hit_count == 0U ? "shared_decoder"
+                                                                               : "mixed_project_and_decoder");
+            telemetry::Span prototype_capture_span{"decompiler.prototype.assumptions.capture",
+                                                   telemetry::current_operation_id(),
+                                                   telemetry::SpanKind::internal, "decompiler"};
+            prototype_capture_span.attribute("recode.function.address_hex",
+                                              hex_offset(request.function.key.entry.offset));
             const auto prototype_assumptions = prototype_provider->captured_prototype_assumptions();
             if (!prototype_assumptions) {
+                prototype_capture_span.attribute("recode.decompiler.prototype.capture_result", "conflicting_provider_answers");
+                prototype_capture_span.fail("Prototype assumptions changed during one immutable decompilation request");
                 span.fail("Prototype assumptions changed during one immutable decompilation request");
                 log_failure("prototype_assumption_conflict");
                 return std::unexpected(prototype_assumptions.error());
             }
+            std::uint64_t supplied_prototype_count{};
+            std::uint64_t root_prototype_count{};
+            std::uint64_t callee_prototype_count{};
+            std::uint64_t prototype_parameter_count{};
+            std::uint64_t split_parameter_storage_count{};
+            std::uint64_t no_return_prototype_count{};
+            std::uint64_t inline_prototype_count{};
+            std::uint64_t variadic_prototype_count{};
+            std::string root_calling_convention{"unavailable"};
+            for (const auto& assumption : *prototype_assumptions) {
+                const bool is_root = assumption.function_address.space == request.function.key.entry.space &&
+                                     assumption.function_address.offset == request.function.key.entry.offset;
+                if (is_root)
+                    ++root_prototype_count;
+                else
+                    ++callee_prototype_count;
+                if (!assumption.prototype)
+                    continue;
+                ++supplied_prototype_count;
+                prototype_parameter_count += assumption.prototype->parameters.size();
+                split_parameter_storage_count += static_cast<std::uint64_t>(std::ranges::count_if(
+                    assumption.prototype->parameters, [](const auto& parameter) {
+                        return parameter.storage_pieces.size() > 1U;
+                    }));
+                no_return_prototype_count += static_cast<std::uint64_t>(assumption.prototype->no_return);
+                inline_prototype_count += static_cast<std::uint64_t>(assumption.prototype->inline_function);
+                variadic_prototype_count += static_cast<std::uint64_t>(assumption.prototype->variadic);
+                if (is_root)
+                    root_calling_convention = assumption.prototype->calling_convention.substr(0, 128);
+            }
+            prototype_capture_span.attribute("recode.decompiler.prototype.query_count",
+                                             static_cast<std::int64_t>(prototype_assumptions->size()));
+            prototype_capture_span.attribute("recode.decompiler.prototype.supplied_count",
+                                             static_cast<std::int64_t>(supplied_prototype_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.root_query_count",
+                                             static_cast<std::int64_t>(root_prototype_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.callee_query_count",
+                                             static_cast<std::int64_t>(callee_prototype_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.parameter_count",
+                                             static_cast<std::int64_t>(prototype_parameter_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.split_storage_parameter_count",
+                                             static_cast<std::int64_t>(split_parameter_storage_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.no_return_count",
+                                             static_cast<std::int64_t>(no_return_prototype_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.inline_count",
+                                             static_cast<std::int64_t>(inline_prototype_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.variadic_count",
+                                             static_cast<std::int64_t>(variadic_prototype_count));
+            prototype_capture_span.attribute("recode.decompiler.prototype.root_calling_convention",
+                                             root_calling_convention);
+            prototype_capture_span.result("captured");
             core::Decompilation decompilation;
+            {
+            telemetry::Span materialize_span{"decompiler.result_materialize", telemetry::current_operation_id(),
+                                              telemetry::SpanKind::internal, "decompiler"};
+            materialize_span.attribute("recode.function.address_hex", hex_offset(request.function.key.entry.offset));
+            materialize_span.attribute("recode.decompiler.native_instruction_count",
+                                       static_cast<std::int64_t>(result.raw_instructions.size()));
             decompilation.function = request.function.key;
             decompilation.body_hypothesis = request.body_hypothesis;
             decompilation.prototype_assumptions = *prototype_assumptions;
@@ -748,89 +1419,224 @@ public:
                 decompilation.control_flow_text = result.control_flow;
             // Retain the exact decoded snapshots fed to native Translate. The project listing can contain older
             // rows without provider Low P-Code and can cover gaps between candidate body ranges.
-            for (const auto& instruction : result.raw_instructions) {
-                const core::Address address{request.function.key.entry.space, instruction.address};
-                decompilation.raw_instructions.push_back(core::materialize_decoded_instruction(instruction, address));
+            {
+                telemetry::Span raw_instruction_span{"decompiler.materialize.raw_instructions",
+                                                     telemetry::current_operation_id(),
+                                                     telemetry::SpanKind::internal, "decompiler"};
+                std::uint64_t instruction_byte_count{};
+                std::uint64_t provider_pcode_operation_count{};
+                for (const auto& instruction : result.raw_instructions) {
+                    const core::Address address{request.function.key.entry.space, instruction.address};
+                    decompilation.raw_instructions.push_back(
+                        core::materialize_decoded_instruction(instruction, address));
+                    instruction_byte_count += instruction.length;
+                    provider_pcode_operation_count += instruction.pcode.size();
+                }
+                raw_instruction_span.attribute("recode.decompiler.input_instruction_count",
+                                               static_cast<std::int64_t>(result.raw_instructions.size()));
+                raw_instruction_span.attribute("recode.decompiler.output_instruction_count",
+                                               static_cast<std::int64_t>(decompilation.raw_instructions.size()));
+                raw_instruction_span.attribute("recode.decompiler.instruction_byte_count",
+                                               static_cast<std::int64_t>(instruction_byte_count));
+                raw_instruction_span.attribute("recode.decompiler.provider_pcode_operation_count",
+                                               static_cast<std::int64_t>(provider_pcode_operation_count));
+                raw_instruction_span.result("complete");
             }
-            for (const auto& node : result.clang_nodes) {
-                core::DecompilationMarkupNode snapshot;
-                snapshot.id = node.id;
-                snapshot.element = node.element;
-                snapshot.content = node.content;
-                snapshot.selectable = node.selectable;
-                snapshot.parent_id = node.parent_id;
-                snapshot.statement_id = node.statement_id;
-                snapshot.varnode_ref = node.varnode_ref;
-                snapshot.field_offset = node.field_offset;
-                snapshot.primary_operation_ref = node.primary_operation_ref;
-                snapshot.operation_refs = node.operation_refs;
-                snapshot.originating_addresses = node.originating_addresses;
-                decompilation.markup_nodes.push_back(std::move(snapshot));
+            {
+                telemetry::Span markup_node_span{"decompiler.materialize.markup_nodes",
+                                                 telemetry::current_operation_id(),
+                                                 telemetry::SpanKind::internal, "decompiler"};
+                for (const auto& node : result.clang_nodes) {
+                    core::DecompilationMarkupNode snapshot;
+                    snapshot.id = node.id;
+                    snapshot.element = node.element;
+                    snapshot.content = node.content;
+                    snapshot.selectable = node.selectable;
+                    snapshot.parent_id = node.parent_id;
+                    snapshot.statement_id = node.statement_id;
+                    snapshot.varnode_ref = node.varnode_ref;
+                    snapshot.field_offset = node.field_offset;
+                    snapshot.primary_operation_ref = node.primary_operation_ref;
+                    snapshot.operation_refs = node.operation_refs;
+                    snapshot.originating_addresses = node.originating_addresses;
+                    decompilation.markup_nodes.push_back(std::move(snapshot));
+                }
+                markup_node_span.attribute("recode.decompiler.input_markup_node_count",
+                                           static_cast<std::int64_t>(result.clang_nodes.size()));
+                markup_node_span.attribute("recode.decompiler.output_markup_node_count",
+                                           static_cast<std::int64_t>(decompilation.markup_nodes.size()));
+                markup_node_span.result("complete");
             }
-            for (const auto& varnode : result.varnode_provenance) {
-                decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
-                    varnode.create_index,
-                    varnode.space,
-                    varnode.offset,
-                    varnode.size,
-                    varnode.defining_op,
-                    varnode.high_variable_name,
-                    varnode.clang_node_ids,
-                    varnode.referenced_operation,
-                });
-            }
-            for (const auto& operation : result.pcode_provenance) {
-                core::DecompilationPcodeOperationProvenance snapshot{
-                    operation.sequence,       operation.opcode,
-                    operation.opcode_value,   operation.address_space,
-                    operation.address,        operation.output_varnode,
-                    operation.input_varnodes, operation.clang_node_ids,
-                    operation.parent_block,   {},
-                    operation.memory_space,
-                };
-                snapshot.phi_inputs.reserve(operation.phi_inputs.size());
-                for (const auto& phi_input : operation.phi_inputs)
-                    snapshot.phi_inputs.push_back(core::DecompilationPhiInputProvenance{
-                        phi_input.operand_ordinal,
-                        phi_input.predecessor_block,
-                        phi_input.predecessor_outgoing_ordinal,
-                        phi_input.incoming_ordinal,
+            {
+                telemetry::Span provenance_span{"decompiler.materialize.provenance",
+                                                telemetry::current_operation_id(),
+                                                telemetry::SpanKind::internal, "decompiler"};
+                std::uint64_t phi_input_count{};
+                std::uint64_t operation_input_reference_count{};
+                for (const auto& varnode : result.varnode_provenance) {
+                    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+                        varnode.create_index,
+                        varnode.space,
+                        varnode.offset,
+                        varnode.size,
+                        varnode.defining_op,
+                        varnode.high_variable_name,
+                        varnode.clang_node_ids,
+                        varnode.referenced_operation,
                     });
-                decompilation.pcode_provenance.push_back(std::move(snapshot));
+                }
+                for (const auto& operation : result.pcode_provenance) {
+                    core::DecompilationPcodeOperationProvenance snapshot{
+                        operation.sequence,       operation.opcode,
+                        operation.opcode_value,   operation.address_space,
+                        operation.address,        operation.output_varnode,
+                        operation.input_varnodes, operation.clang_node_ids,
+                        operation.parent_block,   {},
+                        operation.memory_space,
+                    };
+                    snapshot.phi_inputs.reserve(operation.phi_inputs.size());
+                    phi_input_count += operation.phi_inputs.size();
+                    operation_input_reference_count += operation.input_varnodes.size();
+                    for (const auto& phi_input : operation.phi_inputs)
+                        snapshot.phi_inputs.push_back(core::DecompilationPhiInputProvenance{
+                            phi_input.operand_ordinal,
+                            phi_input.predecessor_block,
+                            phi_input.predecessor_outgoing_ordinal,
+                            phi_input.incoming_ordinal,
+                        });
+                    decompilation.pcode_provenance.push_back(std::move(snapshot));
+                }
+                provenance_span.attribute("recode.decompiler.input_varnode_provenance_count",
+                                          static_cast<std::int64_t>(result.varnode_provenance.size()));
+                provenance_span.attribute("recode.decompiler.output_varnode_provenance_count",
+                                          static_cast<std::int64_t>(decompilation.varnode_provenance.size()));
+                provenance_span.attribute("recode.decompiler.input_pcode_provenance_count",
+                                          static_cast<std::int64_t>(result.pcode_provenance.size()));
+                provenance_span.attribute("recode.decompiler.output_pcode_provenance_count",
+                                          static_cast<std::int64_t>(decompilation.pcode_provenance.size()));
+                provenance_span.attribute("recode.decompiler.provenance.operation_input_reference_count",
+                                          static_cast<std::int64_t>(operation_input_reference_count));
+                provenance_span.attribute("recode.decompiler.provenance.phi_input_count",
+                                          static_cast<std::int64_t>(phi_input_count));
+                provenance_span.result("complete");
             }
-            for (const auto& block : result.high_control_flow_blocks) {
-                decompilation.high_control_flow_blocks.push_back(
-                    core::DecompilationHighControlFlowBlock{block.id, block.address_space, block.entry_address});
+            {
+                telemetry::Span cfg_span{"decompiler.materialize.high_cfg", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "decompiler"};
+                std::uint64_t back_edge_count{};
+                std::uint64_t goto_edge_count{};
+                std::uint64_t irreducible_edge_count{};
+                std::uint64_t switch_default_edge_count{};
+                for (const auto& block : result.high_control_flow_blocks) {
+                    decompilation.high_control_flow_blocks.push_back(
+                        core::DecompilationHighControlFlowBlock{block.id, block.address_space, block.entry_address});
+                }
+                for (const auto& edge : result.high_control_flow_edges) {
+                    back_edge_count += static_cast<std::uint64_t>(edge.back_edge);
+                    goto_edge_count += static_cast<std::uint64_t>(edge.goto_edge);
+                    irreducible_edge_count += static_cast<std::uint64_t>(edge.irreducible);
+                    switch_default_edge_count += static_cast<std::uint64_t>(edge.default_switch);
+                    decompilation.high_control_flow_edges.push_back(core::DecompilationHighControlFlowEdge{
+                        edge.source_block,
+                        edge.target_block,
+                        edge.outgoing_ordinal,
+                        edge.incoming_ordinal,
+                        edge.back_edge,
+                        edge.loop_edge,
+                        edge.irreducible,
+                        edge.goto_edge,
+                        edge.loop_exit,
+                        edge.default_switch,
+                        edge.condition_state,
+                        edge.branch_condition_value,
+                        edge.native_true_edge,
+                        edge.condition_boolean_flip,
+                        edge.fallthrough_when_true,
+                    });
+                }
+                cfg_span.attribute("recode.decompiler.cfg.input_block_count",
+                                   static_cast<std::int64_t>(result.high_control_flow_blocks.size()));
+                cfg_span.attribute("recode.decompiler.cfg.output_block_count",
+                                   static_cast<std::int64_t>(decompilation.high_control_flow_blocks.size()));
+                cfg_span.attribute("recode.decompiler.cfg.input_edge_count",
+                                   static_cast<std::int64_t>(result.high_control_flow_edges.size()));
+                cfg_span.attribute("recode.decompiler.cfg.output_edge_count",
+                                   static_cast<std::int64_t>(decompilation.high_control_flow_edges.size()));
+                cfg_span.attribute("recode.decompiler.cfg.back_edge_count", static_cast<std::int64_t>(back_edge_count));
+                cfg_span.attribute("recode.decompiler.cfg.goto_edge_count", static_cast<std::int64_t>(goto_edge_count));
+                cfg_span.attribute("recode.decompiler.cfg.irreducible_edge_count",
+                                   static_cast<std::int64_t>(irreducible_edge_count));
+                cfg_span.attribute("recode.decompiler.cfg.switch_default_edge_count",
+                                   static_cast<std::int64_t>(switch_default_edge_count));
+                cfg_span.result("complete");
             }
-            for (const auto& edge : result.high_control_flow_edges) {
-                decompilation.high_control_flow_edges.push_back(core::DecompilationHighControlFlowEdge{
-                    edge.source_block,
-                    edge.target_block,
-                    edge.outgoing_ordinal,
-                    edge.incoming_ordinal,
-                    edge.back_edge,
-                    edge.loop_edge,
-                    edge.irreducible,
-                    edge.goto_edge,
-                    edge.loop_exit,
-                    edge.default_switch,
-                    edge.condition_state,
-                    edge.branch_condition_value,
-                    edge.native_true_edge,
-                    edge.condition_boolean_flip,
-                    edge.fallthrough_when_true,
-                });
+            {
+                telemetry::Span instruction_map_span{"decompiler.materialize.instruction_provenance",
+                                                     telemetry::current_operation_id(),
+                                                     telemetry::SpanKind::internal, "decompiler"};
+                std::uint64_t exact_operation_link_count{};
+                std::uint64_t exact_markup_link_count{};
+                std::array<std::uint64_t, 3> debug_mapping_kinds{};
+                for (const auto& instruction : result.instruction_provenance) {
+                    exact_operation_link_count += instruction.pcode_operations.size();
+                    exact_markup_link_count += instruction.clang_node_ids.size();
+                    decompilation.instruction_provenance.push_back(core::DecompilationInstructionProvenance{
+                        instruction.address_space,
+                        instruction.address,
+                        instruction.length,
+                        instruction.pcode_operations,
+                        instruction.clang_node_ids,
+                    });
+                }
+                decompilation.debug_instruction_mappings = result.debug_instruction_mappings;
+                for (const auto& mapping : decompilation.debug_instruction_mappings)
+                    ++debug_mapping_kinds.at(static_cast<std::size_t>(mapping.kind));
+                instruction_map_span.attribute("recode.decompiler.input_instruction_provenance_count",
+                                               static_cast<std::int64_t>(result.instruction_provenance.size()));
+                instruction_map_span.attribute("recode.decompiler.output_instruction_provenance_count",
+                                               static_cast<std::int64_t>(decompilation.instruction_provenance.size()));
+                instruction_map_span.attribute("recode.decompiler.provenance.exact_operation_link_count",
+                                               static_cast<std::int64_t>(exact_operation_link_count));
+                instruction_map_span.attribute("recode.decompiler.provenance.exact_markup_link_count",
+                                               static_cast<std::int64_t>(exact_markup_link_count));
+                instruction_map_span.attribute("recode.decompiler.input_debug_mapping_count",
+                                               static_cast<std::int64_t>(result.debug_instruction_mappings.size()));
+                instruction_map_span.attribute("recode.decompiler.debug_mapping.semantic_count",
+                                               static_cast<std::int64_t>(debug_mapping_kinds[0]));
+                instruction_map_span.attribute("recode.decompiler.debug_mapping.data_flow_count",
+                                               static_cast<std::int64_t>(debug_mapping_kinds[1]));
+                instruction_map_span.attribute("recode.decompiler.debug_mapping.coverage_count",
+                                               static_cast<std::int64_t>(debug_mapping_kinds[2]));
+                instruction_map_span.result("complete");
             }
-            for (const auto& instruction : result.instruction_provenance) {
-                decompilation.instruction_provenance.push_back(core::DecompilationInstructionProvenance{
-                    instruction.address_space,
-                    instruction.address,
-                    instruction.length,
-                    instruction.pcode_operations,
-                    instruction.clang_node_ids,
-                });
+            decompilation.output_warning_record_count = result.output_warning_record_count;
+            decompilation.output_warning_comment_count = result.output_warning_comment_count;
+            decompilation.output_error_count = result.output_error_count;
+            decompilation.warning_capture_failure_count = result.warning_capture_failure_count;
+            decompilation.duplicate_warning_comment_count = result.duplicate_warning_comment_count;
+            decompilation.rendered_warning_comment_count = result.rendered_warning_comment_count;
+            decompilation.diagnostic_reconciliation_mismatch_count =
+                result.diagnostic_reconciliation_mismatch_count;
+            materialize_span.attribute("recode.decompiler.output_warning_record_count",
+                                       static_cast<std::int64_t>(decompilation.output_warning_record_count));
+            materialize_span.attribute("recode.decompiler.output_warning_comment_count",
+                                       static_cast<std::int64_t>(decompilation.output_warning_comment_count));
+            materialize_span.attribute("recode.decompiler.output_error_count",
+                                       static_cast<std::int64_t>(decompilation.output_error_count));
+            materialize_span.attribute("recode.decompiler.warning_capture_failure_count",
+                                       static_cast<std::int64_t>(decompilation.warning_capture_failure_count));
+            materialize_span.attribute("recode.decompiler.rendered_warning_comment_count",
+                                       static_cast<std::int64_t>(decompilation.rendered_warning_comment_count));
+            materialize_span.attribute("recode.decompiler.diagnostic_reconciliation_mismatch_count",
+                                       static_cast<std::int64_t>(decompilation.diagnostic_reconciliation_mismatch_count));
+            materialize_span.attribute("recode.decompiler.instruction_count",
+                                       static_cast<std::int64_t>(decompilation.raw_instructions.size()));
+            materialize_span.result(decompilation.diagnostic_reconciliation_mismatch_count != 0U
+                                        ? "completed_with_telemetry_mismatch"
+                                        : decompilation.output_error_count != 0U ? "completed_with_output_errors"
+                                        : decompilation.output_warning_comment_count != 0U ? "completed_with_warnings"
+                                                                                           : "complete");
             }
-            decompilation.debug_instruction_mappings = result.debug_instruction_mappings;
             span.attribute("recode.decompiler.raw_instruction_count",
                            static_cast<std::int64_t>(decompilation.raw_instructions.size()));
             span.attribute("recode.decompiler.high_pcode_bytes",
@@ -840,7 +1646,22 @@ public:
             span.attribute("recode.decompiler.pcode_operation_count",
                            static_cast<std::int64_t>(decompilation.pcode_provenance.size()));
             span.attribute("recode.decompiler.output_bytes", static_cast<std::int64_t>(decompilation.c_source.size()));
-            span.result("ok");
+            span.attribute("recode.decompiler.output_warning_record_count",
+                           static_cast<std::int64_t>(decompilation.output_warning_record_count));
+            span.attribute("recode.decompiler.output_warning_comment_count",
+                           static_cast<std::int64_t>(decompilation.output_warning_comment_count));
+            span.attribute("recode.decompiler.output_error_count",
+                           static_cast<std::int64_t>(decompilation.output_error_count));
+            span.attribute("recode.decompiler.rendered_warning_comment_count",
+                           static_cast<std::int64_t>(decompilation.rendered_warning_comment_count));
+            span.attribute("recode.decompiler.has_output_warning",
+                           decompilation.rendered_warning_comment_count != 0U);
+            span.attribute("recode.decompiler.has_output_error", decompilation.output_error_count != 0U);
+            span.result(decompilation.diagnostic_reconciliation_mismatch_count != 0U
+                            ? "completed_with_telemetry_mismatch"
+                            : decompilation.output_error_count != 0U ? "completed_with_output_errors"
+                            : decompilation.output_warning_comment_count != 0U ? "completed_with_warnings"
+                                                                               : "complete");
             telemetry::log(
                 telemetry::Severity::debug, "decompiler", "Decompilation completed",
                 std::array{telemetry::Field{"recode.function.id", function_id},
@@ -850,36 +1671,55 @@ public:
                            telemetry::Field{"recode.decompiler.pcode_operation_count",
                                             static_cast<std::int64_t>(decompilation.pcode_provenance.size())},
                            telemetry::Field{"recode.decompiler.output_bytes",
-                                            static_cast<std::int64_t>(decompilation.c_source.size())}});
+                                            static_cast<std::int64_t>(decompilation.c_source.size())},
+                           telemetry::Field{"recode.decompiler.output_warning_comment_count",
+                                            static_cast<std::int64_t>(decompilation.output_warning_comment_count)},
+                           telemetry::Field{"recode.decompiler.output_error_count",
+                                            static_cast<std::int64_t>(decompilation.output_error_count)}});
             return decompilation;
         } catch (const ghidra::DecoderError& error) {
             return fallback_after_native_failure(std::string("Native decompiler decoder failure: ") + error.explain,
-                                                 "decoder");
+                                                 "decoder", "DecoderError");
         } catch (const ghidra::LowlevelError& error) {
             return fallback_after_native_failure(std::string("Native decompiler failure: ") + error.explain,
-                                                 "native_analysis");
+                                                 "native_analysis", "LowlevelError");
         } catch (const std::exception& error) {
             return fallback_after_native_failure(std::string("Native decompiler range recovery used: ") + error.what(),
-                                                 "exception");
+                                                 "exception", "std::exception");
         } catch (...) {
             return fallback_after_native_failure(
-                "Native decompiler range recovery used after an unknown native exception", "unknown");
+                "Native decompiler range recovery used after an unknown native exception", "unknown", "unknown");
         }
     }
 
 private:
     /// Builds or reuses the immutable type index matching the current project revision.
     [[nodiscard]] std::shared_ptr<const ProjectTypeSnapshot> project_type_snapshot() const {
-        if (!query_)
+        telemetry::Span snapshot_span{"decompiler.provider.types.snapshot", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "decompiler"};
+        snapshot_span.attribute("recode.decompiler.provider.types.available", query_ != nullptr);
+        if (!query_) {
+            snapshot_span.result("provider_unavailable");
             return {};
+        }
         std::scoped_lock lock(type_snapshot_mutex_);
+        std::uint64_t revision_retry_count{};
         for (;;) {
             const auto revision = query_->current_revision().value;
-            if (type_snapshot_ && type_snapshot_revision_ == revision)
+            if (type_snapshot_ && type_snapshot_revision_ == revision) {
+                snapshot_span.attribute("recode.decompiler.provider.types.source", "revision_cache");
+                snapshot_span.attribute("recode.decompiler.provider.types.type_count",
+                                        static_cast<std::int64_t>(type_snapshot_->by_id.size()));
+                snapshot_span.attribute("recode.decompiler.provider.types.revision_retry_count",
+                                        static_cast<std::int64_t>(revision_retry_count));
+                snapshot_span.result("cache_hit");
                 return type_snapshot_;
+            }
             const auto descriptors = query_->data_types();
-            if (query_->current_revision().value != revision)
+            if (query_->current_revision().value != revision) {
+                ++revision_retry_count;
                 continue;
+            }
             auto snapshot = std::make_shared<ProjectTypeSnapshot>();
             for (auto type : descriptors) {
                 snapshot->id_by_name.try_emplace(type.name, type.id);
@@ -887,6 +1727,12 @@ private:
             }
             type_snapshot_revision_ = revision;
             type_snapshot_ = std::move(snapshot);
+            snapshot_span.attribute("recode.decompiler.provider.types.source", "project_revision_snapshot");
+            snapshot_span.attribute("recode.decompiler.provider.types.type_count",
+                                    static_cast<std::int64_t>(type_snapshot_->by_id.size()));
+            snapshot_span.attribute("recode.decompiler.provider.types.revision_retry_count",
+                                    static_cast<std::int64_t>(revision_retry_count));
+            snapshot_span.result("rebuilt");
             return type_snapshot_;
         }
     }

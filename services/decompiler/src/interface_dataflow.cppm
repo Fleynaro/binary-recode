@@ -1607,6 +1607,16 @@ class PcodeOpBank {
     void clearCodeLists(void);            ///< Clear all op-code specific lists
 public:
     void clear(void); ///< Clear all PcodeOps from \b this container
+    /// Returns the number of all retained PcodeOps without traversing the sequence tree.
+    /// @return All live and dead PcodeOps still owned by this bank.
+    [[nodiscard]] std::size_t numAllOps(void) const {
+        return optree.size();
+    }
+    /// Returns the number of PcodeOps currently linked into the executable control-flow graph.
+    /// @return The alive PcodeOp count.
+    [[nodiscard]] std::size_t numAliveOps(void) const {
+        return alivelist.size();
+    }
     PcodeOpBank(void) {
         uniqid = 0;
     } ///< Constructor
@@ -4382,6 +4392,11 @@ public:
     void gatherSymbols(const EntryMap* rangemap); ///< Add Symbol information as hints to the collection
     void gatherVarnodes(const Funcdata& fd);      ///< Add stack Varnodes as hints to the collection
     void gatherOpen(const Funcdata& fd);          ///< Add pointer references as hints to the collection
+    /// Returns the gathered range-hint count for aggregate stack-mapping telemetry.
+    /// @return Number of candidate stack ranges collected before symbol reconstruction.
+    [[nodiscard]] std::size_t hintCount(void) const {
+        return maplist.size();
+    }
     RangeHint* next(void) {
         return *iter;
     } ///< Get the current RangeHint in the collection
@@ -4413,7 +4428,11 @@ class ScopeLocal : public ScopeInternal {
     bool openParamRefs;      ///< True if we have seen references into the stack region reserved for parameters
     bool adjustFit(RangeHint& a) const;   ///< Make the given RangeHint fit in the current Symbol map
     void createEntry(const RangeHint& a); ///< Create a Symbol entry corresponding to the given (fitted) RangeHint
-    bool restructure(MapState& state);    ///< Merge hints into a formal Symbol layout of the address space
+    /// Merge hints into a formal Symbol layout and count successful local entries.
+    /// @param state Collected range hints being reconciled against stack storage.
+    /// @param created_entry_count Receives the number of mapped symbols created by this pass.
+    /// @return Whether some overlapping variable ranges could not be reconciled.
+    bool restructure(MapState& state, std::uint64_t& created_entry_count);
     void markUnaliased(const vector<uintb>& alias);        ///< Mark all local symbols for which there are no aliases
     void fakeInputSymbols(void);                           ///< Make sure all stack inputs have an associated Symbol
     void addRecommendName(Symbol* sym);                    ///< Convert the given symbol to a name recommendation

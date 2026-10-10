@@ -52,6 +52,148 @@ import std;
 
 export namespace recode::runtime::telemetry {
 
+/// Tracks required ERROR emission within one synchronous boundary to prevent duplicate propagation logs.
+class RequiredErrorCaptureScope final {
+public:
+    /// Installs a zero-allocation error counter on the current thread.
+    RequiredErrorCaptureScope();
+
+    /// Restores the enclosing error counter without changing the observed total.
+    ~RequiredErrorCaptureScope();
+
+    /// Prevents one error capture from being shared across unrelated stack lifetimes.
+    RequiredErrorCaptureScope(const RequiredErrorCaptureScope&) = delete;
+
+    /// Prevents assignment from detaching a nested error capture.
+    RequiredErrorCaptureScope& operator=(const RequiredErrorCaptureScope&) = delete;
+
+    /// Reports whether a nested boundary already emitted a mandatory ERROR record.
+    /// @return Whether any required error was observed before the owning boundary caught the failure.
+    [[nodiscard]] bool observed() const noexcept;
+
+    /// Counts a mandatory ERROR record before provider availability or severity filters are checked.
+    void record() noexcept;
+
+private:
+    /// Enclosing counter restored when nested native operations leave.
+    RequiredErrorCaptureScope* previous_{};
+    /// Number of required ERROR paths encountered in this scope.
+    std::uint64_t count_{};
+};
+
+/// Retains a mandatory structured log record observed during a synchronous diagnostics contract test.
+struct CapturedDiagnosticLog final {
+    /// Severity selected by the diagnostic call site.
+    Severity severity{Severity::info};
+    /// Bounded component owning the diagnostic.
+    std::string component;
+    /// Human-readable log body after the standard body-size limit is applied.
+    std::string message;
+    /// Structured diagnostic fields forwarded to the logging provider.
+    std::vector<Field> fields;
+};
+
+/// Retains a typed diagnostic event observed during a synchronous telemetry contract test.
+struct CapturedDiagnosticEvent final {
+    /// Event name attached to the active span.
+    std::string name;
+    /// Typed fields attached to that event.
+    std::vector<Field> fields;
+};
+
+/// Retains one finished span for deterministic instrumentation contract tests.
+struct CapturedSpanRecord final {
+    /// Name of the completed span.
+    std::string name;
+    /// Bounded result category set by the caller or inferred during unwinding.
+    std::string outcome;
+    /// Monotonic wall-clock duration in milliseconds.
+    double duration_ms{};
+    /// Decompiler, function, result, and error attributes retained under a fixed per-span cap.
+    std::vector<Field> attributes;
+};
+
+/// Captures bounded span records for deterministic tests on this thread and propagated queued work.
+class SpanCaptureScope final {
+public:
+    /// Installs a new capture and restores the enclosing capture when destroyed.
+    SpanCaptureScope();
+
+    /// Restores the previous capture without changing records already observed.
+    ~SpanCaptureScope();
+
+    /// Prevents one capture buffer from being shared across unrelated stack lifetimes.
+    SpanCaptureScope(const SpanCaptureScope&) = delete;
+
+    /// Prevents reassignment from detaching a live capture out of stack order.
+    SpanCaptureScope& operator=(const SpanCaptureScope&) = delete;
+
+    /// Returns completed spans retained before the global capture limit was reached.
+    /// @return Ordered bounded span records captured before the owning operation completes.
+    [[nodiscard]] const std::vector<CapturedSpanRecord>& spans() const noexcept;
+
+    /// Returns the number of span records omitted after reaching the global cap.
+    /// @return Omitted record count, saturated at the size type limit.
+    [[nodiscard]] std::size_t truncated_span_count() const noexcept;
+
+    /// Retains one span and its already bounded decompiler-oriented attributes.
+    /// @param name Stable instrumentation span name.
+    /// @param outcome Normalized span result category.
+    /// @param duration_ms Wall-clock duration measured by the owning span state.
+    /// @param attributes Bounded attributes recorded by the span.
+    void capture_span(std::string_view name, std::string_view outcome, double duration_ms,
+                      std::span<const Field> attributes) noexcept;
+
+private:
+    /// Enclosing capture buffer restored when this test scope leaves.
+    std::shared_ptr<void> previous_state_;
+    /// Shared bounded buffer retained by operation snapshots created inside this scope.
+    std::shared_ptr<void> state_;
+};
+
+/// Captures mandatory logs and typed events on this thread and propagated queued work for deterministic tests.
+class DiagnosticCaptureScope final {
+public:
+    /// Installs this capture until it leaves scope and attaches it to snapshots created in that scope.
+    DiagnosticCaptureScope();
+
+    /// Restores the previous capture without affecting other threads.
+    ~DiagnosticCaptureScope();
+
+    /// Prevents one capture buffer from being shared across unrelated stack lifetimes.
+    DiagnosticCaptureScope(const DiagnosticCaptureScope&) = delete;
+
+    /// Prevents assignment from detaching a capture scope out of stack order.
+    DiagnosticCaptureScope& operator=(const DiagnosticCaptureScope&) = delete;
+
+    /// Returns required logs observed before the caller joins operations using this capture.
+    /// @return Ordered mandatory logs, including severity, body, and typed attributes.
+    [[nodiscard]] const std::vector<CapturedDiagnosticLog>& logs() const noexcept;
+
+    /// Returns typed events observed before the caller joins operations using this capture.
+    /// @return Ordered span events with their event names and typed attributes.
+    [[nodiscard]] const std::vector<CapturedDiagnosticEvent>& span_events() const noexcept;
+
+    /// Retains one mandatory diagnostic log for the active contract-test scope.
+    /// @param severity Severity assigned by the required diagnostic path.
+    /// @param component Owning component name.
+    /// @param message Human-readable body emitted by the diagnostic path.
+    /// @param fields Structured fields emitted with the body.
+    void capture_log(Severity severity, std::string_view component, std::string_view message,
+                     std::span<const Field> fields);
+
+    /// Retains a typed event for the active contract-test scope.
+    /// @param name Event name emitted on a real active span.
+    /// @param fields Structured event attributes.
+    void capture_span_event(std::string_view name, std::span<const Field> fields);
+
+private:
+    /// Enclosing capture buffer restored when this test scope leaves.
+    std::shared_ptr<void> previous_state_;
+    /// Shared capture buffer retained by operation snapshots created in this scope.
+    std::shared_ptr<void> state_;
+};
+
 /// Pairs a propagated context with bounded diagnostics about incoming identity metadata.
 struct ContextExtraction;
 
@@ -97,6 +239,10 @@ private:
     std::shared_ptr<void> context_;
     /// Logical operation identity propagated across runtime boundaries.
     core::OperationId operation_id_;
+    /// Test-only required-diagnostic buffer captured with the current operation, when enabled.
+    std::shared_ptr<void> diagnostic_capture_context_;
+    /// Test-only span buffer captured with the current operation, when enabled.
+    std::shared_ptr<void> span_capture_context_;
 };
 
 /// Explains how inbound W3C trace metadata was handled without retaining header values.
@@ -258,6 +404,10 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
 /// Flushes and shuts down configured exporters before process exit.
 void shutdown() noexcept;
 
+/// Returns the configured minimum restart-amplification ratio for mandatory decompiler WARN records.
+/// @return A finite threshold from 1.0 through 1000.0, or zero when threshold warnings are disabled.
+[[nodiscard]] double decompiler_restart_amplification_threshold() noexcept;
+
 /// Creates a fresh opaque operation ID suitable for correlation across processes.
 [[nodiscard]] core::OperationId make_operation_id();
 
@@ -305,6 +455,14 @@ void shutdown() noexcept;
 /// @param fields Structured fields to serialize or attach to the record.
 void log(Severity severity, std::string_view component, std::string_view message,
          std::span<const Field> fields = {}) noexcept;
+
+/// Emits a structured diagnostic even when ordinary component logging is filtered.
+/// @param severity Severity assigned to a user-visible warning or terminal failure.
+/// @param component Telemetry component name used for attribution.
+/// @param message Exact readable diagnostic text that should remain discoverable.
+/// @param fields Structured diagnostic identity and bounded contextual details.
+void log_required(Severity severity, std::string_view component, std::string_view message,
+                 std::span<const Field> fields = {}) noexcept;
 
 /// Emits a structured domain/infrastructure diagnostic without presenting it as a thrown exception.
 /// @param severity Severity appropriate for the operation result category.
@@ -517,7 +675,7 @@ struct State {
     /// Guards one-time initialization of telemetry providers and log filtering.
     std::once_flag initialize_once;
     /// Mutex that protects the associated mutable state from concurrent access.
-    std::mutex mutex;
+    mutable std::mutex mutex;
     /// OpenTelemetry SDK provider that creates tracing resources and spans.
     std::shared_ptr<otel::sdk::trace::TracerProvider> tracer_provider;
     /// OpenTelemetry SDK provider that creates structured loggers.
@@ -534,14 +692,28 @@ struct State {
     otel::nostd::shared_ptr<otel::metrics::Meter> meter;
     /// Counts completed runtime spans by normalized bounded result category.
     otel::nostd::unique_ptr<otel::metrics::Counter<std::uint64_t>> operations_completed;
+    /// Counts completed top-level native function runs by bounded result category.
+    otel::nostd::unique_ptr<otel::metrics::Counter<std::uint64_t>> decompiler_functions_completed;
     /// Measures instrumented runtime span duration in milliseconds.
     otel::nostd::unique_ptr<otel::metrics::Histogram<double>> operation_duration;
+    /// Measures top-level native function duration in milliseconds.
+    otel::nostd::unique_ptr<otel::metrics::Histogram<double>> decompiler_function_duration;
+    /// Measures generated C source bytes by bounded native result category.
+    otel::nostd::unique_ptr<otel::metrics::Histogram<std::uint64_t>> decompiler_output_bytes;
+    /// Measures decompiler stage duration using only a bounded stage and result dimension.
+    otel::nostd::unique_ptr<otel::metrics::Histogram<double>> decompiler_stage_duration;
+    /// Measures decompiler duration normalized to one thousand decoded instructions.
+    otel::nostd::unique_ptr<otel::metrics::Histogram<double>> decompiler_stage_duration_per_1k_instructions;
     /// Per-component minimum log-severity overrides.
     std::unordered_map<std::string, Severity> component_levels;
     /// Service identity attached to exported telemetry resources.
     std::string service_name;
     /// Minimum log severity used when no component-specific override exists.
     Severity global_level{Severity::info};
+    /// Optional configured threshold for a WARN on a pathological decompiler stage.
+    std::uint64_t slow_decompiler_stage_threshold_ms{};
+    /// Optional configured threshold for a WARN on repeated decompiler action-group work.
+    double restart_amplification_threshold{};
 };
 
 /// Returns the one process-wide telemetry state shared by all instrumented services.
@@ -549,6 +721,84 @@ State& state() {
     static State instance;
     return instance;
 }
+
+/// Owns typed required diagnostics captured for one test operation across propagated worker contexts.
+struct DiagnosticCaptureBuffer final {
+    /// Protects records when one logical operation emits from multiple worker threads.
+    mutable std::mutex mutex;
+    /// Required logs observed by the operation before its capture owner is read.
+    std::vector<CapturedDiagnosticLog> logs;
+    /// Typed diagnostic and flow events observed by the operation before its capture owner is read.
+    std::vector<CapturedDiagnosticEvent> span_events;
+
+    /// Retains one required structured log for deterministic cross-thread test assertions.
+    /// @param severity Severity assigned by the mandatory logging call.
+    /// @param component Owning runtime component.
+    /// @param message Human-readable log body before the standard capture limit.
+    /// @param fields Typed attributes emitted with the log.
+    void capture_log(Severity severity, std::string_view component, std::string_view message,
+                     std::span<const Field> fields) {
+        constexpr std::size_t message_limit = 65536U;
+        const std::scoped_lock lock(mutex);
+        logs.push_back(CapturedDiagnosticLog{severity, std::string{component},
+                                             std::string{message.substr(0, message_limit)},
+                                             std::vector<Field>{fields.begin(), fields.end()}});
+    }
+
+    /// Retains one typed diagnostic or flow event for the same operation.
+    /// @param name Stable event name emitted by the owning span.
+    /// @param fields Typed event attributes.
+    void capture_span_event(std::string_view name, std::span<const Field> fields) {
+        const std::scoped_lock lock(mutex);
+        span_events.push_back(CapturedDiagnosticEvent{std::string{name.substr(0, 128U)},
+                                                      std::vector<Field>{fields.begin(), fields.end()}});
+    }
+};
+
+/// Owns bounded span records captured for one test operation across propagated worker contexts.
+struct SpanCaptureBuffer final {
+    /// Protects records when nested or parallel work completes spans concurrently.
+    mutable std::mutex mutex;
+    /// Completed spans retained before the fixed cap is reached.
+    std::vector<CapturedSpanRecord> spans;
+    /// Records omitted after reaching the global cap or after an allocation failure.
+    std::size_t truncated_span_count{};
+
+    /// Appends one completed span while enforcing the test-only capture cap.
+    /// @param name Stable instrumentation span name.
+    /// @param outcome Normalized result category assigned by the owning span.
+    /// @param duration_ms Wall-clock duration measured by the owning span.
+    /// @param attributes Bounded attributes retained for deterministic assertions.
+    void capture_span(std::string_view name, std::string_view outcome, double duration_ms,
+                      std::span<const Field> attributes) noexcept {
+        constexpr std::size_t maximum_captured_spans = 4096U;
+        const std::scoped_lock lock(mutex);
+        if (spans.size() >= maximum_captured_spans) {
+            if (truncated_span_count != (std::numeric_limits<std::size_t>::max)())
+                ++truncated_span_count;
+            return;
+        }
+        try {
+            spans.push_back(CapturedSpanRecord{std::string{name.substr(0, 128U)},
+                                               std::string{outcome.substr(0, 64U)}, duration_ms,
+                                               std::vector<Field>{attributes.begin(), attributes.end()}});
+        } catch (...) {
+            if (truncated_span_count != (std::numeric_limits<std::size_t>::max)())
+                ++truncated_span_count;
+        }
+    }
+};
+
+/// Active required-diagnostic capture buffer propagated only through explicit telemetry snapshots.
+thread_local std::shared_ptr<void> active_diagnostic_capture_state;
+/// Active span capture buffer propagated only through explicit telemetry snapshots.
+thread_local std::shared_ptr<void> active_span_capture_state;
+/// Bounded processor family inherited by nested decompiler spans on the current worker.
+thread_local std::string active_decompiler_processor_family{"unknown"};
+/// Bounded input-size bucket inherited by nested decompiler spans on the current worker.
+thread_local std::string active_decompiler_input_size_bucket{"unknown"};
+/// Active error counter lets an outer catch avoid repeating an ERROR already emitted by an inner boundary.
+thread_local RequiredErrorCaptureScope* active_required_error_capture_scope = nullptr;
 
 /// Tracks whether a field could be emitted intact without retaining rejected values.
 struct FieldWriteSummary final {
@@ -567,6 +817,67 @@ struct FieldWriteSummary final {
     /// Number of values deliberately omitted by a containing-record limit.
     std::size_t omitted_count{};
 };
+
+/// Maps developer-owned span names to a bounded metric dimension.
+/// @param name Span name selected by an instrumentation call site.
+/// @return The stable stage key or `other` when the name is not in the decompiler stage schema.
+[[nodiscard]] std::string_view decompiler_metric_stage(std::string_view name) noexcept {
+    constexpr std::array known_stages{
+        std::string_view{"decompiler.native"},
+        std::string_view{"decompiler.request"},
+        std::string_view{"decompiler.queue"},
+        std::string_view{"decompiler.queue_wait"},
+        std::string_view{"decompiler.completion"},
+        std::string_view{"decompiler.cancellation"},
+        std::string_view{"decompiler.decode_body"},
+        std::string_view{"decompiler.decode_bodies"},
+        std::string_view{"decompiler.provider.contract"},
+        std::string_view{"decompiler.provider.types.snapshot"},
+        std::string_view{"decompiler.prototype.install"},
+        std::string_view{"decompiler.prototype.assumptions.capture"},
+        std::string_view{"decompiler.override.apply"},
+        std::string_view{"decompiler.metadata.install"},
+        std::string_view{"decompiler.variable_mapping"},
+        std::string_view{"decompiler.call_specs.summarize"},
+        std::string_view{"decompiler.flow_recovery"},
+        std::string_view{"decompiler.flow.recovery"},
+        std::string_view{"decompiler.flow.raw_pcode"},
+        std::string_view{"decompiler.flow.cfg"},
+        std::string_view{"decompiler.control_flow.structure"},
+        std::string_view{"decompiler.raw_pcode_snapshot"},
+        std::string_view{"decompiler.signature_normalize"},
+        std::string_view{"decompiler.native_action_pipeline"},
+        std::string_view{"decompiler.graph_ast_provenance"},
+        std::string_view{"decompiler.type_recovery.summary"},
+        std::string_view{"decompiler.c_render"},
+        std::string_view{"decompiler.markup_render"},
+        std::string_view{"decompiler.raw_pcode.capture"},
+        std::string_view{"decompiler.trace.snapshot"},
+        std::string_view{"decompiler.signature.normalize"},
+        std::string_view{"decompiler.architecture.prepare"},
+        std::string_view{"decompiler.architecture.initialize"},
+        std::string_view{"decompiler.result_materialize"},
+        std::string_view{"decompiler.materialize.raw_instructions"},
+        std::string_view{"decompiler.materialize.markup_nodes"},
+        std::string_view{"decompiler.materialize.provenance"},
+        std::string_view{"decompiler.materialize.high_cfg"},
+        std::string_view{"decompiler.materialize.instruction_provenance"},
+        std::string_view{"decompiler.jump_table_recovery"},
+        std::string_view{"decompiler.jump_table.assisted_model"},
+        std::string_view{"decompiler.jump_table.assisted_emulation"},
+        std::string_view{"decompiler.jump_table.assisted_recovery"},
+        std::string_view{"decompiler.switch_recovery"},
+        std::string_view{"decompiler.heritage"},
+        std::string_view{"decompiler.action_group"},
+        std::string_view{"decompiler.action_pool"},
+        std::string_view{"decompiler.action_pool.snapshot"},
+        std::string_view{"decompiler.action_restart"},
+        std::string_view{"decompiler.processing.initialize"},
+        std::string_view{"decompiler.diagnostic"},
+    };
+    const auto found = std::find(known_stages.begin(), known_stages.end(), name);
+    return found == known_stages.end() ? std::string_view{"other"} : *found;
+}
 
 /// Rejects attribute names that could expose secrets or create malformed telemetry keys.
 /// @param key Candidate structured field name supplied by a code-owned call site.
@@ -707,8 +1018,13 @@ template <typename Target>
 /// @param outcome Result category recorded when the span completes.
 /// @return A stable low-cardinality outcome label.
 [[nodiscard]] std::string_view metric_outcome(std::string_view outcome) noexcept {
-    if (outcome == "ok" || outcome == "success" || outcome == "completed")
+    if (outcome == "ok" || outcome == "success" || outcome == "completed" || outcome == "complete" ||
+        outcome == "complete_already" || outcome == "already_translated")
         return "ok";
+    if (outcome == "complete_with_warnings" || outcome == "completed_with_warnings" || outcome == "partial")
+        return "partial";
+    if (outcome == "completed_with_telemetry_mismatch")
+        return "telemetry_mismatch";
     if (outcome == "error" || outcome == "failed")
         return "error";
     if (outcome == "rejected" || outcome == "queue_full")
@@ -719,8 +1035,6 @@ template <typename Target>
         return "cancelled";
     if (outcome == "queued")
         return "queued";
-    if (outcome == "partial")
-        return "partial";
     if (outcome == "fallback")
         return "partial";
     if (outcome == "stale")
@@ -747,8 +1061,59 @@ template <typename Target>
     return found == known_components.end() ? std::string_view{"other"} : *found;
 }
 
+/// Maps an architecture identifier to a stable, low-cardinality processor family.
+/// @param architecture Architecture, processor, or language identifier supplied by the caller.
+/// @return A fixed processor family value suitable for span and metric dimensions.
+[[nodiscard]] std::string_view decompiler_processor_family(std::string_view architecture) noexcept {
+    std::array<char, 256U> normalized{};
+    const auto length = (std::min)(architecture.size(), normalized.size());
+    for (std::size_t index = 0; index < length; ++index) {
+        const char value = architecture[index];
+        normalized[index] = value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
+    }
+    const std::string_view value{normalized.data(), length};
+    if (value.find("x86") != std::string_view::npos || value.find("i386") != std::string_view::npos ||
+        value.find("i486") != std::string_view::npos || value.find("i586") != std::string_view::npos ||
+        value.find("i686") != std::string_view::npos || value.find("amd64") != std::string_view::npos)
+        return "x86";
+    if (value.find("arm") != std::string_view::npos || value.find("aarch64") != std::string_view::npos)
+        return "arm";
+    if (value.find("mips") != std::string_view::npos)
+        return "mips";
+    if (value.find("powerpc") != std::string_view::npos || value.find("ppc") != std::string_view::npos)
+        return "powerpc";
+    if (value.find("riscv") != std::string_view::npos)
+        return "riscv";
+    if (value.find("sparc") != std::string_view::npos)
+        return "sparc";
+    if (value.find("m68k") != std::string_view::npos || value.find("68000") != std::string_view::npos)
+        return "m68k";
+    if (value.find("wasm") != std::string_view::npos || value.find("webassembly") != std::string_view::npos)
+        return "wasm";
+    return architecture.empty() ? "unknown" : "other";
+}
+
+/// Buckets an input count into a bounded size dimension shared by decompiler metrics.
+/// @param count Instruction or body-byte count used as the available complexity proxy.
+/// @return A stable bucket that does not expose exact function size as a metric label.
+[[nodiscard]] std::string_view decompiler_input_size_bucket(std::int64_t count) noexcept {
+    if (count <= 0)
+        return "0";
+    if (count <= 16)
+        return "1-16";
+    if (count <= 64)
+        return "17-64";
+    if (count <= 256)
+        return "65-256";
+    if (count <= 1024)
+        return "257-1024";
+    return "1025+";
+}
+
 /// Retains the OTel parent context token while a span is active.
 struct SpanState {
+    /// Span name retained only when a test capture is active.
+    std::string name;
     /// Active OpenTelemetry span owned by this instrumentation scope.
     otel::nostd::shared_ptr<otel::trace::Span> span;
     /// Context token used to restore the span's parent when this scope ends.
@@ -763,26 +1128,118 @@ struct SpanState {
     std::chrono::steady_clock::time_point started_at{std::chrono::steady_clock::now()};
     /// Bounded telemetry component used for metric dimensions.
     std::string component;
+    /// Stable decompiler stage key used by duration metrics.
+    std::string decompiler_stage;
+    /// Low-cardinality processor family attached to stage and function metrics.
+    std::string processor_family{"unknown"};
+    /// Low-cardinality complexity bucket attached to stage and function metrics.
+    std::string input_size_bucket{"unknown"};
+    /// Processor family that was active before this nested span started.
+    std::string previous_processor_family{"unknown"};
+    /// Input-size bucket that was active before this nested span started.
+    std::string previous_input_size_bucket{"unknown"};
+    /// Decoded instruction count used for per-function complexity normalization when available.
+    std::int64_t instruction_count{};
+    /// Generated C source size captured for top-level function output metrics.
+    std::uint64_t output_bytes{};
+    /// Readable function name captured for opt-in slow-stage diagnostics.
+    std::string function_name;
+    /// Exact address text captured for opt-in slow-stage diagnostics.
+    std::string function_address;
+    /// Exception nesting depth when this span started, used to report an escaping exception outcome.
+    int uncaught_exceptions_on_create{std::uncaught_exceptions()};
     /// Normalized operation result, updated by result() and fail().
     std::string outcome{"unset"};
     /// Sticky error state that prevents later result annotations from erasing a failure.
     bool failed{};
+    /// Attributes retained only for an active in-memory span capture.
+    std::vector<Field> captured_attributes;
+    /// Whether this span started while a test capture was active.
+    bool capture_enabled{};
 
     /// Restores parent context before ending the span and restoring the operation identity.
     ~SpanState() {
-        scope.reset();
+        const bool exception_escaped = std::uncaught_exceptions() > uncaught_exceptions_on_create;
+        if (exception_escaped && !failed && span) {
+            failed = true;
+            outcome = "error";
+            span->SetAttribute("recode.result", otel::common::AttributeValue{otel_view("error")});
+            span->SetAttribute("recode.error.uncaught_exception", otel::common::AttributeValue{true});
+            span->SetStatus(otel::trace::StatusCode::kError, otel_view("exception escaped instrumentation scope"));
+        }
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started_at);
         auto& telemetry_state = state();
+        if (component == "decompiler" && !decompiler_stage.empty() && span &&
+            telemetry_state.slow_decompiler_stage_threshold_ms > 0U &&
+            elapsed.count() >= static_cast<double>(telemetry_state.slow_decompiler_stage_threshold_ms) &&
+            decompiler_stage != "decompiler.diagnostic") {
+            span->SetAttribute("recode.decompiler.stage.slow", true);
+            span->SetAttribute("recode.decompiler.stage.slow_threshold_ms",
+                               static_cast<std::int64_t>(telemetry_state.slow_decompiler_stage_threshold_ms));
+            const std::array fields{
+                Field{"recode.diagnostic.code", std::string{"decompiler.slow_stage"}},
+                Field{"recode.diagnostic.scope", std::string{"performance"}},
+                Field{"recode.diagnostic.origin", decompiler_stage},
+                Field{"recode.diagnostic.severity", std::string{"WARN"}},
+                Field{"recode.decompiler.stage", decompiler_stage},
+                Field{"recode.decompiler.stage.duration_ms", elapsed.count()},
+                Field{"recode.decompiler.stage.threshold_ms",
+                      static_cast<std::int64_t>(telemetry_state.slow_decompiler_stage_threshold_ms)},
+                Field{"recode.function.name", function_name},
+                Field{"recode.function.address", function_address},
+                Field{"recode.decompiler.instruction_count", instruction_count},
+            };
+            log_required(Severity::warning, "decompiler", "Decompiler stage exceeded the configured duration threshold",
+                         fields);
+        }
+        if (capture_enabled && active_span_capture_state != nullptr)
+            static_cast<SpanCaptureBuffer*>(active_span_capture_state.get())
+                ->capture_span(name, outcome, elapsed.count(), captured_attributes);
+        scope.reset();
+        const otel::context::Context metric_context;
+        const std::array dimensions{
+            std::pair<otel::nostd::string_view, otel::common::AttributeValue>{"recode.component",
+                                                                              otel::common::AttributeValue{otel_view(component)}},
+            std::pair<otel::nostd::string_view, otel::common::AttributeValue>{"recode.result",
+                                                                              otel::common::AttributeValue{otel_view(outcome)}}};
         if (telemetry_state.operations_completed && telemetry_state.operation_duration) {
-            const auto elapsed =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started_at);
-            const std::array dimensions{
-                std::pair<otel::nostd::string_view, otel::common::AttributeValue>{"recode.component",
-                                                                                  otel::common::AttributeValue{otel_view(component)}},
-                std::pair<otel::nostd::string_view, otel::common::AttributeValue>{"recode.result",
-                                                                                  otel::common::AttributeValue{otel_view(outcome)}}};
-            const otel::context::Context metric_context;
             telemetry_state.operations_completed->Add(1, dimensions, metric_context);
             telemetry_state.operation_duration->Record(elapsed.count(), dimensions, metric_context);
+            if (component == "decompiler" && !decompiler_stage.empty()) {
+                const std::array stage_dimensions{
+                    std::pair<otel::nostd::string_view, otel::common::AttributeValue>{
+                        "recode.decompiler.stage", otel::common::AttributeValue{otel_view(decompiler_stage)}},
+                    std::pair<otel::nostd::string_view, otel::common::AttributeValue>{
+                        "recode.result", otel::common::AttributeValue{otel_view(outcome)}},
+                    std::pair<otel::nostd::string_view, otel::common::AttributeValue>{
+                        "recode.decompiler.processor_family",
+                        otel::common::AttributeValue{otel_view(processor_family)}},
+                    std::pair<otel::nostd::string_view, otel::common::AttributeValue>{
+                        "recode.decompiler.input_size_bucket",
+                        otel::common::AttributeValue{otel_view(input_size_bucket)}}};
+                if (telemetry_state.decompiler_stage_duration)
+                    telemetry_state.decompiler_stage_duration->Record(elapsed.count(), stage_dimensions, metric_context);
+                if (instruction_count > 0 && telemetry_state.decompiler_stage_duration_per_1k_instructions) {
+                    const double normalized = elapsed.count() * 1000.0 / static_cast<double>(instruction_count);
+                    telemetry_state.decompiler_stage_duration_per_1k_instructions->Record(
+                        normalized, stage_dimensions, metric_context);
+                }
+            }
+        }
+        if (component == "decompiler" && decompiler_stage == "decompiler.native") {
+            const std::array function_dimensions{
+                std::pair<otel::nostd::string_view, otel::common::AttributeValue>{
+                    "recode.result", otel::common::AttributeValue{otel_view(outcome)}},
+                std::pair<otel::nostd::string_view, otel::common::AttributeValue>{
+                    "recode.decompiler.processor_family", otel::common::AttributeValue{otel_view(processor_family)}},
+                std::pair<otel::nostd::string_view, otel::common::AttributeValue>{
+                    "recode.decompiler.input_size_bucket", otel::common::AttributeValue{otel_view(input_size_bucket)}}};
+            if (telemetry_state.decompiler_functions_completed)
+                telemetry_state.decompiler_functions_completed->Add(1, function_dimensions, metric_context);
+            if (telemetry_state.decompiler_function_duration)
+                telemetry_state.decompiler_function_duration->Record(elapsed.count(), function_dimensions, metric_context);
+            if (output_bytes > 0U && telemetry_state.decompiler_output_bytes)
+                telemetry_state.decompiler_output_bytes->Record(output_bytes, function_dimensions, metric_context);
         }
         if (span)
             span->End();
@@ -790,8 +1247,36 @@ struct SpanState {
         parent_token.reset();
         if (operation_id_changed)
             active_operation_id() = std::move(previous_operation_id);
+        active_decompiler_processor_family = std::move(previous_processor_family);
+        active_decompiler_input_size_bucket = std::move(previous_input_size_bucket);
     }
 };
+
+/// Retains only bounded decompiler-facing fields while an in-memory span test is active.
+/// @param span Span state that owns the record until its destructor captures it.
+/// @param field Attribute to retain for the test assertion.
+void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
+    if (!span.capture_enabled || active_span_capture_state == nullptr)
+        return;
+    if (!(field.key.starts_with("recode.decompiler.") || field.key.starts_with("recode.function.") ||
+          field.key.starts_with("recode.result") || field.key.starts_with("recode.error.")))
+        return;
+    try {
+        if (auto* value = std::get_if<std::string>(&field.value))
+            *value = sanitize_text(*value, 512U);
+        const auto existing = std::ranges::find(span.captured_attributes, field.key, &Field::key);
+        if (existing != span.captured_attributes.end()) {
+            // Captured test records should match OTel's last-write-wins attribute behavior.
+            *existing = std::move(field);
+            return;
+        }
+        if (span.captured_attributes.size() >= 64U)
+            return;
+        span.captured_attributes.push_back(std::move(field));
+    } catch (...) {
+        // The test-only capture cannot change whether a production span is recorded or completed.
+    }
+}
 
 /// Owns the attached OpenTelemetry context and operation ID restoration token.
 struct ContextState {
@@ -799,11 +1284,17 @@ struct ContextState {
     otel::nostd::unique_ptr<otel::context::Token> token;
     /// Logical operation identity that was active before this scope.
     core::OperationId previous_operation_id;
+    /// Diagnostic capture buffer that was active before this propagated worker scope.
+    std::shared_ptr<void> previous_diagnostic_capture;
+    /// Span capture buffer that was active before this propagated worker scope.
+    std::shared_ptr<void> previous_span_capture;
 
     /// Restores the prior operation identity after the OTel context token is detached.
     ~ContextState() {
         // OpenTelemetry Token detaches itself on destruction; do not detach the same stack frame twice.
         token.reset();
+        active_diagnostic_capture_state = std::move(previous_diagnostic_capture);
+        active_span_capture_state = std::move(previous_span_capture);
         active_operation_id() = std::move(previous_operation_id);
     }
 };
@@ -952,8 +1443,111 @@ void parse_resource_attributes(std::string_view configured, otel::sdk::resource:
 
 } // namespace
 
+/// Installs a zero-allocation error counter on the current thread.
+RequiredErrorCaptureScope::RequiredErrorCaptureScope() : previous_(active_required_error_capture_scope) {
+    active_required_error_capture_scope = this;
+}
+
+/// Restores the enclosing error counter without changing the observed total.
+RequiredErrorCaptureScope::~RequiredErrorCaptureScope() {
+    if (active_required_error_capture_scope == this)
+        active_required_error_capture_scope = previous_;
+}
+
+/// Reports whether a nested boundary already emitted a mandatory ERROR record.
+/// @return Whether any required error was observed before the owning boundary caught the failure.
+bool RequiredErrorCaptureScope::observed() const noexcept {
+    return count_ != 0U;
+}
+
+/// Counts a mandatory ERROR record before provider availability or severity filters are checked.
+void RequiredErrorCaptureScope::record() noexcept {
+    for (RequiredErrorCaptureScope* scope = this; scope != nullptr; scope = scope->previous_)
+        ++scope->count_;
+}
+
+/// Installs a shared capture buffer that operation snapshots can carry to worker threads.
+DiagnosticCaptureScope::DiagnosticCaptureScope() {
+    previous_state_ = active_diagnostic_capture_state;
+    state_ = std::make_shared<DiagnosticCaptureBuffer>();
+    active_diagnostic_capture_state = state_;
+}
+
+/// Restores the previous buffer on this thread; queued snapshots retain their own shared lifetime.
+DiagnosticCaptureScope::~DiagnosticCaptureScope() {
+    if (active_diagnostic_capture_state == state_)
+        active_diagnostic_capture_state = previous_state_;
+}
+
+/// Returns required diagnostic logs observed since this scope was installed.
+/// @return Ordered mandatory logs, including severity, body, and typed attributes.
+const std::vector<CapturedDiagnosticLog>& DiagnosticCaptureScope::logs() const noexcept {
+    return static_cast<const DiagnosticCaptureBuffer*>(state_.get())->logs;
+}
+
+/// Returns typed diagnostic span events observed since this scope was installed.
+/// @return Ordered span events with their event names and typed attributes.
+const std::vector<CapturedDiagnosticEvent>& DiagnosticCaptureScope::span_events() const noexcept {
+    return static_cast<const DiagnosticCaptureBuffer*>(state_.get())->span_events;
+}
+
+/// Retains one mandatory diagnostic log for the active contract-test scope.
+/// @param severity Severity assigned by the required diagnostic path.
+/// @param component Owning component name.
+/// @param message Human-readable body emitted by the diagnostic path.
+/// @param fields Structured fields emitted with the body.
+void DiagnosticCaptureScope::capture_log(Severity severity, std::string_view component, std::string_view message,
+                                         std::span<const Field> fields) {
+    static_cast<DiagnosticCaptureBuffer*>(state_.get())->capture_log(severity, component, message, fields);
+}
+
+/// Retains a typed event for the active contract-test scope.
+/// @param name Event name emitted on a real active span.
+/// @param fields Structured event attributes.
+void DiagnosticCaptureScope::capture_span_event(std::string_view name, std::span<const Field> fields) {
+    static_cast<DiagnosticCaptureBuffer*>(state_.get())->capture_span_event(name, fields);
+}
+
+/// Installs a shared span buffer that operation snapshots can carry to worker threads.
+SpanCaptureScope::SpanCaptureScope() {
+    previous_state_ = active_span_capture_state;
+    state_ = std::make_shared<SpanCaptureBuffer>();
+    active_span_capture_state = state_;
+}
+
+/// Restores the enclosing buffer while queued snapshots retain a safe shared lifetime.
+SpanCaptureScope::~SpanCaptureScope() {
+    if (active_span_capture_state == state_)
+        active_span_capture_state = previous_state_;
+}
+
+/// Returns completed spans retained before the global capture limit was reached.
+/// @return Ordered bounded span records captured on the current thread.
+const std::vector<CapturedSpanRecord>& SpanCaptureScope::spans() const noexcept {
+    return static_cast<const SpanCaptureBuffer*>(state_.get())->spans;
+}
+
+/// Returns the number of span records omitted after reaching the global cap.
+/// @return Omitted record count, saturated at the size type limit.
+std::size_t SpanCaptureScope::truncated_span_count() const noexcept {
+    const auto& buffer = *static_cast<const SpanCaptureBuffer*>(state_.get());
+    const std::scoped_lock lock(buffer.mutex);
+    return buffer.truncated_span_count;
+}
+
+/// Retains one completed span under a fixed record limit.
+/// @param name Stable instrumentation span name.
+/// @param outcome Normalized span result category.
+/// @param duration_ms Wall-clock duration measured by the owning span state.
+/// @param attributes Bounded attributes recorded by the span.
+void SpanCaptureScope::capture_span(std::string_view name, std::string_view outcome, double duration_ms,
+                                    std::span<const Field> attributes) noexcept {
+    static_cast<SpanCaptureBuffer*>(state_.get())->capture_span(name, outcome, duration_ms, attributes);
+}
+
 ContextSnapshot::ContextSnapshot(std::shared_ptr<void> context, core::OperationId operation_id)
-    : context_(std::move(context)), operation_id_(std::move(operation_id)) {}
+    : context_(std::move(context)), operation_id_(std::move(operation_id)),
+      diagnostic_capture_context_(active_diagnostic_capture_state), span_capture_context_(active_span_capture_state) {}
 
 /// Reports whether the telemetry handle is backed by an active SDK object.
 bool ContextSnapshot::valid() const noexcept {
@@ -979,6 +1573,10 @@ std::string ContextSnapshot::trace_id() const {
 ContextScope::ContextScope(const ContextSnapshot& snapshot) {
     auto scope = std::make_shared<ContextState>();
     scope->previous_operation_id = active_operation_id();
+    scope->previous_diagnostic_capture = active_diagnostic_capture_state;
+    scope->previous_span_capture = active_span_capture_state;
+    active_diagnostic_capture_state = snapshot.diagnostic_capture_context_;
+    active_span_capture_state = snapshot.span_capture_context_;
     if (snapshot.context_) {
         const auto& context = *static_cast<const otel::context::Context*>(snapshot.context_.get());
         scope->token = otel::context::RuntimeContext::Attach(context);
@@ -1003,7 +1601,16 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
 
     const core::OperationId effective_id = operation_id.empty() ? active_operation_id() : operation_id;
     auto span_state = std::make_shared<SpanState>();
+    span_state->capture_enabled = active_span_capture_state != nullptr;
+    if (span_state->capture_enabled)
+        span_state->name = name;
     span_state->component = std::string{metric_component(component)};
+    if (component == "decompiler")
+        span_state->decompiler_stage = std::string{decompiler_metric_stage(name)};
+    span_state->processor_family = active_decompiler_processor_family;
+    span_state->input_size_bucket = active_decompiler_input_size_bucket;
+    span_state->previous_processor_family = active_decompiler_processor_family;
+    span_state->previous_input_size_bucket = active_decompiler_input_size_bucket;
     span_state->previous_operation_id = active_operation_id();
     if (!effective_id.empty()) {
         span_state->operation_id_changed = effective_id != active_operation_id();
@@ -1035,6 +1642,11 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
         attribute("recode.operation_id", effective_id.value());
     if (!component.empty())
         attribute("recode.component", component);
+    if (component == "decompiler") {
+        // These bounded values are copied to child spans and reused as metric dimensions.
+        attribute("recode.decompiler.processor_family", active_decompiler_processor_family);
+        attribute("recode.decompiler.input_size_bucket", active_decompiler_input_size_bucket);
+    }
 }
 
 /// Releases resources owned by the runtime operation.
@@ -1057,7 +1669,31 @@ void Span::attribute(std::string_view key, std::string_view value) noexcept {
         return;
     auto& span_state = *static_cast<SpanState*>(state_.get());
     try {
+        if (key == "recode.function.name")
+            span_state.function_name = sanitize_text(value, 256U);
+        else if (key == "recode.function.address_hex")
+            span_state.function_address = sanitize_text(value, 128U);
+        if (key == "recode.decompiler.architecture.language_id" ||
+            key == "recode.decompiler.architecture.architecture_id" ||
+            key == "recode.decompiler.architecture.name" || key == "recode.decompiler.architecture.family") {
+            span_state.processor_family = std::string{decompiler_processor_family(value)};
+            active_decompiler_processor_family = span_state.processor_family;
+        } else if (key == "recode.decompiler.processor_family") {
+            constexpr std::array known_families{std::string_view{"unknown"}, std::string_view{"x86"},
+                                                std::string_view{"arm"},     std::string_view{"mips"},
+                                                std::string_view{"powerpc"}, std::string_view{"riscv"},
+                                                std::string_view{"sparc"},   std::string_view{"m68k"},
+                                                std::string_view{"wasm"},    std::string_view{"other"}};
+            span_state.processor_family =
+                std::ranges::find(known_families, value) == known_families.end() ? "other" : std::string{value};
+            active_decompiler_processor_family = span_state.processor_family;
+        } else if (key == "recode.decompiler.input_size_bucket") {
+            span_state.input_size_bucket = std::string{value.substr(0U, 16U)};
+            active_decompiler_input_size_bucket = span_state.input_size_bucket;
+        }
         const auto summary = set_attribute(*span_state.span, Field{std::string{key}, std::string{value}});
+        if (span_state.capture_enabled && active_span_capture_state != nullptr)
+            retain_captured_span_attribute(span_state, Field{std::string{key}, sanitize_text(value, 512U)});
         if (summary.truncated) {
             span_state.span->SetAttribute("recode.telemetry.field_truncated", true);
             span_state.span->SetAttribute("recode.telemetry.field_truncated_count",
@@ -1067,6 +1703,15 @@ void Span::attribute(std::string_view key, std::string_view value) noexcept {
         }
         if (summary.redacted)
             span_state.span->SetAttribute("recode.telemetry.field_redacted", true);
+        if (key == "recode.decompiler.architecture.language_id" ||
+            key == "recode.decompiler.architecture.architecture_id" ||
+            key == "recode.decompiler.architecture.name" || key == "recode.decompiler.architecture.family") {
+            span_state.span->SetAttribute("recode.decompiler.processor_family",
+                                          otel::common::AttributeValue{otel_view(span_state.processor_family)});
+            if (span_state.capture_enabled && active_span_capture_state != nullptr)
+                retain_captured_span_attribute(span_state,
+                                               Field{"recode.decompiler.processor_family", span_state.processor_family});
+        }
         if (summary.oversized_identity_count > 0U) {
             span_state.span->SetAttribute("recode.telemetry.identity_omitted_count",
                                           static_cast<std::int64_t>(summary.oversized_identity_count));
@@ -1091,8 +1736,11 @@ void Span::attribute(std::string_view key, const char* value) noexcept {
 void Span::attribute(std::string_view key, bool value) noexcept {
     if (!state_)
         return;
-    auto& span = *static_cast<SpanState*>(state_.get())->span;
+    auto& span_state = *static_cast<SpanState*>(state_.get());
+    auto& span = *span_state.span;
     span.SetAttribute(otel_view(key), otel::common::AttributeValue{value});
+    if (span_state.capture_enabled && active_span_capture_state != nullptr)
+        retain_captured_span_attribute(span_state, Field{std::string{key}, value});
 }
 
 /// Sets one bounded attribute on the active telemetry span.
@@ -1101,8 +1749,40 @@ void Span::attribute(std::string_view key, bool value) noexcept {
 void Span::attribute(std::string_view key, std::int64_t value) noexcept {
     if (!state_)
         return;
-    auto& span = *static_cast<SpanState*>(state_.get())->span;
-    span.SetAttribute(otel_view(key), otel::common::AttributeValue{value});
+    auto& span_state = *static_cast<SpanState*>(state_.get());
+    const bool instruction_count_attribute =
+        key == "recode.decompiler.instruction_count" || key == "recode.decompiler.raw_instruction_count" ||
+        key == "recode.decompiler.visited_instruction_count" || key == "recode.decompiler.flow.instruction_count" ||
+        key == "recode.decompiler.instruction_start_count" || key.ends_with(".input_instruction_count") ||
+        key.ends_with(".decoded_instruction_count") || key.ends_with(".native_instruction_count") ||
+        key.ends_with(".output_instruction_count");
+    if (instruction_count_attribute)
+        span_state.instruction_count = std::max<std::int64_t>(0, value);
+    if (instruction_count_attribute || key == "recode.decompiler.body_byte_count") {
+        const bool empty_start_inventory = key == "recode.decompiler.instruction_start_count" && value <= 0;
+        const bool body_bytes_are_fallback = key == "recode.decompiler.body_byte_count" &&
+                                             span_state.input_size_bucket == "unknown";
+        if (instruction_count_attribute && !empty_start_inventory) {
+            span_state.input_size_bucket = std::string{decompiler_input_size_bucket(std::max<std::int64_t>(0, value))};
+        } else if (empty_start_inventory) {
+            // A request with no instruction-start index is unknown until decoding or body-size metadata arrives.
+            span_state.input_size_bucket = "unknown";
+        } else if (body_bytes_are_fallback) {
+            span_state.input_size_bucket =
+                std::string{decompiler_input_size_bucket(std::max<std::int64_t>(0, value))};
+        }
+        active_decompiler_input_size_bucket = span_state.input_size_bucket;
+        span_state.span->SetAttribute("recode.decompiler.input_size_bucket",
+                                      otel::common::AttributeValue{otel_view(span_state.input_size_bucket)});
+        if (span_state.capture_enabled && active_span_capture_state != nullptr)
+            retain_captured_span_attribute(span_state,
+                                           Field{"recode.decompiler.input_size_bucket", span_state.input_size_bucket});
+    }
+    if (key == "recode.decompiler.output_bytes")
+        span_state.output_bytes = static_cast<std::uint64_t>(std::max<std::int64_t>(0, value));
+    span_state.span->SetAttribute(otel_view(key), otel::common::AttributeValue{value});
+    if (span_state.capture_enabled && active_span_capture_state != nullptr)
+        retain_captured_span_attribute(span_state, Field{std::string{key}, value});
 }
 
 /// Sets one bounded attribute on the active telemetry span.
@@ -1111,8 +1791,11 @@ void Span::attribute(std::string_view key, std::int64_t value) noexcept {
 void Span::attribute(std::string_view key, double value) noexcept {
     if (!state_)
         return;
-    auto& span = *static_cast<SpanState*>(state_.get())->span;
+    auto& span_state = *static_cast<SpanState*>(state_.get());
+    auto& span = *span_state.span;
     span.SetAttribute(otel_view(key), otel::common::AttributeValue{value});
+    if (span_state.capture_enabled && active_span_capture_state != nullptr)
+        retain_captured_span_attribute(span_state, Field{std::string{key}, value});
 }
 
 /// Adds a named event to the active telemetry span.
@@ -1131,6 +1814,15 @@ void Span::event(std::string_view name, std::span<const Field> attributes) noexc
     if (!state_)
         return;
     try {
+        if (active_diagnostic_capture_state != nullptr &&
+            (name.starts_with("decompiler.diagnostic") || name.starts_with("decompiler.flow."))) {
+            try {
+                static_cast<DiagnosticCaptureBuffer*>(active_diagnostic_capture_state.get())
+                    ->capture_span_event(name, attributes);
+            } catch (...) {
+                // Optional in-memory test capture must not suppress a production span event.
+            }
+        }
         constexpr std::size_t maximum_event_attributes = 32U;
         std::vector<std::pair<otel::nostd::string_view, otel::common::AttributeValue>> values;
         std::vector<std::string> safe_strings;
@@ -1394,6 +2086,58 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
                 "{operation}");
             current.operation_duration = current.meter->CreateDoubleHistogram(
                 "recode.runtime.operation.duration", "Duration of instrumented runtime spans.", "ms");
+            current.decompiler_stage_duration = current.meter->CreateDoubleHistogram(
+                "recode.decompiler.stage.duration",
+                "Duration of decompiler stages by bounded stage, result, processor family, and input size.", "ms");
+            current.decompiler_stage_duration_per_1k_instructions = current.meter->CreateDoubleHistogram(
+                "recode.decompiler.stage.duration_per_1k_instructions",
+                "Decompiler stage duration normalized to one thousand decoded instructions by bounded dimensions.",
+                "ms/1k_instructions");
+            current.decompiler_functions_completed = current.meter->CreateUInt64Counter(
+                "recode.decompiler.functions.completed",
+                "Completed top-level native decompilations by bounded result, processor family, and input size.",
+                "{function}");
+            current.decompiler_function_duration = current.meter->CreateDoubleHistogram(
+                "recode.decompiler.function.duration",
+                "End-to-end native function decompilation duration by bounded result, processor family, and input size.",
+                "ms");
+            current.decompiler_output_bytes = current.meter->CreateUInt64Histogram(
+                "recode.decompiler.output.bytes",
+                "Generated C source bytes by bounded native result, processor family, and input size.", "By");
+            if (const char* threshold = std::getenv("RECODE_DECOMPILER_SLOW_STAGE_MS"); threshold != nullptr &&
+                *threshold != '\0') {
+                std::uint64_t parsed_threshold{};
+                const std::string_view threshold_text{threshold};
+                const auto [end, error] = std::from_chars(threshold_text.data(),
+                                                          threshold_text.data() + threshold_text.size(),
+                                                          parsed_threshold);
+                if (error == std::errc{} && end == threshold_text.data() + threshold_text.size() &&
+                    parsed_threshold <= 600000U) {
+                    current.slow_decompiler_stage_threshold_ms = parsed_threshold;
+                } else {
+                    log(Severity::warning, "telemetry", "Invalid decompiler slow-stage threshold was ignored",
+                        std::array{Field{"recode.telemetry.config.field", std::string{"RECODE_DECOMPILER_SLOW_STAGE_MS"}},
+                                   Field{"recode.telemetry.config.maximum_ms", std::int64_t{600000}}});
+                }
+            }
+            if (const char* threshold = std::getenv("RECODE_DECOMPILER_RESTART_AMPLIFICATION_WARN");
+                threshold != nullptr && *threshold != '\0') {
+                double parsed_threshold{};
+                const std::string_view threshold_text{threshold};
+                const auto [end, error] = std::from_chars(threshold_text.data(),
+                                                          threshold_text.data() + threshold_text.size(),
+                                                          parsed_threshold, std::chars_format::general);
+                if (error == std::errc{} && end == threshold_text.data() + threshold_text.size() &&
+                    parsed_threshold >= 0.0 && parsed_threshold <= 1000.0) {
+                    current.restart_amplification_threshold = parsed_threshold;
+                } else {
+                    log(Severity::warning, "telemetry", "Invalid decompiler restart-amplification threshold was ignored",
+                        std::array{Field{"recode.telemetry.config.field",
+                                         std::string{"RECODE_DECOMPILER_RESTART_AMPLIFICATION_WARN"}},
+                                   Field{"recode.telemetry.config.minimum_ratio", 0.0},
+                                   Field{"recode.telemetry.config.maximum_ratio", 1000.0}});
+                }
+            }
 
             std::vector<std::pair<std::string, Severity>> component_overrides;
             {
@@ -1478,6 +2222,13 @@ void shutdown() noexcept {
     } catch (...) {
         std::cerr << "ReCode telemetry shutdown failed; process shutdown will continue.\n";
     }
+}
+
+/// Returns the bounded restart-amplification warning threshold loaded during telemetry initialization.
+/// @return The configured ratio threshold, or zero when restart warnings are disabled.
+double decompiler_restart_amplification_threshold() noexcept {
+    initialize("recode-backend");
+    return state().restart_amplification_threshold;
 }
 
 /// Generates a unique logical identity for one runtime operation.
@@ -1639,15 +2390,26 @@ core::OperationId current_operation_id() {
     return active_operation_id();
 }
 
-/// Emits a structured log record when its severity is enabled.
+/// Emits a structured log record, optionally bypassing filters for required diagnostics.
 /// @param severity Minimum log severity or severity assigned to this record.
 /// @param component Telemetry component name used for filtering and attribution.
 /// @param message Message text to include in the diagnostic or log record.
 /// @param fields Structured fields to serialize or attach to the record.
-void log(Severity severity, std::string_view component, std::string_view message,
-         std::span<const Field> fields) noexcept {
+/// @param required Whether this record is a mandatory user-visible diagnostic that bypasses severity filters.
+static void emit_log(Severity severity, std::string_view component, std::string_view message,
+                     std::span<const Field> fields, bool required) noexcept {
     auto& current = state();
-    if (!enabled(severity, component))
+    if (!required && !enabled(severity, component))
+        return;
+    if (required && active_diagnostic_capture_state != nullptr) {
+        try {
+            static_cast<DiagnosticCaptureBuffer*>(active_diagnostic_capture_state.get())
+                ->capture_log(severity, component, message, fields);
+        } catch (...) {
+            // A test capture must not interfere with the mandatory production diagnostic path.
+        }
+    }
+    if (!current.logger)
         return;
     try {
         auto record = current.logger->CreateLogRecord();
@@ -1712,6 +2474,28 @@ void log(Severity severity, std::string_view component, std::string_view message
     } catch (...) {
         std::cerr << "ReCode structured log export failed.\n";
     }
+}
+
+/// Emits a structured log record when its severity is enabled.
+/// @param severity Minimum log severity or severity assigned to this record.
+/// @param component Telemetry component name used for filtering and attribution.
+/// @param message Message text to include in the diagnostic or log record.
+/// @param fields Structured fields to serialize or attach to the record.
+void log(Severity severity, std::string_view component, std::string_view message,
+         std::span<const Field> fields) noexcept {
+    emit_log(severity, component, message, fields, false);
+}
+
+/// Emits a required user-visible diagnostic without applying configured severity filters.
+/// @param severity Severity assigned to a user-visible warning or terminal failure.
+/// @param component Telemetry component name used for attribution.
+/// @param message Exact readable diagnostic text that should remain discoverable.
+/// @param fields Structured diagnostic identity and bounded contextual details.
+void log_required(Severity severity, std::string_view component, std::string_view message,
+                  std::span<const Field> fields) noexcept {
+    if (severity == Severity::error && active_required_error_capture_scope != nullptr)
+        active_required_error_capture_scope->record();
+    emit_log(severity, component, message, fields, true);
 }
 
 /// Emits a typed domain/infrastructure error record with its stage and recovery hint.

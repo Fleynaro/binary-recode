@@ -357,6 +357,20 @@ struct Decompilation {
     std::vector<AnalysisEvidence> evidence;
     /// Warnings and errors produced by this operation.
     std::vector<Diagnostic> diagnostics;
+    /// Number of output-warning calls mirrored to structured WARN records.
+    std::uint64_t output_warning_record_count{};
+    /// Number of distinct warning comments inserted into the native comment database.
+    std::uint64_t output_warning_comment_count{};
+    /// Number of error comments found in generated C source and reported as required ERROR telemetry.
+    std::uint64_t output_error_count{};
+    /// Number of warning bodies that could not be retained for final source parity verification.
+    std::uint64_t warning_capture_failure_count{};
+    /// Number of warning calls deduplicated by the native comment database.
+    std::uint64_t duplicate_warning_comment_count{};
+    /// Number of warning comments actually rendered into the generated C source.
+    std::uint64_t rendered_warning_comment_count{};
+    /// Number of warning-comment parity mismatches found during native result reconciliation.
+    std::uint64_t diagnostic_reconciliation_mismatch_count{};
     /// Stable identity used to locate the cached resource.
     std::string cache_identity;
     /// Native basic blocks used by the captured High P-Code operations.

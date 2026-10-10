@@ -1,5 +1,11 @@
+// Module purpose: This module recovers local and stack symbol ranges from native Varnodes, references, and existing
+// symbols. Its range-merging policy preserves storage and alias constraints while exposing bounded summaries at the
+// function-level variable-mapping boundary.
 module recode.decompiler;
 import std;
+import recode.runtime.telemetry;
+
+namespace telemetry = recode::runtime::telemetry;
 
 // Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/varmap.cc.
 // The implementation is preserved from the original native decompiler source.
@@ -585,7 +591,8 @@ void ScopeLocal::markNotMapped(AddrSpace* spc, uintb first, int4 sz, bool parame
             // this is likely the special case of a shared return call sharing the parameter location
             // of the original function in which case we don't print a warning
             if ((!parameter) || (sym->getCategory() != Symbol::function_parameter))
-                fd->warningHeader("Variable defined which should be unmapped: " + sym->getName());
+                fd->warningHeader("Variable defined which should be unmapped: " + sym->getName(),
+                                  "symbol.unmapped_variable", "symbol_map");
             return;
         } else if (sym->getCategory() == Symbol::fake_input) {
             return; // Inputs in the stack space should not be unmapped
@@ -1321,6 +1328,38 @@ void MapState::gatherOpen(const Funcdata& fd) {
 /// this is generally done later in the process.
 /// \param aliasyes is \b true if unaliased Symbols should be marked
 void ScopeLocal::restructureVarnode(bool aliasyes) {
+    telemetry::Span mapping_span{"decompiler.variable_mapping", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "decompiler"};
+    mapping_span.attribute("recode.function.name", fd->getDisplayName().substr(0, 256));
+    const Address function_address = fd->getAddress();
+    std::ostringstream function_address_text;
+    if (function_address.isInvalid() || function_address.getSpace() == nullptr)
+        function_address_text << "invalid";
+    else
+        function_address_text << function_address.getSpace()->getName() << ":0x" << std::hex
+                              << function_address.getOffset();
+    mapping_span.attribute("recode.function.address", function_address_text.str());
+    mapping_span.attribute("recode.decompiler.variable.stack_space", space->getName());
+    const auto inclusive_range_bytes = [](std::uint64_t first, std::uint64_t last) {
+        const std::uint64_t difference = last - first;
+        return difference == std::numeric_limits<std::uint64_t>::max() ? difference : difference + 1U;
+    };
+    const auto& stack_ranges = getRangeTree();
+    std::uint64_t stack_range_bytes{};
+    for (const Range& range : stack_ranges) {
+        if (range.getSpace() != space)
+            continue;
+        const std::uint64_t range_bytes = inclusive_range_bytes(range.getFirst(), range.getLast());
+        stack_range_bytes = range_bytes > std::numeric_limits<std::uint64_t>::max() - stack_range_bytes
+                                ? std::numeric_limits<std::uint64_t>::max()
+                                : stack_range_bytes + range_bytes;
+    }
+    mapping_span.attribute("recode.decompiler.variable.stack_range_count",
+                           static_cast<std::int64_t>(stack_ranges.numRanges()));
+    mapping_span.attribute("recode.decompiler.variable.stack_range_bytes",
+                           stack_range_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                               ? std::numeric_limits<std::int64_t>::max()
+                               : static_cast<std::int64_t>(stack_range_bytes));
     clearUnlockedCategory(-1); // Clear out any unlocked entries
     MapState state(space, getRangeTree(), fd->getFuncProto().getParamRange(),
                    glb->types->getBase(1, TYPE_UNKNOWN)); // Organize list of ranges to insert
@@ -1332,8 +1371,10 @@ void ScopeLocal::restructureVarnode(bool aliasyes) {
     state.gatherVarnodes(*fd); // Gather stack type information from varnodes
     state.gatherOpen(*fd);
     state.gatherSymbols(maptable[space->getIndex()]);
+    mapping_span.attribute("recode.decompiler.variable.range_hint_count", static_cast<std::int64_t>(state.hintCount()));
     openParamRefs = state.hasParamRangeHit();
-    overlapProblems = restructure(state);
+    std::uint64_t created_entry_count{};
+    overlapProblems = restructure(state, created_entry_count);
 
     clearUnlockedCategory(Symbol::function_parameter);
     clearCategory(Symbol::fake_input);
@@ -1346,6 +1387,71 @@ void ScopeLocal::restructureVarnode(bool aliasyes) {
     }
     if (!state.getAlias().empty() && state.getAlias()[0] == 0) // If a zero offset use of the stack pointer exists
         annotateRawStackPtr();                                 // Add a special placeholder PTRSUB
+
+    std::uint64_t parameter_symbol_count{};
+    std::uint64_t fake_input_symbol_count{};
+    std::uint64_t local_symbol_count{};
+    std::uint64_t mapped_entry_count{};
+    std::uint64_t mapped_stack_bytes{};
+    RangeList mapped_ranges;
+    const EntryMap* stack_map = maptable[space->getIndex()];
+    if (stack_map != nullptr) {
+        for (auto entry = stack_map->begin_list(); entry != stack_map->end_list(); ++entry) {
+            const MapEntry* mapping = (*entry).entry;
+            if (mapping == nullptr || mapping->getSize() <= 0)
+                continue;
+            ++mapped_entry_count;
+            const Symbol* symbol = mapping->getSymbol();
+            if (symbol->getCategory() == Symbol::function_parameter)
+                ++parameter_symbol_count;
+            else if (symbol->getCategory() == Symbol::fake_input)
+                ++fake_input_symbol_count;
+            else if (symbol->getCategory() == Symbol::no_category)
+                ++local_symbol_count;
+            const std::uint64_t first = mapping->getAddr().getOffset();
+            const std::uint64_t bytes = static_cast<std::uint64_t>(mapping->getSize());
+            if (first <= space->getHighest() && bytes - 1U <= space->getHighest() - first)
+                mapped_ranges.insertRange(space, first, first + bytes - 1U);
+        }
+    }
+    for (const Range& range : mapped_ranges) {
+        const std::uint64_t range_bytes = inclusive_range_bytes(range.getFirst(), range.getLast());
+        mapped_stack_bytes = range_bytes > std::numeric_limits<std::uint64_t>::max() - mapped_stack_bytes
+                                 ? std::numeric_limits<std::uint64_t>::max()
+                                 : mapped_stack_bytes + range_bytes;
+    }
+    std::uint64_t dynamic_symbol_count{};
+    for (auto entry = beginDynamic(); entry != endDynamic(); ++entry)
+        ++dynamic_symbol_count;
+    const auto bounded_i64 = [](std::uint64_t count) {
+        return count > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                   ? std::numeric_limits<std::int64_t>::max()
+                   : static_cast<std::int64_t>(count);
+    };
+    mapping_span.attribute("recode.decompiler.variable.parameter_symbol_count",
+                           bounded_i64(parameter_symbol_count));
+    mapping_span.attribute("recode.decompiler.variable.fake_input_symbol_count",
+                           bounded_i64(fake_input_symbol_count));
+    mapping_span.attribute("recode.decompiler.variable.local_symbol_count", bounded_i64(local_symbol_count));
+    mapping_span.attribute("recode.decompiler.variable.mapped_entry_count", bounded_i64(mapped_entry_count));
+    mapping_span.attribute("recode.decompiler.variable.created_entry_count", bounded_i64(created_entry_count));
+    mapping_span.attribute("recode.decompiler.variable.dynamic_symbol_count", bounded_i64(dynamic_symbol_count));
+    mapping_span.attribute("recode.decompiler.variable.alias_start_count",
+                           bounded_i64(static_cast<std::uint64_t>(state.getAlias().size())));
+    mapping_span.attribute("recode.decompiler.variable.name_recommendation_count",
+                           bounded_i64(static_cast<std::uint64_t>(nameRecommend.size())));
+    mapping_span.attribute("recode.decompiler.variable.dynamic_name_recommendation_count",
+                           bounded_i64(static_cast<std::uint64_t>(dynRecommend.size())));
+    mapping_span.attribute("recode.decompiler.variable.type_recommendation_count",
+                           bounded_i64(static_cast<std::uint64_t>(typeRecommend.size())));
+    mapping_span.attribute("recode.decompiler.variable.mapped_stack_bytes", bounded_i64(mapped_stack_bytes));
+    mapping_span.attribute("recode.decompiler.variable.unmapped_stack_bytes",
+                           bounded_i64(stack_range_bytes > mapped_stack_bytes ? stack_range_bytes - mapped_stack_bytes
+                                                                             : 0U));
+    mapping_span.attribute("recode.decompiler.variable.parameter_reference_range_hit", openParamRefs);
+    mapping_span.attribute("recode.decompiler.variable.overlap_problems", overlapProblems);
+    mapping_span.result(overlapProblems ? "complete_with_overlap_problems"
+                                       : (state.hintCount() == 0U ? "no_stack_hints" : "complete"));
 }
 
 /// RangeHints from the given collection are merged into a definitive set of Symbols
@@ -1354,7 +1460,7 @@ void ScopeLocal::restructureVarnode(bool aliasyes) {
 /// are chosen, and these form the final Symbols.
 /// \param state is the given collection of RangeHints
 /// \return \b true if there were overlaps that could not be reconciled
-bool ScopeLocal::restructure(MapState& state) {
+bool ScopeLocal::restructure(MapState& state, std::uint64_t& created_entry_count) {
     RangeHint cur;
     RangeHint* next;
     // This implementation does not allow a range
@@ -1376,8 +1482,10 @@ bool ScopeLocal::restructure(MapState& state) {
                     if (cur.size < 0)
                         cur.size = 0x7fffffff; // Maximum size for a data-type
                 }
-                if (adjustFit(cur))
+                if (adjustFit(cur)) {
                     createEntry(cur);
+                    ++created_entry_count;
+                }
                 cur = *next;
             }
         }
@@ -1509,7 +1617,7 @@ void ScopeLocal::fakeInputSymbols(void) {
                 Symbol* sym = addSymbol("", ct, addr, usepoint)->getSymbol();
                 setCategory(sym, Symbol::fake_input, -1);
             } catch (LowlevelError& err) {
-                fd->warningHeader(err.explain);
+                fd->warningHeader(err.explain, "symbol.local_mapping_failed", "symbol_map");
             }
         }
     }

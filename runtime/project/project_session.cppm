@@ -6056,6 +6056,26 @@ public:
         std::size_t submission_exception_count{};
         std::size_t consumer_failure_count{};
         double consume_wave_duration_ms{};
+        std::uint64_t aggregate_c_output_bytes{};
+        std::uint64_t aggregate_high_pcode_bytes{};
+        std::uint64_t aggregate_control_flow_bytes{};
+        std::uint64_t aggregate_instruction_count{};
+        std::uint64_t aggregate_markup_node_count{};
+        std::uint64_t aggregate_warning_record_count{};
+        std::uint64_t aggregate_warning_comment_count{};
+        std::uint64_t aggregate_error_count{};
+        std::size_t functions_with_warnings{};
+        std::size_t functions_with_errors{};
+        std::uint64_t maximum_function_c_output_bytes{};
+        bool aggregate_size_saturated{};
+        const auto add_saturated = [&aggregate_size_saturated](std::uint64_t& total, std::uint64_t increment) {
+            if (increment > std::numeric_limits<std::uint64_t>::max() - total) {
+                total = std::numeric_limits<std::uint64_t>::max();
+                aggregate_size_saturated = true;
+            } else {
+                total += increment;
+            }
+        };
         std::string failure_stage{"none"};
         const auto status_index = [](core::DecompilationStatus status) {
             switch (status) {
@@ -6139,8 +6159,21 @@ public:
             completed_wave.reserve(wave_results.size());
             for (auto& result : wave_results) {
                 completed_wave.push_back(std::move(*result));
-                ++status_counts[status_index(completed_wave.back().status)];
-                if (completed_wave.back().status != core::DecompilationStatus::complete)
+                const auto& decompilation = completed_wave.back();
+                ++status_counts[status_index(decompilation.status)];
+                add_saturated(aggregate_c_output_bytes, decompilation.c_source.size());
+                add_saturated(aggregate_high_pcode_bytes, decompilation.high_pcode.size());
+                add_saturated(aggregate_control_flow_bytes, decompilation.control_flow_text.size());
+                add_saturated(aggregate_instruction_count, decompilation.raw_instructions.size());
+                add_saturated(aggregate_markup_node_count, decompilation.markup_nodes.size());
+                add_saturated(aggregate_warning_record_count, decompilation.output_warning_record_count);
+                add_saturated(aggregate_warning_comment_count, decompilation.output_warning_comment_count);
+                add_saturated(aggregate_error_count, decompilation.output_error_count);
+                maximum_function_c_output_bytes =
+                    std::max<std::uint64_t>(maximum_function_c_output_bytes, decompilation.c_source.size());
+                functions_with_warnings += static_cast<std::size_t>(decompilation.output_warning_comment_count != 0U);
+                functions_with_errors += static_cast<std::size_t>(decompilation.output_error_count != 0U);
+                if (decompilation.status != core::DecompilationStatus::complete)
                     ++non_complete_count;
             }
             const auto consume_started_at = std::chrono::steady_clock::now();
@@ -6171,6 +6204,38 @@ public:
         span.attribute("recode.decompiler.batch.consumer_failure_count",
                        static_cast<std::int64_t>(consumer_failure_count));
         span.attribute("recode.decompiler.batch.consume_wave_duration_ms", consume_wave_duration_ms);
+        span.attribute("recode.decompiler.batch.aggregate_c_output_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_c_output_bytes,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_high_pcode_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_high_pcode_bytes,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_control_flow_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_control_flow_bytes,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_instruction_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_instruction_count,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_markup_node_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_markup_node_count,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_warning_record_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_warning_record_count,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_warning_comment_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_warning_comment_count,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_error_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_error_count,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.functions_with_warnings",
+                       static_cast<std::int64_t>(functions_with_warnings));
+        span.attribute("recode.decompiler.batch.functions_with_errors",
+                       static_cast<std::int64_t>(functions_with_errors));
+        span.attribute("recode.decompiler.batch.maximum_function_c_output_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(maximum_function_c_output_bytes,
+                                                                         std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.decompiler.batch.aggregate_size_saturated", aggregate_size_saturated);
         span.result(non_complete_count == 0 ? "completed" : "completed_with_non_complete_results");
         telemetry::log(
             telemetry::Severity::info, "decompiler", "Function decompilation batch returned all function results",
@@ -6187,7 +6252,20 @@ public:
                                  static_cast<std::int64_t>(status_counts[2])},
                 telemetry::Field{"recode.decompiler.batch_status.failed_count",
                                  static_cast<std::int64_t>(status_counts[3])},
-                telemetry::Field{"recode.decompiler.batch.consume_wave_duration_ms", consume_wave_duration_ms}});
+                telemetry::Field{"recode.decompiler.batch.consume_wave_duration_ms", consume_wave_duration_ms},
+                telemetry::Field{"recode.decompiler.batch.aggregate_c_output_bytes",
+                                 static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_c_output_bytes,
+                                                                                   std::numeric_limits<std::int64_t>::max()))},
+                telemetry::Field{"recode.decompiler.batch.aggregate_warning_comment_count",
+                                 static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_warning_comment_count,
+                                                                                   std::numeric_limits<std::int64_t>::max()))},
+                telemetry::Field{"recode.decompiler.batch.aggregate_error_count",
+                                 static_cast<std::int64_t>(std::min<std::uint64_t>(aggregate_error_count,
+                                                                                   std::numeric_limits<std::int64_t>::max()))},
+                telemetry::Field{"recode.decompiler.batch.functions_with_warnings",
+                                 static_cast<std::int64_t>(functions_with_warnings)},
+                telemetry::Field{"recode.decompiler.batch.functions_with_errors",
+                                 static_cast<std::int64_t>(functions_with_errors)}});
         return {};
     }
 

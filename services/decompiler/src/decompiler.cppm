@@ -58,6 +58,12 @@ struct AnalysisOptions {
     DisplayFormat integer_format = DisplayFormat::none;
     /// Selects the native NaN simplification policy, or preserves its default.
     NanHandling nan_handling = NanHandling::native_default;
+    /// Disables explicit C casts and lets the native printer emit its visible warning comment.
+    bool disable_cast_printing = false;
+    /// Overrides the maximum number of flowed instructions when set; zero intentionally stops at function entry.
+    std::optional<std::uint32_t> maximum_instructions;
+    /// Keeps instruction-limit exhaustion recoverable when false; the native default treats it as fatal.
+    bool instruction_limit_error = true;
 };
 
 /// Describes one dynamic constant display conversion from the provider.
@@ -802,6 +808,20 @@ struct DecompilationResult {
     /// Native decompiler status flags accompanying signature generation.
     bool signature_has_unimplemented = false;
     bool signature_has_bad_data = false;
+    /// Number of native output-warning calls mirrored to structured WARN records.
+    std::uint64_t output_warning_record_count{};
+    /// Number of distinct warning comments inserted into the native comment database.
+    std::uint64_t output_warning_comment_count{};
+    /// Number of error comments found in C output; each is mirrored to required ERROR telemetry during reconciliation.
+    std::uint64_t output_error_count{};
+    /// Number of warning bodies that could not be retained for final source parity verification.
+    std::uint64_t warning_capture_failure_count{};
+    /// Number of output-warning calls deduplicated by the native comment database.
+    std::uint64_t duplicate_warning_comment_count{};
+    /// Number of warning comments actually rendered into the generated C source.
+    std::uint64_t rendered_warning_comment_count{};
+    /// Number of diagnostic parity mismatches detected during final source reconciliation.
+    std::uint64_t diagnostic_reconciliation_mismatch_count{};
 };
 
 /// Provides sparse immutable bytes for tests, loaders, and decoder adapters.
