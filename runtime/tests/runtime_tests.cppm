@@ -2734,7 +2734,7 @@ TEST(RuntimeTelemetryTest, NestedSpanAndContextScopesRestoreTheirParentContext) 
     EXPECT_EQ(telemetry::current_operation_id(), operation_id);
 }
 
-/// Verifies framed event append, projection application, and idempotent replay state.
+/// Verifies later instruction snapshots replace one listing row while exact retries remain idempotent through replay.
 TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     const auto directory = temporary_project_path("replay");
     const core::ProjectId project{"replay-project"};
@@ -2758,14 +2758,38 @@ TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     ASSERT_TRUE(committed);
     ASSERT_EQ(projection->instructions().size(), 1U);
 
+    // Re-analysis can change decoded facts and provenance for the same entity, so both updates need distinct keys.
+    auto updated_instruction = instruction;
+    updated_instruction.mnemonic = "mov";
+    updated_instruction.assembly = "mov rax, rbx";
+    const auto updated_draft = core::events::listing_state_changed(project, updated_instruction, correlation);
+    EXPECT_NE(draft.idempotency_key, updated_draft.idempotency_key);
+    const auto updated_commit = coordinator.commit(project, std::span{&updated_draft, 1});
+    ASSERT_TRUE(updated_commit);
+    EXPECT_EQ(projection->instructions().front().mnemonic, "mov");
+
+    updated_instruction.provenance = "legacy-analyzer";
+    const core::CorrelationId analysis_correlation{"correlation-2"};
+    const auto redecoded_draft = core::events::listing_state_changed(project, updated_instruction, analysis_correlation);
+    EXPECT_NE(updated_draft.idempotency_key, redecoded_draft.idempotency_key);
+    const auto redecoded_commit = coordinator.commit(project, std::span{&redecoded_draft, 1});
+    ASSERT_TRUE(redecoded_commit);
+    const auto duplicate_retry = coordinator.commit(project, std::span{&redecoded_draft, 1});
+    ASSERT_TRUE(duplicate_retry);
+    EXPECT_EQ(duplicate_retry->committed_revision, redecoded_commit->committed_revision);
+    EXPECT_EQ(projection->instructions().front().provenance, "legacy-analyzer");
+
     auto reopened = event_store::AppendOnlyLog::open(directory / "events.log");
     ASSERT_TRUE(reopened);
     auto rebuilt = std::make_shared<projections::SoftwareModelProjection>(project);
+    // Read from the first event sequence so replay includes each snapshot version in history.
     const auto stream = (*reopened)->read(project, core::Revision{1});
     ASSERT_TRUE(stream);
+    ASSERT_EQ(stream->events.size(), 3U);
     ASSERT_TRUE(rebuilt->rebuild(stream->events));
     ASSERT_EQ(rebuilt->instructions().size(), 1U);
-    EXPECT_EQ(rebuilt->instructions().front().mnemonic, "ret");
+    EXPECT_EQ(rebuilt->instructions().front().mnemonic, "mov");
+    EXPECT_EQ(rebuilt->instructions().front().provenance, "legacy-analyzer");
     EXPECT_EQ(rebuilt->checkpoint(), projection->checkpoint());
     std::error_code error;
     std::filesystem::remove_all(directory, error);
