@@ -3015,6 +3015,40 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
             EXPECT_NE(c_body.find("return (int1*)"), std::string_view::npos) << markdown;
     }
 
+    // The imported PDB prototype now identifies update_entity's second parameter, allowing the indirect virtual
+    // damage call to retain both the object receiver and its value while the later kind call retains its receiver.
+    const auto update_entity_seed = std::ranges::find_if(qsort_report, [](const JsonValue& candidate) {
+        return candidate.at("entryAddress").string() == "0x1400012B0";
+    });
+    ASSERT_NE(update_entity_seed, qsort_report.end());
+    const auto update_entity_selected = service().handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue{JsonValue::Array{update_entity_seed->at("functionId")}}}}));
+    ASSERT_EQ(update_entity_selected.at("generatedFunctionCount").integer(), 1);
+    ASSERT_EQ(update_entity_selected.at("reports").array().size(), 1U);
+    const auto& update_entity_markdown = update_entity_selected.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(update_entity_markdown.find(
+                  "- **Signature:** `int4 __cdecl update_entity(engine::Entity* param_1, int4 param_2)`"),
+              std::string::npos)
+        << update_entity_markdown;
+    const auto update_entity_c_start = update_entity_markdown.find("## Decompiled C");
+    ASSERT_NE(update_entity_c_start, std::string::npos) << update_entity_markdown;
+    const auto update_entity_c = std::string_view{update_entity_markdown}.substr(update_entity_c_start);
+    const auto damage_call_start = update_entity_c.find("iVar1 = ");
+    ASSERT_NE(damage_call_start, std::string_view::npos) << update_entity_c;
+    const auto damage_call_end = update_entity_c.find(';', damage_call_start);
+    ASSERT_NE(damage_call_end, std::string_view::npos) << update_entity_c;
+    const auto damage_call = update_entity_c.substr(damage_call_start, damage_call_end - damage_call_start);
+    EXPECT_NE(damage_call.find(")(param_1,"), std::string_view::npos) << damage_call;
+    EXPECT_NE(damage_call.find("CONCAT44("), std::string_view::npos) << damage_call;
+    EXPECT_NE(damage_call.find(",param_2))"), std::string_view::npos) << damage_call;
+    const auto kind_call_start = update_entity_c.find("pcVar2 = ", damage_call_end);
+    ASSERT_NE(kind_call_start, std::string_view::npos) << update_entity_c;
+    const auto kind_call_end = update_entity_c.find(';', kind_call_start);
+    ASSERT_NE(kind_call_end, std::string_view::npos) << update_entity_c;
+    const auto kind_call = update_entity_c.substr(kind_call_start, kind_call_end - kind_call_start);
+    EXPECT_NE(kind_call.find("(param_1)"), std::string_view::npos) << kind_call;
+
     // Re-request only abort's affected call chain so the regression checks the RPC selector path and its oracle-visible
     // boundaries after no-return analysis has repaired previously truncated callers.
     const std::array<std::string_view, 4> abort_chain_addresses{

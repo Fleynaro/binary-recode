@@ -38,9 +38,9 @@ The three PDB procedures at `0x140003C8C`, `0x140003CA0`, and `0x140003CA8` were
 
 All three reports now exist with the exact oracle entry address, function name, one-instruction count, body range, ordinary kind, and `thunk=false`. The C text remains materially incomplete because native decompilation still emits `void_t f(void)` and an unnamed indirect IAT call; this residual is tracked under H6.
 
-### High - H2: `update_entity` loses indirect-call arguments
+### High - H2 (resolved): `update_entity` preserves its indirect-call arguments after PDB signature import
 
-Both reports assign 19 instructions and matching body ranges to `update_entity` at `0x1400012B0`, but native C renders the first vtable call without the receiver or damage amount and the second call without its receiver. Oracle passes the receiver and second argument to the damage method and the receiver to `kind()`. The PDB correction supplies class and method names but does not repair the missing ABI arguments. Compare [oracle update_entity](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_1400012B0.md) with [native update_entity](../runtime/rpc/tests/reports/native-function-report-generation/FUN_1400012B0.md).
+The regenerated native C now passes `param_1` and the `param_2`-derived damage value to the first virtual call, then passes `param_1` to the second `kind()` call. Its first argument expression is `CONCAT44(in_RDX,param_2)`; Ghidra renders the same low dword and unknown high dword as `CONCAT44(in_register_00000014,param_2)`. The placeholder names differ, but the caller-provided receiver and damage value are present in both bodies. The earlier report described a pre-signature-import output; carrying the PDB prototype into the canonical project view resolved that gap. The report-generation integration test now selects `update_entity` through `function/reports/generate` and asserts both call argument lists. Compare [oracle update_entity](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_1400012B0.md) with [native update_entity](../runtime/rpc/tests/reports/native-function-report-generation/FUN_1400012B0.md).
 
 ### High - H3: Highlighted CRT memory helpers still have incomplete bodies
 
@@ -123,17 +123,16 @@ Every row below differs in both the body-range string and the original-instructi
 - `snapshot_static_qsort` now has a non-empty body with the same range and instruction count as the oracle, and its validation/return behavior is substantively similar.
 - qsort now has one root function with exact oracle ranges and instruction coverage; its C report still has unresolved out-of-bounds/halt_missing paths.
 - `abort` now has the same 20-instruction range as the oracle after the `_exit` CodeView no-return flag was recovered. All six remaining Ghidra no-return flags now match natively; `shutdown_engine` still contains a `halt_missing()` decompilation path.
-- `update_entity` still loses indirect-call arguments. `memset` and `memcpy` remain incomplete, and 15 reports still contain `halt_missing()` paths.
+- `update_entity` now carries its receiver and `param_2`-derived damage value into both virtual calls; the unknown upper half of the 64-bit damage argument remains an equivalent oracle/native placeholder. `memset` and `memcpy` remain incomplete, and 15 reports still contain `halt_missing()` paths.
 - Names differ at 104 entries, with no address-generated FUN_* names remaining. The project's `int4` and `uint8` typedefs remain intentional and are excluded from the bug list.
 
 ## Next Actions
 
 1. Resolve PE IAT import identities in native call analysis so the three recovered CRT wrapper bodies retain their API names, parameters, and return flow (H6 residual).
-2. Repair ABI argument recovery for the indirect calls in `update_entity` and compare the regenerated decompilation with Ghidra (H2).
-3. Improve `memset` and `memcpy` control-flow recovery, then triage the remaining `halt_missing()` reports; include `shutdown_engine`'s unresolved indirect `ExitProcess` call (H3/H5).
-4. Trace `_fflush_nolock`'s changed call argument through low P-code, parameter identity, and analyzer events; keep or revert the generated change based on that evidence (H7).
-5. Investigate the remaining 5 range/count differences, prioritizing `memcpy` and `memset` before small guard-dispatch boundary deltas.
-6. Review the 104 name-only differences without changing the intentional `int4`/`uint8` typedefs.
+2. Improve `memset` and `memcpy` control-flow recovery, then triage the remaining `halt_missing()` reports; include `shutdown_engine`'s unresolved indirect `ExitProcess` call (H3/H5).
+3. Trace `_fflush_nolock`'s changed call argument through low P-code, parameter identity, and analyzer events; keep or revert the generated change based on that evidence (H7).
+4. Investigate the remaining 5 range/count differences, prioritizing `memcpy` and `memset` before small guard-dispatch boundary deltas.
+5. Review the 104 name-only differences without changing the intentional `int4`/`uint8` typedefs.
 
 ## Validation Performed for This Report
 
@@ -141,6 +140,7 @@ Every row below differs in both the body-range string and the original-instructi
 - Compared shared report headers after regeneration: 5 entries differ in body ranges and instruction counts; 104 names differ and no native names remain address-generated `FUN_*`; all no-return flags match. Empty native C bodies remain at 0; 15 reports contain `halt_missing()`.
 - The focused RPC report-generation integration test regenerated all reports through `function/reports/generate`, selected all six PDB no-return functions, and selected the three recovered import wrappers by their fresh function IDs. The wrappers' Markdown names, ordinary kind, `thunk=false`, exact seven-byte bodies, PDB return types, parameter order, and calling convention now match the available CodeView facts. Their decompiled C still loses imported target identity and call argument/result propagation. `__vcrt_getptd` remains `No return: false`; native `abort` now has the same range and 20 instructions as Ghidra. Native qsort still matches the oracle ranges and 263 original instructions; reports for its two chained fragments remain absent.
 - The generated corpus also adds caller/callee links to six affected reports. `_fflush_nolock` retains its exact range and count but its C call argument changed from `param_1` to `in_XMM0_Qa`; this unclassified C-level difference is documented as H7 for follow-up.
+- H2 was rechecked against the current native body after signature propagation. The first virtual call passes `param_1` and `CONCAT44(in_RDX,param_2)`, and the second passes `param_1`; these correspond to the oracle receiver and damage arguments, with only the architecture-specific placeholder spelling differing. A new selected RPC assertion protects the two indirect call argument lists.
 - The execution report records the build/test commands and durations for PE, analyzer, project, and RPC validation.
 - Post-signature report generation retained the 356/356 function inventory and produced the three explicit wrapper signatures. The `uint8` and `int4` alias differences from Oracle remain intentional and were not changed; the unresolved H6 difference is within the wrapper C bodies' imported call handling.
 - Added H8 after rechecking the highlighted reports: the `add`, `Asset` constructor, and `Entity::kind` ranges and instruction counts match, but native prototypes lose the receiver and/or source return and parameter types. This is separate from the 104 name-only differences.
