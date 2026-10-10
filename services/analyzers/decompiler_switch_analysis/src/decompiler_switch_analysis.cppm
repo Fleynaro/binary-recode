@@ -61,7 +61,19 @@ public:
         const auto decoded = context_.decode(address);
         if (!decoded)
             return std::unexpected(recode::decompiler::ProviderError{decoded.error().message});
-        return *decoded;
+        auto instruction = *decoded;
+        for (auto& operation : instruction.pcode) {
+            // AnalysisContext exposes native Sleigh selectors, while the frontend provider contract carries the
+            // selected space separately. Remove only the native LOAD/STORE selector before the frontend recreates it.
+            const bool load = operation.opcode == recode::decompiler::PcodeOpcode::load &&
+                              operation.inputs.size() == 2U;
+            const bool store = operation.opcode == recode::decompiler::PcodeOpcode::store &&
+                               operation.inputs.size() == 3U;
+            if (operation.memory_space.has_value() && (load || store) &&
+                operation.inputs.front().space.name() == "const")
+                operation.inputs.erase(operation.inputs.begin());
+        }
+        return instruction;
     }
 
 private:
@@ -73,28 +85,63 @@ private:
     return recode::decompiler::make_x86_64_architecture();
 }
 
-/// Returns the exclusive body bound used by the frontend.
+/// Returns the exclusive upper bound for the complete discovered function body.
+/// @param function Function whose provider or analyzed body supplies the upper bound.
+/// @return One past the inclusive body end, or no value when the function has no usable body.
 [[nodiscard]] std::optional<std::uint64_t> end_of(const Function& function) {
     if (function.provider_end)
         return *function.provider_end + 1U;
     return function.body.empty() ? std::nullopt : std::optional{*function.body.rbegin() + 1U};
 }
 
-/// Runs native flow and switch recovery for one function.
+/// Returns the exclusive bound for the disjoint interval containing one indirect branch.
+/// @param function Function whose analyzed intervals constrain the exploratory pass.
+/// @param branch Address of the indirect branch being analyzed.
+/// @return One past that interval's inclusive end, or the complete function bound when no interval contains it.
+[[nodiscard]] std::optional<std::uint64_t> end_of_branch_interval(const Function& function, Address branch) {
+    for (const auto& range : function.body_ranges) {
+        if (range.contains(branch))
+            return range.end == std::numeric_limits<Address>::max() ? std::nullopt
+                                                                    : std::optional{range.end + 1U};
+    }
+    return end_of(function);
+}
+
+/// Runs native flow and switch recovery up to the interval containing one indirect branch.
+/// @param context Accumulated instruction and memory providers.
+/// @param function Function identity and analyzed body intervals.
+/// @param branch Address of the indirect branch whose table destinations are requested.
+/// @return Native flow artifacts, or no value when the selected branch interval cannot be bounded.
 [[nodiscard]] std::optional<recode::decompiler::DecompilationResult> decompile(const AnalysisContext& context,
-                                                                               const Function& function) {
-    const auto end = end_of(function);
+                                                                               const Function& function,
+                                                                               Address branch) {
+    const auto end = end_of_branch_interval(function, branch);
     if (!end || *end <= function.entry)
         return std::nullopt;
     recode::decompiler::Decompiler frontend(architecture(), std::make_shared<Pcode>(context),
                                             std::make_shared<Memory>(context));
-    return frontend.decompile({function.name, function.entry, *end});
+    recode::decompiler::FunctionDescription description;
+    description.name = function.name;
+    description.entry = function.entry;
+    description.end = *end;
+    return frontend.decompile(description);
 }
 
 /// Selects native block starts that belong to a recovered indirect branch.
 [[nodiscard]] std::vector<Address> switch_targets(const AnalysisContext& context, const Function& function,
                                                   const recode::decompiler::DecompilationResult& result, Address branch,
                                                   std::size_t expected_case_count) {
+    const auto recovered = std::ranges::find_if(result.recovered_jump_tables, [branch](const auto& table) {
+        return table.branch_address == branch;
+    });
+    if (recovered != result.recovered_jump_tables.end()) {
+        std::vector<Address> targets;
+        for (const Address target : recovered->target_addresses)
+            if (context.image().is_executable(target))
+                targets.push_back(target);
+        return targets;
+    }
+
     const auto addresses = decompiler_control_flow_addresses(result.control_flow);
     std::set<Address> blocks(addresses.begin(), addresses.end());
     std::vector<Address> targets;
@@ -110,10 +157,8 @@ private:
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
     if (expected_case_count != 0U) {
-        // The public frontend result currently omits JumpTable objects.  Once
-        // it has already printed a switch, use the production decoder to find
-        // the bounded case blocks whose next instruction returns.  This is a
-        // control-flow fallback, not an ABI or register convention heuristic.
+        // Older or unsuccessful recoveries may omit structured table evidence. After the native frontend has
+        // printed a switch, keep the existing bounded decoder scan as a fallback for simple return blocks only.
         std::vector<Address> decoded_targets;
         const auto region = context.image().find_memory_region(branch);
         const auto region_end = region ? region->start + region->size : branch;
@@ -185,7 +230,9 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t no_switch_results{};
     std::size_t indirect_branches{};
     std::size_t resolved_switch_targets{};
+    std::size_t switch_instructions_decoded{};
     std::size_t references_added{};
+    std::size_t bodies_repaired{};
     std::size_t recovered_functions{};
     std::size_t failed_candidates{};
     bool cancelled = false;
@@ -238,24 +285,28 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         if (!function)
             continue;
         const auto body_end = end_of(*function);
-        if (body_end && *body_end > entry) {
-            // The recovery path below accepts a switch only when a raw instruction maps back to an indirect
-            // branch already present in this listing; functions without that exact evidence cannot change output.
-            const auto branch = std::lower_bound(indirect_branch_addresses.begin(), indirect_branch_addresses.end(),
-                                                 entry);
-            if (branch == indirect_branch_addresses.end() || *branch >= *body_end) {
-                ++no_indirect_branch_evidence_exclusions;
-                continue;
-            }
+        // Only analyze a listed branch owned by this body; unrelated entry points in an enclosing address span are
+        // not evidence that the candidate itself contains a switch.
+        const auto branch_start = std::lower_bound(indirect_branch_addresses.begin(), indirect_branch_addresses.end(),
+                                                   entry);
+        const auto branch = std::find_if(branch_start, indirect_branch_addresses.end(), [&](Address candidate) {
+            return body_end && candidate < *body_end &&
+                   (function->body.empty() || function->body.contains(candidate));
+        });
+        if (branch == indirect_branch_addresses.end()) {
+            ++no_indirect_branch_evidence_exclusions;
+            continue;
         }
         try {
             ++decompile_attempts;
-            const auto result = decompile(context, *function);
+            const auto result = decompile(context, *function, *branch);
             if (!result) {
                 ++decompile_unavailable;
                 continue;
             }
-            if (result->c_source.find("switch") == std::string::npos) {
+            // A table can be structurally recovered even when incomplete provider-body evidence prevents the C
+            // printer from turning its indirect branch into a switch statement.
+            if (result->c_source.find("switch") == std::string::npos && result->recovered_jump_tables.empty()) {
                 ++no_switch_results;
                 continue;
             }
@@ -290,6 +341,8 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                     switch_targets(context, *function, *result, instruction.address, expected_case_count);
                 for (const Address target : targets) {
                     ++resolved_switch_targets;
+                    // The decompiler's temporary flow view may know case bytes that the listing has not decoded yet.
+                    switch_instructions_decoded += context.disassemble_flow(target);
                     references_added += context.add_reference(
                                             Reference{instruction.address, target, ReferenceKind::computed_jump,
                                                       std::nullopt, std::nullopt, FlowOverride::none, true,
@@ -300,6 +353,9 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                 if (!targets.empty()) {
                     static_cast<void>(
                         context.add_symbol(SymbolRecord{instruction.address, {}, "switchD", {}, "label", false, true}));
+                    // The switch references are body evidence; rebuild now so exact provider ranges include case
+                    // blocks before the decompiler consumes this function again.
+                    bodies_repaired += context.rebuild_function_body(entry) ? 1U : 0U;
                     recovered_functions += context.set_switch_recovered(entry) ? 1U : 0U;
                 }
                 break;
@@ -319,7 +375,10 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                              static_cast<std::int64_t>(no_indirect_branch_evidence_exclusions));
     decompile_span.attribute("recode.analyzer.indirect_branch_count", static_cast<std::int64_t>(indirect_branches));
     decompile_span.attribute("recode.analyzer.switch_target_count", static_cast<std::int64_t>(resolved_switch_targets));
+    decompile_span.attribute("recode.analyzer.switch_instruction_decode_count",
+                             static_cast<std::int64_t>(switch_instructions_decoded));
     decompile_span.attribute("recode.analyzer.reference_added_count", static_cast<std::int64_t>(references_added));
+    decompile_span.attribute("recode.analyzer.body_repair_count", static_cast<std::int64_t>(bodies_repaired));
     decompile_span.attribute("recode.analyzer.failed_candidate_count", static_cast<std::int64_t>(failed_candidates));
     decompile_span.attribute("recode.analyzer.cancelled", cancelled);
     decompile_span.result(cancelled ? "cancelled" : failed_candidates != 0U ? "partial" : "completed");

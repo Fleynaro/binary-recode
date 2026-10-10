@@ -776,9 +776,19 @@ public:
     [[nodiscard]] virtual std::vector<FunctionDescription> functions() const = 0;
 };
 
+/// Represents a native jump table recovered before its targets are filtered through a provider body.
+struct RecoveredJumpTableDescription {
+    /// Address of the indirect branch whose destinations the table models.
+    std::uint64_t branch_address{};
+    /// Unique destinations recovered from the native table, sorted in ascending address order.
+    std::vector<std::uint64_t> target_addresses;
+};
+
 /// Reports the concrete artifacts produced by the native analysis pipeline.
 struct DecompilationResult {
     std::vector<Instruction> raw_instructions;
+    /// Structured jump-table targets preserve destination evidence even when provider body ranges omit case blocks.
+    std::vector<RecoveredJumpTableDescription> recovered_jump_tables;
     std::string raw_pcode;
     std::string high_pcode;
     std::string data_flow;

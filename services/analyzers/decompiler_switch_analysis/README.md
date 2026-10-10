@@ -1,8 +1,9 @@
 # Decompiler Switch Analysis
 
-This analyzer runs the existing native decompiler flow/jump-table pipeline and
-persists its recovered block destinations as computed-jump references. It does
-not infer switch targets from ABI conventions or a hardcoded fixture table.
+This analyzer runs the existing native decompiler flow/jump-table pipeline,
+persists its recovered block destinations as computed-jump references, and
+rebuilds the owning function body so exact ranges include recovered case blocks.
+It does not infer switch targets from ABI conventions or a hardcoded fixture table.
 
 - [`src/decompiler_switch_analysis.cppm`](src/decompiler_switch_analysis.cppm) contains the declaration and implementation.
 - [`tests/decompiler_switch_analysis_tests.cppm`](tests/decompiler_switch_analysis_tests.cppm) contains hardcoded parser and fixture expectations.

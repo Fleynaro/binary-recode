@@ -3418,6 +3418,24 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 follow_body(*native_functions.at(body.entry)->getFunction(), body);
             }
             follow_body(*data, function);
+            // Keep native jump-table destinations structured so analyzer callers can repair omitted case blocks
+            // without parsing rendered C or guessing targets from instruction shapes.
+            for (ghidra::int4 table_index = 0; table_index < data->numJumpTables(); ++table_index) {
+                ghidra::JumpTable* table = data->getJumpTable(table_index);
+                if (table == nullptr || !table->isRecovered() || table->numEntries() <= 0)
+                    continue;
+                RecoveredJumpTableDescription recovered;
+                recovered.branch_address = table->getOpAddress().getOffset();
+                recovered.target_addresses.reserve(static_cast<std::size_t>(table->numEntries()));
+                for (ghidra::int4 target_index = 0; target_index < table->numEntries(); ++target_index)
+                    recovered.target_addresses.push_back(table->getAddressByIndex(target_index).getOffset());
+                std::ranges::sort(recovered.target_addresses);
+                recovered.target_addresses.erase(
+                    std::unique(recovered.target_addresses.begin(), recovered.target_addresses.end()),
+                    recovered.target_addresses.end());
+                if (!recovered.target_addresses.empty())
+                    result.recovered_jump_tables.push_back(std::move(recovered));
+            }
             flow_span.attribute("recode.decompiler.body_count", static_cast<std::int64_t>(bodies.size()));
             flow_span.attribute("recode.decompiler.instruction_count",
                                 static_cast<std::int64_t>(result.raw_instructions.size()));

@@ -75,6 +75,10 @@ keeps a candidate body with gaps from borrowing bytes that belong to another
 function candidate; the provider-boundary regression is in
 [`../tests/provider_contract_tests.cppm`](../tests/provider_contract_tests.cppm).
 
+Native flow also exposes recovered jump-table branch addresses and destinations as structured artifacts in
+`DecompilationResult`. Analyzer callers use those destinations to materialize missing case instructions and repair
+the exact owner body; the fallback text and instruction-shape scan remains only for flows without a recovered table.
+
 When provenance capture is enabled, [`decompiler_impl.cppm`](decompiler_impl.cppm) snapshots the transformed native
 High CFG used by SSA: function-local block IDs, entry addresses, paired outgoing/incoming edge slots, and native loop,
 goto, irreducibility, loop-exit, and switch-default flags. For a block ending in `CBRANCH`, each edge also carries the
