@@ -3752,7 +3752,8 @@ private:
     [[nodiscard]] ListingRpcService listing_rpc_service() {
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
-            query_state_.instruction_positions, query_state_.image_id, listing_state_.listing_version,
+            query_state_.instruction_positions, query_state_.instruction_index_by_address,
+            query_state_.image_id, listing_state_.listing_version,
             listing_state_.bookmarks, listing_state_.breakpoints, listing_state_.settings,
             listing_state_.marker_sequence, listing_state_.service_timestamp,
             [this](const JsonValue& params) { validate_image(params); },
