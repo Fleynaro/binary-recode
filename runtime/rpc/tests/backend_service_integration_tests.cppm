@@ -2781,8 +2781,21 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
-/// Verifies batch report selection and writes one native Markdown artifact for every local function for oracle comparison.
+/// Verifies batch report selection with the oracle sidecar and isolates later snapshot tests from its event history.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleStyleFiles) {
+    // The report test selects the PDB-backed snapshot fixture; closing the shared service on every exit gives later
+    // focused snapshot analyses a fresh event store instead of reusing this all-analyzer run's listing identities.
+    const auto close_shared_project = [this](void*) noexcept {
+        try {
+            if (service().handle("project/status", object({})).at("state").string() == "open")
+                static_cast<void>(service().handle("project/close", object({})));
+        } catch (...) {
+            // Cleanup must not hide the assertion or RPC error that ended the report-generation test.
+        }
+    };
+    // The custom deleter only closes the shared service; the non-null fixture pointer is a borrowed lifetime token.
+    const std::unique_ptr<void, decltype(close_shared_project)> close_shared_project_on_exit{this,
+                                                                                           close_shared_project};
     const auto catalog = service().handle("analysis/catalog", object({}));
     JsonValue::Array analyzer_ids;
     std::vector<const JsonValue*> selected_analyzers;
@@ -2796,7 +2809,14 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     }
     ASSERT_FALSE(analyzer_ids.empty()) << "The native analyzer catalog returned no selectable analyzers";
 
-    const auto analysis = start_analysis_when_idle(object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}}));
+    // Ghidra searches for the matching PDB beside the PE; pass that same sidecar to the selected native profile so
+    // missing function entries and names measure analyzer behavior instead of different input configuration.
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    const auto analysis = start_analysis_when_idle(
+        object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
+                {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
 
     const auto reports = service().handle("function/reports/generate", object({}));
@@ -2853,7 +2873,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
             << "- Local functions in project: `" << reports.at("totalLocalFunctionCount").integer() << "`\n"
             << "- Reports generated: `" << reports.at("generatedFunctionCount").integer() << "`\n"
             << "- Function order: entry address ascending\n"
-            << "- Explicit per-analyzer settings: none; analyzer catalog defaults apply\n"
+            << "- Explicit per-analyzer settings: `pdb-universal.pdbPath` uses the adjacent fixture PDB; other analyzer "
+               "catalog defaults apply\n"
             << "- `pdb-msdia` was omitted because it requires machine-registered DIA COM and has dedicated tests.\n\n"
             << "## Selected analyzers\n\n";
     for (const auto* analyzer : selected_analyzers) {
