@@ -122,17 +122,23 @@ reconstruction remains part of event/history storage.
   the same canonical block ownership. It recovers leaders from instruction flow
   for older snapshots without blocks and reports each instruction's real
   `blockId` and `isBlockEntry` value.
-- `BackendService` seeds native primitive aliases and the default `Player`
-  types for new projects. `types/test_analyzers_integration.h` contains the
-  analyzer fixture's struct/class layouts as data-only structures, plus
+- `BackendService` seeds only native primitive aliases for ordinary projects.
+  The separate [`analyzer_test_fixture.cppm`](analyzer_test_fixture.cppm) module
+  owns the sample `Player` types and analyzer fixture's struct/class layouts;
+  it is invoked only when a project descriptor explicitly opts into
+  `fixtureProfile: "test-analyzers-integration"`, as the real-ready launcher
+  and runtime RPC integration tests do. Ordinary onboarding accepts any binary
+  and does not create fixture headers. The fixture module also provides
   `PacketControlFlags`, the four-byte sample with named 1-, 3-, 4-, and 8-bit
   fields. Derived C++ classes flatten inherited members at their original
   offsets because generated type descriptors do not encode methods or class
-  inheritance. The existing `types/player.h` stays bound to the default Player
-  types. Existing projects with saved type state retain their declarations and
-  only receive missing primitive aliases. The generated `types/primitives.h`
+  inheritance. Existing projects with saved type state retain their declarations
+  and only receive missing primitive aliases. The generated `types/primitives.h`
   also defines the decompiler-compatible `code` function type so unprototyped
   indirect-call expressions compile without source rewriting.
+- Fixture-enabled projects bind the sample Player descriptors to
+  `types/player.h` and analyzer layouts to
+  `types/test_analyzers_integration.h`.
 - [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
   deterministic, conservative JSON-graph contraction pass for single-use
   temporary/register COPY chains. It retains stable surviving IDs and attaches
@@ -231,10 +237,10 @@ reconstruction remains part of event/history storage.
   ranges are supplied to the native decompiler provider. The RPC integration
   suite assigns the seeded bitfield pointer to the real fixture's packet-control
   mutator and verifies that its packed reads and writes appear in decompiled C++.
-- The fresh-project fixture seed keeps `PacketControlFlags` bound to the new
-  `types/test_analyzers_integration.h` header and leaves the default Player
-  header in place. The RPC integration suite checks the fixture structure
-  layouts, retained `types/player.h`, generated declarations, and assigning an
+- RPC integration projects opt into the analyzer fixture module. The suite
+  checks that ordinary project creation binds only `types/primitives.h`, while
+  fixture-enabled projects retain the `Player` and analyzer-specific headers,
+  structure layouts, generated declarations, and assignment of an
   `EntityPointer` type to the compiled entity-pointer function.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   runs the complete adapter contract against

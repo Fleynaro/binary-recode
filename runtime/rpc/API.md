@@ -104,7 +104,7 @@ The five paginated hypothesis read methods accept an optional `snapshot` lease a
 | `workspace/load` | `{}` | `WorkspaceSnapshot`: image identity/range/architecture, function summaries, backend version/build timestamp, and optional project/generated-source state. |
 | `workspace/initialize` | `WorkspaceInitializeRequest`: required `rootPath`; optional `project: ProjectDescriptor`. | `GeneratedSourceTree`: generated `recode` root, source version, and generation progress. Initializes/reconnects the workspace; analyzed projects start missing function artifacts in a bounded background worker, while function inventory and files remain deferred for unanalyzed projects until analysis completes. |
 | `project/status` | `{}` | `ProjectStatus`: `state` (`closed`/`open`), `analysisStatus` (`not-analyzed`/`ready`), and optional project descriptor. |
-| `project/create` | `{ project: ProjectDescriptor }`; descriptor fields: `id`, `name`, `rootPath`, `binaryPath`, `architecture`, `compiler`, optional `analysisComplete`. | `ProjectStatus`. Opens/loads the described binary project. |
+| `project/create` | `{ project: ProjectDescriptor }`; descriptor fields: `id`, `name`, `rootPath`, `binaryPath`, `architecture`, `compiler`, optional `analysisComplete`, and optional `fixtureProfile: "test-analyzers-integration"`. | `ProjectStatus`. Opens/loads the described binary project. The fixture profile is an explicit opt-in used by `dev:extension:real:ready` and runtime RPC integration tests; ordinary onboarding seeds generic primitives only. |
 | `project/close` | `{}` | `ProjectStatus`. Closes the active project and clears its process-local generated-source and listing state. |
 
 ### Project Event History
