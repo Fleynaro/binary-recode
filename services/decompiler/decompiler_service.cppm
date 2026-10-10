@@ -471,10 +471,80 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
                                           terminal_instruction);
 }
 
-/// Exposes exact imported tail jumps and indirect calls proven by the root body's p-code and references.
+/// Identifies address-derived global labels so they remain native fallbacks instead of replacing semantic names.
+/// @param name Candidate data label supplied by project analysis or the image loader.
+/// @return True only for a generated `DAT_<hex-address>` label, false for meaningful export or analysis names.
+[[nodiscard]] bool is_generated_data_label(std::string_view name) {
+    if (!name.starts_with("DAT_") || name.size() == 4U)
+        return false;
+    return std::ranges::all_of(name.substr(4U), [](char character) {
+        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+               (character >= 'A' && character <= 'F');
+    });
+}
+
+/// Converts named project data symbols into native global symbols without assigning unsupported type identities.
+/// @param symbols Revision-pinned project symbols to consider for C output.
+/// @param data_objects Typed data extents that can supply a bounded storage size when one starts at a named symbol.
+/// @param address_space Address space used by the native decompiler for this image's global storage.
+/// @return One deterministic native data symbol per address, preferring the strongest primary project name.
+[[nodiscard]] std::vector<recode::decompiler::SymbolDescription> project_data_symbol_descriptions(
+    std::span<const core::Symbol> symbols, std::span<const core::DataObject> data_objects,
+    const core::AddressSpaceId& address_space) {
+    std::map<std::uint64_t, std::tuple<bool, std::int32_t, recode::decompiler::SymbolDescription>> selected;
+    for (const auto& symbol : symbols) {
+        // PE exports can have source `default_name` while still carrying their real export spelling; discard only
+        // address-derived DAT labels so those semantic names survive into native global resolution.
+        if (symbol.kind != core::SymbolKind::data || symbol.name.empty() || !symbol.address ||
+            symbol.address->space != address_space ||
+            (symbol.source == core::SymbolSource::default_name && is_generated_data_label(symbol.name)))
+            continue;
+
+        recode::decompiler::SymbolDescription description;
+        description.address = symbol.address->offset;
+        description.name = symbol.name;
+        description.namespace_name = symbol.namespace_name;
+        description.kind = recode::decompiler::SymbolKind::data;
+        description.space = symbol.address->space.name();
+        // Project symbol events can omit a type; reuse only an exact data extent and let native analysis infer its ABI.
+        const auto data_object = std::ranges::find_if(data_objects, [&](const core::DataObject& candidate) {
+            return candidate.range.start == *symbol.address && candidate.range.end.space == address_space &&
+                   candidate.range.end.offset >= candidate.range.start.offset;
+        });
+        if (data_object != data_objects.end()) {
+            const std::uint64_t extent = data_object->range.end.offset - data_object->range.start.offset;
+            if (extent < std::numeric_limits<std::uint32_t>::max())
+                description.size = static_cast<std::uint32_t>(extent + 1U);
+        }
+
+        // Prefer the project's primary label, then its source priority; lexical fallback keeps equal aliases deterministic.
+        const auto existing = selected.find(description.address);
+        const bool stronger_name = existing == selected.end() ||
+                                   std::tie(symbol.primary, symbol.source_priority) >
+                                       std::tie(std::get<0>(existing->second), std::get<1>(existing->second));
+        const bool stable_tie_break =
+            existing != selected.end() && symbol.primary == std::get<0>(existing->second) &&
+            symbol.source_priority == std::get<1>(existing->second) &&
+            std::tie(description.namespace_name, description.name) <
+                std::tie(std::get<2>(existing->second).namespace_name, std::get<2>(existing->second).name);
+        if (stronger_name || stable_tie_break)
+            selected.insert_or_assign(description.address,
+                                      std::tuple{symbol.primary, symbol.source_priority, std::move(description)});
+    }
+
+    std::vector<recode::decompiler::SymbolDescription> result;
+    result.reserve(selected.size());
+    for (auto& [address, candidate] : selected) {
+        static_cast<void>(address);
+        result.push_back(std::move(std::get<2>(candidate)));
+    }
+    return result;
+}
+
+/// Exposes named project data plus exact imported tail jumps and indirect calls proven by a root function.
 class QueryImportedTailCallProvider final : public recode::decompiler::SymbolProvider {
 public:
-    /// Resolves the root's captured indirect jumps against imports from the same immutable query.
+    /// Captures named data symbols and resolves root indirect transfers against the same immutable project query.
     /// @param query Project view that owns the root's instructions and PE import symbols.
     /// @param pcode Provider that supplies persisted p-code or decodes missing evidence from the root instruction.
     /// @param address_space Code/data address space used by this native x86-64 image.
@@ -483,7 +553,13 @@ public:
                                   std::shared_ptr<recode::decompiler::PcodeProvider> pcode,
                                   core::AddressSpaceId address_space, core::FunctionSnapshot root)
         : address_space_(std::move(address_space)) {
-        if (!query || !pcode || root.body.empty())
+        if (!query)
+            return;
+        // Global names remain available even when this request has no p-code body to inspect for imports.
+        const auto project_symbols = query->symbols();
+        const auto project_data_objects = query->data_objects();
+        named_data_symbols_ = project_data_symbol_descriptions(project_symbols, project_data_objects, address_space_);
+        if (!pcode || root.body.empty())
             return;
         std::vector<const core::Instruction*> scoped_instructions;
         const auto body_instructions = query->instructions_in(root.body);
@@ -494,7 +570,22 @@ public:
                 continue;
             scoped_instructions.push_back(std::addressof(instruction));
         }
-        const auto symbols = query->symbols();
+        std::map<std::uint64_t, std::optional<core::DecodedInstruction>> decoded_instruction_cache;
+        const auto decoded_instruction_at = [&](const core::Instruction& instruction)
+            -> const core::DecodedInstruction* {
+            const auto [cached, inserted] = decoded_instruction_cache.try_emplace(instruction.key.address.offset);
+            if (inserted) {
+                auto decoded = pcode->decode(instruction.key.address.offset);
+                if (decoded) {
+                    cached->second = std::move(*decoded);
+                    // A cached P-code decode omits listing flow metadata; restore the pinned instruction identity.
+                    cached->second->address = instruction.key.address.offset;
+                    cached->second->mnemonic = instruction.mnemonic;
+                    cached->second->flow.kind = instruction.flow.kind;
+                }
+            }
+            return cached->second ? std::addressof(*cached->second) : nullptr;
+        };
         evidence_.root_instruction_count = scoped_instructions.size();
         const std::optional<std::uint64_t> terminal_instruction =
             scoped_instructions.empty()
@@ -509,17 +600,13 @@ public:
                 ++evidence_.candidate_jump_count;
                 std::vector<core::DecodedInstruction> indirect_jumps;
                 // Project snapshots intentionally omit p-code to keep events small; decode only this wrapper jump.
-                auto decoded = pcode->decode(instruction.key.address.offset);
-                if (decoded) {
+                const auto* decoded = decoded_instruction_at(instruction);
+                if (decoded != nullptr) {
                     ++evidence_.decoded_jump_count;
                     evidence_.decoded_pcode_operation_count += decoded->pcode.size();
-                    // A cached p-code decode omits listing flow metadata, so restore the pinned flow identity.
-                    decoded->address = instruction.key.address.offset;
-                    decoded->mnemonic = instruction.mnemonic;
-                    decoded->flow.kind = instruction.flow.kind;
-                    indirect_jumps.push_back(std::move(*decoded));
+                    indirect_jumps.push_back(*decoded);
                 }
-                targets_ = identify_imported_tail_calls(indirect_jumps, symbols, address_space_, &evidence_);
+                targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_);
             }
         }
 
@@ -528,13 +615,10 @@ public:
         for (const auto* instruction : scoped_instructions) {
             if (instruction->flow.kind != core::FlowKind::indirect_call)
                 continue;
-            auto decoded = pcode->decode(instruction->key.address.offset);
-            if (!decoded)
+            const auto* decoded = decoded_instruction_at(*instruction);
+            if (decoded == nullptr)
                 continue;
-            decoded->address = instruction->key.address.offset;
-            decoded->mnemonic = instruction->mnemonic;
-            decoded->flow.kind = instruction->flow.kind;
-            auto target = identify_imported_indirect_call(*decoded, symbols, address_space_);
+            auto target = identify_imported_indirect_call(*decoded, project_symbols, address_space_);
             if (!target)
                 continue;
             target->no_return = imported_call_is_non_returning(
@@ -546,7 +630,7 @@ public:
 
     /// Returns a provider-owned function identity at a previously verified IAT slot.
     /// @param address Native data-space offset queried by the function loader.
-    /// @return Bare imported export name at a verified slot, or no symbol for unrelated addresses.
+    /// @return A named project data symbol or verified imported function, or no symbol for unrelated addresses.
     [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
     symbol_at(std::uint64_t address) const override {
         const auto target = target_at(address);
@@ -555,13 +639,21 @@ public:
         const auto call = std::ranges::find_if(indirect_calls_, [&](const ImportedTailCallTarget& candidate) {
             return candidate.imported_symbol.address && candidate.imported_symbol.address->offset == address;
         });
-        return call == indirect_calls_.end() ? std::nullopt : std::optional{function_symbol(*call)};
+        if (call != indirect_calls_.end())
+            return function_symbol(*call);
+        const auto data_symbol = std::lower_bound(named_data_symbols_.begin(), named_data_symbols_.end(), address,
+                                                  [](const auto& candidate, std::uint64_t requested_address) {
+                                                      return candidate.address < requested_address;
+                                                  });
+        return data_symbol == named_data_symbols_.end() || data_symbol->address != address
+                   ? std::nullopt
+                   : std::optional{*data_symbol};
     }
 
-    /// Returns one named function symbol per import slot proven by this root's indirect transfers.
-    /// @return Address-ordered native function symbols without importing unrelated PE names into the decompiler.
+    /// Returns named primary project data and one function symbol per verified import slot.
+    /// @return Address-ordered native symbols with only project-owned data names and root-proven imports.
     [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> symbols() const override {
-        std::vector<recode::decompiler::SymbolDescription> result;
+        std::vector<recode::decompiler::SymbolDescription> result = named_data_symbols_;
         std::set<std::uint64_t> seen_slots;
         for (const auto& target : targets_) {
             if (!target.imported_symbol.address ||
@@ -575,8 +667,16 @@ public:
                 continue;
             result.push_back(function_symbol(target));
         }
-        std::ranges::sort(result, {}, &recode::decompiler::SymbolDescription::address);
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tie(left.address, left.kind, left.name) < std::tie(right.address, right.kind, right.name);
+        });
         return result;
+    }
+
+    /// Returns the bounded number of named project globals supplied to this native decompilation.
+    /// @return Count of address-resolved semantic data symbols captured from the query.
+    [[nodiscard]] std::size_t named_data_symbol_count() const noexcept {
+        return named_data_symbols_.size();
     }
 
     /// Returns the imported-tail target for one IAT slot, if the root proved that call boundary.
@@ -648,6 +748,8 @@ private:
     std::vector<ImportedTailCallTarget> targets_;
     /// Root-bounded CALLIND targets whose import identity and no-return evidence were resolved independently.
     std::vector<ImportedTailCallTarget> indirect_calls_;
+    /// Selected named project globals retained so native C output can use PDB, analysis, and user names.
+    std::vector<recode::decompiler::SymbolDescription> named_data_symbols_;
     /// Aggregate evidence retained to make failed import matches diagnosable without logging binary contents.
     ImportedTailCallEvidence evidence_;
 };
@@ -1638,6 +1740,8 @@ public:
                 candidate_instruction_starts);
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, legacy_pcode, address_space, request.function);
+            span.attribute("recode.decompiler.named_project_data_symbol_count",
+                           static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
             span.attribute("recode.decompiler.imported_tail_targets",
                            static_cast<std::int64_t>(imported_tail_calls->targets().size()));
             span.attribute("recode.decompiler.imported_indirect_call_target_count",

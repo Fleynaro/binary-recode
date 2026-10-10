@@ -1643,6 +1643,29 @@ TEST(DecompilerDatatests, PortedDataSymbolMetadata) {
     expect_contains(result.c_source, "readonly_value");
 }
 
+/// Infers an untyped global's accessed width from decoded LOAD/STORE p-code and preserves its project-owned name.
+TEST(DecompilerDatatests, NamedUntypedGlobalKeepsItsProviderName) {
+    constexpr std::uint64_t entry = 0x40e900U;
+    constexpr std::uint64_t global_address = entry + 0x40U;
+    const std::string code = "83053900000011c3"; // RIP-relative write keeps the unnamed-size global mutable.
+
+    SymbolDescription global_symbol;
+    global_symbol.address = global_address;
+    global_symbol.name = "engine_state";
+    global_symbol.kind = SymbolKind::data;
+    global_symbol.space = "ram";
+    const PrototypeDescription prototype = make_prototype("__cdecl", "void", std::nullopt, {});
+    const auto metadata = make_metadata({{entry, "named_global_root", ""}, global_symbol}, {}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded_chunks(
+        entry, {{entry, code}, {global_address, "00000000"}}, code.size() / 2U, "named_global_root", metadata);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "engine_state");
+    expect_excludes(result.c_source, "DAT_40e940");
+    EXPECT_NE(result.c_source.find("engine_state = engine_state + 0x11"), std::string::npos)
+        << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
+}
+
 /// Verifies a read-only mapped floating operand folds into a numeric constant in an SSE arithmetic expression.
 /// The provider range and explicit native option mirror the immutable-data propagation path used for PE sections.
 TEST(DecompilerDatatests, ReadonlyFloatMemoryPropagatesAsNumericConstant) {

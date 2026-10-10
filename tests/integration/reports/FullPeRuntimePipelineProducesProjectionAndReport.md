@@ -633,7 +633,7 @@
 void filler_engine_c(void)
 
 {
-  DAT_14000302c = DAT_14000302c + 0x33;
+  engine_state = engine_state + 0x33;
   return;
 }
 
@@ -1059,13 +1059,13 @@ void abort_path_one(void)
 {
   code *pcVar1;
 
-  if (DAT_140003000 == -1) {
+  if (engine_selector == -1) {
     engine_abort();
     pcVar1 = (code *)userop_16(3);
     (*pcVar1)();
     return;
   }
-  DAT_14000302c = DAT_14000302c + 1;
+  engine_state = engine_state + 1;
   return;
 }
 

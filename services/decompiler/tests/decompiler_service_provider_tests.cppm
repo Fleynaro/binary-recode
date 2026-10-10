@@ -12,6 +12,98 @@ import recode.service.decompiler;
 
 namespace recode::services::decompiler::tests {
 
+/// Prefers primary user names, retains secondary semantic names, and accepts named exports marked as defaults.
+TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address global_address{ram, 0x140017ab4U};
+    const core::Address secondary_address{ram, global_address.offset + 8U};
+
+    core::Symbol pdb_global;
+    pdb_global.id = core::EntityId{"pdb-engine-state"};
+    pdb_global.address = global_address;
+    pdb_global.name = "engine_state";
+    pdb_global.kind = core::SymbolKind::data;
+    pdb_global.primary = false;
+    pdb_global.source = core::SymbolSource::pdb;
+    pdb_global.source_priority = 3;
+
+    core::Symbol user_global = pdb_global;
+    user_global.id = core::EntityId{"user-engine-state"};
+    user_global.name = "renamed_engine_state";
+    user_global.primary = true;
+    user_global.source = core::SymbolSource::user;
+    user_global.source_priority = 4;
+
+    core::Symbol generated_default = pdb_global;
+    generated_default.id = core::EntityId{"default-engine-state"};
+    generated_default.name = "DAT_140017ab4";
+    generated_default.source = core::SymbolSource::default_name;
+    generated_default.source_priority = 1;
+
+    core::Symbol non_primary = pdb_global;
+    non_primary.id = core::EntityId{"secondary-engine-state"};
+    non_primary.name = "secondary_engine_state";
+    non_primary.primary = false;
+    non_primary.source_priority = 3;
+
+    core::Symbol secondary_fallback = pdb_global;
+    secondary_fallback.id = core::EntityId{"secondary-fallback-global"};
+    secondary_fallback.address = secondary_address;
+    secondary_fallback.name = "secondary_fallback_global";
+
+    core::Symbol secondary_default = secondary_fallback;
+    secondary_default.id = core::EntityId{"default-fallback-global"};
+    secondary_default.name = "DAT_140017abc";
+    secondary_default.primary = true;
+    secondary_default.source = core::SymbolSource::default_name;
+    secondary_default.source_priority = 1;
+
+    core::Symbol named_export = pdb_global;
+    named_export.id = core::EntityId{"export-26"};
+    named_export.address = core::Address{ram, global_address.offset + 0x10U};
+    named_export.name = "engine_state_export";
+    named_export.primary = true;
+    named_export.source = core::SymbolSource::default_name;
+    named_export.source_priority = 1;
+
+    core::Symbol function_symbol = pdb_global;
+    function_symbol.id = core::EntityId{"function-at-global-address"};
+    function_symbol.name = "unrelated_function";
+    function_symbol.kind = core::SymbolKind::function;
+    function_symbol.source_priority = 5;
+
+    core::Symbol foreign_space = pdb_global;
+    foreign_space.id = core::EntityId{"foreign-engine-state"};
+    foreign_space.address = core::Address{core::AddressSpaceId{"overlay"}, global_address.offset};
+    foreign_space.name = "foreign_engine_state";
+    foreign_space.source_priority = 5;
+
+    core::DataObject data_object;
+    data_object.id = core::EntityId{"engine-state-storage"};
+    data_object.range = core::AddressRange{global_address, core::Address{ram, global_address.offset + 3U}};
+    core::DataObject secondary_data_object;
+    secondary_data_object.id = core::EntityId{"secondary-global-storage"};
+    secondary_data_object.range = core::AddressRange{secondary_address,
+                                                    core::Address{ram, secondary_address.offset + 3U}};
+    const std::array symbols{pdb_global, user_global, generated_default, non_primary, secondary_fallback,
+                             secondary_default, named_export, function_symbol, foreign_space};
+    const std::array data_objects{data_object, secondary_data_object};
+
+    const auto descriptions = project_data_symbol_descriptions(symbols, data_objects, ram);
+
+    ASSERT_EQ(descriptions.size(), 3U);
+    EXPECT_EQ(descriptions.front().address, global_address.offset);
+    EXPECT_EQ(descriptions.front().space, "ram");
+    EXPECT_EQ(descriptions.front().kind, recode::decompiler::SymbolKind::data);
+    EXPECT_EQ(descriptions.front().name, "renamed_engine_state");
+    EXPECT_EQ(descriptions.front().size, 4U);
+    EXPECT_TRUE(descriptions.front().type_name.empty());
+    EXPECT_EQ(descriptions[1].address, secondary_address.offset);
+    EXPECT_EQ(descriptions[1].name, "secondary_fallback_global");
+    EXPECT_EQ(descriptions[2].address, named_export.address->offset);
+    EXPECT_EQ(descriptions[2].name, "engine_state_export");
+}
+
 /// Preserves all ABI inputs represented by a root signature and records a separate miss without a project query.
 TEST(DecompilerServicePrototypeProvider, PreservesRootSignatureStorageAndBehaviorFlags) {
     const core::AddressSpaceId code_space{"ram"};

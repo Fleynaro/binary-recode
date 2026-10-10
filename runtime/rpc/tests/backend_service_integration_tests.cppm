@@ -2878,6 +2878,39 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     EXPECT_EQ(watson_markdown.find("TerminateProcess("), std::string::npos) << watson_markdown;
 }
 
+/// Verifies that named PE exports reach the native symbol table used by single-function report generation.
+TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesNamedExportGlobalNames) {
+    // The project loader materializes PE exports before analyzers run; use that stable state to keep this name check
+    // focused on the symbol-to-decompiler boundary instead of spending minutes rebuilding unrelated PDB analysis.
+    const auto close_shared_project = [this](void*) noexcept {
+        try {
+            if (service().handle("project/status", object({})).at("state").string() == "open")
+                static_cast<void>(service().handle("project/close", object({})));
+        } catch (...) {
+            // Cleanup must not hide the analyzer or report assertion that ended this focused scenario.
+        }
+    };
+    const std::unique_ptr<void, decltype(close_shared_project)> close_shared_project_on_exit{this,
+                                                                                           close_shared_project};
+    const auto globals = service().handle(
+        "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "snapshot-engine-state"}}));
+    const auto engine_state = std::ranges::find_if(globals.at("results").array(), [](const JsonValue& result) {
+        return result.at("name").string() == "engine_state";
+    });
+    ASSERT_NE(engine_state, globals.at("results").array().end()) << globals.stringify();
+    ASSERT_EQ(engine_state->at("navigation").at("address").string(), "0x140017AB4") << engine_state->stringify();
+    ASSERT_TRUE(engine_state->at("id").string().starts_with("export-")) << engine_state->stringify();
+
+    const auto report = service().handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x140001000")}}}));
+    ASSERT_EQ(report.at("generatedFunctionCount").integer(), 1) << report.stringify();
+    ASSERT_EQ(report.at("reports").array().size(), 1U);
+    const auto& markdown = report.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(markdown.find("engine_state = engine_state + 0x11"), std::string::npos) << markdown;
+    EXPECT_EQ(markdown.find("DAT_140017ab4"), std::string::npos) << markdown;
+}
+
 /// Verifies PDB-aligned reports, exact flow ownership, imported tail-call names and arguments, and event-store isolation.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleStyleFiles) {
     // The report test selects the PDB-backed snapshot fixture; closing the shared service on every exit gives later
@@ -2937,6 +2970,22 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     // The PE fixture stores qsort's cold body and cookie epilogue as chained unwind rows; the native report must
     // preserve them as one function, retain its separate branch-reachable regions, and avoid fragment functions.
     const auto& qsort_report = reports.at("reports").array();
+    // This report depends on carrying the named PE data export into native global-symbol setup.
+    const auto filler_engine_a = std::ranges::find_if(qsort_report, [](const JsonValue& report) {
+        return report.at("entryAddress").string() == "0x140001000";
+    });
+    ASSERT_NE(filler_engine_a, qsort_report.end());
+    const auto filler_engine_a_selected = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue::Array{filler_engine_a->at("functionId")}}}));
+    ASSERT_EQ(filler_engine_a_selected.at("generatedFunctionCount").integer(), 1)
+        << filler_engine_a_selected.stringify();
+    ASSERT_EQ(filler_engine_a_selected.at("reports").array().size(), 1U);
+    const auto& filler_engine_a_markdown =
+        filler_engine_a_selected.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(filler_engine_a_markdown.find("engine_state = engine_state + 0x11"), std::string::npos)
+        << filler_engine_a_markdown;
+    EXPECT_EQ(filler_engine_a_markdown.find("DAT_140017ab4"), std::string::npos) << filler_engine_a_markdown;
+
     const auto qsort = std::find_if(qsort_report.begin(), qsort_report.end(), [](const JsonValue& report) {
         return report.at("entryAddress").string() == "0x140002200";
     });
@@ -5527,7 +5576,7 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
     ASSERT_TRUE(add_generated_file) << "Unable to read generated add source " << add_source_path;
     const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
                                  std::istreambuf_iterator<char>());
-    const auto add_assignment = add_source.find("DAT_14000302c = param_2 + param_3;");
+    const auto add_assignment = add_source.find("engine_state = param_2 + param_3;");
     const auto add_return = add_source.find("return param_2 + param_3;");
     ASSERT_NE(add_assignment, std::string::npos) << add_source;
     ASSERT_NE(add_return, std::string::npos) << add_source;
@@ -7172,15 +7221,11 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
         << editable_source;
     EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
-    // This shared test profile may retain address-derived display labels, so assert the typed reference contract
-    // without coupling the generated C++ spelling to whether the PDB analyzer was enabled for this project.
-    const auto global_reference_start = editable_source.find("data_reference<decltype(");
-    ASSERT_NE(global_reference_start, std::string::npos) << "The module-global write must use a typed data reference.\n"
-                                                         << editable_source;
-    const auto global_reference_end = editable_source.find(")>", global_reference_start);
-    ASSERT_NE(global_reference_end, std::string::npos) << editable_source;
-    EXPECT_GT(global_reference_end, global_reference_start + std::string_view{"data_reference<decltype("}.size())
+    // The fixture's PE export supplies a semantic name, so the transformed global write must keep that name instead
+    // of falling back to an address label or a synthetic data-reference expression.
+    EXPECT_NE(editable_source.find("engine_state = engine_state ^ (int4)*pcVar2;"), std::string::npos)
         << editable_source;
+    EXPECT_EQ(editable_source.find("DAT_"), std::string::npos) << editable_source;
 
     const auto user_marker = std::string{"// preserved user edit"};
     {

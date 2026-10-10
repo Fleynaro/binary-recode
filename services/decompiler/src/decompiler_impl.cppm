@@ -3144,6 +3144,38 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             });
         return found == enumerated_symbols.end() ? nullptr : &*found;
     };
+    std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> observed_data_access_sizes;
+    const auto record_data_access_size = [&](std::string_view space, std::uint64_t address, std::uint32_t size) {
+        if (size == 0U)
+            return;
+        auto& observed = observed_data_access_sizes[{std::string{space}, address}];
+        observed = std::max(observed, size);
+    };
+    for (const auto& [body_entry, body] : decoded_bodies) {
+        static_cast<void>(body_entry);
+        for (const Instruction& instruction : body) {
+            for (const PcodeOperation& operation : instruction.pcode) {
+                // Persisted simplified P-code can expose exact RAM varnodes directly, unlike raw LOAD/STORE.
+                if (operation.output)
+                    record_data_access_size(operation.output->space.name(), operation.output->offset,
+                                            operation.output->size);
+                for (const Storage& input : operation.inputs)
+                    record_data_access_size(input.space.name(), input.offset, input.size);
+
+                // Raw fixed-address memory operations carry a constant pointer and a separate space selector.
+                if (!operation.memory_space || operation.inputs.empty() ||
+                    operation.inputs.front().space.name() != "const")
+                    continue;
+                if (operation.opcode == PcodeOpcode::load && operation.output) {
+                    record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
+                                            operation.output->size);
+                } else if (operation.opcode == PcodeOpcode::store && operation.inputs.size() >= 2U) {
+                    record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
+                                            operation.inputs.back().size);
+                }
+            }
+        }
+    }
     auto add_function_symbol = [&](std::uint64_t address, const std::string& name, const std::string& namespace_name) {
         if (ghidra::Funcdata* existing = state_->architecture->symboltab->getGlobalScope()->queryFunction(
                 ghidra::Address(code_space, address))) {
@@ -3248,6 +3280,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         // analysis. Stable provider identities continue to lock their declared type as before.
         if (identity != 0 || (symbol.read_only && type->getMetatype() == ghidra::TYPE_FLOAT))
             native_symbol->setProviderInfo(native_symbol->getName(), type, identity);
+        else
+            // Provider names are authoritative even when their types are intentionally unknown; lock only the
+            // spelling so later global recovery cannot replace a PDB or user name with a generated DAT label.
+            scope->setAttribute(native_symbol, ghidra::Varnode::namelock);
         if (symbol.read_only) {
             scope->setAttribute(native_symbol, ghidra::Varnode::readonly);
         }
@@ -3256,7 +3292,19 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
     };
     for (const SymbolDescription& symbol : enumerated_symbols) {
-        add_data_symbol(symbol);
+        SymbolDescription materialized = symbol;
+        if (materialized.kind == SymbolKind::data && materialized.size == 0U) {
+            const ghidra::AddrSpace* default_data_space = state_->architecture->getDefaultDataSpace();
+            const std::string symbol_space =
+                materialized.space.empty() ? default_data_space->getName() : materialized.space;
+            const auto inferred_size = observed_data_access_sizes.find({symbol_space, materialized.address});
+            if (inferred_size != observed_data_access_sizes.end()) {
+                // Untyped exports need the accessed width so native global mapping does not create overlapping
+                // underscore-prefixed symbols; explicit provider extents remain untouched.
+                materialized.size = inferred_size->second;
+            }
+        }
+        add_data_symbol(materialized);
     }
     std::map<std::uint64_t, ghidra::FunctionSymbol*> native_functions;
     // The original Architecture symbol-loading path installs every function
