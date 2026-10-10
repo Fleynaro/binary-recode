@@ -18,6 +18,8 @@ import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.artifact_change_set;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.service.source.text_builder;
 import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.debugger.dto;
@@ -38,6 +40,81 @@ namespace http = recode::runtime::rpc::http;
 namespace rpc_service = recode::runtime::rpc::service;
 namespace runtime_api = recode::runtime::api;
 namespace runtime_project = recode::runtime::project;
+
+/// Builds one generated-function artifact with production declaration rendering and isolated empty project state.
+/// @param function Canonical function snapshot whose name and optional signature should appear in the artifact.
+/// @param decompilation Native C source that may still contain an address-derived fallback name.
+/// @return Generated source after the production text builder reconciles its declaration.
+[[nodiscard]] source::GeneratedFunctionArtifact build_named_function_artifact(
+    const core::FunctionSnapshot& function, const core::Decompilation& decompilation) {
+    const std::vector<core::DataTypeDescriptor> data_types;
+    const std::vector<core::DataObject> data_objects;
+    const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    const std::map<std::string, std::pair<std::string, std::string>> global_renames;
+    const std::map<std::string, std::pair<std::string, std::string>> function_renames;
+    const std::map<std::string, std::string> global_type_overrides;
+    std::map<std::string, std::string> global_symbol_names;
+    std::map<std::string, std::string> parameter_symbol_names;
+
+    // Identity descriptors let the test exercise declaration rendering without a project type database.
+    const auto find_type = [](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+        core::DataTypeDescriptor type;
+        type.id = type_id;
+        type.name = type.id;
+        return type;
+    };
+    // The generated declaration only needs a predictable type token for these scalar test descriptors.
+    const auto source_type_declaration = [](std::string_view type_id, std::string declarator) {
+        std::string result{type_id};
+        if (!declarator.empty())
+            result += " " + declarator;
+        return result;
+    };
+    const source::GeneratedSourceTextContext text_context{
+        .find_type = find_type,
+        .source_type_declaration = source_type_declaration,
+    };
+    // Empty project overlays and relationships isolate the declaration while satisfying the production builder.
+    const source::GeneratedFunctionArtifactBuildContext build_context{
+        .data_types = data_types,
+        .data_objects = data_objects,
+        .variable_renames = variable_renames,
+        .global_renames = global_renames,
+        .function_renames = function_renames,
+        .global_type_overrides = global_type_overrides,
+        .global_symbol_names = global_symbol_names,
+        .parameter_symbol_names = parameter_symbol_names,
+        // Preserve the canonical snapshot signature so both native and signature-backed paths use production logic.
+        .signature_for_source = [&function](const core::FunctionSnapshot&, std::string_view) {
+            return function.signature;
+        },
+        // Route every artifact through the real declaration renderer under test.
+        .render_function_declaration = [&text_context](
+                                           const core::FunctionSnapshot& target, std::string_view generated_source,
+                                           const std::optional<core::FunctionSignature>& signature) {
+            return source::GeneratedSourceTextBuilder::render_function_declaration(
+                target, generated_source, signature, text_context);
+        },
+        .type_name = [](std::string_view type_id) { return std::string{type_id}; },
+        // The test source has no calls, branch provenance, or declaration mappings beyond the function text itself.
+        .called_functions = [](const core::FunctionSnapshot&) {
+            return std::vector<const core::FunctionSnapshot*>{};
+        },
+        // Stable placeholder paths meet the artifact contract without introducing unrelated generated-file state.
+        .function_source_relative_path = [](const core::FunctionSnapshot& target, std::string_view extension) {
+            return std::filesystem::path{"functions"} / target.key.entity.value() /
+                   (target.key.entity.value() + std::string{extension});
+        },
+        .function_source_name = [](const core::FunctionSnapshot& target) { return target.name; },
+        .preceding_branch_condition_address = [](const core::FunctionSnapshot&, std::uint64_t) {
+            return std::optional<std::string>{};
+        },
+        .append_declaration_entries = [](JsonValue::Array&, const core::FunctionSnapshot&,
+                                         const std::optional<core::FunctionSignature>&, std::string_view,
+                                         std::size_t) {},
+    };
+    return source::GeneratedFunctionArtifactBuilder::build(function, decompilation, build_context);
+}
 
 /// Owns an isolated event-backed project so RPC serialization tests can publish durable hypotheses directly.
 class ScopedHypothesisRpcProject final {
@@ -86,6 +163,64 @@ private:
     /// Facade through which the test seeds durable hypothesis records and obtains query views.
     std::shared_ptr<runtime_api::ProjectFacade> facade_;
 };
+
+/// Ensures a recovered project name replaces the native address label in generated function source.
+TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddressLabel) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"errno-map-os-error"}, core::Address{ram, 0x140002AB4U}};
+    function.name = "__acrt_errno_map_os_error_ptd";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void_t"};
+    signature.calling_convention.name = "__cdecl";
+    signature.parameters.push_back(core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"uint8"}});
+    function.signature = signature;
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void_t __cdecl FUN_140002AB4(uint8 param_1)\n{\n  return;\n}\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_NE(artifact.source.find("void_t __cdecl __acrt_errno_map_os_error_ptd(uint8 param_1)"),
+              std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
+}
+
+/// Ensures a known project name is retained in generated C even when no analyzed signature is available.
+TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameWithoutProjectSignature) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"named-unknown-signature"}, core::Address{ram, 0x140002AB4U}};
+    function.name = "known_function_name";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140002AB4()\n{\n  return;\n}\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_NE(artifact.source.find("void known_function_name()"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
+}
+
+/// Ensures a synthetic snapshot label does not erase a semantic name already present in native output.
+TEST(RuntimeRpcGeneratedFunctionArtifact, RetainsNativeNameWhenSnapshotHasOnlyAddressFallback) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"native-named-function"}, core::Address{ram, 0x140002AB4U}};
+    function.name = "FUN_140002AB4";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void native_symbol_name()\n{\n  return;\n}\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_NE(artifact.source.find("void native_symbol_name()"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("FUN_140002AB4()"), std::string::npos) << artifact.source;
+}
 
 /// Verifies the production struct-field RPC rejects a serialized page that crosses its fixed 1 MiB byte budget.
 TEST(RuntimeRpcHypothesis, StructFieldPageRejectsEncodedResponseAboveOneMiB) {

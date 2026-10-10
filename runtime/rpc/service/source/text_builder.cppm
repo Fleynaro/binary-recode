@@ -477,12 +477,12 @@ public:
         return context.source_type_declaration(type_id, std::move(declarator));
     }
 
-    /// Rebuilds a native function declaration from its current canonical prototype while retaining its source name.
+    /// Rebuilds a native declaration with the canonical project name and, when available, its analyzed prototype.
     /// @param function Canonical function whose source identity and linkage metadata are being rendered.
     /// @param source Decompiled function source containing the original declaration and body.
-    /// @param signature Current analyzed or user-assigned prototype; absent signatures preserve native text.
+    /// @param signature Current analyzed or user-assigned prototype; absent signatures preserve native ABI text.
     /// @param context Type lookup and declarator callbacks needed to emit valid pointer and array parameters.
-    /// @return One declaration line with the signature's return type, parameter types, and parameter names.
+    /// @return One declaration line with the canonical name and project prototype when available, or native ABI text.
     [[nodiscard]] static std::string render_function_declaration(
         const core::FunctionSnapshot& function, std::string_view source,
         const std::optional<core::FunctionSignature>& signature, const GeneratedSourceTextContext& context) {
@@ -504,46 +504,57 @@ public:
                 line_end = line_start;
                 continue;
             }
-            if (!signature || !context.source_type_declaration)
+            const auto open_parenthesis = declaration.find('(');
+            if (open_parenthesis == std::string::npos)
                 return omit_unknown_calling_convention(std::move(declaration));
 
-            // Prefer the project name when the decompiler emitted it; otherwise retain its address-derived token.
-            std::string function_name;
-            std::size_t name_start = std::string::npos;
+            // Locate the native spelling first because the canonical project name may differ from the emitted token.
+            std::string native_name;
+            std::size_t native_name_start = std::string::npos;
+            std::size_t native_name_end = open_parenthesis;
             if (!function.name.empty()) {
-                name_start = declaration.rfind(function.name);
-                if (name_start != std::string::npos) {
-                    const auto after_name = name_start + function.name.size();
+                native_name_start = declaration.rfind(function.name);
+                if (native_name_start != std::string::npos) {
+                    const auto after_name = native_name_start + function.name.size();
                     const auto next = declaration.find_first_not_of(" \t", after_name);
-                    if (next == std::string::npos || declaration[next] != '(')
-                        name_start = std::string::npos;
-                    else
-                        function_name = function.name;
+                    if (next != open_parenthesis)
+                        native_name_start = std::string::npos;
+                    else {
+                        native_name = function.name;
+                        native_name_end = after_name;
+                    }
                 }
             }
-            if (name_start == std::string::npos) {
-                // Export/PDB names can differ from the decompiler's emitted identifier; locate that token from `(`.
-                const auto open_parenthesis = declaration.find('(');
-                if (open_parenthesis == std::string::npos)
-                    return omit_unknown_calling_convention(std::move(declaration));
-                auto end = open_parenthesis;
-                while (end > 0U && std::isspace(static_cast<unsigned char>(declaration[end - 1U])))
-                    --end;
-                auto start = end;
-                while (start > 0U) {
-                    const auto character = static_cast<unsigned char>(declaration[start - 1U]);
-                    if (!std::isalnum(character) && declaration[start - 1U] != '_' && declaration[start - 1U] != ':' &&
-                        declaration[start - 1U] != '~')
+            if (native_name_start == std::string::npos) {
+                // Address-derived names are valid native tokens but must not replace a known project identity.
+                while (native_name_end > 0U &&
+                       std::isspace(static_cast<unsigned char>(declaration[native_name_end - 1U])))
+                    --native_name_end;
+                native_name_start = native_name_end;
+                while (native_name_start > 0U) {
+                    const auto character = static_cast<unsigned char>(declaration[native_name_start - 1U]);
+                    if (!std::isalnum(character) && declaration[native_name_start - 1U] != '_' &&
+                        declaration[native_name_start - 1U] != ':' && declaration[native_name_start - 1U] != '~')
                         break;
-                    --start;
+                    --native_name_start;
                 }
-                if (start == end)
+                if (native_name_start == native_name_end)
                     return omit_unknown_calling_convention(std::move(declaration));
-                name_start = start;
-                function_name = declaration.substr(start, end - start);
+                native_name = declaration.substr(native_name_start, native_name_end - native_name_start);
             }
 
-            const auto original_prefix = declaration.substr(0U, name_start);
+            // A snapshot FUN_<address> label is only a fallback; do not erase a better name already known natively.
+            const bool has_project_name =
+                !function.name.empty() && function.name != std::format("FUN_{:X}", function.key.entry.offset);
+            const std::string function_name = has_project_name ? function.name : native_name;
+            if (!signature || !context.source_type_declaration) {
+                // Keep native ABI text when no project prototype exists, but still render a known function identity.
+                if (has_project_name && native_name != function.name)
+                    declaration.replace(native_name_start, native_name_end - native_name_start, function.name);
+                return omit_unknown_calling_convention(std::move(declaration));
+            }
+
+            const auto original_prefix = declaration.substr(0U, native_name_start);
             const auto has_word = [](std::string_view text, std::string_view word) {
                 auto offset = text.find(word);
                 while (offset != std::string_view::npos) {
@@ -590,17 +601,18 @@ public:
             }
 
             auto result = render_signature_type_declaration(signature->return_type.value(), function_name, context);
-            if (result.empty())
+            if (result.empty()) {
+                // A missing type descriptor must not undo the name correction that remains possible from source text.
+                if (has_project_name && native_name != function.name)
+                    declaration.replace(native_name_start, native_name_end - native_name_start, function.name);
                 return omit_unknown_calling_convention(std::move(declaration));
+            }
             if (!convention.empty()) {
                 const auto rendered_name = result.rfind(function_name);
                 if (rendered_name != std::string::npos)
                     result.insert(rendered_name, convention + " ");
             }
             result.insert(0U, declaration_prefix);
-            const auto open_parenthesis = declaration.find('(', name_start + function_name.size());
-            if (open_parenthesis == std::string::npos)
-                return omit_unknown_calling_convention(std::move(declaration));
             result.push_back('(');
             for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
                 if (index != 0U)

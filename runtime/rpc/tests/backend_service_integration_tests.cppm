@@ -2866,6 +2866,21 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
             << address << "\n" << markdown;
     }
 
+    // The same RPC path must replace a native FUN_<address> declaration when the project knows the real function name.
+    const auto named_function = service().handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x140002AB4")}}}));
+    ASSERT_EQ(named_function.at("generatedFunctionCount").integer(), 1) << named_function.stringify();
+    const auto& named_markdown = named_function.at("reports").array().front().at("markdown").string();
+    const auto c_fence_start = named_markdown.find("```c", named_markdown.find("## Decompiled C"));
+    ASSERT_NE(c_fence_start, std::string::npos) << named_markdown;
+    const auto c_source_start = c_fence_start + std::string_view{"```c"}.size();
+    const auto c_source_end = named_markdown.find("```", c_source_start);
+    ASSERT_NE(c_source_end, std::string::npos) << named_markdown;
+    const auto named_c_source = std::string_view{named_markdown}.substr(c_source_start, c_source_end - c_source_start);
+    EXPECT_NE(named_c_source.find("__acrt_errno_map_os_error_ptd("), std::string_view::npos) << named_markdown;
+    EXPECT_EQ(named_c_source.find("FUN_140002AB4("), std::string_view::npos) << named_markdown;
+
     // This larger function ends in an imported tail branch, but its own zero-parameter ABI is not TerminateProcess's
     // ABI. Its two values must remain sourced from the caller body until an imported prototype is available.
     const auto watson = service().handle(

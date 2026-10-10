@@ -274,7 +274,8 @@ public:
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
-        if (context.render_function_declaration && artifact.signature) {
+        // Name correction also applies without a recovered prototype, so the callback must see every native source.
+        if (context.render_function_declaration) {
             const auto declaration = context.render_function_declaration(function, artifact.source, artifact.signature);
             const auto open_brace = artifact.source.find('{');
             if (!declaration.empty() && open_brace != std::string::npos) {

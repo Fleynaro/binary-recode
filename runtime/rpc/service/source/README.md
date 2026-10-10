@@ -6,9 +6,14 @@ process-local function-artifact cache, a source-versioned on-disk completion
 manifest, its derived global-symbol snapshot, stable function-path rules,
 temporary-file publication, permission restoration, and generated-root cleanup.
 `GeneratedSourceTextBuilder` owns type, global, and
-function-header rendering. Function headers omit the decompiler's `default`
-label when it represents an unknown calling convention, keeping declarations
-valid C++ while the native ABI model remains responsible for call behavior.
+function-header rendering. Function declarations use the canonical project
+function name even when native output falls back to an address-derived label;
+when a snapshot contains only its generated address label, an existing native
+semantic name is preserved. Without a recovered signature the renderer keeps
+native ABI text while still correcting a known project name. Function headers
+omit the decompiler's `default` label when it represents an unknown calling
+convention, keeping declarations valid C++ while the native ABI model remains
+responsible for call behavior.
 `GeneratedFunctionArtifactBuilder` turns a completed
 decompilation into generated source and mapping values. `SourceMappingService`
 owns source-map DTO assembly, `SourceResolutionService` owns editor cursor and
