@@ -2547,7 +2547,8 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleMutualAlpha) {
         return snapshot.at("abi").at("architecture").string() == "x86:LE:64:default" &&
                snapshot.at("abi").at("pointerWidth").integer() == 64 &&
                snapshot.at("abi").at("callingConvention").string() == "windows-x64" &&
-               snapshot.at("abi").at("prototypeFingerprint").string() == "fnv1a64:f8f9343f91e11d75" &&
+               // The fingerprint preserves the source PDB's __cdecl prototype even though snapshots normalize its ABI.
+               snapshot.at("abi").at("prototypeFingerprint").string() == "fnv1a64:c83b770cae148465" &&
                snapshot.at("invocation").at("completion").string() == "normal_return" &&
                snapshot.at("invocation").at("hermetic").boolean() &&
                snapshot.at("invocation").at("exceptionType").string().empty() &&
@@ -2566,9 +2567,10 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleMutualAlpha) {
                mock.at("effects").array().empty() &&
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {7, 0, 0, 0});
-    })) << "No mutual_alpha snapshot matched its recursive mutual_beta result and caller return";
+    })) << "No mutual_alpha snapshot matched its recursive mutual_beta result and caller return"
+         << snapshot_debug_details("mutual_alpha");
 
-    // The imported API's real return must be preserved as an external mock input to the caller's result.
+    // The recursive beta result must feed alpha's final addition while both return boundaries remain distinguishable.
 }
 
 /// The Windows API scenario checks that an imported kernel call is recorded with its arguments and result.

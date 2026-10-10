@@ -1,5 +1,6 @@
-// Module purpose: This module defines the positional Windows x64 argument-location contract shared by snapshot proof
-// and replay. It keeps register slots, shadow space, stack slots, and callback-boundary offsets in one testable place.
+// Module purpose: This module defines the Windows x64 calling-convention aliases and positional argument-location
+// contract shared by snapshot proof and replay. It keeps register slots, shadow space, stack slots, and callback-boundary
+// offsets in one testable place while preserving source spellings for reports.
 export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 
 import std;
@@ -110,6 +111,17 @@ struct WindowsX64EntryParameterEvidence final {
     if (pointer_width == 64U && (accepted_x64_name || this_call))
         return "windows-x64";
     return std::string{convention};
+}
+
+/// Recognizes the Microsoft x64 register ABI spellings emitted by CodeView and other signature sources.
+/// @param convention Calling-convention spelling attached to an analyzed function signature.
+/// @return True when the spelling uses the Windows x64 positional register and stack-slot contract.
+/// @note MSVC treats `__cdecl`, `__stdcall`, and `__fastcall` as the same x64 ABI; the original spelling remains
+/// available for reporting while snapshot validation uses the shared register contract.
+[[nodiscard]] inline bool is_windows_x64_register_calling_convention(std::string_view convention) {
+    return convention.empty() || convention == "unknown" || convention == "__cdecl" || convention == "__stdcall" ||
+           convention == "__fastcall" || convention == "__thiscall" || convention == "windows-x64" ||
+           convention == "win64";
 }
 
 /// Canonicalizes an implicit Windows x64 member receiver as positional argument zero.

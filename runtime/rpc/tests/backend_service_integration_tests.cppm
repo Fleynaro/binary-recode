@@ -2906,20 +2906,26 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         EXPECT_NE(report->at("markdown").string().find("- **No return:** `true`"), std::string::npos) << address;
     }
 
-    // Select the three IAT jump wrappers by their freshly analyzed function IDs so the dedicated RPC path verifies
-    // their oracle-visible names, ordinary-function classification, and exact seven-byte bodies.
-    constexpr std::array<std::pair<std::string_view, std::string_view>, 3> import_stub_expectations{{
-        {"0x140003C8C", "__acrt_FlsGetValue"},
-        {"0x140003CA0", "__acrt_FlsSetValue"},
-        {"0x140003CA8", "__acrt_InitializeCriticalSectionEx"},
+    // Select the three IAT jump wrappers so this RPC path verifies their PDB prototypes as well as body identity.
+    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3>
+        import_stub_expectations{{
+            {"0x140003C8C", "__acrt_FlsGetValue", "void_t* __cdecl __acrt_FlsGetValue(uint8 param_1)"},
+            {"0x140003CA0", "__acrt_FlsSetValue", "int4 __cdecl __acrt_FlsSetValue(uint8 param_1, void_t* param_2)"},
+            {"0x140003CA8", "__acrt_InitializeCriticalSectionEx",
+             "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint8 param_2, "
+             "uint8 param_3)"},
     }};
     JsonValue::Array import_stub_function_ids;
-    for (const auto& [address, expected_name] : import_stub_expectations) {
+    for (const auto& [address, expected_name, expected_signature] : import_stub_expectations) {
         const auto report = std::ranges::find_if(qsort_report, [&](const JsonValue& candidate) {
             return candidate.at("entryAddress").string() == address;
         });
         ASSERT_NE(report, qsort_report.end()) << address;
         EXPECT_EQ(report->at("name").string(), expected_name);
+        EXPECT_NE(report->at("markdown").string().find(std::string{"- **Signature:** `"} +
+                                                        std::string{expected_signature} + "`"),
+                  std::string::npos)
+            << address;
         import_stub_function_ids.emplace_back(report->at("functionId"));
     }
     const auto import_stub_selected = service().handle(
@@ -2927,13 +2933,17 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     ASSERT_EQ(import_stub_selected.at("generatedFunctionCount").integer(),
               static_cast<std::int64_t>(import_stub_expectations.size()))
         << import_stub_selected.stringify();
-    for (const auto& [address, expected_name] : import_stub_expectations) {
+    for (const auto& [address, expected_name, expected_signature] : import_stub_expectations) {
         const auto report = std::ranges::find_if(
             import_stub_selected.at("reports").array(), [&](const JsonValue& candidate) {
                 return candidate.at("entryAddress").string() == address;
             });
         ASSERT_NE(report, import_stub_selected.at("reports").array().end()) << address;
         const auto& markdown = report->at("markdown").string();
+        EXPECT_NE(markdown.find(std::string{"- **Signature:** `"} + std::string{expected_signature} + "`"),
+                  std::string::npos)
+            << address << "\n" << markdown;
+        EXPECT_NE(markdown.find("- **Calling convention:** `__cdecl`"), std::string::npos) << address;
         EXPECT_NE(markdown.find(std::string{"# Function `"} + std::string{expected_name} + "` at `" +
                                 std::string{address} + "`"),
                   std::string::npos)

@@ -1317,6 +1317,63 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
 }
 
 /// Verifies promoted output is rejected when the compatibility adapter reopens bytes that differ from the session PE.
+/// Verifies imported PDB prototypes map to canonical types without changing the project's intentional integer aliases.
+TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFailsClosed) {
+    /// Builds the standard descriptors that the project seeds before analysis begins.
+    const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
+                              bool signed_value = false) {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.alignment = std::max<std::uint32_t>(size, 1U);
+        type.signed_value = signed_value;
+        return type;
+    };
+    const std::map<std::string, core::DataTypeDescriptor> known_types{
+        {"type.void", make_type("type.void", "void_t", core::DataTypeKind::void_type, 0U)},
+        {"type.int4", make_type("type.int4", "int4", core::DataTypeKind::signed_integer, 4U, true)},
+        {"type.uint4", make_type("type.uint4", "uint4", core::DataTypeKind::unsigned_integer, 4U)},
+        {"type.uint8", make_type("type.uint8", "uint8", core::DataTypeKind::unsigned_integer, 8U)},
+    };
+    recode::analyzer::Function imported;
+    imported.signature_committed = true;
+    imported.signature_source = recode::analyzer::SymbolSource::imported;
+    imported.calling_convention = "__cdecl";
+    imported.return_type = "void *";
+    imported.no_return = false;
+    imported.parameters = {recode::analyzer::FunctionParameter{"index", "unsigned long", "RCX", 0, 4U, false},
+                           recode::analyzer::FunctionParameter{"value", "void*", "RDX", 0, 8U, false}};
+
+    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        imported, known_types, 8U, "windows-x64");
+    ASSERT_TRUE(converted);
+    ASSERT_EQ(converted->signature.parameters.size(), 2U);
+    EXPECT_EQ(converted->signature.source, "pdb");
+    EXPECT_EQ(converted->signature.calling_convention.name, "__cdecl");
+    EXPECT_EQ(converted->signature.calling_convention.compiler_spec_id, "windows-x64");
+    EXPECT_EQ(converted->signature.return_type, converted->signature.parameters[1].type);
+    EXPECT_EQ(converted->signature.parameters[0].type.value(), "type.uint4");
+    EXPECT_EQ(converted->signature.parameters[1].name, "value");
+    const auto pointer = std::ranges::find_if(converted->synthesized_types, [](const auto& item) {
+        return item.second.kind == core::DataTypeKind::pointer;
+    });
+    ASSERT_NE(pointer, converted->synthesized_types.end());
+    EXPECT_EQ(pointer->second.element_type, "type.void");
+    EXPECT_EQ(pointer->second.size, 8U);
+
+    // An unsupported by-value spelling must reject the whole prototype rather than emit a misleading partial ABI.
+    imported.parameters.push_back(recode::analyzer::FunctionParameter{"opaque", "unmapped_value_type", "R8", 0,
+                                                                       8U, false});
+    EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        imported, known_types, 8U, "windows-x64"));
+    imported.signature_source = recode::analyzer::SymbolSource::analysis;
+    imported.parameters.pop_back();
+    EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        imported, known_types, 8U, "windows-x64"));
+}
+
 /// Verifies adjacent PDB bytes enter the durable read set and that parsing uses a disposable verified snapshot.
 TEST(ProjectRuntimeTest, OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupStaging) {
     const auto fixture_directory = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" /

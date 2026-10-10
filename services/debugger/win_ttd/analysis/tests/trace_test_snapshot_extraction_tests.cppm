@@ -679,6 +679,16 @@ TEST(TraceTestSnapshotAbi, NormalizesOnlySupportedWindowsX64CallingConventions) 
     EXPECT_EQ(normalize_windows_x64_calling_convention(32U, "__thiscall", true), "__thiscall");
 }
 
+/// Verifies that CodeView's explicit MSVC aliases share the Windows x64 register ABI used by snapshot replay.
+TEST(TraceTestSnapshotAbi, RecognizesMicrosoftX64CallingConventionAliases) {
+    EXPECT_TRUE(is_windows_x64_register_calling_convention("__cdecl"));
+    EXPECT_TRUE(is_windows_x64_register_calling_convention("__stdcall"));
+    EXPECT_TRUE(is_windows_x64_register_calling_convention("__fastcall"));
+    EXPECT_TRUE(is_windows_x64_register_calling_convention("__thiscall"));
+    EXPECT_TRUE(is_windows_x64_register_calling_convention("windows-x64"));
+    EXPECT_FALSE(is_windows_x64_register_calling_convention("__vectorcall"));
+}
+
 /// Verifies unsupported widths and invalid boundary values are rejected instead of yielding guessed storage.
 TEST(TraceTestSnapshotAbi, RejectsInvalidArgumentWidthsAndBoundaryValues) {
     EXPECT_FALSE(locate_windows_x64_argument(0U, false, 0U, WindowsX64ArgumentBoundary::pre_call));

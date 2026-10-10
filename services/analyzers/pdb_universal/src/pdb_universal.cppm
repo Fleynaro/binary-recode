@@ -1,7 +1,7 @@
-// Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies supported function/global names and
-// explicit procedure no-return flags after proving the PDB identity matches a PE CodeView record. The raw parser also
-// exposes bounded procedure and C++ member-function ABI evidence for consumers such as TTD snapshots, while general
-// PDB type application remains outside this analyzer's contract.
+// Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies supported function/global names,
+// explicit procedure no-return flags, and ordinary procedure ABI signatures after proving the PDB identity matches a
+// PE CodeView record. The raw parser also exposes bounded C++ member-function ABI evidence for consumers such as TTD
+// snapshots, while general aggregate type application remains outside this analyzer's contract.
 export module analyzer_pdb_universal;
 
 import analyzer;
@@ -467,6 +467,9 @@ struct TypeNode {
     switch (index) {
         case 0x0003:
             return "void";
+        case 0x0603:
+            // CodeView T_64PFVOID is an encoded primitive pointer, not a TPI record to resolve recursively.
+            return "void *";
         case 0x0010:
         case 0x0070:
             return "char";
@@ -1339,7 +1342,7 @@ namespace {
 
 namespace telemetry = recode::runtime::telemetry;
 
-/// Summarizes imported names and explicit procedure flags without retaining per-symbol telemetry.
+/// Summarizes imported names, procedure ABI signatures, and explicit procedure flags without per-symbol telemetry.
 struct PdbApplySummary {
     /// Number of function records examined from the parsed symbol stream.
     std::size_t function_candidates{};
@@ -1355,6 +1358,8 @@ struct PdbApplySummary {
     std::size_t functions_created{};
     /// Number of function names promoted from PDB procedure records.
     std::size_t function_names_promoted{};
+    /// Number of ordinary procedure ABI signatures newly committed from supported LF_PROCEDURE records.
+    std::size_t function_signatures_applied{};
     /// Number of newly applied no-return flags from procedure records.
     std::size_t no_return_flags_applied{};
     /// Number of global data names promoted from PDB data records.
@@ -1374,16 +1379,16 @@ struct PdbApplySummary {
     return address ? std::optional<Address>{*address} : std::nullopt;
 }
 
-/// Applies supported PDB names and explicit no-return procedure attributes without importing type or signature metadata.
-/// @param context Mutable PE analysis state receiving imported names and procedure behavior flags.
+/// Applies supported PDB names, ordinary procedure signatures, and explicit no-return attributes.
+/// @param context Mutable PE analysis state receiving imported names, ABI facts, and procedure behavior flags.
 /// @param pdb Fully parsed PDB identity and supported symbol records.
 /// @param cancellation Cooperative cancellation signal checked between records.
-/// @return Aggregate accepted, skipped, promoted, and cancellation counts for this apply pass.
+/// @return Aggregate accepted, skipped, promoted, signature, and cancellation counts for this apply pass.
 PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& pdb,
                           CancellationToken& cancellation) {
     PdbApplySummary summary;
-    // TPI still validates the input, but publishing types, function signatures, parameter names, or inferred global
-    // storage would exceed the current lifting contract. No-return is accepted only from the explicit procedure bit.
+    // TPI procedure records provide explicit source types but no parameter names or storage; leave locations to ABI
+    // recovery and reject incomplete signatures so they cannot replace stronger existing facts with placeholders.
     // Apply procedures first so an overlapping PDB data record cannot replace a function's symbol.
     auto symbols = pdb.symbols;
     std::stable_sort(symbols.begin(), symbols.end(),
@@ -1427,6 +1432,26 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         if (!context.functions().contains(*address))
             summary.functions_created += context.create_function(*address, symbol.name);
         summary.function_names_promoted += context.set_function_name(*address, symbol.name);
+        if (const auto signature = pdb.procedure_abi_signature(symbol.type_index);
+            signature && !signature->return_type.empty() && signature->return_type != "unknown" &&
+            !signature->return_type.starts_with("undefined") &&
+            std::ranges::all_of(signature->parameter_types, [](const auto& type) {
+                return !type.empty() && type != "unknown" && !type.starts_with("undefined");
+            })) {
+            std::vector<FunctionParameter> parameters;
+            parameters.reserve(signature->parameter_types.size());
+            for (std::size_t index = 0; index < signature->parameter_types.size(); ++index) {
+                FunctionParameter parameter;
+                parameter.name = "param_" + std::to_string(index + 1U);
+                parameter.type = signature->parameter_types[index];
+                parameters.push_back(std::move(parameter));
+            }
+            if (context.set_function_signature(*address, signature->calling_convention, signature->return_type,
+                                               std::move(parameters), signature->variadic, true,
+                                               SymbolSource::imported)) {
+                ++summary.function_signatures_applied;
+            }
+        }
         if (symbol.no_return) {
             // A debug record's explicit non-returning attribute is independent of whether the function name is known.
             if (context.set_function_no_return(*address, true)) {
@@ -1546,6 +1571,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                          static_cast<std::int64_t>(summary.functions_created));
     apply_span.attribute("recode.analysis.pdb.function_name_promoted_count",
                          static_cast<std::int64_t>(summary.function_names_promoted));
+    apply_span.attribute("recode.analysis.pdb.function_signature_applied_count",
+                         static_cast<std::int64_t>(summary.function_signatures_applied));
     apply_span.attribute("recode.analysis.pdb.no_return_flag_count",
                          static_cast<std::int64_t>(summary.no_return_flags_applied));
     apply_span.attribute("recode.analysis.pdb.global_name_promoted_count",
@@ -1554,12 +1581,21 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
     span.attribute("recode.analysis.pdb.symbol_count", static_cast<std::int64_t>(parsed->symbols.size()));
     span.attribute("recode.analysis.pdb.function_name_promoted_count",
                    static_cast<std::int64_t>(summary.function_names_promoted));
+    span.attribute("recode.analysis.pdb.function_signature_applied_count",
+                   static_cast<std::int64_t>(summary.function_signatures_applied));
     span.attribute("recode.analysis.pdb.no_return_flag_count",
                    static_cast<std::int64_t>(summary.no_return_flags_applied));
     span.attribute("recode.analysis.pdb.global_name_promoted_count",
                    static_cast<std::int64_t>(summary.global_names_promoted));
     span.attribute("recode.analysis.pdb_universal.identity_match", "matched");
     span.result(summary.cancelled ? "cancelled_during_apply" : "applied");
+    telemetry::log(telemetry::Severity::info, "analyzer", "Applied identity-matched PDB procedure metadata",
+                   std::array{telemetry::Field{"recode.analysis.pdb.function_candidate_count",
+                                               static_cast<std::int64_t>(summary.function_candidates)},
+                              telemetry::Field{"recode.analysis.pdb.function_signature_applied_count",
+                                               static_cast<std::int64_t>(summary.function_signatures_applied)},
+                              telemetry::Field{"recode.analysis.pdb.no_return_flag_count",
+                                               static_cast<std::int64_t>(summary.no_return_flags_applied)}});
 }
 
 } // namespace recode::analyzer

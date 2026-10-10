@@ -462,18 +462,22 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
         [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
     EXPECT_TRUE(result.errors.empty());
 
-    constexpr std::array<std::pair<Address, std::string_view>, 3> import_stubs{{
-        {0x140003C8CULL, "__acrt_FlsGetValue"},
-        {0x140003CA0ULL, "__acrt_FlsSetValue"},
-        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx"},
+    constexpr std::array<std::tuple<Address, std::string_view, std::size_t>, 3> import_stubs{{
+        {0x140003C8CULL, "__acrt_FlsGetValue", 1U},
+        {0x140003CA0ULL, "__acrt_FlsSetValue", 2U},
+        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx", 3U},
     }};
-    for (const auto& [entry, expected_name] : import_stubs) {
+    for (const auto& [entry, expected_name, parameter_count] : import_stubs) {
         const auto* function = context.function_at(entry);
         ASSERT_NE(function, nullptr) << expected_name;
         EXPECT_EQ(function->name, expected_name);
         EXPECT_FALSE(function->thunk) << expected_name;
         EXPECT_EQ(function->instruction_starts.size(), 1U) << expected_name;
         EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{entry, entry + 6U}})) << expected_name;
+        EXPECT_EQ(function->parameters.size(), parameter_count) << expected_name;
+        EXPECT_FALSE(function->return_type.empty()) << expected_name;
+        EXPECT_EQ(function->calling_convention, "__cdecl") << expected_name;
+        EXPECT_EQ(function->signature_source, SymbolSource::imported) << expected_name;
     }
 
     constexpr Address getptd_entry = 0x1400070E8ULL;

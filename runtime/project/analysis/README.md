@@ -47,6 +47,23 @@ space, block edge mapping, and `legacy-analyzer` provenance remain stable.
 Analyzer-discovered references use a separate typed event and stable
 producer/resource provenance so an empty successful full run withdraws only
 its own prior rows, never listing flow or another resource's results.
+
+When PDB Universal commits an imported procedure signature, the adapter maps
+the supported CodeView spelling into the canonical `FunctionSignature` before
+publishing its function event. It reuses the existing primitive IDs, including
+the project's intentional `int4` and `uint8` aliases, and publishes stable
+pointer descriptors for pointer arguments. A named pointee without available
+layout is represented as an opaque zero-sized structure; unsupported by-value
+spellings leave the whole prototype unpublished. Existing user-authored
+prototypes take precedence. Parameter storage remains derived from the target
+calling convention, because PDB procedure records provide types and convention
+but not recovered project storage locations.
+
+The pure conversion seam is exercised by the focused project unit test, and the
+RPC report-generation integration verifies the three CRT import wrappers
+against their PDB-backed signatures. The canonical query remains the source of
+truth for decompiler prototype and type providers.
+
 Before scheduler execution, `AnalysisCoordinator` captures one immutable
 `IProjectQuery` snapshot and verifies its revision against the lifecycle
 revision. Native analyzers and the legacy adapter then read functions,

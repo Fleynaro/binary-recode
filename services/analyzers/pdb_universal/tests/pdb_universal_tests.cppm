@@ -173,6 +173,45 @@ TEST(PdbUniversal, ParsesX64ProcedureAbiEvidence) {
     }
 }
 
+/// Verifies imported CRT jump-wrapper records retain the explicit ABI types needed to publish callable prototypes.
+TEST(PdbUniversal, ParsesImportedCrtWrapperProcedureAbi) {
+    const auto parsed =
+        recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+
+    /// Keeps each imported wrapper's complete expected CodeView spelling aligned with its symbol name.
+    struct ExpectedWrapperSignature {
+        /// PDB procedure name selected from the function-symbol stream.
+        std::string_view name;
+        /// Return-type spelling reconstructed from the CodeView type graph.
+        std::string_view return_type;
+        /// Ordered explicit parameter spellings; unused trailing slots stay empty.
+        std::array<std::string_view, 3> parameter_types;
+        /// Number of leading parameter spellings that belong to this function.
+        std::size_t parameter_count;
+    };
+    constexpr std::array<ExpectedWrapperSignature, 3> wrappers{{
+        {"__acrt_FlsGetValue", "void *", {"unsigned __int64", {}, {}}, 1U},
+        {"__acrt_FlsSetValue", "int", {"unsigned __int64", "void *", {}}, 2U},
+        {"__acrt_InitializeCriticalSectionEx", "int",
+         {"_RTL_CRITICAL_SECTION *", "unsigned __int64", "unsigned __int64"}, 3U},
+    }};
+    for (const auto& expected : wrappers) {
+        const auto symbol = std::ranges::find_if(parsed->symbols, [&](const auto& candidate) {
+            return candidate.function && candidate.name == expected.name;
+        });
+        ASSERT_NE(symbol, parsed->symbols.end()) << expected.name;
+        const auto signature = parsed->procedure_abi_signature(symbol->type_index);
+        ASSERT_TRUE(signature) << expected.name;
+        EXPECT_EQ(signature->return_type, expected.return_type) << expected.name;
+        ASSERT_EQ(signature->parameter_types.size(), expected.parameter_count) << expected.name;
+        for (std::size_t index = 0; index < expected.parameter_count; ++index)
+            EXPECT_EQ(signature->parameter_types[index], expected.parameter_types[index]) << expected.name;
+        EXPECT_EQ(signature->calling_convention, "__cdecl") << expected.name;
+        EXPECT_FALSE(signature->variadic) << expected.name;
+    }
+}
+
 /// Verifies CodeView procedure flags retain explicit non-returning metadata for the six oracle-disputed runtime entries.
 TEST(PdbUniversal, ParsesNoReturnProcedureFlags) {
     const auto parsed =
@@ -205,7 +244,7 @@ TEST(PdbUniversal, RejectsNonPdbInput) {
     EXPECT_NE(parsed.error().message.find("not a Microsoft PDB"), std::string::npos);
 }
 
-/// Verifies that PDB application imports function and global names while leaving signatures and types untouched.
+/// Verifies that PDB application imports names and ordinary procedure ABI facts without importing aggregate layouts.
 TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     auto context = recode::analyzer::tests::load_fixture("pdb_universal");
     context.options().pdb_universal = true;
@@ -217,7 +256,15 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "pdb_universal_compute");
-    EXPECT_TRUE(function->parameters.empty());
+    ASSERT_TRUE(function->signature_committed);
+    EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::imported);
+    EXPECT_EQ(function->calling_convention, "__cdecl");
+    EXPECT_EQ(function->return_type, "__int64");
+    ASSERT_EQ(function->parameters.size(), 2U);
+    EXPECT_EQ(function->parameters[0].name, "param_1");
+    EXPECT_EQ(function->parameters[0].type, "PdbUniversalRecord *");
+    EXPECT_EQ(function->parameters[1].name, "param_2");
+    EXPECT_EQ(function->parameters[1].type, "PdbUniversalMode");
     EXPECT_TRUE(context.pdb_types().empty());
     const auto global = std::ranges::find_if(context.pdb_symbols(),
                                              [](const auto& symbol) { return symbol.name == "pdb_universal_global"; });

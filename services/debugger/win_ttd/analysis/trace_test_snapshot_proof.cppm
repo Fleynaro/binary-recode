@@ -2724,9 +2724,7 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
     auto& signature = callee.signature;
     const auto& convention = signature.calling_convention.name;
     const bool convention_missing = convention.empty() || convention == "unknown";
-    const bool windows_x64_convention = convention_missing || convention == "__fastcall" ||
-                                        convention == "__thiscall" || convention == "windows-x64" ||
-                                        convention == "win64";
+    const bool windows_x64_convention = is_windows_x64_register_calling_convention(convention);
     if (!windows_x64_convention)
         return;
     if (convention_missing)
@@ -2812,8 +2810,7 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
         return unsupported("Same-image mock calls currently require the little-endian Windows x64 ABI.");
     if (signature.variadic || signature.no_return || parameter_types.size() != signature.parameters.size())
         return unsupported("The callee requires unresolved, variadic, or inconsistent positional arguments.");
-    if (signature.calling_convention.name != "__fastcall" && signature.calling_convention.name != "windows-x64" &&
-        signature.calling_convention.name != "win64" && signature.calling_convention.name != "__thiscall")
+    if (!is_windows_x64_register_calling_convention(signature.calling_convention.name))
         return unsupported("The callee calling convention is not the verified Windows x64 register convention.");
 
     ScalarAbiPlan plan;
@@ -3156,16 +3153,12 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     if (target.parameter_types.size() != signature.parameters.size())
         return unsupported("The prototype has unresolved parameter types.");
     normalize_windows_x64_implicit_this(signature, target.parameter_types);
-    const bool unresolved_default_windows_x64_convention =
-        signature.calling_convention.name.empty() || signature.calling_convention.name == "unknown";
-    if (!unresolved_default_windows_x64_convention && signature.calling_convention.name != "__fastcall" &&
-        signature.calling_convention.name != "windows-x64" && signature.calling_convention.name != "win64")
+    if (!is_windows_x64_register_calling_convention(signature.calling_convention.name))
         return unsupported("The function calling convention is not the verified Windows x64 register convention.");
     if (target.parameter_types.size() != signature.parameters.size())
         return unsupported("Implicit receiver normalization produced inconsistent ABI parameter metadata.");
     const bool default_windows_x64_convention =
-        unresolved_default_windows_x64_convention || signature.calling_convention.name == "__fastcall" ||
-        signature.calling_convention.name == "windows-x64" || signature.calling_convention.name == "win64";
+        is_windows_x64_register_calling_convention(signature.calling_convention.name);
     ScalarAbiPlan plan;
     // The proof rewrites only matched PUSH/POP register-save traffic into an isolated synthetic storage space.
     // Replay still observes the original machine LOAD/STORE, so retain those exact operation identities for the
