@@ -481,6 +481,15 @@ struct UserSelectionReportFacts final {
         }
         return text;
     };
+    /// Expresses each view revision relative to BEFORE so unrelated setup events do not shift the golden report.
+    /// @param revision Absolute revision owned by one pinned project view.
+    /// @return Number of committed revisions since the conflicting-preference snapshot.
+    /// @throws std::logic_error If the supplied snapshot predates the report's BEFORE view.
+    const auto revision_offset = [&](std::uint64_t revision) {
+        if (revision < facts.before_revision.value)
+            throw std::logic_error("A report snapshot revision predates its BEFORE view");
+        return revision - facts.before_revision.value;
+    };
 
     output
         << "# Candidate Selection, Authority Cut, and Rename\n\n"
@@ -510,19 +519,20 @@ struct UserSelectionReportFacts final {
            "authority stay `legacy`.\n"
            "- No source prototype, CFG, DFG, or type assertion is seeded by this scenario.\n\n"
            "## Snapshot ledger\n\n"
-           "| Snapshot | Revision | Selection result |\n|---|---:|---|\n"
+            "| Snapshot | Revision delta from BEFORE | Selection result |\n|---|---:|---|\n"
            "| BEFORE | "
-        << facts.before_revision.value << " | Two conflicting candidate IDs; no selection. |\n| AFTER selection | "
-        << facts.selected_revision.value
+         << revision_offset(facts.before_revision.value) << " | Two conflicting candidate IDs; no selection. |\n"
+            "| AFTER selection | "
+         << revision_offset(facts.selected_revision.value)
         << " | Long body selected; short preference is unsupported. |\n"
            "| AFTER rename | "
-        << facts.renamed_revision.value
+         << revision_offset(facts.renamed_revision.value)
         << " | User name is supported by the selected long body. |\n"
            "| AFTER post-cut writers | "
-        << facts.legacy_writer_revision.value
+         << revision_offset(facts.legacy_writer_revision.value)
         << " | Metadata changes and body candidates commit; selected long body remains unchanged. |\n"
            "| REPLAY | "
-        << facts.replayed_revision.value
+         << revision_offset(facts.replayed_revision.value)
         << " | Same selection, support state, and name owner. |\n\n"
            "## BEFORE: conflicting preferences\n\n"
            "- Selected candidate: `None`.\n- Conflicting candidates: `"
@@ -1316,7 +1326,81 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
     runtime->shutdown();
 }
 
-/// Verifies promoted output is rejected when the compatibility adapter reopens bytes that differ from the session PE.
+/// Verifies imported PDB prototypes, including the hidden receiver on `__thiscall` members, map to canonical types
+/// without changing the project's intentional integer aliases or accepting incomplete signatures.
+TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFailsClosed) {
+    /// Builds the standard descriptors that the project seeds before analysis begins.
+    const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
+                              bool signed_value = false) {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.alignment = std::max<std::uint32_t>(size, 1U);
+        type.signed_value = signed_value;
+        return type;
+    };
+    const std::map<std::string, core::DataTypeDescriptor> known_types{
+        {"type.void", make_type("type.void", "void_t", core::DataTypeKind::void_type, 0U)},
+        {"type.int4", make_type("type.int4", "int4", core::DataTypeKind::signed_integer, 4U, true)},
+        {"type.uint4", make_type("type.uint4", "uint4", core::DataTypeKind::unsigned_integer, 4U)},
+        {"type.uint8", make_type("type.uint8", "uint8", core::DataTypeKind::unsigned_integer, 8U)},
+    };
+    recode::analyzer::Function imported;
+    imported.signature_committed = true;
+    imported.signature_source = recode::analyzer::SymbolSource::imported;
+    imported.calling_convention = "__cdecl";
+    imported.return_type = "void *";
+    imported.no_return = false;
+    imported.parameters = {recode::analyzer::FunctionParameter{"index", "unsigned long", "RCX", 0, 4U, false},
+                           recode::analyzer::FunctionParameter{"value", "void*", "RDX", 0, 8U, false}};
+
+    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        imported, known_types, 8U, "windows-x64");
+    ASSERT_TRUE(converted);
+    ASSERT_EQ(converted->signature.parameters.size(), 2U);
+    EXPECT_EQ(converted->signature.source, "pdb");
+    EXPECT_EQ(converted->signature.calling_convention.name, "__cdecl");
+    EXPECT_EQ(converted->signature.calling_convention.compiler_spec_id, "windows-x64");
+    EXPECT_EQ(converted->signature.return_type, converted->signature.parameters[1].type);
+    EXPECT_EQ(converted->signature.parameters[0].type.value(), "type.uint4");
+    EXPECT_EQ(converted->signature.parameters[1].name, "value");
+    const auto pointer = std::ranges::find_if(converted->synthesized_types, [](const auto& item) {
+        return item.second.kind == core::DataTypeKind::pointer;
+    });
+    ASSERT_NE(pointer, converted->synthesized_types.end());
+    EXPECT_EQ(pointer->second.element_type, "type.void");
+    EXPECT_EQ(pointer->second.size, 8U);
+
+    // Member PDB signatures arrive with an explicit receiver row for display, while the canonical flag tells ABI
+    // consumers that this first row is the implicit C++ object pointer.
+    auto member = imported;
+    member.calling_convention = "__thiscall";
+    member.return_type = "Asset *";
+    member.parameters = {recode::analyzer::FunctionParameter{"this", "Asset *", {}, 0U, 8U, false},
+                         recode::analyzer::FunctionParameter{"param_1", "unsigned int", {}, 0U, 4U, false}};
+    const auto converted_member = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        member, known_types, 8U, "windows-x64");
+    ASSERT_TRUE(converted_member);
+    EXPECT_TRUE(converted_member->signature.this_call);
+    EXPECT_EQ(converted_member->signature.calling_convention.name, "__thiscall");
+    ASSERT_EQ(converted_member->signature.parameters.size(), 2U);
+    EXPECT_EQ(converted_member->signature.parameters.front().name, "this");
+    EXPECT_EQ(converted_member->signature.parameters.front().type, converted_member->signature.return_type);
+    EXPECT_EQ(converted_member->signature.parameters.back().type.value(), "type.uint4");
+
+    // An unsupported by-value spelling must reject the whole prototype rather than emit a misleading partial ABI.
+    imported.parameters.push_back(recode::analyzer::FunctionParameter{"opaque", "unmapped_value_type", "R8", 0,
+                                                                       8U, false});
+    EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        imported, known_types, 8U, "windows-x64"));
+    imported.signature_source = recode::analyzer::SymbolSource::analysis;
+    imported.parameters.pop_back();
+    EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+        imported, known_types, 8U, "windows-x64"));
+}
+
 /// Verifies adjacent PDB bytes enter the durable read set and that parsing uses a disposable verified snapshot.
 TEST(ProjectRuntimeTest, OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupStaging) {
     const auto fixture_directory = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" /

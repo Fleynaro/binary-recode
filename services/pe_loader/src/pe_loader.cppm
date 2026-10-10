@@ -729,6 +729,16 @@ struct DebugDirectoryEntry {
     std::optional<CodeViewInfo> code_view;
 };
 
+/// Identifies the parent runtime-function row named by an AMD64 UNW_FLAG_CHAININFO record.
+struct ChainedRuntimeFunction {
+    /// First RVA covered by the parent runtime-function entry.
+    Rva begin_rva{};
+    /// One-past-last RVA covered by the parent runtime-function entry.
+    Rva end_rva{};
+    /// RVA of the parent's unwind metadata, retained to validate exact table-row identity.
+    Rva unwind_info_rva{};
+};
+
 /// Represents one x64/ARM64 or x86 runtime-function table row.
 struct RuntimeFunction {
     /// First RVA covered by this runtime-function entry.
@@ -747,6 +757,8 @@ struct RuntimeFunction {
     std::optional<FileOffset> unwind_info_file_offset;
     /// Packed unwind word for formats such as ARM64 that encode unwind operations in the table row itself.
     std::optional<std::uint32_t> packed_unwind_data;
+    /// Parent row referenced by AMD64 UNW_FLAG_CHAININFO; chained rows are code fragments, not new function entries.
+    std::optional<ChainedRuntimeFunction> chained_function;
 };
 
 /// Represents IMAGE_TLS_DIRECTORY32/64 and decoded callback addresses.
@@ -3101,10 +3113,16 @@ private:
         } else if (index == DirectoryIndex::exception_table) {
             const auto packed = std::ranges::count_if(storage_.exception_functions,
                                                        [](const RuntimeFunction& item) { return item.packed_unwind_data.has_value(); });
+            const auto chained = std::ranges::count_if(storage_.exception_functions,
+                                                        [](const RuntimeFunction& item) {
+                                                            return item.chained_function.has_value();
+                                                        });
             span.attribute("recode.pe.exceptions.machine", machine_name(storage_.coff.machine));
             span.attribute("recode.pe.exceptions.runtime_function_count",
                            static_cast<std::int64_t>(storage_.exception_functions.size()));
             span.attribute("recode.pe.exceptions.packed_unwind_count", static_cast<std::int64_t>(packed));
+            span.attribute("recode.pe.exceptions.chained_runtime_function_count",
+                           static_cast<std::int64_t>(chained));
             span.attribute("recode.pe.exceptions.chpe_metadata_present",
                            storage_.load_config && storage_.load_config->chpe_metadata_pointer != 0U);
         } else if (index == DirectoryIndex::tls_table) {
@@ -3791,13 +3809,15 @@ private:
         return {};
     }
 
-    // Related source:
+    // Related sources:
     // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ExceptionDataDirectory.java
+    // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ImageRuntimeFunctionEntries_X86.java
+    // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/PEx64UnwindInfo.java
     /// Parses exception runtime-function records using the target machine width.
     /// @param directory_value Populated exception slot containing architecture-specific table rows.
     /// @return Success after complete rows and their target/unwind addresses have been validated.
     /// Failure: Returns a directory error for partial rows or function/unwind RVAs outside the declared image.
-    /// @post Stores metadata only; it does not interpret unwind opcodes or mutate code bytes.
+    /// @post Stores metadata only; AMD64 chain references are decoded, but unwind opcodes and code bytes are not.
     [[nodiscard]] std::expected<void, ParseError> parse_exceptions(const DataDirectory& directory_value) {
         // CHPE metadata can require packed ARM-style rows in hybrid images even when the COFF machine value alone
         // does not describe the format of every code range.
@@ -3868,6 +3888,39 @@ private:
                 function.unwind_info_rva = *unwind;
                 function.unwind_info_va = storage_.optional.image_base + *unwind;
                 function.unwind_info_file_offset = raw_offset_for_rva(*unwind);
+
+                // Ghidra marks chained AMD64 runtime rows as body fragments rather than independent functions.
+                // Decode only the fixed chain header needed to preserve that ownership relationship; malformed or
+                // unsupported unwind payloads remain ordinary rows so optional metadata cannot reject a valid PE.
+                if (storage_.coff.machine == Machine::amd64) {
+                    const auto version_flags = mapped_byte(function.unwind_info_rva);
+                    const auto count_rva = static_cast<std::uint64_t>(function.unwind_info_rva) + 2U;
+                    const auto unwind_code_count = count_rva <= std::numeric_limits<Rva>::max()
+                                                       ? mapped_byte(static_cast<Rva>(count_rva))
+                                                       : std::nullopt;
+                    if (version_flags && unwind_code_count) {
+                        const auto flags = static_cast<Byte>(*version_flags >> 3U);
+                        // Handler and chain flags are mutually exclusive; handler payloads must not be read as parent rows.
+                        if ((flags & 0x04U) != 0U && (flags & 0x03U) == 0U) {
+                            const auto aligned_code_count =
+                                (static_cast<std::uint64_t>(*unwind_code_count) + 1U) & ~std::uint64_t{1U};
+                            const auto chain_rva = static_cast<std::uint64_t>(function.unwind_info_rva) + 4U +
+                                                   aligned_code_count * 2U;
+                            // A row is useful only when the complete aligned parent tuple is mapped and in-image.
+                            if (chain_rva <= std::numeric_limits<Rva>::max() - 8U) {
+                                const auto chain_begin = mapped_u32(static_cast<Rva>(chain_rva));
+                                const auto chain_end = mapped_u32(static_cast<Rva>(chain_rva + 4U));
+                                const auto chain_unwind = mapped_u32(static_cast<Rva>(chain_rva + 8U));
+                                if (chain_begin && chain_end && chain_unwind && *chain_begin < *chain_end &&
+                                    *chain_end <= storage_.optional.size_of_image &&
+                                    *chain_unwind < storage_.optional.size_of_image) {
+                                    function.chained_function =
+                                        ChainedRuntimeFunction{*chain_begin, *chain_end, *chain_unwind};
+                                }
+                            }
+                        }
+                    }
+                }
             }
             storage_.exception_functions.push_back(function);
         }

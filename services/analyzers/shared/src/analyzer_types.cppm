@@ -193,6 +193,7 @@ struct Function {
     std::vector<StackVariable> stack_variables;
     bool external{};
     bool no_return{};
+    /// Inclusive PE-provider traversal limit, extended through validated AMD64 chained body fragments.
     std::optional<Address> provider_end;
     bool thunk{};
     std::uint32_t stack_frame_size{};
@@ -337,13 +338,22 @@ struct EmbeddedMediaRecord {
 
 /// Stores one PDB symbol applied to the native program model.
 struct PdbSymbolRecord {
+    /// Preferred-image address resolved from the PDB section and offset.
     Address address{};
+    /// Original symbol spelling preserved for navigation and identity.
     std::string name;
+    /// Namespace path decoded from PDB metadata, when the provider supplies one.
     std::string namespace_name;
+    /// Symbol category retained for project queries, such as function or data.
     std::string type;
+    /// Extent reported by the PDB record, or zero when no extent is available.
     std::uint32_t size{};
+    /// True when the symbol denotes a procedure rather than data.
     bool function{};
+    /// True when the PDB record belongs to an external namespace.
     bool external{};
+    /// Explicit CodeView non-returning procedure attribute; false when the provider does not expose it.
+    bool no_return{};
 };
 
 /// Stores one PDB type declaration retained by the applicator.

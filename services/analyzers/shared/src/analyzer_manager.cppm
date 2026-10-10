@@ -325,7 +325,9 @@ public:
             }
         }
         for (const auto& runtime : context_.image().exception_functions()) {
-            if (context_.image().is_executable(runtime.begin_va)) {
+            // Chained AMD64 rows describe cold blocks of another function; seeding them separately can make later
+            // entry-point analyzers promote a fragment as an independent procedure.
+            if (!runtime.chained_function && context_.image().is_executable(runtime.begin_va)) {
                 seeds.push_back(runtime.begin_va);
             }
         }
@@ -568,6 +570,12 @@ public:
                                     static_cast<std::int64_t>(context_.image().exported_symbols().size()));
             analyzer_span.attribute("recode.analysis.input.exception_function_count",
                                     static_cast<std::int64_t>(context_.image().exception_functions().size()));
+            analyzer_span.attribute(
+                "recode.analysis.input.chained_exception_function_count",
+                static_cast<std::int64_t>(std::ranges::count_if(
+                    context_.image().exception_functions(), [](const pe::RuntimeFunction& runtime) {
+                        return runtime.chained_function.has_value();
+                    })));
             analyzer_span.attribute("recode.analysis.machine", pe::machine_name(context_.image().coff_header().machine));
             analyzer_span.attribute("recode.analysis.scope", "program");
             const auto& options = context_.options();

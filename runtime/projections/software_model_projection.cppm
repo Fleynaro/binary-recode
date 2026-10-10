@@ -9,6 +9,7 @@ import recode.core;
 import recode.core.contracts.projection;
 import recode.core.contracts.project_query;
 import recode.core.events.event;
+import recode.core.events.symbol;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.projections.software_model.model_fingerprint;
 import recode.runtime.hypotheses.store;
@@ -1846,16 +1847,14 @@ private:
             auto entry = number("entry");
             auto end = number("end");
             auto name = require("name");
-            if (!id || !space || !entry || !end || !name || (!metadata_only && *entry > *end))
+            if (!id || !space || !entry || !end || !name ||
+                (!metadata_only && !fields.contains("body_range_count") && *entry > *end))
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid function state event"));
             core::FunctionSnapshot function;
             function.key = core::FunctionKey{core::EntityId{std::move(*id)},
                                              core::Address{core::AddressSpaceId{std::move(*space)}, *entry}};
             function.name = std::move(*name);
-            if (!metadata_only)
-                function.body.add(
-                    core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
             function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
             function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
             // Old snapshots omit these optional fields; new ones replay the complete CFG instead of losing it.
@@ -1870,6 +1869,39 @@ private:
                                           "Function state event contains an invalid collection count"));
                 return *value;
             };
+            if (!metadata_only) {
+                if (fields.contains("body_range_count")) {
+                    auto count = bounded_count("body_range_count");
+                    if (!count)
+                        return std::unexpected(count.error());
+                    std::optional<std::uint64_t> maximum_end;
+                    for (std::uint64_t index = 0; index < *count; ++index) {
+                        const auto prefix = "body_range." + std::to_string(index) + ".";
+                        auto start_space = require(prefix + "start_space");
+                        auto start = number(prefix + "start");
+                        auto end_space = require(prefix + "end_space");
+                        auto range_end = number(prefix + "end");
+                        if (!start_space || !start || !end_space || !range_end || *start > *range_end ||
+                            *start_space != function.key.entry.space.name() ||
+                            *end_space != function.key.entry.space.name() || !fields.contains(prefix + "start") ||
+                            !fields.contains(prefix + "end"))
+                            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                     "Function body range is invalid"));
+                        function.body.add(core::AddressRange{
+                            core::Address{function.key.entry.space, *start},
+                            core::Address{function.key.entry.space, *range_end}});
+                        maximum_end = maximum_end ? std::max(*maximum_end, *range_end) : *range_end;
+                    }
+                    if ((maximum_end && *maximum_end != *end) || (!maximum_end && *end != 0U))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Function body range summary disagrees with its serialized regions"));
+                } else {
+                    // Historical schema-1 snapshots stored only the maximum end and necessarily implied one range.
+                    function.body.add(
+                        core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
+                }
+            }
             if (fields.contains("instruction_start_count")) {
                 auto count = bounded_count("instruction_start_count");
                 if (!count)
@@ -2044,6 +2076,9 @@ private:
                                                          "Semantic authority event requests an unsupported cut"));
             semantic_authorities_[{*resource, *parsed_kind}] = core::contracts::SemanticAuthority::hypothesis;
         } else if (event.event_type == "SymbolStateChanged") {
+            if (event.schema_version != 1U && event.schema_version != core::events::symbol_event_schema_version)
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event schema is unsupported"));
             auto id = require("id");
             auto name = require("name");
             if (!id || !name)
@@ -2053,10 +2088,56 @@ private:
             symbol.id = core::EntityId{std::move(*id)};
             symbol.name = std::move(*name);
             symbol.namespace_name = fields.contains("namespace") ? fields.at("namespace") : "";
-            if (const auto address = fields.find("address"); address != fields.end() && !address->second.empty())
-                symbol.address = core::Address{core::AddressSpaceId{"ram"}, std::stoull(address->second)};
+            if (const auto address = fields.find("address"); address != fields.end() && !address->second.empty()) {
+                const auto offset = number("address");
+                if (!offset)
+                    return std::unexpected(offset.error());
+                std::string address_space{"ram"};
+                if (event.schema_version == core::events::symbol_event_schema_version) {
+                    const auto serialized_space = require("address_space");
+                    if (!serialized_space || serialized_space->empty())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt, "Addressed symbol event has no address space"));
+                    address_space = *serialized_space;
+                }
+                symbol.address = core::Address{core::AddressSpaceId{std::move(address_space)}, *offset};
+            }
             if (const auto priority = fields.find("priority"); priority != fields.end())
                 symbol.source_priority = std::stoi(priority->second);
+            if (event.schema_version == 1U) {
+                // Historical symbol rows omitted classification; stable PE/PDB identity prefixes recover the two
+                // imported categories whose consumers require trusted origin metadata during legacy replay.
+                if (symbol.id.value().starts_with("import-")) {
+                    symbol.kind = core::SymbolKind::external;
+                    symbol.primary = true;
+                    symbol.source = core::SymbolSource::import;
+                } else if (symbol.id.value().starts_with("pdb-")) {
+                    symbol.kind = core::SymbolKind::data;
+                    symbol.primary = true;
+                    symbol.source = core::SymbolSource::pdb;
+                }
+            } else {
+                const auto serialized_external_identity = require("external_identity");
+                const auto serialized_kind = require("kind");
+                const auto serialized_primary = require("primary");
+                const auto serialized_source = require("source");
+                const auto serialized_supersedes = require("supersedes");
+                if (!serialized_external_identity || !serialized_kind || !serialized_primary || !serialized_source ||
+                    !serialized_supersedes)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol event metadata is incomplete"));
+                const auto kind = core::events::parse_symbol_kind_key(*serialized_kind);
+                const auto source = core::events::parse_symbol_source_key(*serialized_source);
+                if (!kind || !source || (*serialized_primary != "0" && *serialized_primary != "1"))
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event metadata is invalid"));
+                symbol.external_identity = *serialized_external_identity;
+                symbol.kind = *kind;
+                symbol.primary = *serialized_primary == "1";
+                symbol.source = *source;
+                if (!serialized_supersedes->empty())
+                    symbol.supersedes_symbol_id = core::EntityId{*serialized_supersedes};
+            }
             symbols_[symbol.id] = std::move(symbol);
         }
         // Migration freshness is derived from replayed source rows, not wall-clock time or unrelated project events.

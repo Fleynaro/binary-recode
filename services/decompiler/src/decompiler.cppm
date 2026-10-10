@@ -94,8 +94,11 @@ public:
 
 /// Describes a contiguous memory range with provider-defined access semantics.
 struct MemoryRangeDescription {
+    /// Address space containing the provider range; empty selects the architecture data space.
     std::string space = "ram";
+    /// First byte whose access semantics are described by this range.
     std::uint64_t first = 0;
+    /// Number of contiguous bytes covered by the range.
     std::uint64_t size = 0;
 };
 
@@ -122,7 +125,15 @@ public:
 
     /// Returns memory ranges whose accesses must retain volatile side effects.
     /// The default is an empty set so existing immutable providers remain valid.
+    /// @return Address ranges that must be treated as volatile storage.
     [[nodiscard]] virtual std::vector<MemoryRangeDescription> volatile_ranges() const {
+        return {};
+    }
+
+    /// Returns mapped bytes that are immutable for the lifetime of this provider.
+    /// The native engine can use this metadata with its readonly-propagation option to fold known values.
+    /// @return Address ranges whose bytes cannot change during decompilation.
+    [[nodiscard]] virtual std::vector<MemoryRangeDescription> readonly_ranges() const {
         return {};
     }
 };
@@ -569,7 +580,9 @@ struct ArchitectureDescription {
     result.registers.push_back({"MXCSR", {"register", 0x1094, 4}});
     // Windows x64 selects one XMM or GP register per argument slot based on the parameter type.
     for (std::uint64_t index = 0; index < 16; ++index) {
-        const std::uint64_t offset = 0x1200U + index * 0x10U;
+        // ia.sinc reserves a 16-byte vector row followed by four 4-byte lane slots per XMM register.
+        // This makes XMM1 start at 0x1240; packing the names at a 0x10 stride confuses later XMM inputs.
+        const std::uint64_t offset = 0x1200U + index * 0x40U;
         const std::string register_name = "XMM" + std::to_string(index);
         result.registers.push_back({register_name, {"register", offset, 16}});
         if (index < 4) {
@@ -769,9 +782,19 @@ public:
     [[nodiscard]] virtual std::vector<FunctionDescription> functions() const = 0;
 };
 
+/// Represents a native jump table recovered before its targets are filtered through a provider body.
+struct RecoveredJumpTableDescription {
+    /// Address of the indirect branch whose destinations the table models.
+    std::uint64_t branch_address{};
+    /// Unique destinations recovered from the native table, sorted in ascending address order.
+    std::vector<std::uint64_t> target_addresses;
+};
+
 /// Reports the concrete artifacts produced by the native analysis pipeline.
 struct DecompilationResult {
     std::vector<Instruction> raw_instructions;
+    /// Structured jump-table targets preserve destination evidence even when provider body ranges omit case blocks.
+    std::vector<RecoveredJumpTableDescription> recovered_jump_tables;
     std::string raw_pcode;
     std::string high_pcode;
     std::string data_flow;
@@ -831,9 +854,15 @@ public:
     SparseMemory() = default;
 
     /// Constructs an image mapped at `base`.
+    /// @param base Address of the first byte in the mapped image.
+    /// @param bytes Immutable image bytes beginning at `base`.
+    /// @param volatile_ranges Mapped subranges whose loads and stores have volatile semantics.
+    /// @param readonly_ranges Mapped subranges whose initialized bytes are immutable.
     SparseMemory(std::uint64_t base, std::vector<std::uint8_t> bytes,
-                 std::vector<MemoryRangeDescription> volatile_ranges = {})
-        : base_(base), bytes_(std::move(bytes)), volatile_ranges_(std::move(volatile_ranges)) {}
+                 std::vector<MemoryRangeDescription> volatile_ranges = {},
+                 std::vector<MemoryRangeDescription> readonly_ranges = {})
+        : base_(base), bytes_(std::move(bytes)), volatile_ranges_(std::move(volatile_ranges)),
+          readonly_ranges_(std::move(readonly_ranges)) {}
 
     /// Reads a range and rejects overflow or unmapped bytes.
     [[nodiscard]] std::expected<std::vector<std::uint8_t>, ProviderError> read(std::uint64_t address,
@@ -851,10 +880,20 @@ public:
         return volatile_ranges_;
     }
 
+    /// Returns the immutable ranges attached to this sparse image.
+    [[nodiscard]] std::vector<MemoryRangeDescription> readonly_ranges() const override {
+        return readonly_ranges_;
+    }
+
 private:
+    /// First address represented by `bytes_`.
     std::uint64_t base_ = 0;
+    /// Byte snapshot served by exact bounded reads.
     std::vector<std::uint8_t> bytes_;
+    /// Ranges whose accesses preserve volatile side effects.
     std::vector<MemoryRangeDescription> volatile_ranges_;
+    /// Ranges whose values may be folded when read-only propagation is enabled.
+    std::vector<MemoryRangeDescription> readonly_ranges_;
 };
 
 /// Adapts the existing Sleigh runtime's public decoder to the provider contract.

@@ -1,7 +1,7 @@
-// Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies only supported function and global
-// names to the legacy analyzer model after proving the PDB identity matches a PE CodeView record. The raw parser exposes
-// bounded procedure and C++ member-function ABI evidence for consumers such as TTD snapshots, while general PDB type
-// application remains outside this analyzer's contract.
+// Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies supported function/global names,
+// explicit procedure no-return flags, and ordinary procedure ABI signatures after proving the PDB identity matches a
+// PE CodeView record. The raw parser also exposes bounded C++ member-function ABI evidence for consumers such as TTD
+// snapshots, while general aggregate type application remains outside this analyzer's contract.
 export module analyzer_pdb_universal;
 
 import analyzer;
@@ -10,7 +10,7 @@ import recode.runtime.telemetry;
 import std;
 
 // The checked raw-file boundary follows Ghidra's PdbParser, PdbNewDebugInfo, and SymbolRecords, while application
-// follows PdbUniversalAnalyzer and DefaultPdbApplicator within the names-only project contract.
+// follows PdbUniversalAnalyzer and DefaultPdbApplicator within the native name and explicit-procedure-flag contract.
 
 export namespace recode::pdb::universal {
 
@@ -37,15 +37,25 @@ struct PdbIdentity {
 [[nodiscard]] std::expected<void, PdbError>
 validate_pe_code_view_identity(const PdbIdentity& identity, std::span<const pe::DebugDirectoryEntry> debug_entries);
 
-/// Represents one supported CodeView symbol record after MSF translation.
+/// Represents one supported CodeView symbol record after MSF translation, including explicit procedure attributes.
 struct PdbSymbol {
+    /// Original CodeView spelling used to retain imported symbol identity.
     std::string name;
+    /// Supported CodeView record category such as procedure, data, or public.
     std::string kind;
+    /// One-based PE section number from the CodeView segment field.
     std::uint16_t section{};
+    /// Section-relative byte offset recorded by CodeView.
     std::uint32_t offset{};
+    /// Procedure or data extent reported by the CodeView record, when present.
     std::uint32_t size{};
+    /// Type index used to resolve bounded procedure ABI metadata.
     std::uint32_t type_index{};
+    /// True when the record describes a procedure rather than a data/public symbol.
     bool function{};
+    /// True when the procedure carries `CV_PROCFLAGS.IsNoReturn`; always false for non-procedure records.
+    bool no_return{};
+    /// True when the record is global rather than local to one module.
     bool global{};
 };
 
@@ -68,12 +78,16 @@ struct PdbMemberFunctionSignature {
     std::uint32_t return_type_index{};
     /// Readable return type spelling, including pointer and qualifier syntax where supported.
     std::string return_type;
+    /// Readable hidden receiver spelling from the LF_MFUNCTION this-pointer type index.
+    std::string this_type;
     /// Ordered explicit parameter spellings; the LF_MFUNCTION record identifies the hidden receiver separately.
     std::vector<std::string> parameter_types;
     /// CodeView calling-convention spelling; Win64 callers still use the unified x64 register ABI.
     std::string calling_convention;
     /// Whether the final argument-list entry uses CodeView's variadic sentinel.
     bool variadic{};
+    /// Whether CodeView marks this member as an instance constructor, including virtual-base constructors.
+    bool constructor{};
     /// Whether this-pointer adjustment is nonzero and therefore needs thunk-specific treatment.
     bool has_this_adjustment{};
 };
@@ -457,6 +471,9 @@ struct TypeNode {
     switch (index) {
         case 0x0003:
             return "void";
+        case 0x0603:
+            // CodeView T_64PFVOID is an encoded primitive pointer, not a TPI record to resolve recursively.
+            return "void *";
         case 0x0010:
         case 0x0070:
             return "char";
@@ -737,6 +754,8 @@ parse_field_list(const std::map<std::uint32_t, TypeNode>& types, std::uint32_t f
 
 /// Parses supported procedure/data/public/section CodeView records.
 void parse_symbol_records(std::span<const std::uint8_t> bytes, std::vector<PdbSymbol>& output) {
+    // CV_PROCFLAGS assigns IsNoReturn to bit 3 in S_GPROC32/S_LPROC32 and their ID variants.
+    constexpr std::uint8_t codeview_proc_flag_no_return = 1U << 3U;
     ByteReader reader(bytes);
     while (reader.remaining() >= 4U) {
         const auto record_start = reader.position();
@@ -764,6 +783,7 @@ void parse_symbol_records(std::span<const std::uint8_t> bytes, std::vector<PdbSy
             symbol.offset = read32(28U);
             symbol.section =
                 static_cast<std::uint16_t>(payload_bytes[32U]) | (static_cast<std::uint16_t>(payload_bytes[33U]) << 8U);
+            symbol.no_return = (payload_bytes[34U] & codeview_proc_flag_no_return) != 0U;
             symbol.size = read32(12U);
             if (const auto name = payload_string(payload_bytes, 35U))
                 symbol.name = *name;
@@ -1027,7 +1047,10 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
     }
     const auto decoded_symbol_count = symbols.size();
     std::sort(symbols.begin(), symbols.end(), [](const PdbSymbol& left, const PdbSymbol& right) {
-        return std::tie(left.section, left.offset, left.name) < std::tie(right.section, right.offset, right.name);
+        // PDBs can contain both an S_PUB32 record and an S_GPROC32 record for one address; retain procedure flags
+        // before deduplication so the public name alias cannot erase `function` or `no_return` semantics.
+        return std::tuple{left.section, left.offset, left.name, !left.function, !left.no_return, !left.global} <
+               std::tuple{right.section, right.offset, right.name, !right.function, !right.no_return, !right.global};
     });
     symbols.erase(std::unique(symbols.begin(), symbols.end(), [](const PdbSymbol& left, const PdbSymbol& right) {
                       return left.section == right.section && left.offset == right.offset && left.name == right.name;
@@ -1150,10 +1173,11 @@ procedure_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32
     return std::pair{return_type + " " + calling_convention(callconv), arguments};
 }
 
-/// Builds one bounded member-function prototype from the CodeView method and argument-list records.
+/// Builds one bounded member-function prototype from the CodeView method, receiver, and argument-list records.
 /// @param nodes Parsed TPI nodes retained for this synchronous PDB read.
 /// @param index LF_MFUNCTION type index referenced by an S_GPROC32 or S_LPROC32 symbol.
-/// @return Return/parameter spellings and hidden-receiver evidence, or no value for unsupported/truncated records.
+/// @return Return, receiver, and parameter spellings with constructor/adjustment evidence, or no value for
+/// unsupported or truncated records.
 [[nodiscard]] std::optional<PdbMemberFunctionSignature>
 member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index) {
     const auto iterator = nodes.find(index);
@@ -1171,7 +1195,6 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
     const auto parameter_count = reader.u16();
     const auto argument_list = reader.u32();
     const auto this_adjust = reader.u32();
-    static_cast<void>(attributes);
     if (!return_index || !class_index || !this_index || !callconv || !parameter_count || !argument_list || !this_adjust ||
         *parameter_count > 0x10000U)
         return std::nullopt;
@@ -1180,11 +1203,19 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
     signature.class_type_index = *class_index;
     signature.return_type_index = *return_index;
     signature.calling_convention = calling_convention(*callconv);
-    signature.has_this_adjustment = static_cast<std::int32_t>(*this_adjust) != 0;
     std::set<std::uint32_t> visiting;
     signature.class_type = describe_type(nodes, *class_index, visiting);
     visiting.clear();
     signature.return_type = describe_type(nodes, *return_index, visiting);
+    visiting.clear();
+    signature.this_type = describe_type(nodes, *this_index, visiting);
+    // FunctionMsAttributes decodes bit 1 as an instance constructor and bit 2 as a constructor with virtual bases;
+    // Ghidra treats either as a constructor and derives its result from the receiver pointer.
+    constexpr std::uint8_t instance_constructor_flag{1U << 1U};
+    constexpr std::uint8_t virtual_base_constructor_flag{1U << 2U};
+    signature.constructor =
+        (*attributes & (instance_constructor_flag | virtual_base_constructor_flag)) != 0U;
+    signature.has_this_adjustment = static_cast<std::int32_t>(*this_adjust) != 0;
     const auto arguments = nodes.find(*argument_list);
     if (arguments == nodes.end() || arguments->second.leaf != 0x1201U)
         return std::nullopt;
@@ -1323,7 +1354,7 @@ namespace {
 
 namespace telemetry = recode::runtime::telemetry;
 
-/// Summarizes PDB records accepted by the names-only applicator without retaining per-symbol telemetry.
+/// Summarizes imported names, procedure ABI signatures, and explicit procedure flags without per-symbol telemetry.
 struct PdbApplySummary {
     /// Number of function records examined from the parsed symbol stream.
     std::size_t function_candidates{};
@@ -1339,6 +1370,10 @@ struct PdbApplySummary {
     std::size_t functions_created{};
     /// Number of function names promoted from PDB procedure records.
     std::size_t function_names_promoted{};
+    /// Number of ordinary procedure ABI signatures newly committed from supported LF_PROCEDURE records.
+    std::size_t function_signatures_applied{};
+    /// Number of newly applied no-return flags from procedure records.
+    std::size_t no_return_flags_applied{};
     /// Number of global data names promoted from PDB data records.
     std::size_t global_names_promoted{};
     /// True when cooperative cancellation stopped the symbol walk early.
@@ -1356,16 +1391,16 @@ struct PdbApplySummary {
     return address ? std::optional<Address>{*address} : std::nullopt;
 }
 
-/// Applies supported PDB function and global names without importing type or signature metadata.
-/// @param context Mutable PE analysis state receiving supported imported names.
+/// Applies supported PDB names, ordinary procedure signatures, and explicit no-return attributes.
+/// @param context Mutable PE analysis state receiving imported names, ABI facts, and procedure behavior flags.
 /// @param pdb Fully parsed PDB identity and supported symbol records.
 /// @param cancellation Cooperative cancellation signal checked between records.
-/// @return Aggregate accepted, skipped, promoted, and cancellation counts for this apply pass.
+/// @return Aggregate accepted, skipped, promoted, signature, and cancellation counts for this apply pass.
 PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& pdb,
                           CancellationToken& cancellation) {
     PdbApplySummary summary;
-    // This workflow imports names only. Parsing TPI still validates the input, but publishing those types, function
-    // signatures, parameter names, or inferred global storage would exceed the current lifting contract.
+    // TPI procedure records provide explicit source types but no parameter names or storage; leave locations to ABI
+    // recovery and reject incomplete signatures so they cannot replace stronger existing facts with placeholders.
     // Apply procedures first so an overlapping PDB data record cannot replace a function's symbol.
     auto symbols = pdb.symbols;
     std::stable_sort(symbols.begin(), symbols.end(),
@@ -1396,7 +1431,7 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         }
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
         summary.pdb_records_added += context.add_pdb_symbol(
-            PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false});
+            PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false, symbol.no_return});
         const bool imported_symbol_added = context.add_symbol(
             SymbolRecord{*address, {}, symbol.name, {}, type, false, true, SymbolSource::imported});
         summary.imported_symbols_added += imported_symbol_added;
@@ -1409,6 +1444,61 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         if (!context.functions().contains(*address))
             summary.functions_created += context.create_function(*address, symbol.name);
         summary.function_names_promoted += context.set_function_name(*address, symbol.name);
+        const auto has_supported_spelling = [](std::string_view type) {
+            return !type.empty() && type != "unknown" && !type.starts_with("undefined") &&
+                   !type.starts_with("type_0x");
+        };
+        const auto apply_signature = [&](std::string_view calling_convention, std::string_view return_type,
+                                         std::span<const std::string> explicit_parameter_types, bool variadic,
+                                         std::string_view receiver_type = {}) {
+            if (!has_supported_spelling(return_type) ||
+                (receiver_type.size() != 0U && !has_supported_spelling(receiver_type)) ||
+                !std::ranges::all_of(explicit_parameter_types, has_supported_spelling))
+                return;
+
+            std::vector<FunctionParameter> parameters;
+            parameters.reserve(explicit_parameter_types.size() + (receiver_type.empty() ? 0U : 1U));
+            if (!receiver_type.empty()) {
+                // CodeView stores `this` outside LF_ARGLIST; materialize it first so the AMD64 register ABI and
+                // generated declaration agree on RCX before the method's explicit RDX/R8/... parameters.
+                FunctionParameter receiver;
+                receiver.name = "this";
+                receiver.type = receiver_type;
+                parameters.push_back(std::move(receiver));
+            }
+            for (std::size_t index = 0U; index < explicit_parameter_types.size(); ++index) {
+                FunctionParameter parameter;
+                parameter.name = "param_" + std::to_string(index + 1U);
+                parameter.type = explicit_parameter_types[index];
+                parameters.push_back(std::move(parameter));
+            }
+            if (context.set_function_signature(*address, std::string{calling_convention}, std::string{return_type},
+                                               std::move(parameters), variadic, true, SymbolSource::imported))
+                ++summary.function_signatures_applied;
+        };
+
+        if (const auto member = pdb.member_function_signature(symbol.type_index)) {
+            // Ghidra maps LF_MFUNCTION's receiver to __thiscall and uses its pointer type as a constructor result.
+            // Adjusted receivers need thunk-specific lowering, so leave those existing signatures untouched.
+            if (!member->has_this_adjustment && has_supported_spelling(member->this_type)) {
+                const auto& return_type = member->constructor ? member->this_type : member->return_type;
+                apply_signature("__thiscall", return_type, member->parameter_types, member->variadic,
+                                member->this_type);
+            }
+        } else if (const auto procedure = pdb.procedure_abi_signature(symbol.type_index)) {
+            apply_signature(procedure->calling_convention, procedure->return_type, procedure->parameter_types,
+                            procedure->variadic);
+        }
+        if (symbol.no_return) {
+            // A debug record's explicit non-returning attribute is independent of whether the function name is known.
+            if (context.set_function_no_return(*address, true)) {
+                ++summary.no_return_flags_applied;
+                if (context.options().create_analysis_bookmarks) {
+                    static_cast<void>(context.add_bookmark(
+                        Bookmark{*address, "Non-Returning Function", "PDB procedure flag"}));
+                }
+            }
+        }
     }
     if (context.options().create_analysis_bookmarks)
         static_cast<void>(context.add_bookmark(
@@ -1518,16 +1608,31 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                          static_cast<std::int64_t>(summary.functions_created));
     apply_span.attribute("recode.analysis.pdb.function_name_promoted_count",
                          static_cast<std::int64_t>(summary.function_names_promoted));
+    apply_span.attribute("recode.analysis.pdb.function_signature_applied_count",
+                         static_cast<std::int64_t>(summary.function_signatures_applied));
+    apply_span.attribute("recode.analysis.pdb.no_return_flag_count",
+                         static_cast<std::int64_t>(summary.no_return_flags_applied));
     apply_span.attribute("recode.analysis.pdb.global_name_promoted_count",
                          static_cast<std::int64_t>(summary.global_names_promoted));
     apply_span.result(summary.cancelled ? "cancelled" : "applied");
     span.attribute("recode.analysis.pdb.symbol_count", static_cast<std::int64_t>(parsed->symbols.size()));
     span.attribute("recode.analysis.pdb.function_name_promoted_count",
                    static_cast<std::int64_t>(summary.function_names_promoted));
+    span.attribute("recode.analysis.pdb.function_signature_applied_count",
+                   static_cast<std::int64_t>(summary.function_signatures_applied));
+    span.attribute("recode.analysis.pdb.no_return_flag_count",
+                   static_cast<std::int64_t>(summary.no_return_flags_applied));
     span.attribute("recode.analysis.pdb.global_name_promoted_count",
                    static_cast<std::int64_t>(summary.global_names_promoted));
     span.attribute("recode.analysis.pdb_universal.identity_match", "matched");
     span.result(summary.cancelled ? "cancelled_during_apply" : "applied");
+    telemetry::log(telemetry::Severity::info, "analyzer", "Applied identity-matched PDB procedure metadata",
+                   std::array{telemetry::Field{"recode.analysis.pdb.function_candidate_count",
+                                               static_cast<std::int64_t>(summary.function_candidates)},
+                              telemetry::Field{"recode.analysis.pdb.function_signature_applied_count",
+                                               static_cast<std::int64_t>(summary.function_signatures_applied)},
+                              telemetry::Field{"recode.analysis.pdb.no_return_flag_count",
+                                               static_cast<std::int64_t>(summary.no_return_flags_applied)}});
 }
 
 } // namespace recode::analyzer

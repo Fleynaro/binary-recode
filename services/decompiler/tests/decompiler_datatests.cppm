@@ -55,7 +55,7 @@ static ArchitectureDescription make_x86_64_extended_architecture() {
                                    RegisterDescription{"R14", Storage{"register", 0xb0, 8}},
                                    RegisterDescription{"R15", Storage{"register", 0xb8, 8}},
                                    RegisterDescription{"XMM0", Storage{"register", 0x1200, 16}},
-                                   RegisterDescription{"XMM1", Storage{"register", 0x1210, 16}},
+                                   RegisterDescription{"XMM1", Storage{"register", 0x1240, 16}},
                                    RegisterDescription{"ST0", Storage{"register", 0x1100, 10}},
                                    RegisterDescription{"ST1", Storage{"register", 0x1110, 10}}});
     return architecture;
@@ -100,11 +100,23 @@ make_chunk_image(std::vector<std::pair<std::uint64_t, std::string>> chunks) {
 /// Runs a bounded machine-byte image through Sleigh and the native decompiler,
 /// allowing XML-style discontiguous code and data chunks.
 /// Original pipeline: `loadimage.cc`, `translate.cc`, and `funcdata.cc`.
+/// @param entry Address where native flow begins.
+/// @param image_base Address corresponding to the first byte in `image`.
+/// @param image Contiguous mapped bytes supplied to the p-code and load-image providers.
+/// @param function_size Number of code bytes admitted from `entry`.
+/// @param function_name Source identity used for the root function.
+/// @param metadata Prototype, symbol, type, and analysis-option facts supplied to the native frontend.
+/// @param architecture Native address-space, register, and ABI description.
+/// @param readonly_ranges Exact immutable data intervals used by native readonly propagation.
+/// @return Complete native decompilation artifacts for the bounded provider image.
 static DecompilationResult decompile_embedded_at(std::uint64_t entry, std::uint64_t image_base,
                                                  std::vector<std::uint8_t> image, std::size_t function_size,
                                                  std::string function_name, ProviderContext metadata,
-                                                 ArchitectureDescription architecture) {
-    const auto memory = std::make_shared<SparseMemory>(image_base, std::move(image));
+                                                 ArchitectureDescription architecture,
+                                                 std::vector<MemoryRangeDescription> readonly_ranges = {}) {
+    const auto memory = std::make_shared<SparseMemory>(image_base, std::move(image),
+                                                       std::vector<MemoryRangeDescription>{},
+                                                       std::move(readonly_ranges));
     auto provider = std::make_shared<SleighPcodeProvider>("x86-64.sla", memory, make_x86_64_context());
     metadata.pcode = std::move(provider);
     metadata.memory = memory;
@@ -117,24 +129,42 @@ static DecompilationResult decompile_embedded_at(std::uint64_t entry, std::uint6
 /// compact jump table without loading original XML or database state.
 /// Original pipeline: `translate.cc`, `flow.cc`, and `funcdata.cc` as exercised
 /// by the XML datatests in `Ghidra/Features/Decompiler/src/decompile/datatests`.
+/// @param entry Address where native flow begins.
+/// @param image Contiguous mapped bytes beginning at `entry`.
+/// @param function_size Number of code bytes admitted from `entry`.
+/// @param function_name Source identity used for the root function.
+/// @param metadata Prototype, symbol, type, and analysis-option facts supplied to the native frontend.
+/// @param architecture Native address-space, register, and ABI description.
+/// @param readonly_ranges Exact immutable data intervals used by native readonly propagation.
+/// @return Complete native decompilation artifacts for the bounded provider image.
 static DecompilationResult decompile_embedded(std::uint64_t entry, std::vector<std::uint8_t> image,
                                               std::size_t function_size, std::string function_name,
                                               ProviderContext metadata = {},
-                                              ArchitectureDescription architecture = make_x86_64_architecture()) {
+                                              ArchitectureDescription architecture = make_x86_64_architecture(),
+                                              std::vector<MemoryRangeDescription> readonly_ranges = {}) {
     return decompile_embedded_at(entry, entry, std::move(image), function_size, std::move(function_name),
-                                 std::move(metadata), std::move(architecture));
+                                 std::move(metadata), std::move(architecture), std::move(readonly_ranges));
 }
 
 /// Runs an original XML chunk set with the selected function entry and exact
 /// semantic byte sequence preserved.
 /// Original source: the `<bytechunk>` records in each requested x86 datatest.
+/// @param entry Address where native flow begins.
+/// @param chunks Address-keyed hexadecimal x86 byte strings forming the mapped image.
+/// @param function_size Number of code bytes admitted from `entry`.
+/// @param function_name Source identity used for the root function.
+/// @param metadata Prototype, symbol, type, and analysis-option facts supplied to the native frontend.
+/// @param architecture Native address-space, register, and ABI description.
+/// @param readonly_ranges Exact immutable data intervals used by native readonly propagation.
+/// @return Complete native decompilation artifacts for the bounded provider image.
 static DecompilationResult
 decompile_embedded_chunks(std::uint64_t entry, std::vector<std::pair<std::uint64_t, std::string>> chunks,
                           std::size_t function_size, std::string function_name, ProviderContext metadata = {},
-                          ArchitectureDescription architecture = make_x86_64_extended_architecture()) {
+                          ArchitectureDescription architecture = make_x86_64_extended_architecture(),
+                          std::vector<MemoryRangeDescription> readonly_ranges = {}) {
     auto image = make_chunk_image(std::move(chunks));
     return decompile_embedded_at(entry, image.first, std::move(image.second), function_size, std::move(function_name),
-                                 std::move(metadata), std::move(architecture));
+                                 std::move(metadata), std::move(architecture), std::move(readonly_ranges));
 }
 
 /// Runs a provider-only p-code body through the same native architecture and
@@ -1124,6 +1154,68 @@ TEST(DecompilerDatatests, ProviderVariadicFunctionSignature) {
     expect_contains(result.c_source, "...");
 }
 
+/// Keeps observed call arguments when an imported target has no-return evidence but no imported parameter signature.
+TEST(DecompilerDatatests, NoReturnVariadicImportPreservesCallArguments) {
+    const std::uint64_t entry = 0x40b180;
+    const std::uint64_t target = 0x430000;
+    const std::vector<std::uint8_t> bytes{
+        0xb9, 0x2a, 0x00, 0x00, 0x00,                         // mov ecx, 42
+        0x48, 0xb8, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, target
+        0xff, 0xd0,                                           // call rax
+    };
+    PrototypeDescription prototype = make_prototype("__cdecl", "void", std::nullopt, {});
+    prototype.no_return = true;
+    prototype.variadic = true;
+    ProviderContext metadata = make_metadata(
+        {{entry, "noreturn_import_root", ""}, {target, "ExitProcess", ""}},
+        {integer_type("uint32", 4, false)}, {{target, prototype}});
+    FlowDescription flow;
+    flow.indirect_call_targets.push_back(IndirectCallTargetDescription{entry + 15U, target});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "noreturn_import_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    const std::string_view body = generated_function_body(result.c_source, "noreturn_import_root");
+    expect_contains(body, "ExitProcess(");
+    expect_excludes(body, "ExitProcess()");
+    expect_excludes(body, "halt_missing()");
+}
+
+/// Uses the known Windows exit-code slot to keep a 32-bit ExitProcess argument from widening to a pointer-sized cast.
+TEST(DecompilerDatatests, NoReturnExitProcessPrototypeKeepsUintArgumentWidth) {
+    const std::uint64_t entry = 0x40b1c0;
+    const std::uint64_t target = 0x430000;
+    const std::vector<std::uint8_t> bytes{
+        0xb9, 0x2a, 0x00, 0x00, 0x00,                         // mov ecx, 42
+        0x48, 0xb8, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, target
+        0xff, 0xd0,                                           // call rax
+    };
+    PrototypeDescription prototype = make_prototype(
+        "__cdecl", "void", std::nullopt,
+        {PrototypeParameterDescription{"uExitCode", "uint4", Storage{"register", 8U, 4U}}});
+    prototype.no_return = true;
+    auto metadata = make_metadata(
+        {{entry, "exit_process_root", ""}, {target, "ExitProcess", ""}},
+        {integer_type("uint4", 4, false)}, {{target, prototype}});
+    FlowDescription flow;
+    flow.indirect_call_targets.push_back(IndirectCallTargetDescription{entry + 15U, target});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "exit_process_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    const std::string_view body = generated_function_body(result.c_source, "exit_process_root");
+    expect_contains(body, "ExitProcess(");
+    expect_excludes(body, "ExitProcess()");
+    expect_excludes(body, "ExitProcess((uint8)");
+    expect_excludes(body, "halt_missing()");
+}
+
 /// Verifies native prototype metadata preserves an indirect logical value stored behind its ABI pointer.
 /// Original contract: Ghidra `ParameterPieces::indirectstorage` marks storage as a pointer to the true parameter.
 TEST(DecompilerDatatests, ProviderIndirectStorageParameter) {
@@ -1551,6 +1643,58 @@ TEST(DecompilerDatatests, PortedDataSymbolMetadata) {
     expect_contains(result.c_source, "readonly_value");
 }
 
+/// Infers an untyped global's accessed width from decoded LOAD/STORE p-code and preserves its project-owned name.
+TEST(DecompilerDatatests, NamedUntypedGlobalKeepsItsProviderName) {
+    constexpr std::uint64_t entry = 0x40e900U;
+    constexpr std::uint64_t global_address = entry + 0x40U;
+    const std::string code = "83053900000011c3"; // RIP-relative write keeps the unnamed-size global mutable.
+
+    SymbolDescription global_symbol;
+    global_symbol.address = global_address;
+    global_symbol.name = "engine_state";
+    global_symbol.kind = SymbolKind::data;
+    global_symbol.space = "ram";
+    const PrototypeDescription prototype = make_prototype("__cdecl", "void", std::nullopt, {});
+    const auto metadata = make_metadata({{entry, "named_global_root", ""}, global_symbol}, {}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded_chunks(
+        entry, {{entry, code}, {global_address, "00000000"}}, code.size() / 2U, "named_global_root", metadata);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "engine_state");
+    expect_excludes(result.c_source, "DAT_40e940");
+    EXPECT_NE(result.c_source.find("engine_state = engine_state + 0x11"), std::string::npos)
+        << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
+}
+
+/// Verifies a read-only mapped floating operand folds into a numeric constant in an SSE arithmetic expression.
+/// The provider range and explicit native option mirror the immutable-data propagation path used for PE sections.
+TEST(DecompilerDatatests, ReadonlyFloatMemoryPropagatesAsNumericConstant) {
+    const std::uint64_t entry = 0x100000;
+    const std::uint64_t constant_address = 0x100020;
+    const std::string code = "f30f590d18000000f30f58c0f30f58c1c3";
+    const PrototypeDescription prototype = make_prototype(
+        "__cdecl", "float", Storage{"register", 0x1200, 4},
+        {PrototypeParameterDescription{"left", "float4", Storage{"register", 0x1200, 4}},
+         PrototypeParameterDescription{"right", "float4", Storage{"register", 0x1240, 4}}});
+    SymbolDescription constant_symbol{constant_address, "readonly_float_constant", "", SymbolKind::data, 4,
+                                      "float4"};
+    constant_symbol.read_only = true;
+    ProviderContext metadata = make_metadata({{entry, "readonly_float_constant", ""}, constant_symbol},
+                                             {floating_type("float", 4), floating_type("float4", 4)},
+                                             {{entry, prototype}});
+    metadata.analysis_options.readonly_propagate = true;
+
+    const DecompilationResult result = decompile_embedded_chunks(
+        entry, {{entry, code}, {constant_address, "0000803e"}}, code.size() / 2U, "readonly_float_constant",
+        std::move(metadata), make_x86_64_extended_architecture(),
+        {MemoryRangeDescription{"ram", constant_address, 4U}});
+
+    expect_complete_analysis(result);
+    EXPECT_NE(result.c_source.find("0.25"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("DAT_"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("(float)"), std::string::npos) << result.high_pcode << result.c_source;
+}
+
 /// Exercises the hidden return-pointer storage used by special-return ABIs.
 /// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/retspecial.xml`.
 TEST(DecompilerDatatests, PortedSpecialReturnStorage) {
@@ -1675,6 +1819,38 @@ TEST(DecompilerDatatests, PortedDeindirectTargetOverride) {
 
     expect_complete_analysis(result);
     expect_contains(result.c_source, "realfunc");
+}
+
+/// Verifies an imported indirect tail branch uses its supplied function identity and ABI prototype for C output.
+TEST(DecompilerDatatests, PortedImportedTailBranchPreservesNameArgumentsAndResult) {
+    const std::uint64_t entry = 0x420100;
+    const std::uint64_t iat_slot = 0x430000;
+    const std::vector<Instruction> instructions{
+        Instruction{entry,
+                    6,
+                    "jmp",
+                    "qword ptr [iat]",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::branch_ind), std::nullopt,
+                      {Storage{"ram", iat_slot, 8}}}}},
+    };
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4},
+                       {PrototypeParameterDescription{"index", "int32", Storage{"register", 8, 4}}});
+    ProviderContext metadata = make_metadata({{entry, "import_wrapper", ""}, {iat_slot, "FlsGetValue", ""}},
+                                             {integer_type("int32", 4, true)},
+                                             {{entry, prototype}, {iat_slot, prototype}});
+    FlowDescription flow;
+    flow.indirect_call_targets.push_back(IndirectCallTargetDescription{entry, iat_slot});
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+
+    const DecompilationResult result =
+        decompile_scripted(entry, 6, instructions, "import_wrapper", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "iVar1 = FlsGetValue(index)");
+    expect_contains(result.c_source, "return iVar1");
 }
 
 /// Exercises destination and jump-table records through native flow metadata.
@@ -3810,6 +3986,47 @@ TEST(DecompilerDatatests, PortedCallReturnOverrideWithChildBody) {
     expect_contains(result.c_source, "callreturn_target");
     expect_contains(result.c_source, "return");
     expect_excludes(result.c_source, "goto");
+}
+
+/// Starts disjoint flow at the declared entry when an auxiliary reachable block sorts at a lower address.
+TEST(DecompilerDatatests, StartsDisjointFlowAtDeclaredEntry) {
+    const std::uint64_t target = 0x486000;
+    const std::uint64_t entry = target + 0x10U;
+    std::vector<Instruction> instructions{
+        Instruction{target,
+                    1,
+                    "constant",
+                    "constant",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::copy),
+                      Storage{"register", 0, 4},
+                      {Storage{"const", 0x2a, 4}}}}},
+        Instruction{target + 1U,
+                    1,
+                    "return",
+                    "return",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op),
+                      std::nullopt,
+                      {Storage{"register", 0, 4}}}}},
+        Instruction{entry,
+                    1,
+                    "branch",
+                    "branch",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::branch),
+                      std::nullopt,
+                      {Storage{"ram", target, 8}}}}},
+    };
+    ProviderContext metadata;
+    metadata.pcode = std::make_shared<ScriptedPcodeProvider>(std::move(instructions));
+    metadata.memory = std::make_shared<SparseMemory>(target, std::vector<std::uint8_t>{0});
+    Decompiler decompiler{make_x86_64_architecture(), std::move(metadata)};
+    FunctionDescription function{"lower_tail_target", entry, entry + 1U};
+    function.body_ranges = {{target, target + 2U}, {entry, entry + 1U}};
+
+    const DecompilationResult result = decompiler.decompile(function);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "return 0x2a");
+    expect_excludes(result.c_source, "Function flows out of bounds");
 }
 
 /// Exercises the call-fixup input context used by injectoverride: the payload

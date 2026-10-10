@@ -10,6 +10,7 @@ import std;
 
 /// Owns both no-return analysis phases provided by this feature module.
 export namespace recode::analyzer {
+/// Applies configured catalog names to local and imported symbols before discovered analysis runs.
 class KnownNoReturnFunctionsAnalyzer final : public Analyzer {
 public:
     /// Returns the early no-return priority and metadata event contract.
@@ -19,6 +20,7 @@ public:
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 };
 
+/// Infers discovered no-return functions, owns its heuristic marks, and reconciles caller flow as later code is decoded.
 class NonReturningFunctionsAnalyzer final : public Analyzer {
 public:
     /// Returns the FindNoReturnFunctionsAnalyzer-compatible contract.
@@ -30,8 +32,28 @@ public:
     /// @return True when traversal reaches a known no-return destination and no reachable returning exit.
     [[nodiscard]] static bool target_only_calls_no_return(const AnalysisContext& context, const Function& function);
 
-    /// Applies known-name and repeated post-call evidence rules.
-    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+    /// Applies known-name and repeated post-call evidence rules to the accumulated analysis state.
+    /// @param context Analysis state whose function flags, references, and caller flows may be updated.
+    /// @param events Newly delivered events; accumulated state is scanned because no-return chains cross batches.
+    /// @param cancellation Token checked during scans and caller-body repairs; cancellation stops further mutations.
+    /// @return No direct value; discovered facts and telemetry are written through the supplied context.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events, CancellationToken& cancellation) override;
+
+private:
+    /// Reconciles this analyzer's earlier heuristic marks with later-decoded function CFGs.
+    /// @param context Analysis state whose function flags and caller flows may need to be restored.
+    /// @param known_names Catalog names that remain authoritative even when a body appears to return.
+    /// @param cancellation Token checked between candidate functions and caller-body rebuilds.
+    /// @return Number of previously inferred no-return flags revoked after stronger return evidence appeared.
+    [[nodiscard]] std::size_t reconcile_inferred_no_return(AnalysisContext& context,
+                                                           const std::set<std::string>& known_names,
+                                                           CancellationToken& cancellation);
+
+    /// Tracks heuristic decisions this analyzer owns so later decode events can revoke stale partial-body results.
+    std::set<Address> inferred_no_return_entries_;
+
+    /// Preserves each post-call evidence walk so newly terminal calls can invalidate only the paths they cut off.
+    std::map<Address, std::map<Address, std::vector<Address>>> inferred_postcall_evidence_paths_;
 };
 } // namespace recode::analyzer
 
@@ -52,6 +74,70 @@ namespace {
                    [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
     return text.find("int3") != std::string::npos || text.find("ud2") != std::string::npos ||
            text.find("debugbreak") != std::string::npos;
+}
+
+/// Reports whether a call edge targets a function whose fall-through is suppressed.
+/// @param context Analysis state containing function, external-symbol, and reference no-return facts.
+/// @param reference Call edge whose target and explicit flow override are being checked.
+/// @return True when the edge is already a `CALL_RETURN` or targets a no-return function without a returning fixup.
+[[nodiscard]] bool suppresses_call_fallthrough(const AnalysisContext& context, const Reference& reference) {
+    if (!is_call_reference(reference.kind)) {
+        return false;
+    }
+    const auto* target_function = context.function_at(reference.target);
+    if (target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough) {
+        // An explicit returning call-fixup is stronger than a stale generic flow override for this call.
+        return false;
+    }
+    if (reference.flow_override == FlowOverride::call_return || (target_function && target_function->no_return)) {
+        return true;
+    }
+    return std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
+                       [&](const ExternalSymbol& symbol) {
+                           return symbol.iat_address == reference.target && symbol.no_return;
+                       });
+}
+
+/// Reports whether an instruction has an outgoing call edge that suppresses sequential flow.
+/// @param context Analysis state containing instruction references and no-return target facts.
+/// @param record Instruction whose outgoing call edges determine whether sequential execution is suppressed.
+/// @param ignored_target Optional function entry whose own provisional no-return decision is being reevaluated.
+/// @return True when at least one outgoing call edge is already known not to return.
+[[nodiscard]] bool has_suppressed_call_fallthrough(const AnalysisContext& context, const InstructionRecord& record,
+                                                  std::optional<Address> ignored_target = std::nullopt) {
+    return std::any_of(record.reference_indices.begin(), record.reference_indices.end(), [&](std::size_t index) {
+        if (index >= context.references().size()) {
+            // Ignore a malformed or stale relation instead of inventing terminal flow from a missing edge.
+            return false;
+        }
+        const auto& reference = context.references()[index];
+        return (!ignored_target || reference.target != *ignored_target) &&
+               suppresses_call_fallthrough(context, reference);
+    });
+}
+
+/// Removes no-return call overrides after all current evidence paths have been invalidated.
+/// @param context Analysis state whose call edges and caller bodies must be restored.
+/// @param target Entry address of the function whose no-return inference was revoked.
+/// @return Number of caller bodies rebuilt after flow overrides were removed.
+[[nodiscard]] std::size_t restore_returning_callers(AnalysisContext& context, Address target) {
+    std::set<Address> affected_callers;
+    for (const auto& reference : context.references()) {
+        if (reference.target != target || !is_call_reference(reference.kind) ||
+            reference.flow_override != FlowOverride::call_return) {
+            continue;
+        }
+        if (context.set_flow_override(reference.source, FlowOverride::none, target)) {
+            if (const auto caller = context.function_containing(reference.source)) {
+                affected_callers.insert(caller->entry);
+            }
+        }
+    }
+    for (const Address caller : affected_callers) {
+        // Rebuild only callers whose flow actually changed so restored fallthrough can re-enter their body ranges.
+        static_cast<void>(context.rebuild_function_body(caller));
+    }
+    return affected_callers.size();
 }
 
 /// Reports Java's inconsistent read/write or call references into a post-call instruction address.
@@ -312,7 +398,7 @@ AnalyzerDescriptor NonReturningFunctionsAnalyzer::descriptor() const {
     return {"Non-Returning Functions - Discovered",
             302,
             {EventKind::code_added, EventKind::external_added, EventKind::external_changed, EventKind::reference_added,
-             EventKind::function_added, EventKind::flow_changed},
+             EventKind::function_added, EventKind::pdb_symbol_added, EventKind::flow_changed},
             {}};
 }
 
@@ -418,6 +504,87 @@ bool NonReturningFunctionsAnalyzer::target_only_calls_no_return(const AnalysisCo
     return hit_no_return;
 }
 
+/// Revokes this analyzer's marks when later flow changes invalidate their recorded post-call evidence.
+/// @param context Analysis state whose function flags and caller flows may need to be restored.
+/// @param known_names Catalog names that remain authoritative regardless of heuristic evidence changes.
+/// @param cancellation Token checked between candidate functions and caller-body rebuilds.
+/// @return Number of previously inferred no-return flags revoked after their evidence became insufficient.
+std::size_t NonReturningFunctionsAnalyzer::reconcile_inferred_no_return(
+    AnalysisContext& context, const std::set<std::string>& known_names, CancellationToken& cancellation) {
+    std::size_t revoked{};
+    for (std::size_t pass = 0; pass < context.functions().size() && !cancellation.is_cancelled(); ++pass) {
+        std::vector<Address> candidates;
+        for (auto entry = inferred_no_return_entries_.begin(); entry != inferred_no_return_entries_.end();) {
+            const auto* function = context.function_at(*entry);
+            if (function == nullptr || !function->no_return) {
+                entry = inferred_no_return_entries_.erase(entry);
+                continue;
+            }
+            const bool known_name = known_no_return_name(function->name, known_names);
+            const bool known_external = std::any_of(
+                context.external_symbols().begin(), context.external_symbols().end(), [&](const ExternalSymbol& symbol) {
+                    return symbol.iat_address == *entry && symbol.no_return;
+                });
+            if (known_name || known_external || (function->call_fixup_name && !function->call_fixup_fallthrough)) {
+                // A later authoritative source supersedes the historical heuristic ownership tracked here.
+                inferred_postcall_evidence_paths_.erase(*entry);
+                entry = inferred_no_return_entries_.erase(entry);
+                continue;
+            }
+
+            std::size_t valid_evidence_sources{};
+            if (const auto witnesses = inferred_postcall_evidence_paths_.find(*entry);
+                witnesses != inferred_postcall_evidence_paths_.end()) {
+                for (const auto& [source, path] : witnesses->second) {
+                    const bool source_still_calls_target = std::any_of(
+                        context.references().begin(), context.references().end(), [&](const Reference& reference) {
+                            return reference.source == source && reference.target == *entry &&
+                                   is_call_reference(reference.kind);
+                        });
+                    if (!source_still_calls_target) {
+                        continue;
+                    }
+                    bool interrupted_by_no_return_call = false;
+                    for (std::size_t index = 0; index + 1U < path.size(); ++index) {
+                        const auto instruction = context.instructions().find(path[index]);
+                        if (instruction != context.instructions().end() &&
+                            has_suppressed_call_fallthrough(context, instruction->second, *entry)) {
+                            // The old witness passed through a call that is now terminal, so its later trap or
+                            // boundary no longer describes what happens when the evidence source returns.
+                            interrupted_by_no_return_call = true;
+                            break;
+                        }
+                    }
+                    valid_evidence_sources += interrupted_by_no_return_call ? 0U : 1U;
+                }
+            }
+            const bool evidence_still_sufficient =
+                valid_evidence_sources >= context.options().non_return_threshold;
+            const bool target_only_still_supports_no_return = target_only_calls_no_return(context, *function);
+            if ((function->call_fixup_name && function->call_fixup_fallthrough) ||
+                (!evidence_still_sufficient && !target_only_still_supports_no_return)) {
+                candidates.push_back(*entry);
+            }
+            ++entry;
+        }
+        if (candidates.empty()) {
+            break;
+        }
+        for (const Address entry : candidates) {
+            if (cancellation.is_cancelled()) {
+                break;
+            }
+            if (context.set_function_no_return(entry, false)) {
+                ++revoked;
+                static_cast<void>(restore_returning_callers(context, entry));
+            }
+            inferred_no_return_entries_.erase(entry);
+            inferred_postcall_evidence_paths_.erase(entry);
+        }
+    }
+    return revoked;
+}
+
 /// Applies known-name and repeated INT3/UD2 evidence to call targets, then propagates target-only no-return behavior.
 /// @param context Accumulated analysis state containing functions, references, decoded instructions, and options.
 /// @param events Newly delivered events; global evidence is recomputed because no-return chains can cross batches.
@@ -444,15 +611,20 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     std::size_t call_references{};
     std::size_t calls_with_fallthrough{};
     std::size_t call_fixup_exclusions{};
+    std::size_t call_return_exclusions{};
     std::size_t fallthrough_addresses_visited{};
     std::size_t fallthrough_stopped_at_function_or_data{};
     std::size_t fallthrough_stopped_at_missing_instruction{};
+    std::size_t fallthrough_stopped_at_no_return_call{};
+    std::size_t deferred_executable_fallthroughs{};
     std::size_t inconsistent_reference_indicators{};
     std::size_t instruction_indicators{};
     std::size_t flow_or_overflow_stops{};
     std::size_t evidence_targets{};
     std::size_t below_threshold_targets{};
     std::size_t threshold_met_targets{};
+    std::size_t no_return_retractions{};
+    std::size_t pdb_no_return_targets{};
     std::size_t fixed_point_passes{};
     std::size_t fixed_point_markings{};
     std::size_t caller_repair_targets{};
@@ -463,11 +635,12 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     }
     // The evidence pass below intentionally uses accumulated context rather than only this triggering batch.
     static_cast<void>(events);
+    std::set<std::string> known_names;
     if (context.options().known_non_returning_functions) {
-        const auto names = load_no_return_names(context);
-        span.attribute("recode.analyzer.loaded_catalog_name_count", static_cast<std::int64_t>(names.size()));
+        known_names = load_no_return_names(context);
+        span.attribute("recode.analyzer.loaded_catalog_name_count", static_cast<std::int64_t>(known_names.size()));
         for (const auto& symbol : context.image().exported_symbols()) {
-            if (symbol.forwarded || !symbol.name || !known_no_return_name(*symbol.name, names)) {
+            if (symbol.forwarded || !symbol.name || !known_no_return_name(*symbol.name, known_names)) {
                 continue;
             }
             if (cancellation.is_cancelled()) {
@@ -490,7 +663,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 cancelled = true;
                 break;
             }
-            if (!known_no_return_name(symbol.name, names))
+            if (!known_no_return_name(symbol.name, known_names))
                 continue;
             if (context.set_external_no_return(symbol.iat_address, true) &&
                 context.options().create_analysis_bookmarks) {
@@ -501,7 +674,28 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             ++caller_repair_targets;
         }
     }
+    // CodeView procedure records can carry an explicit non-returning flag even when no catalog name is available.
+    // Apply these facts after PDB symbol events and repair callers before heuristic propagation consumes their flow.
+    for (const auto& symbol : context.pdb_symbols()) {
+        if (cancellation.is_cancelled()) {
+            cancelled = cancellation.is_cancelled();
+            break;
+        }
+        if (!symbol.function || !symbol.no_return)
+            continue;
+        if (context.function_at(symbol.address) == nullptr) {
+            continue;
+        }
+        static_cast<void>(context.set_function_no_return(symbol.address, true));
+        repair_callers(context, symbol.address);
+        ++pdb_no_return_targets;
+        ++caller_repair_targets;
+    }
+    // Earlier event batches may infer no-return from a partial walk; recheck saved witnesses against current call flow.
+    no_return_retractions += reconcile_inferred_no_return(context, known_names, cancellation);
+    cancelled = cancellation.is_cancelled();
     std::map<Address, std::set<Address>> evidence;
+    std::map<Address, std::map<Address, std::vector<Address>>> evidence_paths;
     {
         // The original helper linearly searched every reference for every fall-through instruction. Build one
         // invocation-local index after call repair so each probe examines only edges that actually target its address.
@@ -526,6 +720,11 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             if (!reference.fallthrough)
                 continue;
             ++calls_with_fallthrough;
+            // A no-return target suppresses its stored fallthrough even if the corresponding override is pending.
+            if (suppresses_call_fallthrough(context, reference)) {
+                ++call_return_exclusions;
+                continue;
+            }
             // Ghidra skips heuristic no-return evidence when the target's resolved call-fixup explicitly falls through.
             const auto* target_function = context.function_at(reference.target);
             if (target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough) {
@@ -538,7 +737,9 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             Address cursor = *reference.fallthrough;
             const std::optional<Address> caller_entry = caller ? std::optional<Address>{caller->entry} : std::nullopt;
             std::set<Address> visited_fallthrough_addresses;
+            std::vector<Address> evidence_path;
             while (visited_fallthrough_addresses.insert(cursor).second) {
+                evidence_path.push_back(cursor);
                 ++fallthrough_addresses_visited;
                 const auto following = context.function_containing(cursor);
                 if (following && (!caller || following->entry != caller->entry)) {
@@ -553,8 +754,15 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 }
                 const auto instruction = context.instructions().find(cursor);
                 if (instruction == context.instructions().end()) {
-                    boundary = true;
                     ++fallthrough_stopped_at_missing_instruction;
+                    if (context.image().is_executable(cursor)) {
+                        // Code in executable memory may be queued for a later analysis event; do not turn that
+                        // temporary decode gap into permanent no-return evidence for every caller of this target.
+                        ++deferred_executable_fallthroughs;
+                    } else {
+                        boundary = true;
+                        ++fallthrough_stopped_at_function_or_data;
+                    }
                     break;
                 }
                 if (has_inconsistent_references_to(context, cursor, incoming_reference_indices, caller_entry)) {
@@ -565,6 +773,12 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 if (is_non_return_indicator(instruction->second)) {
                     indicator = true;
                     ++instruction_indicators;
+                    break;
+                }
+                if (has_suppressed_call_fallthrough(context, instruction->second)) {
+                    // A terminal call ends this linear walk; any later INT3 belongs to a different path and cannot
+                    // be attributed to the original call's return behavior.
+                    ++fallthrough_stopped_at_no_return_call;
                     break;
                 }
                 // Ghidra follows the listing's fall-through chain until a real boundary; checked addition also prevents
@@ -578,6 +792,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             }
             if (indicator || boundary) {
                 evidence[reference.target].insert(reference.source);
+                evidence_paths[reference.target].insert_or_assign(reference.source, std::move(evidence_path));
             }
         }
     }
@@ -591,9 +806,16 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
         if (!context.functions().contains(target)) {
             static_cast<void>(context.create_function(target));
         }
-        if (context.set_function_no_return(target, true) && context.options().create_analysis_bookmarks) {
-            static_cast<void>(
-                context.add_bookmark(Bookmark{target, "Non-Returning Function", "Non-Returning Function Found"}));
+        const bool newly_marked = context.set_function_no_return(target, true);
+        if (newly_marked) {
+            inferred_no_return_entries_.insert(target);
+            if (context.options().create_analysis_bookmarks) {
+                static_cast<void>(context.add_bookmark(
+                    Bookmark{target, "Non-Returning Function", "Non-Returning Function Found"}));
+            }
+        }
+        if (inferred_no_return_entries_.contains(target)) {
+            inferred_postcall_evidence_paths_.insert_or_assign(target, evidence_paths[target]);
         }
         repair_callers(context, target);
         ++caller_repair_targets;
@@ -616,6 +838,9 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             }
             if (target_only_calls_no_return(context, function)) {
                 const bool newly_marked = context.set_function_no_return(entry, true);
+                if (newly_marked) {
+                    inferred_no_return_entries_.insert(entry);
+                }
                 fixed_point_markings += newly_marked ? 1U : 0U;
                 discovered_new_no_return_function = newly_marked || discovered_new_no_return_function;
                 // Repair existing targets once per invocation and newly inferred targets as soon as they appear.
@@ -625,23 +850,29 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 }
             }
         }
-        // No-return is monotonic during this analysis. A pass without a new flag is the fixed point, so another
-        // function-count-wide scan would repeat expensive CFG reconstruction without changing the result.
+        // The fixed point is monotonic until the final return-path reconciliation; a pass without a new flag avoids
+        // repeating expensive CFG reconstruction in the same evidence state.
         if (!discovered_new_no_return_function) {
             break;
         }
     }
+    no_return_retractions += reconcile_inferred_no_return(context, known_names, cancellation);
     const auto no_return_after = static_cast<std::size_t>(std::count_if(
         context.functions().begin(), context.functions().end(), [](const auto& item) { return item.second.no_return; }));
     span.attribute("recode.analyzer.call_reference_count", static_cast<std::int64_t>(call_references));
     span.attribute("recode.analyzer.calls_with_fallthrough", static_cast<std::int64_t>(calls_with_fallthrough));
     span.attribute("recode.analyzer.call_fixup_exclusions", static_cast<std::int64_t>(call_fixup_exclusions));
+    span.attribute("recode.analyzer.call_return_exclusions", static_cast<std::int64_t>(call_return_exclusions));
     span.attribute("recode.analyzer.fallthrough_addresses_visited",
                    static_cast<std::int64_t>(fallthrough_addresses_visited));
     span.attribute("recode.analyzer.stopped_at_function_or_data",
                    static_cast<std::int64_t>(fallthrough_stopped_at_function_or_data));
     span.attribute("recode.analyzer.stopped_at_missing_instruction",
                    static_cast<std::int64_t>(fallthrough_stopped_at_missing_instruction));
+    span.attribute("recode.analyzer.stopped_at_no_return_call",
+                   static_cast<std::int64_t>(fallthrough_stopped_at_no_return_call));
+    span.attribute("recode.analyzer.deferred_executable_fallthrough_count",
+                   static_cast<std::int64_t>(deferred_executable_fallthroughs));
     span.attribute("recode.analyzer.inconsistent_reference_indicators",
                    static_cast<std::int64_t>(inconsistent_reference_indicators));
     span.attribute("recode.analyzer.instruction_indicators", static_cast<std::int64_t>(instruction_indicators));
@@ -649,6 +880,8 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     span.attribute("recode.analyzer.evidence_targets", static_cast<std::int64_t>(evidence_targets));
     span.attribute("recode.analyzer.below_threshold_targets", static_cast<std::int64_t>(below_threshold_targets));
     span.attribute("recode.analyzer.threshold_met_targets", static_cast<std::int64_t>(threshold_met_targets));
+    span.attribute("recode.analyzer.no_return_retractions", static_cast<std::int64_t>(no_return_retractions));
+    span.attribute("recode.analyzer.pdb_no_return_target_count", static_cast<std::int64_t>(pdb_no_return_targets));
     span.attribute("recode.analyzer.fixed_point_passes", static_cast<std::int64_t>(fixed_point_passes));
     span.attribute("recode.analyzer.fixed_point_markings", static_cast<std::int64_t>(fixed_point_markings));
     span.attribute("recode.analyzer.caller_repair_targets", static_cast<std::int64_t>(caller_repair_targets));
@@ -656,6 +889,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     span.attribute("recode.analyzer.no_return_functions_after", static_cast<std::int64_t>(no_return_after));
     span.attribute("recode.analyzer.cancelled", cancelled || cancellation.is_cancelled());
     const auto outcome = cancelled || cancellation.is_cancelled() ? "cancelled"
+                         : no_return_retractions > 0U ? "no_return_corrected"
                          : no_return_after != no_return_before ? "no_return_inferred"
                                                               : "no_evidence";
     span.result(outcome);
@@ -668,6 +902,8 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                                                static_cast<std::int64_t>(call_references)},
                               telemetry::Field{"recode.analyzer.threshold_met_targets",
                                                static_cast<std::int64_t>(threshold_met_targets)},
+                              telemetry::Field{"recode.analyzer.no_return_retractions",
+                                               static_cast<std::int64_t>(no_return_retractions)},
                               telemetry::Field{"recode.analyzer.fixed_point_passes",
                                                static_cast<std::int64_t>(fixed_point_passes)}});
 }

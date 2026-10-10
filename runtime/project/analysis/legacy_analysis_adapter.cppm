@@ -196,6 +196,14 @@ struct LegacyFunctionImport final {
     std::vector<LegacyFunctionImportSkip> skipped;
 };
 
+/// Pairs one trusted legacy signature with any canonical descriptor nodes needed to represent its pointer types.
+struct LegacyImportedSignature final {
+    /// Canonical return, parameter, and calling-convention facts mapped from the imported legacy prototype.
+    core::FunctionSignature signature;
+    /// Opaque named pointees and pointer descriptors absent from the current project type query.
+    std::map<std::string, core::DataTypeDescriptor> synthesized_types;
+};
+
 /// Adapts the legacy analyzer manager and its facts into the native project analysis result boundary.
 /// It owns each temporary legacy context only for one call and leaves durable event commits to ProjectSession.
 class LegacyAnalysisAdapter final {
@@ -460,6 +468,13 @@ public:
         if (config.promote_legacy_analysis) {
             // Preserve legacy Listing/Function semantics by translating them into the durable event model.
             promoted_mutations.reserve(legacy_context.functions().size() + legacy_context.instructions().size());
+            std::map<std::string, core::DataTypeDescriptor> signature_types;
+            if (snapshot.query)
+                for (auto& type : snapshot.query->data_types())
+                    signature_types.try_emplace(type.id, std::move(type));
+            std::size_t imported_signature_count{};
+            std::size_t unsupported_signature_count{};
+            std::set<std::string> emitted_signature_type_ids;
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
                 core::FunctionSnapshot function;
                 function.key = core::FunctionKey{core::EntityId{core::make_identifier("function", entry)},
@@ -467,6 +482,32 @@ public:
                 function.name = legacy_function.name.empty() ? "FUN_" + std::to_string(entry) : legacy_function.name;
                 function.analysis_status = "analyzed";
                 function.no_return = legacy_function.no_return;
+                const auto current_function = snapshot.query
+                                                  ? snapshot.query->function_at(function.key.entry)
+                                                  : std::nullopt;
+                if (current_function && current_function->signature &&
+                    current_function->signature->source == "user") {
+                    // A trusted PDB may refine analyzer output, but it must not replace an explicit user prototype.
+                    function.signature = current_function->signature;
+                } else if (auto imported_signature = import_pdb_signature(
+                               legacy_function, signature_types, snapshot.architecture
+                                                    ? snapshot.architecture->pointer_size
+                                                    : 0U,
+                               snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{})) {
+                    function.signature = imported_signature->signature;
+                    for (auto& [type_id, type] : imported_signature->synthesized_types) {
+                        const auto [known, inserted] = signature_types.try_emplace(type_id, std::move(type));
+                        static_cast<void>(known);
+                        if (inserted && emitted_signature_type_ids.insert(type_id).second)
+                            promoted_mutations.push_back(
+                                core::events::type_state_changed(config.id, signature_types.at(type_id), correlation));
+                    }
+                    ++imported_signature_count;
+                } else if (legacy_function.signature_committed &&
+                           legacy_function.signature_source == legacy::SymbolSource::imported) {
+                    // Do not publish a partial prototype when one of its PDB spellings cannot be represented safely.
+                    ++unsupported_signature_count;
+                }
                 for (const auto& range : legacy_function.body_ranges)
                     function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, range.start},
                                                          core::Address{core::AddressSpaceId{"ram"}, range.end}});
@@ -515,6 +556,22 @@ public:
                     promoted_mutations.push_back(
                         core::events::function_state_changed(config.id, function, correlation, "legacy-analyzer"));
             }
+            span.attribute("recode.analysis.pdb_function_signature_count",
+                           static_cast<std::int64_t>(imported_signature_count));
+            span.attribute("recode.analysis.pdb_function_signature_unsupported_count",
+                           static_cast<std::int64_t>(unsupported_signature_count));
+            span.attribute("recode.analysis.pdb_signature_type_count",
+                           static_cast<std::int64_t>(emitted_signature_type_ids.size()));
+            if (imported_signature_count != 0U || unsupported_signature_count != 0U)
+                telemetry::log(
+                    telemetry::Severity::info, "analysis", "Promoted imported PDB function prototypes",
+                    std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                               telemetry::Field{"recode.analysis.pdb_function_signature_count",
+                                                static_cast<std::int64_t>(imported_signature_count)},
+                               telemetry::Field{"recode.analysis.pdb_function_signature_unsupported_count",
+                                                static_cast<std::int64_t>(unsupported_signature_count)},
+                               telemetry::Field{"recode.analysis.pdb_signature_type_count",
+                                                static_cast<std::int64_t>(emitted_signature_type_ids.size())}});
             // Function state is promoted above, while global PDB names require independent symbol events to survive
             // the temporary legacy analysis context and remain address-searchable after the project commit.
             for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
@@ -602,6 +659,227 @@ public:
         return LegacyAnalysisOutput{legacy_result.executed_analyzers, std::move(input_read_set),
                                     std::move(promoted_mutations), std::move(hypothesis_events),
                                     unique_legacy_analyzers.size()};
+    }
+
+    /// Converts one committed imported legacy prototype into the canonical project signature model.
+    /// @param function Legacy function snapshot whose signature source and ABI spellings were accepted by an importer.
+    /// @param known_types Current canonical descriptors indexed by stable type ID and used without replacement.
+    /// @param pointer_size Target architecture pointer width in bytes; zero disables pointer-type conversion.
+    /// @param compiler_spec_id Target compiler-spec identity retained with the calling convention.
+    /// @return Complete canonical signature and any opaque/pointer descriptors it needs, or no value when the
+    /// signature is absent, not imported, or contains a type spelling that cannot be mapped safely.
+    [[nodiscard]] static std::optional<LegacyImportedSignature>
+    import_pdb_signature(const legacy::Function& function,
+                         const std::map<std::string, core::DataTypeDescriptor>& known_types,
+                         std::uint32_t pointer_size, const std::string& compiler_spec_id) {
+        if (!function.signature_committed || function.signature_source != legacy::SymbolSource::imported ||
+            function.return_type.empty() || function.calling_convention.empty())
+            return std::nullopt;
+
+        std::map<std::string, core::DataTypeDescriptor> synthesized_types;
+        const auto find_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+            if (const auto known = known_types.find(std::string{id}); known != known_types.end())
+                return &known->second;
+            if (const auto staged = synthesized_types.find(std::string{id}); staged != synthesized_types.end())
+                return &staged->second;
+            return nullptr;
+        };
+        const auto add_scalar_type = [&](std::string id, std::string name, core::DataTypeKind kind,
+                                         std::uint32_t size, bool signed_value = false)
+            -> std::optional<core::DataTypeId> {
+            if (const auto* existing = find_type(id))
+                return existing->kind == kind && existing->size == size ? std::optional{core::DataTypeId{id}}
+                                                                         : std::nullopt;
+            const auto stable_id = id;
+            core::DataTypeDescriptor descriptor;
+            descriptor.id = stable_id;
+            descriptor.name = std::move(name);
+            descriptor.kind = kind;
+            descriptor.size = size;
+            descriptor.alignment = std::max<std::uint32_t>(size, 1U);
+            descriptor.signed_value = signed_value;
+            descriptor.source_priority = 3;
+            synthesized_types.try_emplace(stable_id, std::move(descriptor));
+            return core::DataTypeId{stable_id};
+        };
+
+        const auto trim = [](std::string value) {
+            const auto first = value.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos)
+                return std::string{};
+            const auto last = value.find_last_not_of(" \t\r\n");
+            return value.substr(first, last - first + 1U);
+        };
+        const auto resolve_type = [&](std::string spelling) -> std::optional<core::DataTypeId> {
+            spelling = trim(std::move(spelling));
+            if (spelling.empty())
+                return std::nullopt;
+            // PDB spellings can place whitespace around stars; normalize pointer depth before scalar lookup.
+            std::size_t pointer_depth{};
+            while (!spelling.empty()) {
+                spelling = trim(std::move(spelling));
+                if (spelling.empty() || spelling.back() != '*')
+                    break;
+                ++pointer_depth;
+                spelling.pop_back();
+            }
+            spelling = trim(std::move(spelling));
+            for (const std::string_view qualifier : {"const ", "volatile "})
+                if (spelling.starts_with(qualifier))
+                    spelling.erase(0U, qualifier.size());
+            for (const std::string_view qualifier : {" const", " volatile"})
+                if (spelling.ends_with(qualifier))
+                    spelling.erase(spelling.size() - qualifier.size());
+            spelling = trim(std::move(spelling));
+            if (spelling.starts_with("struct "))
+                spelling.erase(0U, std::string_view{"struct "}.size());
+            if (spelling.starts_with("class "))
+                spelling.erase(0U, std::string_view{"class "}.size());
+            const auto base_spelling = trim(std::move(spelling));
+            std::string normalized = base_spelling;
+            for (char& character : normalized)
+                if (character >= 'A' && character <= 'Z')
+                    character = static_cast<char>(character - 'A' + 'a');
+
+            std::optional<core::DataTypeId> type_id;
+            const auto primitive = [&]() -> std::optional<std::string_view> {
+                static const std::map<std::string, std::string_view> primitive_ids{
+                    {"void", "type.void"},
+                    {"char", "type.int1"},
+                    {"signed char", "type.int1"},
+                    {"unsigned char", "type.uint1"},
+                    {"bool", "type.pdb.bool"},
+                    {"boolean", "type.pdb.bool"},
+                    {"short", "type.int2"},
+                    {"short int", "type.int2"},
+                    {"signed short", "type.int2"},
+                    {"signed short int", "type.int2"},
+                    {"unsigned short", "type.uint2"},
+                    {"unsigned short int", "type.uint2"},
+                    {"int", "type.int4"},
+                    {"signed", "type.int4"},
+                    {"signed int", "type.int4"},
+                    {"long", "type.int4"},
+                    {"long int", "type.int4"},
+                    {"signed long", "type.int4"},
+                    {"signed long int", "type.int4"},
+                    {"unsigned", "type.uint4"},
+                    {"unsigned int", "type.uint4"},
+                    {"unsigned long", "type.uint4"},
+                    {"unsigned long int", "type.uint4"},
+                    {"__int32", "type.int4"},
+                    {"unsigned __int32", "type.uint4"},
+                    {"long long", "type.int8"},
+                    {"long long int", "type.int8"},
+                    {"__int64", "type.int8"},
+                    {"unsigned long long", "type.uint8"},
+                    {"unsigned long long int", "type.uint8"},
+                    {"unsigned __int64", "type.uint8"},
+                    {"float", "type.pdb.float4"},
+                    {"double", "type.pdb.float8"},
+                };
+                const auto found = primitive_ids.find(normalized);
+                return found == primitive_ids.end() ? std::nullopt : std::optional{found->second};
+            }();
+            if (primitive) {
+                if (*primitive == "type.pdb.bool")
+                    type_id = add_scalar_type(std::string{*primitive}, "bool", core::DataTypeKind::boolean, 1U);
+                else if (*primitive == "type.pdb.float4")
+                    type_id = add_scalar_type(std::string{*primitive}, "float", core::DataTypeKind::floating_point,
+                                              4U);
+                else if (*primitive == "type.pdb.float8")
+                    type_id = add_scalar_type(std::string{*primitive}, "double", core::DataTypeKind::floating_point,
+                                              8U);
+                else if (find_type(*primitive))
+                    type_id = core::DataTypeId{std::string{*primitive}};
+            } else {
+                const auto map_named_type = [&](const auto& collection) {
+                    const auto named = std::ranges::find_if(collection, [&](const auto& item) {
+                        return item.second.name == base_spelling &&
+                               (item.second.kind == core::DataTypeKind::structure ||
+                                item.second.kind == core::DataTypeKind::union_type ||
+                                item.second.kind == core::DataTypeKind::enumeration ||
+                                item.second.kind == core::DataTypeKind::typedef_type);
+                    });
+                    if (named != collection.end()) {
+                        type_id = core::DataTypeId{named->first};
+                        return true;
+                    }
+                    return false;
+                };
+                if (!map_named_type(known_types))
+                    static_cast<void>(map_named_type(synthesized_types));
+                if (!type_id && pointer_depth != 0U &&
+                    std::ranges::all_of(base_spelling, [](unsigned char character) {
+                        return std::isalnum(character) || character == '_' || character == ':';
+                    })) {
+                    // Preserve named pointer ABI classes when PDB exposes no layout; no object size is invented.
+                    const auto opaque_id = "type.pdb.signature.opaque." + core::hypothesis_digest_hex(base_spelling);
+                    if (!find_type(opaque_id)) {
+                        core::DataTypeDescriptor opaque;
+                        opaque.id = opaque_id;
+                        opaque.name = base_spelling;
+                        opaque.kind = core::DataTypeKind::structure;
+                        opaque.alignment = 1U;
+                        opaque.source_priority = 3;
+                        synthesized_types.try_emplace(opaque.id, std::move(opaque));
+                    }
+                    type_id = core::DataTypeId{opaque_id};
+                }
+            }
+            if (!type_id)
+                return std::nullopt;
+            for (std::size_t depth = 0; depth < pointer_depth; ++depth) {
+                if (pointer_size == 0U || !std::has_single_bit(pointer_size))
+                    return std::nullopt;
+                const auto pointer_id = "type.pdb.signature.pointer." +
+                                        core::hypothesis_digest_hex(type_id->value());
+                if (!find_type(pointer_id)) {
+                    core::DataTypeDescriptor pointer;
+                    pointer.id = pointer_id;
+                    pointer.name = "PdbSignaturePointer";
+                    pointer.kind = core::DataTypeKind::pointer;
+                    pointer.size = pointer_size;
+                    pointer.alignment = pointer_size;
+                    pointer.element_type = type_id->value();
+                    pointer.source_priority = 3;
+                    synthesized_types.try_emplace(pointer.id, std::move(pointer));
+                }
+                type_id = core::DataTypeId{pointer_id};
+            }
+            return type_id;
+        };
+
+        LegacyImportedSignature result;
+        const auto return_type = resolve_type(function.return_type);
+        if (!return_type)
+            return std::nullopt;
+        result.signature.return_type = *return_type;
+        result.signature.calling_convention =
+            core::CallingConvention{function.calling_convention, compiler_spec_id};
+        // The legacy PDB adapter marks instance members with Ghidra's __thiscall convention after restoring their
+        // hidden receiver, so retain that semantic bit in the canonical ABI model as well.
+        result.signature.this_call = function.calling_convention == "__thiscall";
+        result.signature.variadic = function.variadic;
+        result.signature.no_return = function.no_return;
+        result.signature.source = "pdb";
+        result.signature.parameters.reserve(function.parameters.size());
+        for (std::size_t index = 0; index < function.parameters.size(); ++index) {
+            const auto& legacy_parameter = function.parameters[index];
+            const auto type = resolve_type(legacy_parameter.type);
+            if (!type)
+                return std::nullopt;
+            const auto ordinal = static_cast<std::uint32_t>(index);
+            result.signature.parameters.push_back(core::FunctionParameter{
+                .name = legacy_parameter.name.empty() ? "param_" + std::to_string(index + 1U) : legacy_parameter.name,
+                .type = *type,
+                .ordinal = ordinal,
+                .indirect = legacy_parameter.indirect,
+                .id = "pdb.parameter." + std::to_string(index),
+            });
+        }
+        result.synthesized_types = std::move(synthesized_types);
+        return result;
     }
 
     /// Converts a complete successful legacy profile's analyzer-owned references into one durable replacement set.

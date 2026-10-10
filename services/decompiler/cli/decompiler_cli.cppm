@@ -268,7 +268,7 @@ ArchitectureDescription default_architecture() {
         RegisterDescription{"R10", Storage{"register", 0x90, 8}},
         RegisterDescription{"R11", Storage{"register", 0x98, 8}},
         RegisterDescription{"XMM0", Storage{"register", 0x1200, 16}},
-        RegisterDescription{"XMM1", Storage{"register", 0x1210, 16}},
+        RegisterDescription{"XMM1", Storage{"register", 0x1240, 16}},
     };
     return architecture;
 }

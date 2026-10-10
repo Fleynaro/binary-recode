@@ -20,6 +20,12 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   and the indicator check walks the listing fall-through chain without a fixed instruction-count limit.
 - `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NoReturnFunctionAnalyzer.java`
   supplies known no-return name loading and application.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java`
+  copies `AbstractProcedureStartMsSymbol`'s `ProcedureFlags.doesNotReturn()` value into the imported function.
+  The native raw-PDB parser and applicator implementing this input are documented in
+  [`../pdb_universal/GHIDRA_PORT.md`](../pdb_universal/GHIDRA_PORT.md).
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/ProcedureFlags.java`
+  defines the PDB procedure attributes consumed by the symbol applier.
 - `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/CallFixupAnalyzer.java`
   supplies the call-fixup matching and flow-repair contract.
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/pcode/FunctionPrototype.java`
@@ -33,6 +39,11 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   are normalized against the configured no-return set; discovered state uses the configurable independent-caller
   threshold; recognized evidence marks the target, applies `CALL_RETURN` to incoming call references, and rebuilds
   affected caller bodies.
+- **Complete for explicit raw-PDB procedure metadata:** a PDB function record with `no_return=true` is authoritative
+  even when known-name matching is disabled. The native PDB phase stores that fact and emits a PDB-symbol event;
+  this analyzer consumes it to apply `CALL_RETURN` to incoming calls and rebuild their callers before continuing
+  target-only propagation. A focused unit test checks the call-flow repair, and a real PDB-backed integration test
+  protects the six oracle-marked functions plus the separate returning `__vcrt_getptd` path.
 - **Complete for supplied call-fixup rules:** `CallFixupInstallerAnalyzer` records the matched fixup name and its
   supplied fall-through property on the native function. The discovered no-return analyzer skips that function as
   a heuristic evidence target when the call-fixup explicitly falls through. The transitive all-calls-no-return pass
@@ -40,6 +51,12 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 - **Complete:** post-call fall-through traversal has no arbitrary 256-instruction cap. It follows defined sequential
   instructions until it reaches a same-function modeled code/data/control-flow boundary, and a visited-address set
   prevents malformed cyclic instruction records from looping forever.
+- **Partial scheduling adaptation:** when the native event-driven pipeline reaches a missing fall-through instruction
+  inside executable memory, it defers that candidate instead of treating the temporary decode gap as no-return
+  evidence. A later `code_added` event reruns the analysis against the completed listing. Missing instructions outside
+  executable memory remain boundary evidence. Ghidra evaluates a populated listing in its analyzer pass; the native
+  rule avoids a false positive observed when the analyzer runs before neighboring code is decoded.
+- **Partial scheduling adaptation:** the native analyzer retains the post-call instruction paths that justified its own heuristic no-return flags. On later events it rechecks those witnesses against current call-flow state and invalidates a witness when it crosses a different call that has since become terminal. If too few independent witnesses remain and target-only propagation does not support the flag, the analyzer removes its own no-return mark, clears its `CALL_RETURN` overrides, and rebuilds callers. Calls to the candidate itself are ignored during this replay so an inference cannot invalidate its own evidence. Known-name, external-symbol, and non-fall-through call-fixup decisions remain authoritative. Ghidra normally evaluates a more complete listing; this native replay adapts the same evidence rule to staged decoding while preserving direct `INT3` evidence rather than requiring a reachable `RET`.
 - **Complete within the shared reference model:** incoming call references into post-call instructions count as
   suspicious, as do data references when the call has no function owner or the source is earlier in the same calling
   function. P-code `LOAD` and `STORE` relations now retain separate read and write access, duplicate evidence merges to
@@ -60,7 +77,8 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   It checks a real discovered-no-return fixture, a call-fixup rule overriding otherwise sufficient fixture evidence,
   a synthetic `INT3` after 300 one-byte instructions, read/write/unspecified access behavior for an unowned call with a
   post-call data relation, and rejection of an unrelated-function write reference. A direct simple-block regression
-  verifies that an unreachable `RET` is ignored and becomes disqualifying when connected. The reference PE fixtures and their Ghidra reports live in
+  verifies that an unreachable `RET` is ignored and becomes disqualifying when connected; another test verifies a
+  missing fall-through instruction in executable memory does not prematurely mark its target, and a multi-call fixture verifies that a later terminal call retracts only stale evidence paths and restores the returning caller. The PDB-backed oracle fixture checks `__vcrt_getptd` at [../tests/analyzer_global_integration_tests.cppm](../tests/analyzer_global_integration_tests.cppm); selected report regeneration checks its RPC-visible range and flag in [../../../runtime/rpc/tests/backend_service_integration_tests.cppm](../../../runtime/rpc/tests/backend_service_integration_tests.cppm). The reference PE fixtures and their Ghidra reports live in
   [`../non_returning_functions_known/tests/data/`](../non_returning_functions_known/tests/data/) and
   [`../non_returning_functions_discovered/tests/data/`](../non_returning_functions_discovered/tests/data/).
 
@@ -71,10 +89,15 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   that value accurately. The native decompiler prototype also does not yet receive this analyzer metadata or execute
   a call-fixup payload as part of the listing model.
 - **Partial:** the discovered analyzer currently recognizes textual `INT3`, `UD2`, and `debugbreak` indicators,
-  coarse missing-code/data/function boundaries, incoming calls, and P-code-backed read/write data references.
+  non-executable missing-code/data/function boundaries, incoming calls, and P-code-backed read/write data references.
+  Executable addresses with no decoded instruction are recorded as deferred telemetry and are not used as durable
+  evidence; this can leave a real no-return target undiscovered if executable bytes remain undecodable for the whole
+  analysis run.
   Data references whose producer supplies no access classification are intentionally ignored for this indicator.
   Processor-specific flow collections and finer listing code-unit distinctions remain pending. The native graph walk uses its computed simple blocks but
   does not reproduce every `SimpleBlockModel` flow classification or destination iterator edge case.
+- **Partial provider coverage:** explicit no-return metadata is parsed from the raw CodeView PDB procedure flags.
+  The DIA-backed PDB projection currently does not expose this flag and cannot provide the same authoritative fact.
 - **Behavioral difference:** `UD2` and `debugbreak` text are accepted by the native helper across its currently
   modeled processors, while the inspected Java indicator path has explicit x86 `INT3` handling and additional
   architecture-independent listing/reference indicators. Exact architecture-aware parity remains pending.

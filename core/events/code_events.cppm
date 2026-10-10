@@ -52,11 +52,12 @@ export namespace recode::core::events {
     return result;
 }
 
-/// Creates a compact instruction state event whose identity follows its serialized snapshot and producer.
+/// Creates a compact instruction snapshot event suitable for replay and content-aware retries.
 /// @param project Project identity that scopes this operation.
 /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
 /// @param correlation Correlation identity used to associate this request with its result.
-/// @return Replayable instruction state whose unchanged retries share a key and changed content receives a new key.
+/// @return Durable event whose idempotency key deduplicates identical snapshots while allowing later instruction
+/// content to replace an older projection value.
 /// @throws std::runtime_error If OpenSSL cannot compute the SHA-256 snapshot fingerprint.
 [[nodiscard]] inline EventDraft listing_state_changed(const ProjectId& project, const Instruction& instruction,
                                                       const CorrelationId& correlation) {
@@ -77,7 +78,8 @@ export namespace recode::core::events {
                                                        ? std::to_string(instruction.flow.target->offset)
                                                        : ""},
                                   {"pcode_count", std::to_string(instruction.pcode.operations.size())}});
-    // A loader and later analyzer can publish different snapshots for one address; bind retries to both producer and content.
+    // A loader and later analyzer can publish different snapshots for one address; bind retries to both producer and
+    // content so identical retries deduplicate while a later state update replaces the earlier projection value.
     const auto snapshot_identity = encode_fields({{"source_service", source_service}, {"payload", payload}});
     const auto idempotency_key = "instruction-" + instruction.key.entity.value() + "-snapshot-sha256-v1-" +
                                  hypothesis_digest_hex(snapshot_identity);

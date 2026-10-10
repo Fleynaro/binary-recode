@@ -1782,6 +1782,31 @@ private:
         }
     }
 
+    /// Marks provider-declared immutable bytes so native read-only propagation can resolve their values.
+    void apply_provider_readonly_ranges() {
+        if (!memory_) {
+            return;
+        }
+        for (const MemoryRangeDescription& readonly_range : memory_->readonly_ranges()) {
+            if (readonly_range.size == 0 ||
+                readonly_range.first > std::numeric_limits<std::uint64_t>::max() - (readonly_range.size - 1U)) {
+                throw std::invalid_argument("Provider read-only range is empty or overflows its address space");
+            }
+            ghidra::AddrSpace* space = translate->getSpaceByName(readonly_range.space);
+            if (space == nullptr) {
+                throw std::invalid_argument("Provider read-only range references an unknown space: " +
+                                            readonly_range.space);
+            }
+            const std::uint64_t last = readonly_range.first + readonly_range.size - 1U;
+            if (readonly_range.first > space->getHighest() || last > space->getHighest()) {
+                throw std::invalid_argument("Provider read-only range exceeds its address space: " +
+                                            readonly_range.space);
+            }
+            symboltab->setPropertyRange(ghidra::Varnode::readonly,
+                                        ghidra::Range(space, readonly_range.first, last));
+        }
+    }
+
     /// Applies provider-owned analysis options through the native option
     /// dispatcher before action construction. This preserves the original
     /// option validation and side effects instead of assigning only a subset
@@ -2149,6 +2174,7 @@ private:
             symboltab->adjustCaches();
             apply_provider_analysis_options();
             apply_provider_volatile_ranges();
+            apply_provider_readonly_ranges();
             if (defaultfp != nullptr) {
                 // The architecture's implicit convention is ABI metadata, not a valid C++ identifier.
                 // Preserve explicitly named models while allowing an empty/default choice to use the host ABI.
@@ -3483,10 +3509,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             }
             try {
                 detail::validate_instruction(*decoded, address);
-            } catch (const ghidra::LowlevelError&) {
+            } catch (const ghidra::LowlevelError& error) {
                 record_provider_contract_failure("provider_instruction_invalid",
                                                  "Instruction provider returned invalid p-code", address);
-                throw std::runtime_error("Instruction provider returned invalid p-code");
+                throw std::runtime_error(error.explain);
             }
             if (address >= range_end || decoded->length > range_end - address) {
                 record_provider_contract_failure("provider_instruction_out_of_range",
@@ -3669,6 +3695,38 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::uint64_t function_symbol_synthesized_external_count{};
     std::uint64_t function_symbol_collision_renamed_count{};
     std::uint64_t function_symbol_rejected_count{};
+    std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> observed_data_access_sizes;
+    const auto record_data_access_size = [&](std::string_view space, std::uint64_t address, std::uint32_t size) {
+        if (size == 0U)
+            return;
+        auto& observed = observed_data_access_sizes[{std::string{space}, address}];
+        observed = std::max(observed, size);
+    };
+    for (const auto& [body_entry, body] : decoded_bodies) {
+        static_cast<void>(body_entry);
+        for (const Instruction& instruction : body) {
+            for (const PcodeOperation& operation : instruction.pcode) {
+                // Persisted simplified P-code can expose exact RAM varnodes directly, unlike raw LOAD/STORE.
+                if (operation.output)
+                    record_data_access_size(operation.output->space.name(), operation.output->offset,
+                                            operation.output->size);
+                for (const Storage& input : operation.inputs)
+                    record_data_access_size(input.space.name(), input.offset, input.size);
+
+                // Raw fixed-address memory operations carry a constant pointer and a separate space selector.
+                if (!operation.memory_space || operation.inputs.empty() ||
+                    operation.inputs.front().space.name() != "const")
+                    continue;
+                if (operation.opcode == PcodeOpcode::load && operation.output) {
+                    record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
+                                            operation.output->size);
+                } else if (operation.opcode == PcodeOpcode::store && operation.inputs.size() >= 2U) {
+                    record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
+                                            operation.inputs.back().size);
+                }
+            }
+        }
+    }
     auto add_function_symbol = [&](std::uint64_t address, const std::string& name, const std::string& namespace_name) {
         if (ghidra::Funcdata* existing = state_->architecture->symboltab->getGlobalScope()->queryFunction(
                 ghidra::Address(code_space, address))) {
@@ -3784,9 +3842,15 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         ghidra::Symbol* native_symbol = mapping->getSymbol();
         if (native_symbol->getName() != basename)
             ++data_symbol_collision_renamed_count;
-        if (identity != 0) {
+        // Read-only float data needs a locked scalar type so constant propagation can turn its bytes into an
+        // IEEE value; other identity-free symbols must remain unlocked to preserve native union and volatile-load
+        // analysis. Stable provider identities continue to lock their declared type as before.
+        if (identity != 0 || (symbol.read_only && type->getMetatype() == ghidra::TYPE_FLOAT))
             native_symbol->setProviderInfo(native_symbol->getName(), type, identity);
-        }
+        else
+            // Provider names are authoritative even when their types are intentionally unknown; lock only the
+            // spelling so later global recovery cannot replace a PDB or user name with a generated DAT label.
+            scope->setAttribute(native_symbol, ghidra::Varnode::namelock);
         if (symbol.read_only) {
             scope->setAttribute(native_symbol, ghidra::Varnode::readonly);
         }
@@ -3796,7 +3860,19 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     };
     for (const SymbolDescription& symbol : enumerated_symbols) {
         try {
-            add_data_symbol(symbol);
+            SymbolDescription materialized = symbol;
+            if (materialized.kind == SymbolKind::data && materialized.size == 0U) {
+                const ghidra::AddrSpace* default_data_space = state_->architecture->getDefaultDataSpace();
+                const std::string symbol_space =
+                    materialized.space.empty() ? default_data_space->getName() : materialized.space;
+                const auto inferred_size = observed_data_access_sizes.find({symbol_space, materialized.address});
+                if (inferred_size != observed_data_access_sizes.end()) {
+                    // Untyped exports need the accessed width so native global mapping does not create overlapping
+                    // underscore-prefixed symbols; explicit provider extents remain untouched.
+                    materialized.size = inferred_size->second;
+                }
+            }
+            add_data_symbol(materialized);
         } catch (...) {
             ++data_symbol_rejected_count;
             metadata_span.attribute("recode.decompiler.metadata.data_symbol_rejected_count",
@@ -3994,10 +4070,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             body_data.followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
             return;
         }
-        // Flow each explicit interval independently so the native engine cannot admit a competing body in a gap.
+        // Start at the declared entry even when an auxiliary tail-dispatch block sorts before it; exact ranges still
+        // permit reachable cross-region flow while preventing the lower-address block from becoming a false entry.
+        ghidra::vector<ghidra::FlowRange> native_ranges;
+        native_ranges.reserve(body.body_ranges.size());
         for (const auto& range : body.body_ranges)
-            body_data.followFlow(ghidra::Address(code_space, range.start),
-                                 ghidra::Address(code_space, range.end_exclusive));
+            native_ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, range.start),
+                                                       ghidra::Address(code_space, range.end_exclusive)});
+        body_data.followFlow(ghidra::Address(code_space, body.entry), native_ranges.back().end_exclusive, native_ranges);
     };
 
     {
@@ -4024,6 +4104,24 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 follow_body(*native_functions.at(body.entry)->getFunction(), body);
             }
             follow_body(*data, function);
+            // Keep native jump-table destinations structured so analyzer callers can repair omitted case blocks
+            // without parsing rendered C or guessing targets from instruction shapes.
+            for (ghidra::int4 table_index = 0; table_index < data->numJumpTables(); ++table_index) {
+                ghidra::JumpTable* table = data->getJumpTable(table_index);
+                if (table == nullptr || !table->isRecovered() || table->numEntries() <= 0)
+                    continue;
+                RecoveredJumpTableDescription recovered;
+                recovered.branch_address = table->getOpAddress().getOffset();
+                recovered.target_addresses.reserve(static_cast<std::size_t>(table->numEntries()));
+                for (ghidra::int4 target_index = 0; target_index < table->numEntries(); ++target_index)
+                    recovered.target_addresses.push_back(table->getAddressByIndex(target_index).getOffset());
+                std::ranges::sort(recovered.target_addresses);
+                recovered.target_addresses.erase(
+                    std::unique(recovered.target_addresses.begin(), recovered.target_addresses.end()),
+                    recovered.target_addresses.end());
+                if (!recovered.target_addresses.empty())
+                    result.recovered_jump_tables.push_back(std::move(recovered));
+            }
             flow_span.attribute("recode.decompiler.body_count", static_cast<std::int64_t>(bodies.size()));
             flow_span.attribute("recode.decompiler.instruction_count",
                                 static_cast<std::int64_t>(result.raw_instructions.size()));

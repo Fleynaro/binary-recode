@@ -95,6 +95,15 @@ ordered split parameter and return storage, scalar parameter storage, calling co
 variadic and indirect-storage flags, and an explicit miss for a different function address; a native datatest verifies that the indirect-storage flag reaches native parameter modeling. The shared `decompiler_tests` target links
 [`ReCode::DecompilerService`](../CMakeLists.txt) for this service-boundary coverage.
 
+The same provider adapter tests prove that an indirect unconditional jump resolves only when its `BRANCHIND` operand
+matches a project symbol classified as an imported external. They also verify `CALLIND <- COPY(IAT slot)` matching
+and prefer a matching persisted `call_return` reference; the terminal-call fallback requires an already no-return
+function and the imported call to be its final instruction. The embedded
+native datatest checks the imported API name, the wrapper's argument list, and the returned call value. The RPC
+integration case regenerates PE IAT wrapper reports and the selected `shutdown_engine` and
+`exit_or_terminate_process` reports through `function/reports/generate`; it checks PDB prototypes, named imported calls,
+argument forwarding, result propagation, and absence of unresolved-indirect-jump or false out-of-bounds warnings.
+
 [`provider_contract_tests.cppm`](provider_contract_tests.cppm) covers production-boundary regressions:
 fixed p-code arity is rejected before native operand indexing, and a non-default address space survives
 the backward-compatible `MemoryProvider` API and `ProviderLoadImage` path.
@@ -128,6 +137,9 @@ patterns from `stackstring.xml` cases #2 and #6. Each case feeds compact x86-64 
 with two disjoint body intervals is decoded only at its recorded instruction starts. The test
 asserts both the native instruction snapshot and every provider request, so an accidental decode
 from the gap fails even if native flow recovery later discards that instruction.
+`FollowsBranchesBetweenDisjointBodyRangesWithoutDecodingGap` additionally proves that one native
+branch can reach the second owned interval without an out-of-bounds warning, while no provider read
+is issued for the intervening gap.
 
 `Example2BsearchEndToEnd` checks the transformed native High CFG, paired edge slots, and each
 `MULTIEQUAL` operand's predecessor against the captured graph edges. Its complete Markdown golden
