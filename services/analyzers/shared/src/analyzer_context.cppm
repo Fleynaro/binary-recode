@@ -535,11 +535,69 @@ private:
 
     /// Seeds provisional functions from PE exception/unwind metadata.
     void seed_provider_functions() {
-        // PE exception entries are pre-existing function evidence in the native
-        // loader pipeline. Their end bounds constrain the later body pass.
-        for (const auto& runtime : image_.exception_functions()) {
+        // Index the exact PE rows because chained unwind records name their parent by its complete table tuple.
+        const auto& runtime_functions = image_.exception_functions();
+        std::map<pe::Rva, const pe::RuntimeFunction*> runtime_by_begin;
+        for (const auto& runtime : runtime_functions) {
+            runtime_by_begin.try_emplace(runtime.begin_rva, std::addressof(runtime));
+        }
+
+        // Resolve each chained fragment to its ultimate non-chained row so the parent placeholder can cover cold
+        // blocks without treating those block starts as independent function entries.
+        std::map<Address, Address> chained_end_by_root;
+        for (const auto& runtime : runtime_functions) {
+            if (!runtime.chained_function) {
+                continue;
+            }
+            auto parent_identity = runtime.chained_function;
+            std::set<pe::Rva> visited{runtime.begin_rva};
+            const pe::RuntimeFunction* root = nullptr;
+            while (parent_identity && visited.insert(parent_identity->begin_rva).second) {
+                const auto parent = runtime_by_begin.find(parent_identity->begin_rva);
+                if (parent == runtime_by_begin.end()) {
+                    break;
+                }
+                const auto& candidate = *parent->second;
+                // Matching the full tuple avoids assigning a fragment to a duplicate-begin or stale unwind row.
+                if (candidate.begin_rva != parent_identity->begin_rva ||
+                    candidate.end_rva != parent_identity->end_rva ||
+                    candidate.unwind_info_rva != parent_identity->unwind_info_rva) {
+                    break;
+                }
+                if (!candidate.chained_function) {
+                    root = std::addressof(candidate);
+                    break;
+                }
+                parent_identity = candidate.chained_function;
+            }
+            // An orphan, cycle, or empty fragment cannot safely widen any real function's provider boundary.
+            if (!root || root == std::addressof(runtime) || runtime.end_va <= runtime.begin_va) {
+                continue;
+            }
+            const Address fragment_end = runtime.end_va - 1U;
+            auto [end, inserted] = chained_end_by_root.emplace(root->begin_va, fragment_end);
+            if (!inserted) {
+                end->second = std::max(end->second, fragment_end);
+            }
+        }
+
+        // Ghidra's PE loader marks only non-chained rows as function entries. The root bound is widened to include
+        // linked fragments so FollowFlow can recover reachable hot and cold blocks as one function body.
+        for (const auto& runtime : runtime_functions) {
+            if (runtime.chained_function) {
+                continue;
+            }
             if (!image_.is_executable(runtime.begin_va) || functions_.contains(runtime.begin_va)) {
                 continue;
+            }
+            std::optional<Address> provider_end;
+            if (runtime.end_va > runtime.begin_va) {
+                provider_end = runtime.end_va - 1U;
+            }
+            if (const auto chained_end = chained_end_by_root.find(runtime.begin_va);
+                chained_end != chained_end_by_root.end() &&
+                (!provider_end || chained_end->second > *provider_end)) {
+                provider_end = chained_end->second;
             }
             Function function{runtime.begin_va,
                               address_name(runtime.begin_va),
@@ -548,7 +606,7 @@ private:
                               {},
                               false,
                               false,
-                              runtime.end_va == 0 ? std::nullopt : std::optional<Address>{runtime.end_va - 1}};
+                              provider_end};
             function.body_ranges = {AddressRange{runtime.begin_va, runtime.begin_va}};
             function.instruction_starts = {runtime.begin_va};
             functions_.emplace(runtime.begin_va, std::move(function));

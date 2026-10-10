@@ -90,7 +90,18 @@ export namespace recode::core::events {
         {"no_return", function.no_return ? "1" : "0"},
         {"has_signature", function.signature ? "1" : "0"},
         {"instruction_start_count", std::to_string(function.instruction_starts.size())},
+        {"body_range_count", std::to_string(function.body.ranges().size())},
         {"block_count", std::to_string(function.blocks.size())}};
+    // The legacy end field remains a cheap compatibility summary; indexed ranges are required to preserve cold
+    // fragments and other non-contiguous function bodies across event replay.
+    for (std::size_t index = 0; index < function.body.ranges().size(); ++index) {
+        const auto prefix = "body_range." + std::to_string(index) + ".";
+        const auto& range = function.body.ranges()[index];
+        fields.emplace(prefix + "start_space", range.start.space.name());
+        fields.emplace(prefix + "start", std::to_string(range.start.offset));
+        fields.emplace(prefix + "end_space", range.end.space.name());
+        fields.emplace(prefix + "end", std::to_string(range.end.offset));
+    }
     for (std::size_t index = 0; index < function.instruction_starts.size(); ++index)
         fields.emplace("instruction_start." + std::to_string(index),
                        std::to_string(function.instruction_starts[index]));

@@ -193,6 +193,7 @@ struct Function {
     std::vector<StackVariable> stack_variables;
     bool external{};
     bool no_return{};
+    /// Inclusive PE-provider traversal limit, extended through validated AMD64 chained body fragments.
     std::optional<Address> provider_end;
     bool thunk{};
     std::uint32_t stack_frame_size{};

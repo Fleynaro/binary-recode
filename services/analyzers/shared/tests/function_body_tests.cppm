@@ -25,6 +25,95 @@ TEST(AnalysisContextDecoderIdentity, UsesLoadedSpecificationFingerprint) {
     EXPECT_EQ(context.decoder_identity(), expected_identity);
 }
 
+/// Verifies AMD64 chained rows stay in their root function's bounded body and a short jump does not absorb padding.
+TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    const auto chained = std::find_if(image->exception_functions().begin(), image->exception_functions().end(),
+                                      [](const pe::RuntimeFunction& runtime) {
+                                          return runtime.begin_rva == 0x2292U;
+                                      });
+    ASSERT_NE(chained, image->exception_functions().end());
+    ASSERT_TRUE(chained->chained_function.has_value());
+    EXPECT_EQ(chained->chained_function->begin_rva, 0x2200U);
+
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    auto pdb_path = fixture_path;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    // Match the report-generation test's all-analyzer profile because discovery passes can alter body ownership.
+    auto& options = context.options();
+    options.aggressive_instruction_finder = true;
+    options.apply_data_archives = true;
+    options.ascii_strings = true;
+    options.call_convention_id = true;
+    options.call_fixup_installer = true;
+    options.condense_filler_bytes = true;
+    options.constant_propagation = true;
+    options.create_address_tables = true;
+    options.data_reference = true;
+    options.decompiler_parameter_id = true;
+    options.decompiler_switch_analysis = true;
+    options.demangler_microsoft = true;
+    options.disassemble_entry_points = true;
+    options.embedded_media = true;
+    options.external_entry_references = true;
+    options.function_id = true;
+    options.function_start_search = true;
+    options.non_returning_functions = true;
+    options.known_non_returning_functions = true;
+    options.discovered_non_returning_functions = true;
+    options.pdb_universal = true;
+    options.pdb_path = pdb_path;
+    options.reference = true;
+    options.scalar_operand_references = true;
+    options.shared_return_calls = true;
+    options.stack = true;
+    options.subroutine_references = true;
+    options.variadic_function_signature_override = true;
+    options.windows_pe_x86_propagate_external_parameters = true;
+    options.windows_resource_reference = true;
+    options.x86_constant_reference = true;
+    options.address_table_alignment = 4U;
+    options.address_table_minimum_entries = 2U;
+    options.address_table_auto_label = false;
+    options.create_stack_parameters = false;
+    options.aggressive_minimum_functions = 20U;
+    options.ascii_minimum_length = 5U;
+    options.ascii_require_null_termination = true;
+    options.ascii_end_alignment = 4U;
+    options.filler_minimum_length = 1U;
+    options.maximum_disassembly_instructions = 200000U;
+    options.maximum_events = 300000U;
+    const auto short_jump = context.decode(0x14000244AULL);
+    ASSERT_TRUE(short_jump.has_value()) << short_jump.error().message;
+    EXPECT_EQ(short_jump->length, 2U);
+
+    AutoAnalysisManager manager{context};
+    manager.register_builtin_analyzers();
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(context.functions().contains(0x140002200ULL));
+    EXPECT_FALSE(context.functions().contains(0x140002292ULL));
+    EXPECT_FALSE(context.functions().contains(0x140002578ULL));
+    const auto& qsort = context.functions().at(0x140002200ULL);
+    ASSERT_TRUE(qsort.provider_end.has_value());
+    EXPECT_EQ(*qsort.provider_end, 0x140002597ULL);
+    EXPECT_EQ(qsort.body_ranges,
+              (std::vector<AddressRange>{{0x140002200ULL, 0x14000244BULL}, {0x140002450ULL, 0x140002597ULL}}));
+    EXPECT_FALSE(qsort.body.contains(0x14000244CULL));
+
+    // The project adapter rebuilds placeholder provider bodies after manager execution; this must not reclaim
+    // alignment padding that the branch-driven analysis correctly left outside the function body.
+    static_cast<void>(context.rebuild_function_body(0x140002200ULL));
+    EXPECT_EQ(context.functions().at(0x140002200ULL).body_ranges,
+              (std::vector<AddressRange>{{0x140002200ULL, 0x14000244BULL}, {0x140002450ULL, 0x140002597ULL}}));
+    EXPECT_FALSE(context.functions().at(0x140002200ULL).body.contains(0x14000244CULL));
+}
+
 /// Verifies a stronger pre-existing memory reference retains its origin while later analysis refines access direction.
 TEST(AnalysisContextReferenceTest, EnrichesStrongerReferenceAccessWithoutReplacingIt) {
     auto context = load_shared_fixture("function_body");

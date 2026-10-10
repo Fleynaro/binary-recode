@@ -20,4 +20,5 @@ mapping options produce the same artifact token while changed source bytes or ma
 token. The target is registered in [`CMakeLists.txt`](CMakeLists.txt).
 Synthetic PE byte builders cover PE32/PE32+, SectionAlignment and FileAlignment, 64-bit thunk overflow,
 CLR `cb` bounds, strict versus partial parsing, forwarded exports, RVA/VA delay imports, certificates,
-ARM-family exception records, architecture/global-pointer directories, and resource payload extraction.
+ARM-family exception records, AMD64 chained unwind parent tuples (including alignment and truncated-chain cases),
+architecture/global-pointer directories, and resource payload extraction.

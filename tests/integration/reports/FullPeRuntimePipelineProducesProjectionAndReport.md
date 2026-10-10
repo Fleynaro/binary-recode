@@ -103,7 +103,7 @@
 | ram | 5368713552 | recursive_score |  | false | false | decoded | 15 | ram:5368713552-5368713590 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | C source: int4 mutual_alpha(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713722,ram:5368713771-5368713776 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | C source: undefined8 sparse_mode(int4 param_1) | blocks=6, thunk=<none>, variables=0 |
 | ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | <none> | blocks=1, thunk=<none>, variables=0 |

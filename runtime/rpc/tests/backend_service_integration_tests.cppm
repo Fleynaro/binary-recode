@@ -2781,7 +2781,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
-/// Verifies batch report selection with the oracle sidecar and isolates later snapshot tests from its event history.
+/// Verifies PDB-aligned batch reports, chained qsort body ownership, and snapshot-test event-store isolation.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleStyleFiles) {
     // The report test selects the PDB-backed snapshot fixture; closing the shared service on every exit gives later
     // focused snapshot analyses a fresh event store instead of reusing this all-analyzer run's listing identities.
@@ -2826,6 +2826,44 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     ASSERT_EQ(reports.at("functionOrder").string(), "entryAddressAscending");
     ASSERT_EQ(reports.at("reports").array().size(),
               static_cast<std::size_t>(reports.at("totalLocalFunctionCount").integer()));
+
+    // The PE fixture stores qsort's cold body and cookie epilogue as chained unwind rows; the native report must
+    // preserve them as one function, retain its separate branch-reachable regions, and avoid fragment functions.
+    const auto& qsort_report = reports.at("reports").array();
+    const auto qsort = std::find_if(qsort_report.begin(), qsort_report.end(), [](const JsonValue& report) {
+        return report.at("entryAddress").string() == "0x140002200";
+    });
+    ASSERT_NE(qsort, qsort_report.end());
+    EXPECT_EQ(qsort->at("originalInstructionCount").integer(), 263);
+    EXPECT_NE(qsort->at("markdown").string().find("- **Body address count:** `916`"), std::string::npos);
+    EXPECT_NE(qsort->at("markdown").string().find(
+                  "- **Body ranges:** `0x140002200-0x14000244B, 0x140002450-0x140002597`"),
+              std::string::npos)
+        << qsort->at("markdown").string();
+    const auto qsort_candidates =
+        service().handle("function/candidates", object({{"functionId", qsort->at("functionId")}}));
+    const auto exact_qsort_candidate = std::ranges::find_if(
+        qsort_candidates.at("candidates").array(), [](const JsonValue& candidate) {
+            const auto& ranges = candidate.at("bodyRanges").array();
+            return ranges.size() == 2U && ranges[0].at("start").string() == "0x140002200" &&
+                   ranges[0].at("endExclusive").string() == "0x14000244C" &&
+                   ranges[1].at("start").string() == "0x140002450" &&
+                   ranges[1].at("endExclusive").string() == "0x140002598";
+        });
+    EXPECT_NE(exact_qsort_candidate, qsort_candidates.at("candidates").array().end())
+        << qsort_candidates.stringify();
+    EXPECT_TRUE(exact_qsort_candidate != qsort_candidates.at("candidates").array().end() &&
+                exact_qsort_candidate->at("eligible").boolean())
+        << qsort_candidates.stringify();
+    EXPECT_EQ(std::ranges::count_if(qsort_candidates.at("candidates").array(), [](const JsonValue& candidate) {
+                  return candidate.at("eligible").boolean();
+              }),
+              1U)
+        << qsort_candidates.stringify();
+    EXPECT_TRUE(std::none_of(qsort_report.begin(), qsort_report.end(), [](const JsonValue& report) {
+        const auto& address = report.at("entryAddress").string();
+        return address == "0x140002292" || address == "0x140002578";
+    }));
 
     // Explicit selectors are ordered by function entry, not by caller array order, before applying the limit.
     const auto& first_page = reports.at("reports").array();

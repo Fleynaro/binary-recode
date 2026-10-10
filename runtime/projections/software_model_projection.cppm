@@ -1846,16 +1846,14 @@ private:
             auto entry = number("entry");
             auto end = number("end");
             auto name = require("name");
-            if (!id || !space || !entry || !end || !name || (!metadata_only && *entry > *end))
+            if (!id || !space || !entry || !end || !name ||
+                (!metadata_only && !fields.contains("body_range_count") && *entry > *end))
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid function state event"));
             core::FunctionSnapshot function;
             function.key = core::FunctionKey{core::EntityId{std::move(*id)},
                                              core::Address{core::AddressSpaceId{std::move(*space)}, *entry}};
             function.name = std::move(*name);
-            if (!metadata_only)
-                function.body.add(
-                    core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
             function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
             function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
             // Old snapshots omit these optional fields; new ones replay the complete CFG instead of losing it.
@@ -1870,6 +1868,39 @@ private:
                                           "Function state event contains an invalid collection count"));
                 return *value;
             };
+            if (!metadata_only) {
+                if (fields.contains("body_range_count")) {
+                    auto count = bounded_count("body_range_count");
+                    if (!count)
+                        return std::unexpected(count.error());
+                    std::optional<std::uint64_t> maximum_end;
+                    for (std::uint64_t index = 0; index < *count; ++index) {
+                        const auto prefix = "body_range." + std::to_string(index) + ".";
+                        auto start_space = require(prefix + "start_space");
+                        auto start = number(prefix + "start");
+                        auto end_space = require(prefix + "end_space");
+                        auto range_end = number(prefix + "end");
+                        if (!start_space || !start || !end_space || !range_end || *start > *range_end ||
+                            *start_space != function.key.entry.space.name() ||
+                            *end_space != function.key.entry.space.name() || !fields.contains(prefix + "start") ||
+                            !fields.contains(prefix + "end"))
+                            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                     "Function body range is invalid"));
+                        function.body.add(core::AddressRange{
+                            core::Address{function.key.entry.space, *start},
+                            core::Address{function.key.entry.space, *range_end}});
+                        maximum_end = maximum_end ? std::max(*maximum_end, *range_end) : *range_end;
+                    }
+                    if ((maximum_end && *maximum_end != *end) || (!maximum_end && *end != 0U))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Function body range summary disagrees with its serialized regions"));
+                } else {
+                    // Historical schema-1 snapshots stored only the maximum end and necessarily implied one range.
+                    function.body.add(
+                        core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
+                }
+            }
             if (fields.contains("instruction_start_count")) {
                 auto count = bounded_count("instruction_start_count");
                 if (!count)
