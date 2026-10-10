@@ -154,6 +154,7 @@ Generated source retrieval adds a decompiler.artifact.get child span from functi
 - Worker pool: queue rejection, queue wait, execution, completion/cancellation/failure, bounded priority and worker index.
 - Debugger: process/session lifecycle, launch/attach/continue/step/pause and stop/error transitions when the service is invoked; no per-debug-event flood.
 - Event/projection: batch commit, projection application, synchronous subscriber publication and recovery/replay boundaries.
+- SQLite storage: each connection-wrapper SQL call emits a nested client span with `db.system.name=sqlite`, a bounded operation summary, sanitized/truncated `db.query.text`, and returned-row or failure-stage/code attributes. SQL literal values, bind values, and database paths stay out of telemetry; failure status messages are generic because SQLite may echo malformed SQL tokens in its diagnostics.
 
 Missing, unsupported, cached, fallback and skipped stages are expressed on enclosing spans as an outcome/reason attribute or span event rather than disappearing from the trace.
 
