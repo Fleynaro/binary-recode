@@ -261,8 +261,10 @@ reconstruction remains part of event/history storage.
 - `function/reports/generate` renders native Markdown snapshots for selected
   functions or all local project functions. It sorts by entry address, applies
   an optional limit after sorting, and returns function metadata, low P-code,
-  and decompiled C alongside the report text; the RPC integration test writes
-  ten example reports and a run summary under
+  collapsible caller/callee relationships with address-named report links, and
+  decompiled C alongside the report text. Native relationships include resolved
+  local direct calls; unresolved indirect calls are omitted. The RPC integration
+  test writes ten example reports and a run summary under
   [`tests/reports/native-function-report-generation`](tests/reports/native-function-report-generation).
 - The `recode-backend` target is composed by the parent runtime CMake file and
   starts both transports: stdin/stdout remains the extension's framed RPC

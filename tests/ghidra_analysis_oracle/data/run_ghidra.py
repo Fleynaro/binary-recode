@@ -331,6 +331,69 @@ def render_function_information(program: object, function: object) -> list[str]:
     return lines
 
 
+def function_report_filename(function: object) -> str:
+    """Return the stable address-based Markdown filename for a Ghidra function.
+
+    @param function Function whose entry point identifies its report.
+    @return Uppercase `FUN_<address>.md` filename independent of the symbol name.
+    """
+    return f"FUN_{address_value(function.getEntryPoint()):X}.md"
+
+
+def render_function_call_relationships(function: object, exported_addresses: set[int]) -> list[str]:
+    """Render caller and callee call-reference rows as address-based report links.
+
+    Ghidra owns call-reference semantics, so these rows use its caller/callee
+    queries. External functions are omitted because this exporter creates
+    function Markdown only for local functions in the loaded image.
+
+    @param function Function whose incoming and outgoing call references are shown.
+    @param exported_addresses Entry offsets with reports in the current sample.
+    @return A collapsible section with stable links and sample-export notes.
+    """
+    from ghidra.util.task import TaskMonitor
+
+    lines = [
+        "## Call relationships",
+        "",
+        "<details>",
+        "<summary>Show called and calling functions</summary>",
+        "",
+    ]
+    relationship_queries = (
+        ("### Functions called", function.getCalledFunctions),
+        ("### Calling functions", function.getCallingFunctions),
+    )
+    for heading, query in relationship_queries:
+        lines.extend([heading, ""])
+        try:
+            related_functions = [related for related in query(TaskMonitor.DUMMY) if not related.isExternal()]
+            related_functions.sort(
+                key=lambda related: (
+                    address_value(related.getEntryPoint()),
+                    str(related.getName()),
+                )
+            )
+        except Exception as error:
+            lines.extend([f"- <call-reference query failed: {markdown_cell(error)}>", ""])
+            continue
+
+        if not related_functions:
+            lines.extend(["- None", ""])
+            continue
+        for related in related_functions:
+            related_address = address_value(related.getEntryPoint())
+            filename = function_report_filename(related)
+            export_note = " *(report not included in this sample)*" if related_address not in exported_addresses else ""
+            lines.append(
+                f"- [{filename}]({filename}) — `{markdown_cell(related.getName())}` at "
+                f"`{address_text(related.getEntryPoint())}`{export_note}"
+            )
+        lines.append("")
+    lines.extend(["</details>", ""])
+    return lines
+
+
 def pcode_varnode_text(program: object, varnode: object) -> str:
     """Format a p-code varnode with register names and explicit address spaces.
 
@@ -438,12 +501,15 @@ def decompile_function(decompiler: object, function: object, task_monitor: objec
     return str(decompiled.getC())
 
 
-def render_function_report(program: object, function: object, decompiler: object) -> str:
+def render_function_report(
+    program: object, function: object, decompiler: object, exported_addresses: set[int]
+) -> str:
     """Assemble one complete Markdown artifact for a local function.
 
     @param program Analyzed Ghidra program containing the function body.
     @param function Function to render, identified by its entry point.
     @param decompiler Open Ghidra decompiler for this program.
+    @param exported_addresses Entry offsets whose reports are written by this run.
     @return UTF-8-ready Markdown report with metadata, low p-code, and C output.
     """
     from ghidra.util.task import TaskMonitor
@@ -453,6 +519,7 @@ def render_function_report(program: object, function: object, decompiler: object
         "",
     ]
     lines.extend(render_function_information(program, function))
+    lines.extend(render_function_call_relationships(function, exported_addresses))
     pcode_lines, _, _ = render_low_pcode(program, function)
     lines.extend(pcode_lines)
     lines.extend(["## Decompiled C", "", code_fence(decompile_function(decompiler, function, TaskMonitor.DUMMY), "c"), ""])
@@ -628,6 +695,14 @@ def render_summary(
             f"| `{address_text(function.getEntryPoint())}` | `{markdown_cell(function.getName())}` | `{ranges}` | {report_status} |"
         )
     lines.append("")
+    lines.extend(
+        [
+            "## Sample link coverage",
+            "",
+            "Call-relationship links to local functions omitted by the sample limit keep their expected `FUN_<address>.md` target and are marked as not exported in this sample.",
+            "",
+        ]
+    )
     lines.extend(format_analyzers(enabled, missing, parameters))
     return "\n".join(lines)
 
@@ -707,6 +782,7 @@ def main() -> int:
         project.analyze(program)
         functions = function_rows(program)
         selected = functions if arguments.max_functions == 0 else functions[: arguments.max_functions]
+        exported_addresses = {address_value(function.getEntryPoint()) for function in selected}
 
         decompiler = DecompInterface()
         if not decompiler.openProgram(program):
@@ -723,7 +799,7 @@ def main() -> int:
             address = address_value(function.getEntryPoint())
             report_path = output_dir / f"FUN_{address:X}.md"
             report_path.write_text(
-                render_function_report(program, function, decompiler),
+                render_function_report(program, function, decompiler, exported_addresses),
                 encoding="utf-8",
                 newline="\n",
             )

@@ -29,10 +29,13 @@ The default limit is ten local functions, ordered by entry address. Pass
 own `FUN_<hex-address>.md` files in the generated output directory and leaves
 other files there untouched.
 
-Each function report contains function and memory-block metadata, instruction
-disassembly with formatted low p-code inside a collapsible section, counts for
-machine instructions and p-code operations, and the result from Ghidra's C
-decompiler. `SUMMARY.md` records the full discovered function count, selected
+Each function report contains function and memory-block metadata, a collapsible
+call-relationship section linking callers and callees by address-based report
+filename, instruction disassembly with formatted low p-code inside a collapsible
+section, counts for machine instructions and p-code operations, and the result
+from Ghidra's C decompiler. Callers and callees outside the current sample keep
+their expected report link and are marked as not exported in this sample.
+`SUMMARY.md` records the full discovered function count, selected
 sample count, an address/name/body-range inventory of every local function,
 executable hash and format, architecture, Ghidra build identity, enabled
 analyzers, their recorded options, and requested analyzers unavailable in the

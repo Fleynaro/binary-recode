@@ -561,14 +561,23 @@ public:
             if (!query)
                 throw RpcError{-32001, "The active project query is unavailable"};
             const auto memory_regions = query->memory_regions();
+            const auto call_relationships = build_function_call_relationships();
+            std::set<std::string> exported_function_ids;
+            for (const auto* function : selected)
+                exported_function_ids.insert(function->key.entity.value());
 
             JsonValue::Array reports;
             reports.reserve(selected.size());
             std::size_t original_instruction_total{};
             std::size_t pcode_operation_total{};
             std::size_t markdown_byte_total{};
+            const FunctionCallRelationships no_call_relationships;
             for (const auto* function : selected) {
-                const auto rendered = render_function_report(*function, memory_regions);
+                const auto relationships = call_relationships.find(function->key.entity.value());
+                const auto rendered = render_function_report(
+                    *function, memory_regions,
+                    relationships == call_relationships.end() ? no_call_relationships : relationships->second,
+                    exported_function_ids);
                 original_instruction_total += rendered.original_instruction_count;
                 pcode_operation_total += rendered.pcode_operation_count;
                 markdown_byte_total += rendered.markdown.size();
@@ -3663,6 +3672,93 @@ private:
         std::size_t pcode_operation_count{};
     };
 
+    /// Stores the address-ordered local functions reached by or targeting one function.
+    struct FunctionCallRelationships final {
+        /// Unique local callee functions resolved from direct call-flow targets.
+        std::vector<const core::FunctionSnapshot*> callees;
+        /// Unique local caller functions whose direct call targets resolve to this function.
+        std::vector<const core::FunctionSnapshot*> callers;
+    };
+
+    /// Builds deterministic local call relationships from decoded direct-call instructions.
+    /// @return Relationships indexed by stable function entity ID; unresolved and indirect targets are omitted.
+    [[nodiscard]] std::map<std::string, FunctionCallRelationships> build_function_call_relationships() const {
+        std::map<core::Address, const core::FunctionSnapshot*> functions_by_entry;
+        std::map<core::Address, const core::FunctionSnapshot*> functions_by_instruction;
+        std::map<std::string, const core::FunctionSnapshot*> functions_by_id;
+        std::map<std::string, std::set<std::string>> callees_by_function;
+        std::map<std::string, std::set<std::string>> callers_by_function;
+        std::vector<const core::FunctionSnapshot*> body_fallback_functions;
+
+        for (const auto& function : context_.functions) {
+            if (function.external)
+                continue;
+            const auto* function_pointer = std::addressof(function);
+            const auto& function_id = function.key.entity.value();
+            functions_by_entry.emplace(function.key.entry, function_pointer);
+            functions_by_id.emplace(function_id, function_pointer);
+            callees_by_function.try_emplace(function_id);
+            callers_by_function.try_emplace(function_id);
+            if (function.instruction_starts.empty()) {
+                // Old snapshots can lack instruction ownership indexes, so retain body-range lookup as a fallback.
+                body_fallback_functions.push_back(function_pointer);
+                continue;
+            }
+            for (const auto offset : function.instruction_starts)
+                functions_by_instruction.try_emplace(core::Address{function.key.entry.space, offset}, function_pointer);
+        }
+
+        for (const auto& instruction : context_.instructions) {
+            const auto kind = instruction.flow.kind;
+            if ((kind != core::FlowKind::call && kind != core::FlowKind::conditional_call) ||
+                !instruction.flow.target)
+                continue;
+
+            const core::FunctionSnapshot* caller{};
+            if (const auto owner = functions_by_instruction.find(instruction.key.address);
+                owner != functions_by_instruction.end()) {
+                caller = owner->second;
+            } else {
+                for (const auto* fallback : body_fallback_functions) {
+                    if (fallback->key.entry.space == instruction.key.address.space &&
+                        fallback->body.contains(instruction.key.address)) {
+                        caller = fallback;
+                        break;
+                    }
+                }
+            }
+            if (caller == nullptr)
+                continue;
+
+            const auto callee = functions_by_entry.find(*instruction.flow.target);
+            // Imported or unresolved targets have no local address-named function report to link from this export.
+            if (callee == functions_by_entry.end())
+                continue;
+
+            const auto& caller_id = caller->key.entity.value();
+            const auto& callee_id = callee->second->key.entity.value();
+            callees_by_function[caller_id].insert(callee_id);
+            callers_by_function[callee_id].insert(caller_id);
+        }
+
+        std::map<std::string, FunctionCallRelationships> relationships;
+        for (const auto& [function_id, function] : functions_by_id) {
+            auto& function_relationships = relationships[function_id];
+            for (const auto& callee_id : callees_by_function.at(function_id))
+                function_relationships.callees.push_back(functions_by_id.at(callee_id));
+            for (const auto& caller_id : callers_by_function.at(function_id))
+                function_relationships.callers.push_back(functions_by_id.at(caller_id));
+            const auto by_entry = [](const auto* left, const auto* right) {
+                if (left->key.entry != right->key.entry)
+                    return left->key.entry < right->key.entry;
+                return left->key.entity < right->key.entity;
+            };
+            std::ranges::sort(function_relationships.callees, by_entry);
+            std::ranges::sort(function_relationships.callers, by_entry);
+        }
+        return relationships;
+    }
+
     /// Escapes table metadata using the same pipe and line-break rules as the PyGhidra report.
     /// @param value Arbitrary metadata value that will appear in a Markdown table cell.
     /// @return Text with table separators escaped and line breaks represented as `<br>`.
@@ -3811,12 +3907,51 @@ private:
                                    : instruction.mnemonic + " " + std::string{operand_text};
     }
 
+    /// Appends stable Markdown links for the unique direct callees and callers of one function.
+    /// @param lines Report lines receiving the call-relationship section.
+    /// @param relationships Address-ordered local caller and callee snapshots for the current function.
+    /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
+    void append_call_relationships(std::vector<std::string>& lines, const FunctionCallRelationships& relationships,
+                                  const std::set<std::string>& exported_function_ids) const {
+        lines.insert(lines.end(), {"", "## Call relationships", "", "<details>",
+                                   "<summary>Show called and calling functions</summary>", "",
+                                   "### Functions called", ""});
+        const auto append_group = [&](const std::vector<const core::FunctionSnapshot*>& related_functions) {
+            if (related_functions.empty()) {
+                lines.emplace_back("- None");
+                lines.emplace_back("");
+                return;
+            }
+            for (const auto* related : related_functions) {
+                const auto filename = std::format("FUN_{:X}.md", related->key.entry.offset);
+                const auto name = related->name.empty()
+                                      ? std::format("FUN_{:X}", related->key.entry.offset)
+                                      : related->name;
+                const auto export_note = exported_function_ids.contains(related->key.entity.value())
+                                             ? std::string{}
+                                             : std::string{" *(report not included in this sample)*"};
+                lines.push_back("- [" + filename + "](" + filename + ") — " + report_inline_code(name) + " at " +
+                                report_inline_code(context_.address_string(related->key.entry)) + export_note);
+            }
+            lines.emplace_back("");
+        };
+        append_group(relationships.callees);
+        lines.insert(lines.end(), {"### Calling functions", ""});
+        append_group(relationships.callers);
+        lines.emplace_back("</details>");
+        lines.emplace_back("");
+    }
+
     /// Assembles one per-function report from canonical snapshots, decoded low P-Code, and generated C source.
     /// @param function Local function snapshot selected from the active project.
     /// @param memory_regions Current image regions used to identify the blocks intersecting the body.
+    /// @param call_relationships Unique local callers and callees detected for the selected function.
+    /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
     /// @return Markdown and instruction counters used by the batch response and telemetry.
     [[nodiscard]] RenderedFunctionReport render_function_report(
-        const core::FunctionSnapshot& function, const std::vector<core::MemoryRegion>& memory_regions) const {
+        const core::FunctionSnapshot& function, const std::vector<core::MemoryRegion>& memory_regions,
+        const FunctionCallRelationships& call_relationships,
+        const std::set<std::string>& exported_function_ids) const {
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
         const auto entry = context_.address_string(function.key.entry);
@@ -3966,7 +4101,8 @@ private:
             }
         }
 
-        lines.insert(lines.end(), {"", "## Low p-code", "",
+        append_call_relationships(lines, call_relationships, exported_function_ids);
+        lines.insert(lines.end(), {"## Low p-code", "",
                                    "- **Original instructions:** " +
                                        report_inline_code(std::to_string(rendered.original_instruction_count)),
                                    "- **P-code instructions (operations):** " +
