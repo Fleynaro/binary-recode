@@ -4,6 +4,7 @@ export module recode.core.events.code;
 
 import std;
 import recode.core.events.event;
+import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.operand;
@@ -51,12 +52,35 @@ export namespace recode::core::events {
     return result;
 }
 
-/// Creates a compact instruction state event suitable for replay.
+/// Creates a compact instruction snapshot event suitable for replay and content-aware retries.
 /// @param project Project identity that scopes this operation.
 /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
 /// @param correlation Correlation identity used to associate this request with its result.
+/// @return Durable event whose idempotency key deduplicates identical snapshots while allowing later instruction
+/// content to replace an older projection value.
 [[nodiscard]] inline EventDraft listing_state_changed(const ProjectId& project, const Instruction& instruction,
                                                       const CorrelationId& correlation) {
+    const auto payload = encode_fields({{"id", instruction.key.entity.value()},
+                                        {"space", instruction.key.address.space.name()},
+                                        {"address", std::to_string(instruction.key.address.offset)},
+                                        {"length", std::to_string(instruction.length)},
+                                        {"mnemonic", instruction.mnemonic},
+                                        {"assembly", instruction.assembly},
+                                        {"bytes", encode_hex(instruction.bytes.values())},
+                                        {"instruction_mask", encode_hex(instruction.instruction_mask)},
+                                        {"operands", encode_operands(instruction.operands)},
+                                        {"flow_kind", std::to_string(std::to_underlying(instruction.flow.kind))},
+                                        {"flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0"},
+                                        {"flow_terminal", instruction.flow.terminal ? "1" : "0"},
+                                        {"flow_target", instruction.flow.target &&
+                                                                 instruction.flow.kind != FlowKind::return_op
+                                                             ? std::to_string(instruction.flow.target->offset)
+                                                             : ""},
+                                        {"pcode_count", std::to_string(instruction.pcode.operations.size())}});
+    // An instruction entity can be re-decoded with improved boundaries or semantics; bind retries to the complete
+    // serialized snapshot so a later state update is not mistaken for a conflicting replay of an older command.
+    const auto idempotency_key = "instruction-" + instruction.key.entity.value() + "-snapshot-sha256-v1-" +
+                                 hypothesis_digest_hex(payload);
     return EventDraft{
         project,
         "instruction",
@@ -66,23 +90,8 @@ export namespace recode::core::events {
         correlation,
         std::nullopt,
         instruction.provenance.empty() ? "sleigh" : instruction.provenance,
-        "instruction-" + instruction.key.entity.value(),
-        encode_fields({{"id", instruction.key.entity.value()},
-                       {"space", instruction.key.address.space.name()},
-                       {"address", std::to_string(instruction.key.address.offset)},
-                       {"length", std::to_string(instruction.length)},
-                       {"mnemonic", instruction.mnemonic},
-                       {"assembly", instruction.assembly},
-                       {"bytes", encode_hex(instruction.bytes.values())},
-                       {"instruction_mask", encode_hex(instruction.instruction_mask)},
-                       {"operands", encode_operands(instruction.operands)},
-                       {"flow_kind", std::to_string(std::to_underlying(instruction.flow.kind))},
-                       {"flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0"},
-                       {"flow_terminal", instruction.flow.terminal ? "1" : "0"},
-                       {"flow_target", instruction.flow.target && instruction.flow.kind != FlowKind::return_op
-                                           ? std::to_string(instruction.flow.target->offset)
-                                           : ""},
-                       {"pcode_count", std::to_string(instruction.pcode.operations.size())}})};
+        idempotency_key,
+        payload};
 }
 
 } // namespace recode::core::events

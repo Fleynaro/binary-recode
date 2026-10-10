@@ -2771,6 +2771,47 @@ TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     std::filesystem::remove_all(directory, error);
 }
 
+/// Confirms exact instruction snapshots retry idempotently while changed decode facts can update the same entity.
+TEST(RuntimeInfrastructureTest, ListingStateChangesAllowDistinctSnapshotsForSameInstructionEntity) {
+    const auto directory = temporary_project_path("listing-snapshots");
+    const core::ProjectId project{"listing-snapshot-project"};
+    core::Instruction instruction;
+    instruction.key =
+        core::InstructionKey{core::EntityId{"instruction-140001000"}, {core::AddressSpaceId{"ram"}, 0x140001000U}};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.assembly = "nop";
+    instruction.provenance = "legacy-analyzer";
+
+    const auto first = core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-one"});
+    const auto identical_retry =
+        core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-retry"});
+    EXPECT_EQ(first.idempotency_key, identical_retry.idempotency_key);
+
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+    ASSERT_TRUE(coordinator.commit(project, std::span{&first, 1U}));
+
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    instruction.mnemonic = "int3";
+    instruction.assembly = "int3";
+    const auto changed = core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-two"});
+    EXPECT_NE(first.idempotency_key, changed.idempotency_key);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&changed, 1U}));
+
+    const auto current_instruction = projection->instruction_at(instruction.key.address);
+    ASSERT_TRUE(current_instruction);
+    EXPECT_EQ(current_instruction->mnemonic, "int3");
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 /// Verifies symbol classification and provenance survive event replay, including import rows from the legacy schema.
 TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) {
     const core::ProjectId project_id{"symbol-event-replay"};
