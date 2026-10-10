@@ -130,6 +130,9 @@ patterns from `stackstring.xml` cases #2 and #6. Each case feeds compact x86-64 
 with two disjoint body intervals is decoded only at its recorded instruction starts. The test
 asserts both the native instruction snapshot and every provider request, so an accidental decode
 from the gap fails even if native flow recovery later discards that instruction.
+`FollowsBranchesBetweenDisjointBodyRangesWithoutDecodingGap` additionally proves that one native
+branch can reach the second owned interval without an out-of-bounds warning, while no provider read
+is issued for the intervening gap.
 
 `Example2BsearchEndToEnd` checks the transformed native High CFG, paired edge slots, and each
 `MULTIEQUAL` operand's predecessor against the captured graph edges. Its complete Markdown golden

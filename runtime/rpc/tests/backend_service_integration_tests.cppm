@@ -2946,6 +2946,18 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
                   "- **Body ranges:** `0x140002200-0x14000244B, 0x140002450-0x140002597`"),
               std::string::npos)
         << qsort->at("markdown").string();
+    EXPECT_EQ(qsort->at("markdown").string().find("Function flows out of bounds"), std::string::npos)
+        << qsort->at("markdown").string();
+    EXPECT_EQ(qsort->at("markdown").string().find("halt_missing()"), std::string::npos)
+        << qsort->at("markdown").string();
+    const auto qsort_selected = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue::Array{qsort->at("functionId")}}}));
+    ASSERT_EQ(qsort_selected.at("generatedFunctionCount").integer(), 1) << qsort_selected.stringify();
+    ASSERT_EQ(qsort_selected.at("reports").array().size(), 1U);
+    const auto& qsort_selected_markdown = qsort_selected.at("reports").array().front().at("markdown").string();
+    EXPECT_EQ(qsort_selected_markdown.find("Function flows out of bounds"), std::string::npos)
+        << qsort_selected_markdown;
+    EXPECT_EQ(qsort_selected_markdown.find("halt_missing()"), std::string::npos) << qsort_selected_markdown;
     const auto qsort_candidates =
         service().handle("function/candidates", object({{"functionId", qsort->at("functionId")}}));
     const auto exact_qsort_candidate = std::ranges::find_if(

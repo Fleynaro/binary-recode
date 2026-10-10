@@ -67,10 +67,12 @@ breakpoint candidate.
 
 `FunctionDescription` can also carry explicit half-open `body_ranges` and ordered
 `instruction_starts`. The native adapter decodes only those captured instruction
-addresses, rejects instruction bytes that cross an interval, and recovers flow
-separately inside each interval. Empty fields preserve the legacy contiguous
-range behavior. This keeps a candidate body with gaps from borrowing bytes that
-belong to another function candidate; the provider-boundary regression is in
+addresses, rejects instruction bytes that cross an interval, and follows all
+intervals in one native flow pass. Explicit branches may cross between owned
+intervals, while sequential flow stops at each interval boundary and the gap is
+never decoded. Empty fields preserve the legacy contiguous range behavior. This
+keeps a candidate body with gaps from borrowing bytes that belong to another
+function candidate; the provider-boundary regression is in
 [`../tests/provider_contract_tests.cppm`](../tests/provider_contract_tests.cppm).
 
 When provenance capture is enabled, [`decompiler_impl.cppm`](decompiler_impl.cppm) snapshots the transformed native

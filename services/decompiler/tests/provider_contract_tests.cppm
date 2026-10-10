@@ -1,5 +1,5 @@
 // Module purpose: This test module verifies the standalone decompiler's provider contracts, especially rejection of
-// malformed p-code, preservation of native address spaces, and exact bounded function-body decoding.
+// malformed p-code, preservation of native address spaces, and exact flow across bounded disjoint function bodies.
 module;
 
 #include <gtest/gtest.h>
@@ -102,6 +102,41 @@ private:
     mutable std::vector<std::uint64_t> requested_addresses_;
 };
 
+/// Supplies an unconditional edge from one authorized body interval to another across an excluded byte gap.
+class CrossRangeBodyProvider final : public PcodeProvider {
+public:
+    /// Decodes only the branch and return instructions captured in the exact body ranges.
+    /// @param address Requested machine instruction address from the native flow engine.
+    /// @return The captured branch/return instruction, or a provider error if the gap is requested.
+    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
+        requested_addresses_.push_back(address);
+        Instruction instruction;
+        instruction.address = address;
+        instruction.length = 1;
+        if (address == 0x1000) {
+            instruction.pcode.push_back(PcodeOperation{
+                static_cast<std::uint32_t>(ghidra::CPUI_BRANCH), std::nullopt, {Storage{"code", 0x1003, 4}}});
+            return instruction;
+        }
+        if (address == 0x1003) {
+            instruction.pcode.push_back(PcodeOperation{static_cast<std::uint32_t>(ghidra::CPUI_RETURN), std::nullopt,
+                                                       {Storage{"register", 0, 4}}});
+            return instruction;
+        }
+        return std::unexpected(ProviderError{"Cross-range provider rejected an address outside its body evidence"});
+    }
+
+    /// Returns all addresses requested by native flow recovery for the gap-exclusion assertion.
+    /// @return Recorded instruction addresses, including repeated flow requests.
+    [[nodiscard]] const std::vector<std::uint64_t>& requested_addresses() const noexcept {
+        return requested_addresses_;
+    }
+
+private:
+    /// Captured reads prove native flow follows allowed targets without decoding the gap between them.
+    mutable std::vector<std::uint64_t> requested_addresses_;
+};
+
 /// Builds an architecture whose data space is `io` and whose addressable unit
 /// size differs from the code space, covering the production Address boundary.
 static ArchitectureDescription contract_architecture() {
@@ -152,6 +187,31 @@ TEST(ProviderContract, PreservesMemorySpaceThroughLoadImage) {
     static_cast<void>(decompiler.decompile(FunctionDescription{"io_load", 0, 1}));
 
     EXPECT_EQ(memory->last_space(), "io");
+}
+
+/// Verifies an explicit branch crosses authorized body intervals without decoding the excluded gap.
+TEST(ProviderContract, FollowsBranchesBetweenDisjointBodyRangesWithoutDecodingGap) {
+    auto provider = std::make_shared<CrossRangeBodyProvider>();
+    auto memory = std::make_shared<SparseMemory>(0x1000, std::vector<std::uint8_t>{0x90, 0x90, 0x90, 0x90});
+    Decompiler decompiler(contract_architecture(), provider, std::move(memory));
+    FunctionDescription function{"cross_range_flow", 0x1000, 0x1004};
+    function.body_ranges = {FunctionCodeRange{0x1000, 0x1001}, FunctionCodeRange{0x1003, 0x1004}};
+    function.instruction_starts = {0x1000, 0x1003};
+
+    DecompilationResult result;
+    try {
+        result = decompiler.decompile(function);
+    } catch (const ghidra::LowlevelError& error) {
+        FAIL() << error.explain;
+        return;
+    }
+
+    EXPECT_EQ(result.c_source.find("Function flows out of bounds"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("halt_missing()"), std::string::npos) << result.c_source;
+    EXPECT_FALSE(provider->requested_addresses().empty());
+    EXPECT_TRUE(std::ranges::all_of(provider->requested_addresses(), [](std::uint64_t address) {
+        return address == 0x1000 || address == 0x1003;
+    }));
 }
 
 /// Verifies disjoint candidate ranges and exact instruction starts prevent native flow recovery from decoding a gap.

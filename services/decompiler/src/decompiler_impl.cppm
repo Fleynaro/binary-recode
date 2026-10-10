@@ -3358,10 +3358,13 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             body_data.followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
             return;
         }
-        // Flow each explicit interval independently so the native engine cannot admit a competing body in a gap.
+        // One flow pass preserves cross-region branches while exact membership keeps every gap undecoded.
+        ghidra::vector<ghidra::FlowRange> native_ranges;
+        native_ranges.reserve(body.body_ranges.size());
         for (const auto& range : body.body_ranges)
-            body_data.followFlow(ghidra::Address(code_space, range.start),
-                                 ghidra::Address(code_space, range.end_exclusive));
+            native_ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, range.start),
+                                                       ghidra::Address(code_space, range.end_exclusive)});
+        body_data.followFlow(native_ranges.front().start, native_ranges.back().end_exclusive, native_ranges);
     };
 
     {

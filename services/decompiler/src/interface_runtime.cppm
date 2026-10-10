@@ -4537,6 +4537,16 @@ public:
 
 class FlowInfo;
 
+/// Defines a half-open native address interval admitted during bounded flow recovery.
+///
+/// These intervals preserve exact provider body evidence when one function owns multiple disjoint code regions.
+export struct FlowRange {
+    /// First code address included in the interval.
+    Address start;
+    /// First code address excluded from the interval.
+    Address end_exclusive;
+};
+
 extern AttributeId ATTRIB_NOCODE; ///< Marshaling attribute "nocode"
 
 extern ElementId ELEM_AST;           ///< Marshaling element \<ast>
@@ -4593,6 +4603,7 @@ class Funcdata {
     Address flowStart;              ///< Lower bound supplied to the last flow generation pass
     Address flowEnd;                ///< Exclusive upper bound supplied to the last flow generation pass
     bool flowBounded;               ///< True when flowStart/flowEnd describe a provider body
+    vector<FlowRange> flowRanges;   ///< Exact disjoint provider intervals retained for bounded re-analysis
     FuncProto funcp;                ///< Prototype of this function
     ScopeLocal* localmap;           ///< Local variables (symbols in the function scope)
 
@@ -4789,7 +4800,15 @@ public:
         return clean_up_index;
     } ///< Get creation index at the start of \b clean-up phase
 
+    /// Generates raw flow inside one contiguous address interval.
+    /// @param baddr First address the flow may enter.
+    /// @param eadddr Exclusive upper bound for the contiguous interval.
     void followFlow(const Address& baddr, const Address& eadddr);
+    /// Generates raw flow across exact disjoint provider intervals without decoding their gaps.
+    /// @param baddr First address in the enclosing range of all intervals.
+    /// @param eadddr Exclusive upper bound in the enclosing range of all intervals.
+    /// @param ranges Ordered, non-overlapping half-open intervals admitted by the provider.
+    void followFlow(const Address& baddr, const Address& eadddr, const vector<FlowRange>& ranges);
     void truncatedFlow(const Funcdata* fd, const FlowInfo* flow);
     int4 inlineFlow(Funcdata* inlinefd, FlowInfo& flow, PcodeOp* callop);
     void doLiveInject(InjectPayload* payload, const Address& addr, BlockBasic* bl, list<PcodeOp*>::iterator pos);
@@ -5646,6 +5665,7 @@ private:
     uint4 insn_max;                  ///< Maximum number of instructions
     Address baddr;                   ///< Start of range in which we are allowed to flow
     Address eaddr;                   ///< End of range in which we are allowed to flow
+    vector<FlowRange> flow_ranges;   ///< Optional exact intervals replacing the enclosing flow bounds
     Address minaddr;                 ///< Start of actual function range
     Address maxaddr;                 ///< End of actual function range
     bool pcode_override_present;     ///< Does the function have registered p-code override instructions
@@ -5664,6 +5684,10 @@ private:
     bool seenInstruction(const Address& addr) const {
         return (visited.find(addr) != visited.end());
     } ///< Has the given instruction (address) been seen in flow
+    /// Checks whether an address belongs to an explicitly admitted body interval.
+    /// @param addr The code address to check.
+    /// @return True only when `addr` lies in one of the half-open intervals.
+    bool isFlowAddressAllowed(const Address& addr) const;
     PcodeOp* fallthruOp(PcodeOp* op) const;            ///< Find fallthru pcode-op for given op
     void newAddress(PcodeOp* from, const Address& to); ///< Register a new (non fall-thru) flow target
     void deleteRemainingOps(list<PcodeOp*>::const_iterator oiter);
@@ -5705,6 +5729,11 @@ public:
         baddr = b;
         eaddr = e;
     } ///< Establish the flow bounds
+    /// Retains exact disjoint intervals so branches can cross regions without admitting gaps.
+    /// @param ranges Ordered, non-overlapping half-open intervals; empty preserves contiguous bounds.
+    void setFlowRanges(const vector<FlowRange>& ranges) {
+        flow_ranges = ranges;
+    }
     void setMaximumInstructions(uint4 max) {
         insn_max = max;
     } ///< Set the maximum number of instructions
@@ -5815,6 +5844,7 @@ FlowInfo::FlowInfo(Funcdata& d, PcodeOpBank& o, BlockGraph& b, vector<FuncCallSp
     glb = data.getArch();
     flags = op2->flags;
     emitter.setFuncdata(&d);
+    flow_ranges = op2->flow_ranges;
     unprocessed = op2->unprocessed; // Clone the flow address information
     addrlist = op2->addrlist;
     visited = op2->visited;
@@ -5834,6 +5864,17 @@ void FlowInfo::clearProperties(void) {
     flags &= ~((uint4)(unimplemented_present | baddata_present | outofbounds_present));
     insn_count = 0;
     baddata_count = 0;
+}
+
+/// Checks exact membership when the provider supplied disjoint body evidence.
+/// @param addr The code address to check.
+/// @return True when `addr` belongs to one of the explicitly admitted intervals.
+bool FlowInfo::isFlowAddressAllowed(const Address& addr) const {
+    for (const FlowRange& range : flow_ranges) {
+        if (!(addr < range.start) && addr < range.end_exclusive)
+            return true;
+    }
+    return false;
 }
 
 /// For efficiency, this method assumes the given op can actually fall-thru.
@@ -5965,7 +6006,9 @@ void FlowInfo::updateTarget(PcodeOp* oldOp, PcodeOp* newOp) {
 /// \param from is the PcodeOp issuing the branch
 /// \param to is the target address of the branch
 void FlowInfo::newAddress(PcodeOp* from, const Address& to) {
-    if ((to < baddr) || (eaddr < to)) {
+    // Explicit provider evidence is a union of intervals; its enclosing bounds would incorrectly admit their gaps.
+    const bool outside_bounds = flow_ranges.empty() ? ((to < baddr) || (eaddr < to)) : !isFlowAddressAllowed(to);
+    if (outside_bounds) {
         handleOutOfBounds(from->getAddr(), to);
         unprocessed.push_back(to);
         return;
@@ -6220,6 +6263,23 @@ bool FlowInfo::processInstruction(const Address& curaddr, bool& startbasic) {
 bool FlowInfo::setFallthruBound(Address& bound) {
     map<Address, VisitStat>::const_iterator iter;
     const Address& addr(addrlist.back());
+    Address allowed_bound = eaddr;
+
+    if (!flow_ranges.empty()) {
+        const FlowRange* containing_range = nullptr;
+        for (const FlowRange& range : flow_ranges) {
+            if (!(addr < range.start) && addr < range.end_exclusive) {
+                containing_range = &range;
+                break;
+            }
+        }
+        if (containing_range == nullptr) {
+            // Sequential flow at an interval edge belongs to neither body region; dropping it preserves the gap.
+            addrlist.pop_back();
+            return false;
+        }
+        allowed_bound = containing_range->end_exclusive;
+    }
 
     iter = visited.upper_bound(addr); // First range greater than addr
     if (iter != visited.begin()) {
@@ -6234,10 +6294,8 @@ bool FlowInfo::setFallthruBound(Address& bound) {
             reinterpreted(addr);
         ++iter;
     }
-    if (iter != visited.end()) // Whats the maximum distance we can go
-        bound = (*iter).first;
-    else
-        bound = eaddr;
+    // A later visited address may belong to a later disjoint range, so it cannot extend this region's fall-through.
+    bound = (iter != visited.end() && (*iter).first < allowed_bound) ? (*iter).first : allowed_bound;
     return true;
 }
 
@@ -6493,6 +6551,11 @@ void FlowInfo::truncateIndirectJump(PcodeOp* op, JumpTable::RecoveryMode mode) {
 void FlowInfo::generateOps(void) {
     vector<PcodeOp*> notreached; // indirect ops that are not reachable
     clearProperties();
+    // Seed each exact region so disconnected cold blocks are retained, but process the function entry first.
+    for (auto iter = flow_ranges.rbegin(); iter != flow_ranges.rend(); ++iter) {
+        if (iter->start != data.getAddress())
+            addrlist.push_back(iter->start);
+    }
     addrlist.push_back(data.getAddress());
     while (!addrlist.empty()) // Recovering as much as possible except jumptables
         fallthru();
@@ -15995,31 +16058,35 @@ void Funcdata::markIndirectCreation(PcodeOp* indop, bool possibleOutput) {
     outvn->flags |= Varnode::indirect_creation;
 }
 
-/// \brief Generate raw p-code for the function
-///
-/// Follow flow from the entry point generating PcodeOps for each instruction encountered.
-/// The caller can provide a bounding range that constrains where control can flow to.
-/// \param baddr is the beginning of the constraining range
-/// \param eaddr is the end of the constraining range
+/// \brief Generate raw p-code for the function inside one contiguous range.
+/// @param baddr Beginning of the constraining range.
+/// @param eaddr Exclusive end of the constraining range.
 void Funcdata::followFlow(const Address& baddr, const Address& eaddr) {
+    followFlow(baddr, eaddr, vector<FlowRange>{});
+}
+
+/// \brief Generate raw p-code while restricting flow to exact provider body intervals.
+/// @param baddr Beginning of the enclosing range.
+/// @param eaddr Exclusive end of the enclosing range.
+/// @param ranges Ordered, non-overlapping half-open intervals admitted by the provider; empty means contiguous flow.
+void Funcdata::followFlow(const Address& baddr, const Address& eaddr, const vector<FlowRange>& ranges) {
     if (!obank.empty()) {
         if ((flags & blocks_generated) == 0)
             throw LowlevelError("Function loaded for inlining");
         return; // Already translated
     }
 
-    // Preserve the provider's body range so inlineFlow can regenerate this
-    // function without decoding into a neighboring function or data object.
-    // This supplements, rather than replaces, the native flow bound used by
-    // FlowInfo::setRange and is intentionally retained by Funcdata::clear().
+    // Preserve exact provider membership for inlineFlow so replay can cross owned regions without decoding a gap.
     flowStart = baddr;
     flowEnd = eaddr;
+    flowRanges = ranges;
     flowBounded = true;
 
     uint4 fl = 0;
     fl |= glb->flowoptions; // Global flow options
     FlowInfo flow(*this, obank, bblocks, qlst);
     flow.setRange(baddr, eaddr);
+    flow.setFlowRanges(flowRanges);
     flow.setFlags(fl);
     flow.setMaximumInstructions(glb->max_instructions);
     flow.generateOps();
@@ -16111,6 +16178,8 @@ int4 Funcdata::inlineFlow(Funcdata* inlinefd, FlowInfo& flow, PcodeOp* callop) {
     Address baddr = inlinefd->hasFlowBounds() ? inlinefd->getFlowStart() : Address(baseaddr.getSpace(), 0);
     Address eaddr = inlinefd->hasFlowBounds() ? inlinefd->getFlowEnd() : Address(baseaddr.getSpace(), ~((uintb)0));
     inlineflow.setRange(baddr, eaddr);
+    // Inline replay must use the same exact membership or it could decode bytes excluded from the original body.
+    inlineflow.setFlowRanges(inlinefd->flowRanges);
     inlineflow.setFlags(FlowInfo::error_outofbounds | FlowInfo::error_unimplemented | FlowInfo::error_baddata |
                         FlowInfo::error_reinterpreted | FlowInfo::flow_forinline);
     inlineflow.forwardRecursion(flow);
