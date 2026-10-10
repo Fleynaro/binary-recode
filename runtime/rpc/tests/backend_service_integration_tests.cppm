@@ -2678,8 +2678,9 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
                         {"settings", object({{"pdb-universal", object({{"functionRvas", "0x1000;invalid"}})}})}}));
         },
         -32602, "valid PE-relative integers");
-    const auto selected_analysis = service().handle(
-        "analysis/start",
+    // Project-load deltas may still be draining after fixture setup, so wait for that single-run slot before testing
+    // the explicit analyzer profile instead of letting background scheduling make this integration check flaky.
+    const auto selected_analysis = start_analysis_when_idle(
         object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
                 {"settings", object({{"ascii-strings", object({{"minimumLength", std::int64_t{8}}})}})}}));
     ASSERT_EQ(selected_analysis.at("status").string(), "completed");
