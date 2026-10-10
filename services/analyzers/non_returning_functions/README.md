@@ -16,8 +16,10 @@ Known PE/runtime and imported names are normalized before matching by the early
 `Known Non-Returning Functions` phase. Discovered
 no-return functions require the configurable default threshold of three
 independent post-call indicators. The listing walk follows decoded fall-through
-instructions until a real function, data, missing-code, or control-flow boundary;
-it has no arbitrary instruction-count cutoff and guards repeated addresses. A
+instructions until a real function, data, non-executable missing-code, or
+control-flow boundary; a missing instruction inside executable memory is deferred
+because another analysis event may still decode it. The walk has no arbitrary
+instruction-count cutoff and guards repeated addresses. A
 resolved function call-fixup that explicitly falls through suppresses heuristic
 no-return classification for that target. Call references to confirmed
 no-return functions receive a `CALL_RETURN` override and caller-body repair.
@@ -34,5 +36,7 @@ same-function versus unrelated-function data references, test reachable versus
 unreachable returns in target-only traversal, and combine real fixture evidence
 with a fall-through call-fixup rule; see
 [`tests/non_returning_functions_tests.cppm`](tests/non_returning_functions_tests.cppm).
+The executable-gap regression verifies that a call remains returning while its
+mapped fall-through address has not yet been decoded.
 See [`GHIDRA_PORT.md`](GHIDRA_PORT.md) for original-source references and the
 remaining parity limits.

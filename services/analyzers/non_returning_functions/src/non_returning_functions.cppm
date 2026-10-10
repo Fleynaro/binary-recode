@@ -447,6 +447,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     std::size_t fallthrough_addresses_visited{};
     std::size_t fallthrough_stopped_at_function_or_data{};
     std::size_t fallthrough_stopped_at_missing_instruction{};
+    std::size_t deferred_executable_fallthroughs{};
     std::size_t inconsistent_reference_indicators{};
     std::size_t instruction_indicators{};
     std::size_t flow_or_overflow_stops{};
@@ -553,8 +554,15 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 }
                 const auto instruction = context.instructions().find(cursor);
                 if (instruction == context.instructions().end()) {
-                    boundary = true;
                     ++fallthrough_stopped_at_missing_instruction;
+                    if (context.image().is_executable(cursor)) {
+                        // Code in executable memory may be queued for a later analysis event; do not turn that
+                        // temporary decode gap into permanent no-return evidence for every caller of this target.
+                        ++deferred_executable_fallthroughs;
+                    } else {
+                        boundary = true;
+                        ++fallthrough_stopped_at_function_or_data;
+                    }
                     break;
                 }
                 if (has_inconsistent_references_to(context, cursor, incoming_reference_indices, caller_entry)) {
@@ -642,6 +650,8 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                    static_cast<std::int64_t>(fallthrough_stopped_at_function_or_data));
     span.attribute("recode.analyzer.stopped_at_missing_instruction",
                    static_cast<std::int64_t>(fallthrough_stopped_at_missing_instruction));
+    span.attribute("recode.analyzer.deferred_executable_fallthrough_count",
+                   static_cast<std::int64_t>(deferred_executable_fallthroughs));
     span.attribute("recode.analyzer.inconsistent_reference_indicators",
                    static_cast<std::int64_t>(inconsistent_reference_indicators));
     span.attribute("recode.analyzer.instruction_indicators", static_cast<std::int64_t>(instruction_indicators));

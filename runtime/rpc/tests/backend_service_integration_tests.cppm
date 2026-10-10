@@ -2865,6 +2865,67 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         return address == "0x140002292" || address == "0x140002578";
     }));
 
+    // Re-request only abort's affected call chain so the regression checks the RPC selector path and its oracle-visible
+    // boundaries after no-return analysis has repaired previously truncated callers.
+    const std::array<std::string_view, 4> abort_chain_addresses{
+        "0x140002B38", "0x140003288", "0x1400032D0", "0x140003A60"};
+    JsonValue::Array abort_chain_function_ids;
+    for (const std::string_view address : abort_chain_addresses) {
+        const auto report = std::ranges::find_if(qsort_report, [&](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == address;
+        });
+        ASSERT_NE(report, qsort_report.end()) << address;
+        abort_chain_function_ids.emplace_back(report->at("functionId"));
+    }
+    const auto abort_chain = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue{std::move(abort_chain_function_ids)}}}));
+    ASSERT_EQ(abort_chain.at("generatedFunctionCount").integer(),
+              static_cast<std::int64_t>(abort_chain_addresses.size()))
+        << abort_chain.stringify();
+    const auto& abort_chain_reports = abort_chain.at("reports").array();
+    // The selected response is ordered by address, making each exact body assertion independent of request order.
+    const auto selected_report_at = [&](std::string_view address) -> const JsonValue* {
+        const auto report = std::ranges::find_if(abort_chain_reports, [&](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == address;
+        });
+        return report == abort_chain_reports.end() ? nullptr : std::addressof(*report);
+    };
+    const auto abort_report = selected_report_at("0x140002B38");
+    ASSERT_NE(abort_report, nullptr);
+    const auto& abort_markdown = abort_report->at("markdown").string();
+    EXPECT_GE(abort_report->at("originalInstructionCount").integer(), 20);
+    const bool oracle_abort_range = abort_markdown.find("0x140002B38-0x140002B8C") != std::string::npos;
+    const bool includes_exit_trap_padding = abort_markdown.find("0x140002B38-0x140002B8D") != std::string::npos;
+    EXPECT_TRUE(oracle_abort_range || includes_exit_trap_padding) << abort_markdown;
+    // Require every oracle instruction; the only currently accepted extension is one INT3 byte after the unresolved _exit wrapper.
+    const std::array<std::string_view, 20> oracle_abort_instruction_addresses{
+        "0x140002B38", "0x140002B3C", "0x140002B41", "0x140002B44", "0x140002B46", "0x140002B4B",
+        "0x140002B50", "0x140002B57", "0x140002B59", "0x140002B5E", "0x140002B64", "0x140002B66",
+        "0x140002B68", "0x140002B6D", "0x140002B6F", "0x140002B75", "0x140002B7A", "0x140002B7E",
+        "0x140002B83", "0x140002B88"};
+    for (const std::string_view address : oracle_abort_instruction_addresses) {
+        const auto heading = std::string{"### `"} + std::string{address} + "` ";
+        EXPECT_NE(abort_markdown.find(heading), std::string::npos) << address;
+    }
+    const auto guarded_call_report = selected_report_at("0x140003288");
+    ASSERT_NE(guarded_call_report, nullptr);
+    EXPECT_EQ(guarded_call_report->at("originalInstructionCount").integer(), 21);
+    EXPECT_NE(guarded_call_report->at("markdown").string().find(
+                  "- **Body ranges:** `0x140003288-0x1400032CF`"),
+              std::string::npos);
+    EXPECT_NE(guarded_call_report->at("markdown").string().find("- **No return:** `false`"), std::string::npos);
+    const auto handler_report = selected_report_at("0x1400032D0");
+    ASSERT_NE(handler_report, nullptr);
+    EXPECT_EQ(handler_report->at("originalInstructionCount").integer(), 12);
+    EXPECT_NE(handler_report->at("markdown").string().find(
+                  "- **Body ranges:** `0x1400032D0-0x1400032FD`"),
+              std::string::npos);
+    EXPECT_NE(handler_report->at("markdown").string().find("- **No return:** `false`"), std::string::npos);
+    const auto unlock_report = selected_report_at("0x140003A60");
+    ASSERT_NE(unlock_report, nullptr);
+    EXPECT_EQ(unlock_report->at("originalInstructionCount").integer(), 5);
+    EXPECT_NE(unlock_report->at("markdown").string().find("- **No return:** `false`"), std::string::npos);
+
     // Explicit selectors are ordered by function entry, not by caller array order, before applying the limit.
     const auto& first_page = reports.at("reports").array();
     const auto selected = service().handle(

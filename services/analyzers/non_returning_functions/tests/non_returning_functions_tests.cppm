@@ -101,6 +101,40 @@ TEST(AnalyzerPipelineTest, DiscoversNoReturnFromCallEvidence) {
     }));
 }
 
+/// Prevents a temporary decode gap in executable memory from being treated as proof that a call never returns.
+TEST(AnalyzerPipelineTest, DefersExecutableMissingFallthroughEvidence) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address target = 0x140001000;
+    constexpr Address call = 0x140001100;
+    constexpr Address fallthrough = call + 5U;
+
+    // The fixture maps this address as executable, but a fresh AnalysisContext has not decoded it yet.
+    ASSERT_TRUE(context.image().is_executable(fallthrough));
+    ASSERT_FALSE(context.instructions().contains(fallthrough));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "returning_target"));
+    auto call_instruction = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+    call_instruction.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(call_instruction)));
+    ASSERT_TRUE(context.create_function(call, "caller_with_pending_fallthrough"));
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 1U;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // Missing executable code is pending analyzer work, so no no-return flag or call override is justified yet.
+    ASSERT_NE(context.function_at(target), nullptr);
+    EXPECT_FALSE(context.function_at(target)->no_return);
+    const auto call_reference = std::find_if(context.references().begin(), context.references().end(),
+                                             [&](const Reference& reference) { return reference.source == call; });
+    ASSERT_NE(call_reference, context.references().end());
+    EXPECT_EQ(call_reference->flow_override, FlowOverride::none);
+}
+
 /// Verifies the discovered phase respects the independent known-name option
 /// instead of silently marking known symbols when discovery is enabled.
 TEST(AnalyzerPipelineTest, KnownNoReturnOptionIsIndependent) {

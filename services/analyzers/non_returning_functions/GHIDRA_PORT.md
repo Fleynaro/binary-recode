@@ -40,6 +40,11 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 - **Complete:** post-call fall-through traversal has no arbitrary 256-instruction cap. It follows defined sequential
   instructions until it reaches a same-function modeled code/data/control-flow boundary, and a visited-address set
   prevents malformed cyclic instruction records from looping forever.
+- **Partial scheduling adaptation:** when the native event-driven pipeline reaches a missing fall-through instruction
+  inside executable memory, it defers that candidate instead of treating the temporary decode gap as no-return
+  evidence. A later `code_added` event reruns the analysis against the completed listing. Missing instructions outside
+  executable memory remain boundary evidence. Ghidra evaluates a populated listing in its analyzer pass; the native
+  rule avoids a false positive observed when the analyzer runs before neighboring code is decoded.
 - **Complete within the shared reference model:** incoming call references into post-call instructions count as
   suspicious, as do data references when the call has no function owner or the source is earlier in the same calling
   function. P-code `LOAD` and `STORE` relations now retain separate read and write access, duplicate evidence merges to
@@ -60,7 +65,8 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   It checks a real discovered-no-return fixture, a call-fixup rule overriding otherwise sufficient fixture evidence,
   a synthetic `INT3` after 300 one-byte instructions, read/write/unspecified access behavior for an unowned call with a
   post-call data relation, and rejection of an unrelated-function write reference. A direct simple-block regression
-  verifies that an unreachable `RET` is ignored and becomes disqualifying when connected. The reference PE fixtures and their Ghidra reports live in
+  verifies that an unreachable `RET` is ignored and becomes disqualifying when connected; another test verifies a
+  missing fall-through instruction in executable memory does not prematurely mark its target. The reference PE fixtures and their Ghidra reports live in
   [`../non_returning_functions_known/tests/data/`](../non_returning_functions_known/tests/data/) and
   [`../non_returning_functions_discovered/tests/data/`](../non_returning_functions_discovered/tests/data/).
 
@@ -71,7 +77,10 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   that value accurately. The native decompiler prototype also does not yet receive this analyzer metadata or execute
   a call-fixup payload as part of the listing model.
 - **Partial:** the discovered analyzer currently recognizes textual `INT3`, `UD2`, and `debugbreak` indicators,
-  coarse missing-code/data/function boundaries, incoming calls, and P-code-backed read/write data references.
+  non-executable missing-code/data/function boundaries, incoming calls, and P-code-backed read/write data references.
+  Executable addresses with no decoded instruction are recorded as deferred telemetry and are not used as durable
+  evidence; this can leave a real no-return target undiscovered if executable bytes remain undecodable for the whole
+  analysis run.
   Data references whose producer supplies no access classification are intentionally ignored for this indicator.
   Processor-specific flow collections and finer listing code-unit distinctions remain pending. The native graph walk uses its computed simple blocks but
   does not reproduce every `SimpleBlockModel` flow classification or destination iterator edge case.
