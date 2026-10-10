@@ -30,7 +30,8 @@ own `FUN_<hex-address>.md` files in the generated output directory and leaves
 other files there untouched.
 
 Each function report contains function and memory-block metadata, instruction
-disassembly with formatted low p-code, and the result from Ghidra's C
+disassembly with formatted low p-code inside a collapsible section, counts for
+machine instructions and p-code operations, and the result from Ghidra's C
 decompiler. `SUMMARY.md` records the full discovered function count, selected
 sample count, an address/name/body-range inventory of every local function,
 executable hash and format, architecture, Ghidra build identity, enabled

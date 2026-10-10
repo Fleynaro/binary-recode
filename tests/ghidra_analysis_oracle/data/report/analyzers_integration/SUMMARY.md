@@ -4,7 +4,7 @@
 
 ## Run and input
 
-- **Generated at (UTC):** `2026-10-10T00:16:17+00:00`
+- **Generated at (UTC):** `2026-10-10T00:28:00+00:00`
 - **Input executable:** `services/analyzers/tests/data/test_analyzers_integration.exe`
 - **File size:** `96768` bytes
 - **SHA-256:** `0eb606fc5b1ffbeb8aae32a240ce764c8cf731deefb6a31afc3c7f23db9e5532`
@@ -13,7 +13,7 @@
 - **Ghidra release:** `PUBLIC`
 - **Ghidra build date:** `2026-Aug-17 1710 UTC`
 - **Ghidra revision:** `8b4c91d4d5bd1549622bfbade0df199585b98365`
-- **Elapsed import, analysis, and export time:** `17.16` seconds
+- **Elapsed import, analysis, and export time:** `16.84` seconds
 
 ## Architecture
 
