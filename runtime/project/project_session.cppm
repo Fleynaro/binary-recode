@@ -5705,6 +5705,10 @@ public:
             span.fail(error, "project_closing");
             return std::unexpected(error);
         }
+        {
+            const std::scoped_lock trigger_lock(automatic_analysis_mutex_);
+            span.attribute("recode.analysis.automatic_scheduler.enabled", automatic_analysis_enabled_);
+        }
         // The coordinator borrows this callback so every analysis mutation uses the session commit lane.
         const auto commit_callback = [this, &lock](std::span<const core::events::EventDraft> drafts,
                                                    std::optional<core::Revision> expected) {
@@ -5758,6 +5762,25 @@ public:
         // A failed attempt is retryable once the coordinator has returned and this caller again owns the session lane.
         if (!result && state_.status == ProjectStatus::analyzing)
             state_.status = ProjectStatus::ready;
+        bool automatic_analysis_activated{};
+        bool automatic_analysis_enabled_after_run{};
+        if (include_legacy_profile && result) {
+            // Do not schedule load deltas while the user's first full profile is still publishing its own changes.
+            std::scoped_lock trigger_lock(automatic_analysis_mutex_);
+            if (!automatic_analysis_stopping_ && !automatic_analysis_enabled_) {
+                automatic_analysis_enabled_ = true;
+                automatic_analysis_activated = true;
+            }
+            automatic_analysis_enabled_after_run = automatic_analysis_enabled_;
+        } else {
+            const std::scoped_lock trigger_lock(automatic_analysis_mutex_);
+            automatic_analysis_enabled_after_run = automatic_analysis_enabled_;
+        }
+        span.attribute("recode.analysis.automatic_scheduler.enabled_after_run", automatic_analysis_enabled_after_run);
+        if (automatic_analysis_activated)
+            telemetry::log(telemetry::Severity::info, "analysis",
+                           "Automatic native delta analysis enabled after explicit analysis completed",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()}});
         // A manual pass may have overlapped a queued delta and caused that worker to defer its retained trigger batch.
         if (include_legacy_profile)
             schedule_pending_automatic_analysis();
@@ -6278,15 +6301,22 @@ private:
           projection_store_(std::move(projection_store)), projection_(std::move(projection)),
           coordinator_(log_, projection_, projection_store_, bus_),
           analyzer_registry_(std::make_shared<recode::runtime::analysis::AnalyzerRegistry>()),
-          scheduler_(analyzer_registry_, workers_) {}
+          scheduler_(analyzer_registry_, workers_) {
+        automatic_analysis_enabled_ = config_.automatic_analysis_enabled;
+    }
 
     /// Builds the stable event trigger index and subscribes only after recovery and migration have completed.
     /// @return Success after the project-scoped subscription is installed, or the registry validation error.
     [[nodiscard]] core::Result<void> subscribe_to_automatic_analysis() {
+        telemetry::Span span{"project.analysis.trigger_subscription", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
         const auto ordered = analyzer_registry_->ordered();
         // A broken prerequisite graph must keep the session from opening with silent or partial automatic coverage.
-        if (!ordered)
+        if (!ordered) {
+            span.fail("Automatic analysis trigger registry is invalid");
             return std::unexpected(ordered.error());
+        }
         for (const auto& analyzer : *ordered)
             automatic_analysis_trigger_index_.add(analyzer.descriptor);
 
@@ -6297,6 +6327,8 @@ private:
                 if (const auto session = weak_session.lock())
                     session->accept_automatic_analysis_event(event);
             });
+        span.attribute("recode.analysis.automatic_scheduler.enabled", automatic_analysis_enabled_);
+        span.result(automatic_analysis_enabled_ ? "enabled" : "deferred_until_explicit_analysis");
         return {};
     }
 
@@ -6307,7 +6339,7 @@ private:
         {
             std::scoped_lock lock(automatic_analysis_mutex_);
             // Unsubscribe cannot retract callbacks already copied for delivery, so close wins at the mailbox boundary.
-            if (automatic_analysis_stopping_)
+            if (automatic_analysis_stopping_ || !automatic_analysis_enabled_)
                 return;
 
             // Project commits are serialized, so the global sequence is a compact at-least-once delivery cursor.
@@ -7462,6 +7494,8 @@ private:
     bool automatic_analysis_full_refresh_required_{};
     /// Indicates that a worker currently owns or is queued to drain the trigger mailbox.
     bool automatic_analysis_worker_scheduled_{};
+    /// Keeps a fresh onboarding project idle until its first explicit full analysis profile.
+    bool automatic_analysis_enabled_{true};
     /// Prevents new scheduling after close even when EventBus already copied a callback for delivery.
     bool automatic_analysis_stopping_{};
     /// Append-only event log that persists committed project changes.

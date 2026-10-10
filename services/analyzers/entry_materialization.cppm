@@ -1,6 +1,6 @@
-// Module purpose: This read-only analyzer checks that project loading and disassembly produced usable function and
-// instruction rows. It reports diagnostics for an empty materialization but does not claim unchanged input rows as
-// newly affected entities, which keeps scheduler output metadata distinct from the query data it inspected.
+// Module purpose: This read-only analyzer checks whether project loading and disassembly produced at least one
+// function and instruction. It reads exact collection counts from one pinned query page, avoiding full-model copies
+// and keeping this diagnostic-only invariant usable for binaries larger than the analyzer fingerprint budget.
 export module recode.service.analyzers.entry_materialization;
 
 import std;
@@ -29,12 +29,9 @@ public:
             core::contracts::ExecutionClass::read_only,
             false,
             false};
-        // Complete membership dependencies make absence sensitive to additions of either functions or instructions.
-        metadata.input_partitions = {
-            {core::contracts::AnalyzerPartitionKind::project_model, "project-model-enumeration.v19:functions"},
-            {core::contracts::AnalyzerPartitionKind::project_model, "project-model-enumeration.v112:instructions"}};
         metadata.semantic_version = "1";
-        metadata.reusable_read_only = true;
+        // A bounded count is sufficient for this diagnostic, so a whole-collection content fingerprint would add a
+        // 4,096-row ceiling without protecting any output or mutation.
         return metadata;
     }
 
@@ -51,14 +48,16 @@ public:
                              telemetry::SpanKind::internal, "analyzer"};
         span.attribute("recode.analysis.revision", static_cast<std::int64_t>(snapshot.revision.value));
         span.attribute("recode.analysis.scope", "project");
-        const auto function_count = snapshot.query
-                                        ? std::optional<std::size_t>{snapshot.query->functions().size()}
-                                        : std::nullopt;
-        const auto instruction_count = snapshot.query
-                                           ? std::optional<std::size_t>{snapshot.query->instructions().size()}
-                                           : std::nullopt;
-        auto result = evaluate(snapshot.revision, function_count, instruction_count, context.cancellation);
-        record_observation(span, snapshot.query != nullptr, function_count, instruction_count,
+        auto function_count = collection_count(snapshot, core::contracts::ProjectModelEnumerationKind::functions);
+        auto instruction_count = collection_count(snapshot, core::contracts::ProjectModelEnumerationKind::instructions);
+        core::Result<core::contracts::AnalyzerResult> result =
+            !function_count ? core::Result<core::contracts::AnalyzerResult>{std::unexpected(function_count.error())}
+            : !instruction_count
+                ? core::Result<core::contracts::AnalyzerResult>{std::unexpected(instruction_count.error())}
+                : evaluate(snapshot.revision, *function_count, *instruction_count, context.cancellation);
+        record_observation(span, snapshot.query != nullptr,
+                           function_count ? std::optional<std::size_t>{*function_count} : std::nullopt,
+                           instruction_count ? std::optional<std::size_t>{*instruction_count} : std::nullopt,
                            context.cancellation.stop_requested(), result);
         return make_task(std::move(result), std::move(context.operation));
     }
@@ -73,28 +72,46 @@ public:
                              telemetry::SpanKind::internal, "analyzer"};
         span.attribute("recode.analysis.revision", static_cast<std::int64_t>(input.snapshot.revision.value));
         span.attribute("recode.analysis.scope", "project");
-        const auto function_count =
-            input.project_model_collection_count(core::contracts::ProjectModelEnumerationKind::functions);
-        const auto instruction_count =
-            input.project_model_collection_count(core::contracts::ProjectModelEnumerationKind::instructions);
+        auto function_count = collection_count(input.snapshot, core::contracts::ProjectModelEnumerationKind::functions);
+        auto instruction_count =
+            collection_count(input.snapshot, core::contracts::ProjectModelEnumerationKind::instructions);
         core::Result<core::contracts::AnalyzerResult> result =
-            !function_count || !instruction_count
-                ? core::Result<core::contracts::AnalyzerResult>{std::unexpected(core::Error::make(
-                      core::DiagnosticCode::invalid_argument,
-                      "Entry materialization input is missing a declared complete project-model collection"))}
-                : evaluate(input.snapshot.revision, function_count, instruction_count, context.cancellation);
-        if (result) {
-            // Preserve the scheduler's typed read set so cached empty-state diagnostics are invalidated by additions.
-            for (const auto& partition : input.partitions)
-                result->input_read_set.partitions.push_back(partition.read);
-        }
-        record_observation(span, true, function_count, instruction_count,
+            !function_count ? core::Result<core::contracts::AnalyzerResult>{std::unexpected(function_count.error())}
+            : !instruction_count
+                ? core::Result<core::contracts::AnalyzerResult>{std::unexpected(instruction_count.error())}
+                : evaluate(input.snapshot.revision, *function_count, *instruction_count, context.cancellation);
+        record_observation(span, input.snapshot.query != nullptr,
+                           function_count ? std::optional<std::size_t>{*function_count} : std::nullopt,
+                           instruction_count ? std::optional<std::size_t>{*instruction_count} : std::nullopt,
                            context.cancellation.stop_requested(), result);
         return make_task(std::move(result), std::move(context.operation));
     }
 
 private:
-    /// Applies the entry materialization invariant to two complete collection counts.
+    /// Reads the stable total from one bounded page without copying the complete project collection.
+    /// @param snapshot Pinned analysis view whose project-model revision must remain fixed for this count.
+    /// @param kind Function or instruction collection inspected by the entry-materialization invariant.
+    /// @return Exact collection count, or the provider/validation diagnostic when one bounded page is unavailable.
+    [[nodiscard]] static core::Result<std::size_t>
+    collection_count(const core::contracts::AnalysisSnapshot& snapshot,
+                     core::contracts::ProjectModelEnumerationKind kind) {
+        if (!snapshot.query)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Entry materialization requires a pinned project query",
+                "Capture a pinned project query before running entry materialization."));
+        constexpr std::size_t count_page_size{1U};
+        const auto page = snapshot.query->project_model_enumeration_page({kind}, 0U, count_page_size);
+        if (!page)
+            return std::unexpected(page.error());
+        if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                *page, kind, 0U, count_page_size);
+            !valid)
+            return std::unexpected(valid.error());
+        return page->total_count;
+    }
+
+    /// Applies the entry materialization invariant to two exact collection counts.
     /// @param revision Revision pinned by the analyzer scheduler.
     /// @param function_count Stable number of functions, or no value when its source is unavailable.
     /// @param instruction_count Stable number of instructions, or no value when its source is unavailable.

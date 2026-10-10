@@ -123,10 +123,42 @@ public:
 
     /// Writes one complete framed JSON value and flushes it before returning.
     /// @param value JSON value to encode, validate, or store.
+    /// @remarks The span separates JSON serialization cost from downstream stdio backpressure and records only the
+    /// encoded byte count and logical operation ID, never request or response contents.
     void write(const JsonValue& value) {
+        const auto parent_context = telemetry::capture_context();
+        auto operation_id = parent_context.operation_id();
+        if (operation_id.value().empty())
+            operation_id = telemetry::make_operation_id();
+        if (const auto* metadata = value.find("recode"); metadata != nullptr) {
+            if (const auto* id = metadata->find("operation_id"); id != nullptr && id->is_string() &&
+                !id->string().empty())
+                operation_id = decltype(operation_id){id->string()};
+        }
+        const auto* parent = parent_context.valid() ? &parent_context : nullptr;
+        telemetry::Span span{"rpc.transport.write", operation_id, telemetry::SpanKind::server, "rpc", parent};
+        span.attribute("rpc.transport", "stdio");
+        span.attribute("rpc.message.kind", value.find("id") != nullptr ? "response" : "notification");
+
+        const auto serialization_started = std::chrono::steady_clock::now();
         const auto body = value.stringify();
-        const std::scoped_lock lock(output_mutex_);
-        output_ << "Content-Length: " << body.size() << "\r\n\r\n" << body << std::flush;
+        const auto serialization_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - serialization_started)
+                                              .count();
+        span.attribute("rpc.transport.serialization_us", static_cast<std::int64_t>(serialization_elapsed));
+        span.attribute("rpc.message.body_bytes", static_cast<std::int64_t>(body.size()));
+
+        const auto output_started = std::chrono::steady_clock::now();
+        {
+            // A single frame must reach the stream atomically even when background notifications share stdout.
+            const std::scoped_lock lock(output_mutex_);
+            output_ << "Content-Length: " << body.size() << "\r\n\r\n" << body << std::flush;
+        }
+        const auto output_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - output_started)
+                                        .count();
+        span.attribute("rpc.transport.output_us", static_cast<std::int64_t>(output_elapsed));
+        span.result("written");
     }
 
     /// Writes a human-readable diagnostic without contaminating stdout.

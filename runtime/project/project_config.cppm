@@ -23,6 +23,8 @@ struct ProjectConfig {
     std::filesystem::path function_id_database;
     /// Whether opening the project restores state after an interrupted session.
     bool auto_recover{true};
+    /// Whether matching project commits schedule native delta analysis before the user starts a full profile.
+    bool automatic_analysis_enabled{true};
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};

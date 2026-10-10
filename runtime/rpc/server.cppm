@@ -42,6 +42,8 @@ public:
         telemetry::initialize(service_name);
         while (true) {
             std::optional<std::string> body;
+            // Keep framing time separate because RPC spans begin only after the complete request body is available.
+            const auto frame_read_started = std::chrono::steady_clock::now();
             try {
                 body = transport_.read_body();
             } catch (const TransportReadError& error) {
@@ -78,10 +80,18 @@ public:
             }
             if (!body)
                 break;
+            const auto frame_read_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::steady_clock::now() - frame_read_started)
+                                                   .count();
             try {
                 const auto request = JsonValue::parse(*body);
-                if (const auto response = process(request, "stdio"))
+                telemetry::ContextSnapshot response_context;
+                if (const auto response = process(request, "stdio", frame_read_elapsed_ms,
+                                                  static_cast<std::int64_t>(body->size()), &response_context)) {
+                    // Reattach the caller's trace while the response is serialized and flushed to stdio.
+                    telemetry::ContextScope response_context_scope{response_context};
                     transport_.write(*response);
+                }
             } catch (const RpcError& error) {
                 telemetry::Span span{"rpc.parse", telemetry::make_operation_id(), telemetry::SpanKind::server, "rpc"};
                 span.exception("json.parse_error", "JSON-RPC input is not valid JSON");
@@ -124,7 +134,17 @@ public:
     /// Processes one parsed request and returns a response without writing to the stdio transport.
     /// @param request JSON-RPC request parameters to validate and dispatch.
     /// @param transport_name Name of the RPC transport being processed.
-    [[nodiscard]] std::optional<JsonValue> process(const JsonValue& request, std::string_view transport_name) {
+    /// @param stdio_read_elapsed_ms Elapsed time from the beginning of stdio frame reading until the complete body
+    /// arrived; absent for callers that already received a complete message through another transport.
+    /// @param request_body_bytes Encoded request size in bytes when the caller owns the framed stdio boundary.
+    /// @param response_context Optional destination that retains the caller's extracted trace while the stdio response
+    /// is serialized and flushed after dispatch returns.
+    /// @return A protocol response for calls with an ID, or no response for notifications.
+    [[nodiscard]] std::optional<JsonValue>
+    process(const JsonValue& request, std::string_view transport_name,
+            std::optional<std::int64_t> stdio_read_elapsed_ms = std::nullopt,
+            std::optional<std::int64_t> request_body_bytes = std::nullopt,
+            telemetry::ContextSnapshot* response_context = nullptr) {
         const auto reject_envelope = [&](std::string_view reason, std::string_view message) {
             telemetry::Span rejected{"rpc.server.reject", telemetry::make_operation_id(),
                                      telemetry::SpanKind::server, "rpc"};
@@ -178,12 +198,18 @@ public:
         const auto extracted =
             telemetry::extract_context_diagnostic(traceparent, tracestate, core::OperationId{operation_text});
         const auto& context = extracted.context;
+        if (response_context != nullptr)
+            *response_context = context;
         telemetry::ContextScope operation_scope{context};
         constexpr std::size_t method_attribute_limit = 128U;
         const bool method_name_truncated = method->string().size() > method_attribute_limit;
         telemetry::Span span{"rpc.server", context.operation_id(), telemetry::SpanKind::server, "rpc", &context};
         span.attribute("rpc.system", "jsonrpc");
         span.attribute("rpc.transport", transport_name);
+        if (stdio_read_elapsed_ms)
+            span.attribute("rpc.transport.read_elapsed_ms", *stdio_read_elapsed_ms);
+        if (request_body_bytes)
+            span.attribute("rpc.request.body_bytes", *request_body_bytes);
         const auto* method_metadata = protocol::find_method(method->string());
         const bool debugger_method = method->string().starts_with("debug/");
         const auto method_category = method_metadata != nullptr ? "catalogued"

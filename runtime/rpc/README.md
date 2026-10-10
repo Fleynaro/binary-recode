@@ -278,6 +278,11 @@ reconstruction remains part of event/history storage.
   On orderly process shutdown the listener removes its own discovery record
   before telemetry exporters shut down.
 - Serialized real-backend dispatch emits a short `rpc.backend.lock_wait` span with the RPC method and mutex wait duration, so time spent waiting for another operation is distinct from handler work.
+- Stdio `rpc.server` spans record full-frame read elapsed milliseconds and
+  request body bytes. A correlated `rpc.transport.write` span separates JSON
+  serialization time from serialized stdout write/flush time and records only
+  the message byte count. These boundaries expose transport stalls without
+  logging request or response contents.
 - Successful real-backend writes emit one INFO completion summary with bounded
   mutation identifiers, changed/invalidated/removed file counts, revision, and
   returned changed paths up to 4 KiB. Read completion summaries remain DEBUG;

@@ -12,6 +12,52 @@ execute_process(
 if(NOT RECODE_BUILD_REVISION)
     set(RECODE_BUILD_REVISION "unknown")
 endif()
+
+# The revision is captured during configure; track Git's moving HEAD/ref files so incremental builds refresh it after
+# commits instead of labeling a newly rebuilt executable with the previous configure-time revision.
+execute_process(
+    COMMAND git rev-parse --git-path HEAD
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE RECODE_GIT_HEAD_PATH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+execute_process(
+    COMMAND git symbolic-ref --quiet HEAD
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE RECODE_GIT_HEAD_REF
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+set(RECODE_BUILD_REVISION_INPUTS)
+if(RECODE_GIT_HEAD_PATH AND EXISTS "${RECODE_GIT_HEAD_PATH}")
+    list(APPEND RECODE_BUILD_REVISION_INPUTS "${RECODE_GIT_HEAD_PATH}")
+endif()
+if(RECODE_GIT_HEAD_REF)
+    execute_process(
+        COMMAND git rev-parse --git-path "${RECODE_GIT_HEAD_REF}"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE RECODE_GIT_HEAD_REF_PATH
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(RECODE_GIT_HEAD_REF_PATH AND EXISTS "${RECODE_GIT_HEAD_REF_PATH}")
+        list(APPEND RECODE_BUILD_REVISION_INPUTS "${RECODE_GIT_HEAD_REF_PATH}")
+    endif()
+endif()
+execute_process(
+    COMMAND git rev-parse --git-path packed-refs
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE RECODE_GIT_PACKED_REFS_PATH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(RECODE_GIT_PACKED_REFS_PATH AND EXISTS "${RECODE_GIT_PACKED_REFS_PATH}")
+    list(APPEND RECODE_BUILD_REVISION_INPUTS "${RECODE_GIT_PACKED_REFS_PATH}")
+endif()
+if(RECODE_BUILD_REVISION_INPUTS)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${RECODE_BUILD_REVISION_INPUTS})
+endif()
 if(NOT CMAKE_BUILD_TYPE)
     set(RECODE_BUILD_CONFIGURATION "unknown")
 else()

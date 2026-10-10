@@ -3229,6 +3229,10 @@ private:
         config.load_options.strict = true;
         config.load_options.parse_directories = true;
         config.promote_legacy_analysis = true;
+        // Fresh user projects wait for Analyze; persisted ready projects and explicit test fixtures keep their
+        // established load-triggered delta behavior for runtime integration coverage.
+        config.automatic_analysis_enabled = project_state_.descriptor.analysisComplete ||
+                                            !project_state_.descriptor.fixtureProfile.empty();
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
@@ -3420,15 +3424,18 @@ private:
         run_native_analysis_impl(std::nullopt, true);
     }
 
-    /// Runs the user-selected native analyzer profile and commits its projection.
+    /// Runs the user-selected native analyzer profile after any load-triggered delta releases the single-run slot.
     /// @param options Options that configure how this operation runs.
+    /// @throws RpcError when the automatic delta does not release the run slot within 30 seconds or the selected
+    /// analyzer profile fails.
     void run_native_analysis(legacy::AnalysisOptions options) {
-        run_native_analysis_impl(std::move(options), false);
+        // Project open schedules a native-only delta before the user's explicit analyzer selection can arrive.
+        run_native_analysis_impl(std::move(options), true);
     }
 
-    /// Waits for a queued automatic delta only during reopen, and retries one stale revision without changing the profile.
+    /// Waits for a queued automatic delta when requested, and retries one stale revision without changing the profile.
     /// @param options Options that configure how this operation runs.
-    /// @param wait_for_automatic_delta Whether an initial reopen should wait for load-triggered native analysis to end.
+    /// @param wait_for_automatic_delta Whether a load-triggered native delta may finish before this selected profile.
     /// @throws RpcError when analysis fails, or when an automatic delta does not release the run slot within 30 seconds.
     void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options, bool wait_for_automatic_delta) {
         if (!project_state_.facade)
