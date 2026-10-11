@@ -818,7 +818,7 @@ protected:
         ASSERT_TRUE(setup_error_.empty()) << setup_error_;
     }
 
-    /// Uses the expanded static-CRT image for TTD snapshot cases and the full analyzer-report oracle fixture.
+    /// Uses the expanded image for snapshot, PDB-name, and function-report cases.
     /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
     /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
     static void select_fixture_for_current_test() {
@@ -826,6 +826,7 @@ protected:
         const bool needs_snapshot_fixture =
             current_test != nullptr &&
             (std::string_view{current_test->name()}.starts_with("SnapshotCreation") ||
+             std::string_view{current_test->name()}.starts_with("PdbUniversalResolves") ||
              std::string_view{current_test->name()}.starts_with("FunctionReportGeneration"));
         const auto& desired_fixture = needs_snapshot_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
@@ -2707,8 +2708,28 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                                                                          {"binaryPath", fixture_path_.string()},
                                                                          {"architecture", "x86-64"},
                                                                          {"compiler", "windows-msvc"},
-                                                                         {"analysisComplete", true}})}}));
+                                                                         {"analysisComplete", false}})}}));
     ASSERT_EQ(created.at("state").string(), "open");
+
+    // The ready-on-open path runs native analysis without a configured PDB input, so explicitly run the profile that
+    // imports the adjacent sidecar before asserting on PDB-only symbols.
+    const auto catalog = pdb_service.handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array()) {
+        // This fixture is covered by the portable PDB reader; registered DIA COM is intentionally optional.
+        if (analyzer.at("id").string() != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer.at("id").string());
+    }
+    ASSERT_FALSE(analyzer_ids.empty());
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    const auto analysis = pdb_service.handle(
+        "analysis/start",
+        object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
+                {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+
     const auto status = pdb_service.handle("project/status", object({}));
     ASSERT_EQ(status.at("analysisStatus").string(), "ready") << status.stringify();
     ASSERT_TRUE(status.at("project").at("analysisComplete").boolean()) << status.stringify();
@@ -2750,21 +2771,24 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         });
     ASSERT_NE(filtered_global, filtered_global_results.at("results").array().end())
         << filtered_global_results.stringify();
-    EXPECT_EQ(filtered_global->at("navigation").at("address").string(), "0x14000302C");
+    EXPECT_EQ(filtered_global->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().global_address("engine_state", preferred_base)));
 
     const auto pdb_only_function_results =
         pdb_service.handle("search/global", object({{"query", "engine::Entity::update"},
                                                     {"filter", "functions"},
                                                     {"requestId", "pdb-only-function-name-address"}}));
-    // This non-exported member name proves PDB function records entered the project search index.
+    // Search accepts the qualified PDB spelling while the result keeps the canonical basename for display.
+    const auto pdb_only_function_address =
+        std::format("0x{:X}", fixture_symbols().function_address("engine::Entity::update", preferred_base));
     const auto pdb_only_function =
         std::ranges::find_if(pdb_only_function_results.at("results").array(),
-                             [](const auto& result) { return result.at("name").string() == "engine::Entity::update"; });
+                             [&](const auto& result) {
+                                 return result.at("navigation").at("address").string() == pdb_only_function_address;
+                             });
     ASSERT_NE(pdb_only_function, pdb_only_function_results.at("results").array().end())
         << pdb_only_function_results.stringify();
-    EXPECT_EQ(pdb_only_function->at("navigation").at("address").string(),
-              std::format("0x{:X}", fixture_symbols().function_address("engine::Entity::update", preferred_base)))
-        << pdb_only_function->stringify();
+    EXPECT_EQ(pdb_only_function->at("name").string(), "update") << pdb_only_function->stringify();
 
     const auto pdb_only_global_results = pdb_service.handle(
         "search/global",
