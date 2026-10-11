@@ -2757,6 +2757,10 @@ public:
         offset_unknown = 0xBADBEEF ///< "Magic" stack offset indicating the offset is unknown
     };
     FuncCallSpecs(PcodeOp* call_op); ///< Construct based on CALL or CALLIND
+    /// Constructs a call specification from a stable target without inspecting a prior process's annotation Varnode.
+    /// @param call_op Fresh CALL or CALLIND operation in the graph being restored.
+    /// @param target Stable code address for a direct target, or an invalid address for an indirect call.
+    FuncCallSpecs(PcodeOp* call_op, const Address& target);
     void setAddress(const Address& addr) {
         entryaddress = addr;
     } ///< Set (override) the callee's entry address

@@ -4,6 +4,7 @@
 module;
 
 #include <pugixml.hpp>
+#include <nlohmann/json.hpp>
 
 module decompiler;
 import std;
@@ -20,6 +21,1445 @@ import sleigh_runtime;
 namespace recode::decompiler {
 namespace telemetry = recode::runtime::telemetry;
 namespace detail {
+
+/// Identifies the versioned JSON envelope used to persist a portable High-Pcode graph snapshot.
+inline constexpr std::string_view high_pcode_cache_json_schema{"recode.decompiler.high_pcode_cache"};
+/// Advances when serialized cache identity or snapshot fields change incompatibly.
+inline constexpr std::uint32_t high_pcode_cache_json_version{4};
+/// Identifies the pointer-free function graph layout independently from the outer JSON envelope.
+inline constexpr std::uint32_t high_pcode_cache_graph_version{8};
+/// Bounds JSON parsing before nlohmann allocates a potentially untrusted cache document.
+inline constexpr std::size_t high_pcode_cache_json_max_bytes{64U * 1024U * 1024U};
+
+/// Holds validated cache identity and graph values while native graph objects are rebuilt.
+struct HighPcodeCacheJsonPayload final {
+    /// Function identity and flow bounds required to match one currently retained cache.
+    FunctionDescription function;
+    /// Fingerprint of the named architecture spaces, registers, and ABI facts required to rebuild the graph.
+    std::string architecture_fingerprint;
+    /// Portable graph records containing local IDs and stable names instead of native object addresses.
+    nlohmann::json portable_graph;
+    /// Digest of the canonical portable graph JSON, used to detect accidental cache corruption.
+    std::string portable_graph_digest;
+    /// Original provider prototype, retained so a later source-type update can be checked against its ABI.
+    PrototypeDescription root_prototype;
+};
+
+/// Parses an unsigned address encoded as decimal text so JSON consumers do not lose 64-bit precision.
+/// @param value JSON value that must contain a non-empty decimal string.
+/// @param field_path Stable field path included in a bounded caller-facing validation error.
+/// @return Parsed unsigned 64-bit address.
+/// @throws std::invalid_argument if the value is not a complete unsigned decimal representation.
+[[nodiscard]] static std::uint64_t parse_json_address(const nlohmann::json& value, std::string_view field_path) {
+    if (!value.is_string())
+        throw std::invalid_argument("High-Pcode cache JSON field " + std::string{field_path} +
+                                    " must be an unsigned decimal string");
+    const std::string encoded = value.get<std::string>();
+    std::uint64_t address{};
+    const char* const begin = encoded.data();
+    const char* const end = begin + encoded.size();
+    const auto parsed = std::from_chars(begin, end, address, 10);
+    if (encoded.empty() || parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::invalid_argument("High-Pcode cache JSON field " + std::string{field_path} +
+                                    " is not a valid unsigned decimal address");
+    return address;
+}
+
+/// Encodes storage facts with decimal offsets so JSON implementations preserve the full native address width.
+/// @param storage Provider storage location with a named address space.
+/// @return Stable JSON object containing a space name, decimal offset, and byte size.
+[[nodiscard]] static nlohmann::json encode_storage(const Storage& storage) {
+    return nlohmann::json{{"space", storage.space.name()}, {"offset", std::to_string(storage.offset)},
+                          {"size", storage.size}};
+}
+
+/// Parses one optional provider storage description from the versioned cache envelope.
+/// @param value JSON null or an object produced by `encode_storage`.
+/// @param field_path Stable field path used in bounded validation errors.
+/// @return Parsed storage location, or no value when the JSON field is null.
+/// @throws std::invalid_argument when the object is incomplete or has invalid dimensions.
+[[nodiscard]] static std::optional<Storage> parse_optional_storage(const nlohmann::json& value,
+                                                                   std::string_view field_path) {
+    if (value.is_null())
+        return std::nullopt;
+    if (!value.is_object())
+        throw std::invalid_argument("High-Pcode cache JSON field " + std::string{field_path} + " must be an object or null");
+    const std::string space_name = value.at("space").get<std::string>();
+    const std::uint64_t offset = parse_json_address(value.at("offset"), std::string{field_path} + ".offset");
+    const std::uint32_t size = value.at("size").get<std::uint32_t>();
+    if (space_name.empty() || size == 0U)
+        throw std::invalid_argument("High-Pcode cache JSON field " + std::string{field_path} + " has invalid storage");
+    return Storage{space_name, offset, size};
+}
+
+/// Encodes every provider prototype fact that affects the original graph's ABI contract.
+/// @param prototype Original provider prototype associated with the cached root function.
+/// @return Pointer-free JSON description including ordered parameter pieces and calling-convention behavior.
+[[nodiscard]] static nlohmann::json encode_provider_prototype(const PrototypeDescription& prototype) {
+    const auto encode_storage_sequence = [](const std::vector<Storage>& values) {
+        nlohmann::json encoded = nlohmann::json::array();
+        for (const Storage& value : values)
+            encoded.push_back(encode_storage(value));
+        return encoded;
+    };
+    nlohmann::json parameters = nlohmann::json::array();
+    for (const PrototypeParameterDescription& parameter : prototype.parameters) {
+        parameters.push_back(nlohmann::json{{"name", parameter.name}, {"type", parameter.type_name},
+                                            {"storage", parameter.storage ? encode_storage(*parameter.storage)
+                                                                           : nlohmann::json{}},
+                                            {"storagePieces", encode_storage_sequence(parameter.storage_pieces)},
+                                            {"indirectStorage", parameter.indirect_storage}});
+    }
+    return nlohmann::json{
+        {"callingConvention", prototype.calling_convention},
+        {"returnType", prototype.return_type},
+        {"returnStorage", prototype.return_storage ? encode_storage(*prototype.return_storage) : nlohmann::json{}},
+        {"returnStoragePieces", encode_storage_sequence(prototype.return_storage_pieces)},
+        {"parameters", std::move(parameters)},
+        {"noReturn", prototype.no_return},
+        {"inline", prototype.inline_function},
+        {"variadic", prototype.variadic},
+        {"callFixup", prototype.call_fixup ? nlohmann::json{*prototype.call_fixup} : nlohmann::json{}},
+        {"hiddenReturnStorage", prototype.hidden_return_storage ? encode_storage(*prototype.hidden_return_storage)
+                                                                  : nlohmann::json{}}};
+}
+
+/// Parses an original root prototype without consulting pointers or process-local prototype objects.
+/// @param value JSON object produced by `encode_provider_prototype`.
+/// @return Provider prototype used to rebuild the original native function signature.
+/// @throws std::invalid_argument when fields, storage, or parameter counts are malformed.
+[[nodiscard]] static PrototypeDescription parse_provider_prototype(const nlohmann::json& value) {
+    if (!value.is_object())
+        throw std::invalid_argument("High-Pcode cache JSON rootPrototype field must be an object");
+    PrototypeDescription prototype;
+    prototype.calling_convention = value.at("callingConvention").get<std::string>();
+    prototype.return_type = value.at("returnType").get<std::string>();
+    prototype.return_storage = parse_optional_storage(value.at("returnStorage"), "rootPrototype.returnStorage");
+    prototype.hidden_return_storage =
+        parse_optional_storage(value.at("hiddenReturnStorage"), "rootPrototype.hiddenReturnStorage");
+    prototype.no_return = value.at("noReturn").get<bool>();
+    prototype.inline_function = value.at("inline").get<bool>();
+    prototype.variadic = value.at("variadic").get<bool>();
+    const nlohmann::json& call_fixup = value.at("callFixup");
+    if (!call_fixup.is_null())
+        prototype.call_fixup = call_fixup.get<std::string>();
+    const auto parse_storage_sequence = [](const nlohmann::json& encoded, std::string_view field_path) {
+        if (!encoded.is_array() || encoded.size() > 4096U)
+            throw std::invalid_argument("High-Pcode cache JSON field " + std::string{field_path} +
+                                        " must be a bounded storage array");
+        std::vector<Storage> result;
+        result.reserve(encoded.size());
+        for (std::size_t index = 0; index < encoded.size(); ++index) {
+            const std::optional<Storage> storage =
+                parse_optional_storage(encoded[index], std::string{field_path} + "[" + std::to_string(index) + "]");
+            if (!storage)
+                throw std::invalid_argument("High-Pcode cache JSON storage-piece arrays cannot contain null");
+            result.push_back(*storage);
+        }
+        return result;
+    };
+    prototype.return_storage_pieces = parse_storage_sequence(value.at("returnStoragePieces"),
+                                                             "rootPrototype.returnStoragePieces");
+    const nlohmann::json& parameters = value.at("parameters");
+    if (!parameters.is_array() || parameters.size() > 4096U)
+        throw std::invalid_argument("High-Pcode cache JSON rootPrototype.parameters must be a bounded array");
+    prototype.parameters.reserve(parameters.size());
+    for (std::size_t index = 0; index < parameters.size(); ++index) {
+        const nlohmann::json& item = parameters[index];
+        if (!item.is_object())
+            throw std::invalid_argument("High-Pcode cache JSON root prototype parameter must be an object");
+        PrototypeParameterDescription parameter;
+        parameter.name = item.at("name").get<std::string>();
+        parameter.type_name = item.at("type").get<std::string>();
+        const std::string path = "rootPrototype.parameters[" + std::to_string(index) + "]";
+        parameter.storage = parse_optional_storage(item.at("storage"), path + ".storage");
+        parameter.storage_pieces = parse_storage_sequence(item.at("storagePieces"), path + ".storagePieces");
+        parameter.indirect_storage = item.at("indirectStorage").get<bool>();
+        if (parameter.name.empty() || parameter.type_name.empty())
+            throw std::invalid_argument("High-Pcode cache JSON root prototype parameter has an empty name or type");
+        prototype.parameters.push_back(std::move(parameter));
+    }
+    if (prototype.calling_convention.empty() || prototype.return_type.empty())
+        throw std::invalid_argument("High-Pcode cache JSON root prototype has an empty convention or return type");
+    return prototype;
+}
+
+/// Computes a stable fingerprint for architecture facts that give meaning to addresses and opcodes.
+/// @param description Public architecture description used to initialize the native engine.
+/// @return SHA-256 digest of canonical architecture metadata; no native address-space pointers are included.
+[[nodiscard]] static std::string high_pcode_architecture_fingerprint(const ArchitectureDescription& description) {
+    nlohmann::json spaces = nlohmann::json::array();
+    for (const SpaceDescription& space : description.spaces) {
+        spaces.push_back(nlohmann::json{{"name", space.name}, {"addressSize", space.address_size},
+                                       {"wordSize", space.word_size}, {"bigEndian", space.big_endian},
+                                       {"index", space.index}, {"delay", space.delay},
+                                       {"physical", space.physical}, {"overlayBase", space.overlay_base}});
+    }
+    nlohmann::json registers = nlohmann::json::array();
+    for (const RegisterDescription& reg : description.registers) {
+        registers.push_back(nlohmann::json{{"name", reg.name}, {"storage", encode_storage(reg.location)}});
+    }
+    const nlohmann::json architecture{{"name", description.name},
+                                      {"codeSpace", description.code_space},
+                                      {"dataSpace", description.data_space},
+                                      {"stackRegister", description.stack_register},
+                                      {"callingConvention", description.calling_convention},
+                                      {"defaultCallingConvention", description.default_calling_convention},
+                                      {"pointerSize", description.pointer_size},
+                                      {"wcharSize", description.wchar_size},
+                                      {"spaces", std::move(spaces)},
+                                      {"registers", std::move(registers)}};
+    return recode::core::hypothesis_digest_hex(architecture.dump());
+}
+
+/// Encodes one native Address as its architecture-owned space name and full-precision offset.
+/// @param address Address in the graph, which must have a valid address space.
+/// @return Pointer-free address object for the portable cache format.
+/// @throws std::invalid_argument when a graph record has no valid address.
+[[nodiscard]] static nlohmann::json encode_graph_address(const ghidra::Address& address) {
+    if (address.isInvalid() || address.getSpace() == nullptr)
+        throw std::invalid_argument("Portable High-Pcode graph contains an invalid address");
+    return nlohmann::json{{"space", address.getSpace()->getName()}, {"offset", std::to_string(address.getOffset())}};
+}
+
+/// Rebuilds a native Address only after resolving the named space in the importing Architecture.
+/// @param value JSON address object containing a space name and decimal offset.
+/// @param architecture Fresh native Architecture that owns the target address spaces.
+/// @param field_path Stable field path used in bounded validation errors.
+/// @return Address whose AddrSpace pointer belongs exclusively to the importing Architecture.
+/// @throws std::invalid_argument when the address shape, space, or offset is invalid.
+[[nodiscard]] static ghidra::Address parse_graph_address(const nlohmann::json& value,
+                                                        ghidra::Architecture* architecture,
+                                                        std::string_view field_path) {
+    if (!value.is_object())
+        throw std::invalid_argument("High-Pcode cache JSON field " + std::string{field_path} + " must be an object");
+    const std::string space_name = value.at("space").get<std::string>();
+    const std::uint64_t offset = parse_json_address(value.at("offset"), std::string{field_path} + ".offset");
+    ghidra::AddrSpace* space = architecture->getSpaceByName(space_name);
+    if (space == nullptr || offset > space->getHighest())
+        throw std::invalid_argument("High-Pcode cache JSON field " + std::string{field_path} +
+                                    " references an unknown or out-of-range address space");
+    return ghidra::Address(space, offset);
+}
+
+/// Returns an explicit schema name for each structured block kind, including types whose native XML names collide.
+/// @param type Native control-flow block kind owned by the current function.
+/// @return Stable JSON name that is independent of compiler enum ordinals.
+/// @throws std::invalid_argument when a structured kind is unsupported by the portable cache schema.
+[[nodiscard]] static std::string portable_structure_type_name(ghidra::FlowBlock::block_type type) {
+    using Type = ghidra::FlowBlock::block_type;
+    switch (type) {
+        case Type::t_plain: return "plain";
+        case Type::t_basic: return "basic";
+        case Type::t_graph: return "graph";
+        case Type::t_copy: return "copy";
+        case Type::t_goto: return "goto";
+        case Type::t_multigoto: return "multigoto";
+        case Type::t_ls: return "list";
+        case Type::t_condition: return "condition";
+        case Type::t_if: return "if";
+        case Type::t_ifelse: return "ifelse";
+        case Type::t_ifnoexit: return "ifnoexit";
+        case Type::t_ifgoto: return "ifgoto";
+        case Type::t_whiledo: return "whiledo";
+        case Type::t_dowhile: return "dowhile";
+        case Type::t_switch: return "switch";
+        case Type::t_infloop: return "infloop";
+    }
+    throw std::invalid_argument("High-Pcode cache contains an unknown structured block kind");
+}
+
+/// Captures the already-final structured control-flow tree using cache-local block and operation identities.
+/// @param data Fully analyzed function whose structured tree supplies source branch and loop decisions.
+/// @param basic_block_ids Stable IDs for basic blocks in the portable High-Pcode graph.
+/// @param operation_ids Stable IDs for operations in the portable High-Pcode graph.
+/// @return JSON graph with no pointers, owning-graph references, or architecture-local IDs.
+/// @throws std::invalid_argument when the structure contains unsupported nodes or cross-graph references.
+[[nodiscard]] static nlohmann::json encode_portable_structured_flow(
+    const ghidra::Funcdata& data, const std::map<const ghidra::FlowBlock*, std::uint32_t>& basic_block_ids,
+    const std::map<const ghidra::PcodeOp*, std::uint32_t>& operation_ids) {
+    const ghidra::BlockGraph& root = data.getStructure();
+    std::vector<const ghidra::FlowBlock*> nodes;
+    std::map<const ghidra::FlowBlock*, std::uint32_t> node_ids;
+    const auto visit = [&](const auto& self, const ghidra::FlowBlock* node) -> void {
+        if (node == nullptr)
+            throw std::invalid_argument("High-Pcode cache contains a null structured block");
+        if (node_ids.contains(node))
+            return;
+        if (nodes.size() >= 1'000'000U)
+            throw std::length_error("High-Pcode cache structured graph exceeds its node limit");
+        node_ids.emplace(node, static_cast<std::uint32_t>(nodes.size()));
+        nodes.push_back(node);
+        const auto type = node->getType();
+        if (type == ghidra::FlowBlock::t_switch)
+            throw std::invalid_argument("High-Pcode cache cannot persist structured switch metadata yet");
+        if (type == ghidra::FlowBlock::t_copy || type == ghidra::FlowBlock::t_plain ||
+            type == ghidra::FlowBlock::t_basic)
+            return;
+        const auto* graph = dynamic_cast<const ghidra::BlockGraph*>(node);
+        if (graph == nullptr)
+            throw std::invalid_argument("High-Pcode cache structured block is not a materializable native graph");
+        for (ghidra::int4 index = 0; index < graph->getSize(); ++index)
+            self(self, graph->getBlock(index));
+    };
+    visit(visit, &root);
+
+    const auto node_id = [&](const ghidra::FlowBlock* node, std::string_view field) -> std::uint32_t {
+        const auto found = node_ids.find(node);
+        if (found == node_ids.end())
+            throw std::invalid_argument("High-Pcode cache structured reference escapes its tree: " + std::string{field});
+        return found->second;
+    };
+    const auto operation_id = [&](const ghidra::PcodeOp* operation, std::string_view field) -> nlohmann::json {
+        if (operation == nullptr)
+            return nullptr;
+        const auto found = operation_ids.find(operation);
+        if (found == operation_ids.end())
+            throw std::invalid_argument("High-Pcode cache loop metadata references an absent operation: " +
+                                        std::string{field});
+        return found->second;
+    };
+
+    nlohmann::json encoded_nodes = nlohmann::json::array();
+    for (std::size_t id = 0; id < nodes.size(); ++id) {
+        const ghidra::FlowBlock* node = nodes[id];
+        const ghidra::FlowBlock::block_type type = node->getType();
+        nlohmann::json record{{"id", static_cast<std::uint32_t>(id)},
+                              {"type", portable_structure_type_name(type)},
+                              {"flowIndex", node->getIndex()},
+                              {"flags", node->getFlags()},
+                              {"children", nlohmann::json::array()},
+                              {"edges", nlohmann::json::array()}};
+        if (type == ghidra::FlowBlock::t_copy) {
+            const ghidra::FlowBlock* copied = node->subBlock(0);
+            const auto basic = basic_block_ids.find(copied);
+            if (basic == basic_block_ids.end())
+                throw std::invalid_argument("High-Pcode cache structured copy targets a block outside its function");
+            record["basicBlock"] = basic->second;
+        } else if (type == ghidra::FlowBlock::t_condition) {
+            record["conditionOpcode"] = static_cast<std::uint32_t>(
+                static_cast<const ghidra::BlockCondition*>(node)->getOpcode());
+        } else if (type == ghidra::FlowBlock::t_goto) {
+            const auto* branch = static_cast<const ghidra::BlockGoto*>(node);
+            record["gotoTarget"] = node_id(branch->getGotoTarget(), "gotoTarget");
+            record["gotoType"] = branch->getGotoType();
+        } else if (type == ghidra::FlowBlock::t_multigoto) {
+            const auto* branch = static_cast<const ghidra::BlockMultiGoto*>(node);
+            nlohmann::json targets = nlohmann::json::array();
+            for (ghidra::int4 target = 0; target < branch->numGotos(); ++target)
+                targets.push_back(node_id(branch->getGoto(target), "multiGotoTargets"));
+            record["gotoTargets"] = std::move(targets);
+            record["defaultGoto"] = branch->hasDefaultGoto();
+        } else if (type == ghidra::FlowBlock::t_ifgoto) {
+            const auto* branch = static_cast<const ghidra::BlockIfGoto*>(node);
+            record["gotoTarget"] = node_id(branch->getGotoTarget(), "ifGotoTarget");
+            record["gotoType"] = branch->getGotoType();
+        } else if (type == ghidra::FlowBlock::t_whiledo) {
+            const auto* loop = static_cast<const ghidra::BlockWhileDo*>(node);
+            record["initializerOperation"] = operation_id(loop->getInitializeOp(), "initializerOperation");
+            record["iteratorOperation"] = operation_id(loop->getIterateOp(), "iteratorOperation");
+            record["loopDefinitionOperation"] = operation_id(loop->getLoopDefinitionOp(), "loopDefinitionOperation");
+        }
+
+        const auto* graph = dynamic_cast<const ghidra::BlockGraph*>(node);
+        if (graph != nullptr) {
+            std::map<const ghidra::FlowBlock*, std::uint32_t> local_ids;
+            for (ghidra::int4 child = 0; child < graph->getSize(); ++child) {
+                const ghidra::FlowBlock* component = graph->getBlock(child);
+                local_ids.emplace(component, static_cast<std::uint32_t>(child));
+                record["children"].push_back(node_id(component, "children"));
+            }
+            for (ghidra::int4 source = 0; source < graph->getSize(); ++source) {
+                const ghidra::FlowBlock* block = graph->getBlock(source);
+                for (ghidra::int4 edge = 0; edge < block->sizeOut(); ++edge) {
+                    const auto target = local_ids.find(block->getOut(edge));
+                    if (target == local_ids.end())
+                        throw std::invalid_argument("High-Pcode cache structured edge escapes its containing graph");
+                    record["edges"].push_back(nlohmann::json{
+                        {"source", static_cast<std::uint32_t>(source)},
+                        {"target", target->second},
+                        {"outgoingOrdinal", static_cast<std::uint32_t>(edge)},
+                        {"incomingOrdinal", static_cast<std::uint32_t>(block->getOutRevIndex(edge))},
+                        {"flags", block->getOutEdgeFlags(edge)}});
+                }
+            }
+        }
+        encoded_nodes.push_back(std::move(record));
+    }
+    return nlohmann::json{{"schema", "recode.decompiler.structured_flow"}, {"version", 1U}, {"root", 0U},
+                          {"nodes", std::move(encoded_nodes)}};
+}
+
+/// Encodes a native datatype using stable names or a recursive value description for anonymous types.
+/// @param type Native datatype to persist; null means the Varnode or HighVariable intentionally has no type.
+/// @param depth Current dependency nesting depth used to reject pathological or cyclic anonymous shapes.
+/// @return Pointer-free datatype JSON that can be rebuilt through the importing Architecture's TypeFactory.
+/// @throws std::invalid_argument when an anonymous datatype kind has no portable representation.
+/// @throws std::length_error when recursive datatype dependencies exceed the supported depth.
+[[nodiscard]] static nlohmann::json encode_portable_datatype(const ghidra::Datatype* type, std::uint32_t depth = 0U) {
+    if (type == nullptr)
+        return nullptr;
+    if (depth > 64U)
+        throw std::length_error("High-Pcode cache datatype dependency exceeds its nesting limit");
+
+    const std::string type_name = type->getName();
+    const std::uint32_t metatype = static_cast<std::uint32_t>(type->getMetatype());
+    nlohmann::json record{{"name", type_name}, {"size", type->getSize()}, {"metatype", metatype}};
+    // Provider named types are looked up by stable name in the importing architecture; only anonymous shapes need
+    // structural records because their native TypeFactory identities are local to one process.
+    if (!type_name.empty()) {
+        record["kind"] = "named";
+        return record;
+    }
+    if (const auto* relative = dynamic_cast<const ghidra::TypePointerRel*>(type)) {
+        record["kind"] = "pointerRelative";
+        record["wordSize"] = relative->getWordSize();
+        record["byteOffset"] = relative->getByteOffset();
+        record["parent"] = encode_portable_datatype(relative->getParent(), depth + 1U);
+        record["target"] = encode_portable_datatype(relative->getPtrTo(), depth + 1U);
+        return record;
+    }
+    if (const auto* pointer = dynamic_cast<const ghidra::TypePointer*>(type)) {
+        record["kind"] = "pointer";
+        record["wordSize"] = pointer->getWordSize();
+        record["space"] = pointer->getSpace() == nullptr
+                               ? nlohmann::json{}
+                               : nlohmann::json{pointer->getSpace()->getName()};
+        record["target"] = encode_portable_datatype(pointer->getPtrTo(), depth + 1U);
+        return record;
+    }
+    if (const auto* array = dynamic_cast<const ghidra::TypeArray*>(type)) {
+        record["kind"] = "array";
+        record["elementCount"] = array->numElements();
+        record["element"] = encode_portable_datatype(array->getBase(), depth + 1U);
+        return record;
+    }
+    if (type->getMetatype() == ghidra::TYPE_INT || type->getMetatype() == ghidra::TYPE_UINT ||
+        type->getMetatype() == ghidra::TYPE_UNKNOWN || type->getMetatype() == ghidra::TYPE_BOOL ||
+        type->getMetatype() == ghidra::TYPE_FLOAT) {
+        record["kind"] = "base";
+        return record;
+    }
+    throw std::invalid_argument("High-Pcode cache cannot persist an anonymous datatype shape");
+}
+
+/// Produces a portable snapshot of an analyzed SSA graph using function-local IDs rather than native pointers.
+/// @param data Fully analyzed native function whose High-Pcode graph is being cached.
+/// @return Versioned object containing Varnodes, operations, basic blocks, ordered CFG edges, and stage counters.
+/// @throws std::invalid_argument when the graph contains an unsupported block or dangling reference.
+[[nodiscard]] static nlohmann::json encode_portable_high_pcode_graph(const ghidra::Funcdata& data) {
+    const ghidra::BlockGraph& basic_blocks = data.getBasicBlocks();
+    if (basic_blocks.getSize() == 0)
+        throw std::invalid_argument("High-Pcode cache cannot serialize a function without basic blocks");
+
+    std::vector<const ghidra::Varnode*> varnodes;
+    for (auto iter = data.beginLoc(); iter != data.endLoc(); ++iter)
+        varnodes.push_back(*iter);
+    std::ranges::sort(varnodes, {}, &ghidra::Varnode::getCreateIndex);
+    std::map<const ghidra::Varnode*, std::uint32_t> varnode_ids;
+    std::map<const ghidra::HighVariable*, std::uint32_t> high_variable_ids;
+    for (std::size_t index = 0; index < varnodes.size(); ++index) {
+        if (index > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error("High-Pcode cache graph has too many Varnodes");
+        varnode_ids.emplace(varnodes[index], static_cast<std::uint32_t>(index));
+        const ghidra::Varnode* varnode = varnodes[index];
+        if (!varnode->isAnnotation() && varnode->getHigh() != nullptr)
+            high_variable_ids.try_emplace(varnode->getHigh(), static_cast<std::uint32_t>(high_variable_ids.size()));
+    }
+    std::vector<const ghidra::HighVariable*> high_variables(high_variable_ids.size(), nullptr);
+    for (const auto& [high, id] : high_variable_ids)
+        high_variables[id] = high;
+
+    std::map<const ghidra::FlowBlock*, std::uint32_t> block_ids;
+    std::vector<const ghidra::BlockBasic*> blocks;
+    std::vector<const ghidra::PcodeOp*> operations;
+    std::map<const ghidra::PcodeOp*, std::uint32_t> operation_ids;
+    for (std::uint32_t block_index = 0; block_index < static_cast<std::uint32_t>(basic_blocks.getSize()); ++block_index) {
+        const ghidra::FlowBlock* flow_block = basic_blocks.getBlock(static_cast<ghidra::int4>(block_index));
+        if (flow_block == nullptr || flow_block->getType() != ghidra::FlowBlock::t_basic)
+            throw std::invalid_argument("Portable High-Pcode cache supports only the native basic-block graph");
+        const auto* block = static_cast<const ghidra::BlockBasic*>(flow_block);
+        block_ids.emplace(flow_block, block_index);
+        blocks.push_back(block);
+        for (auto op = block->beginOp(); op != block->endOp(); ++op) {
+            if (operations.size() > std::numeric_limits<std::uint32_t>::max())
+                throw std::length_error("High-Pcode cache graph has too many operations");
+            operation_ids.emplace(*op, static_cast<std::uint32_t>(operations.size()));
+            operations.push_back(*op);
+        }
+    }
+
+    std::set<const ghidra::Varnode*> space_selectors;
+    for (const ghidra::PcodeOp* operation : operations) {
+        if ((operation->code() == ghidra::CPUI_LOAD || operation->code() == ghidra::CPUI_STORE) &&
+            operation->numInput() > 0 && operation->getIn(0)->isConstant()) {
+            space_selectors.insert(operation->getIn(0));
+        }
+    }
+
+    nlohmann::json encoded_varnodes = nlohmann::json::array();
+    for (std::size_t index = 0; index < varnodes.size(); ++index) {
+        const ghidra::Varnode* varnode = varnodes[index];
+        const ghidra::AddrSpace* space = varnode->getSpace();
+        nlohmann::json record{{"id", static_cast<std::uint32_t>(index)},
+                              {"creationIndex", varnode->getCreateIndex()},
+                              {"size", varnode->getSize()},
+                              {"flags", varnode->getFlags()},
+                              {"additionalFlags", varnode->getAdditionalFlags()},
+                              {"mergeGroup", varnode->getMergeGroup()},
+                              {"consumeMask", std::to_string(varnode->getConsume())},
+                              {"nonzeroMask", std::to_string(varnode->getNZMask())},
+                              {"type", varnode->getType() == nullptr ? std::string{} : varnode->getType()->getName()},
+                              {"datatype", encode_portable_datatype(varnode->getType())},
+                              {"highVariable", nullptr}};
+        if (!varnode->isAnnotation() && varnode->getHigh() != nullptr)
+            record["highVariable"] = high_variable_ids.at(varnode->getHigh());
+
+        if (space->getType() == ghidra::IPTR_IOP) {
+            const ghidra::PcodeOp* referenced_op = ghidra::PcodeOp::getOpFromConst(varnode->getAddr());
+            const auto referenced = operation_ids.find(referenced_op);
+            if (referenced == operation_ids.end())
+                throw std::invalid_argument("High-Pcode cache contains an IOP reference outside its function graph");
+            record["kind"] = "iop";
+            record["operation"] = referenced->second;
+        } else if (space->getType() == ghidra::IPTR_FSPEC) {
+            ghidra::FuncCallSpecs* specs = ghidra::FuncCallSpecs::getFspecFromConst(varnode->getAddr());
+            if (specs == nullptr)
+                throw std::invalid_argument("High-Pcode cache contains a null call-spec annotation");
+            const auto referenced = operation_ids.find(specs->getOp());
+            if (referenced == operation_ids.end())
+                throw std::invalid_argument("High-Pcode cache contains a call-spec reference outside its function graph");
+            record["kind"] = "fspec";
+            record["operation"] = referenced->second;
+        } else if (space_selectors.contains(varnode)) {
+            ghidra::AddrSpace* selected_space = varnode->getSpaceFromConst();
+            if (selected_space == nullptr)
+                throw std::invalid_argument("High-Pcode cache contains a null LOAD/STORE address space");
+            record["kind"] = "space";
+            record["space"] = selected_space->getName();
+        } else if (varnode->isAnnotation()) {
+            record["kind"] = "codeReference";
+            record["address"] = encode_graph_address(varnode->getAddr());
+        } else if (varnode->isConstant()) {
+            record["kind"] = "constant";
+            record["space"] = space->getName();
+            record["offset"] = std::to_string(varnode->getOffset());
+        } else {
+            record["kind"] = "storage";
+            record["space"] = space->getName();
+            record["offset"] = std::to_string(varnode->getOffset());
+        }
+        encoded_varnodes.push_back(std::move(record));
+    }
+
+    nlohmann::json encoded_high_variables = nlohmann::json::array();
+    for (std::size_t index = 0; index < high_variables.size(); ++index) {
+        const ghidra::HighVariable* high_variable = high_variables[index];
+        const ghidra::Datatype* type = high_variable->getType();
+        nlohmann::json type_varnode = nullptr;
+        if (type != nullptr) {
+            // Anonymous native types cannot be looked up by display name after import. Point at an existing member
+            // that already carries the exact datatype so the importing Architecture reuses its fresh type object.
+            for (std::size_t varnode_id = 0; varnode_id < varnodes.size(); ++varnode_id) {
+                const ghidra::Varnode* member = varnodes[varnode_id];
+                if (!member->isAnnotation() && member->getHigh() == high_variable && member->getType() == type) {
+                    type_varnode = static_cast<std::uint32_t>(varnode_id);
+                    break;
+                }
+            }
+        }
+        encoded_high_variables.push_back(nlohmann::json{
+            {"id", static_cast<std::uint32_t>(index)},
+            {"hasType", type != nullptr},
+            {"type", type == nullptr ? std::string{} : type->getName()},
+            {"size", type == nullptr ? 0 : type->getSize()},
+            {"metatype", type == nullptr ? 0U : static_cast<std::uint32_t>(type->getMetatype())},
+            {"datatype", encode_portable_datatype(type)},
+            {"typeVarnode", std::move(type_varnode)},
+            {"typeFinalized", high_variable->isTypeFinalized()}});
+    }
+
+    nlohmann::json encoded_operations = nlohmann::json::array();
+    for (std::size_t index = 0; index < operations.size(); ++index) {
+        const ghidra::PcodeOp* operation = operations[index];
+        const auto parent = block_ids.find(operation->getParent());
+        if (parent == block_ids.end())
+            throw std::invalid_argument("High-Pcode cache operation has no owning basic block");
+        nlohmann::json inputs = nlohmann::json::array();
+        for (ghidra::int4 slot = 0; slot < operation->numInput(); ++slot) {
+            const auto input = varnode_ids.find(operation->getIn(slot));
+            if (input == varnode_ids.end())
+                throw std::invalid_argument("High-Pcode cache operation references a Varnode outside its function graph");
+            inputs.push_back(input->second);
+        }
+        nlohmann::json output = nullptr;
+        if (operation->getOut() != nullptr) {
+            const auto found = varnode_ids.find(operation->getOut());
+            if (found == varnode_ids.end())
+                throw std::invalid_argument("High-Pcode cache output references a Varnode outside its function graph");
+            output = found->second;
+        }
+        nlohmann::json call_target = nullptr;
+        if (operation->code() == ghidra::CPUI_CALL || operation->code() == ghidra::CPUI_CALLIND) {
+            ghidra::FuncCallSpecs* specs = data.getCallSpecs(operation);
+            if (specs != nullptr && !specs->getEntryAddress().isInvalid())
+                call_target = encode_graph_address(specs->getEntryAddress());
+        }
+        encoded_operations.push_back(nlohmann::json{{"id", static_cast<std::uint32_t>(index)},
+                                                    {"opcode", ghidra::get_opname(operation->code())},
+                                                    {"address", encode_graph_address(operation->getAddr())},
+                                                    {"time", std::to_string(operation->getTime())},
+                                                    {"order", std::to_string(operation->getSeqNum().getOrder())},
+                                                    {"flags", operation->getFlags()},
+                                                    {"additionalFlags", operation->getAdditionalFlags()},
+                                                    {"block", parent->second},
+                                                    {"inputs", std::move(inputs)},
+                                                    {"output", std::move(output)},
+                                                    {"callTarget", std::move(call_target)}});
+    }
+
+    nlohmann::json encoded_blocks = nlohmann::json::array();
+    nlohmann::json encoded_edges = nlohmann::json::array();
+    for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+        const ghidra::BlockBasic* block = blocks[block_index];
+        nlohmann::json ranges = nlohmann::json::array();
+        for (auto range = block->getCover().begin(); range != block->getCover().end(); ++range) {
+            ranges.push_back(nlohmann::json{{"space", range->getSpace()->getName()},
+                                            {"first", std::to_string(range->getFirst())},
+                                            {"last", std::to_string(range->getLast())}});
+        }
+        nlohmann::json block_operations = nlohmann::json::array();
+        for (auto operation = block->beginOp(); operation != block->endOp(); ++operation)
+            block_operations.push_back(operation_ids.at(*operation));
+        encoded_blocks.push_back(nlohmann::json{{"id", static_cast<std::uint32_t>(block_index)},
+                                                {"flowIndex", block->getIndex()},
+                                                {"flags", block->getFlags()},
+                                                {"ranges", std::move(ranges)},
+                                                {"operations", std::move(block_operations)}});
+        for (ghidra::int4 edge_index = 0; edge_index < block->sizeOut(); ++edge_index) {
+            const auto target = block_ids.find(block->getOut(edge_index));
+            if (target == block_ids.end())
+                throw std::invalid_argument("High-Pcode cache CFG edge targets a block outside its function graph");
+            encoded_edges.push_back(nlohmann::json{{"source", static_cast<std::uint32_t>(block_index)},
+                                                   {"target", target->second},
+                                                   {"outgoingOrdinal", static_cast<std::uint32_t>(edge_index)},
+                                                   {"incomingOrdinal",
+                                                    static_cast<std::uint32_t>(block->getOutRevIndex(edge_index))},
+                                                   {"flags", block->getOutEdgeFlags(edge_index)}});
+        }
+    }
+    const auto start_block = block_ids.find(basic_blocks.getStartBlock());
+    if (start_block == block_ids.end())
+        throw std::invalid_argument("High-Pcode cache basic-block graph has no portable start block");
+
+    const ghidra::Funcdata::CachedFunctionState function_state = data.getCachedFunctionState();
+    return nlohmann::json{{"schema", "recode.decompiler.high_pcode_graph"},
+                          {"version", high_pcode_cache_graph_version},
+                          {"nextVarnodeCreationIndex", data.getVarnodeCreateIndex()},
+                          {"highLevelIndex", data.getHighLevelIndex()},
+                          {"castPhaseIndex", data.getCastPhaseIndex()},
+                          {"cleanUpIndex", data.getCleanUpIndex()},
+                          {"functionState",
+                           {{"blocksUnreachable", function_state.blocks_unreachable},
+                            {"blocksGenerated", function_state.blocks_generated},
+                            {"processingStarted", function_state.processing_started},
+                            {"processingComplete", function_state.processing_complete},
+                            {"typeRecoveryOn", function_state.type_recovery_on},
+                            {"typeRecoveryStarted", function_state.type_recovery_started},
+                            {"noCode", function_state.no_code},
+                            {"jumpTableRecoveryOn", function_state.jump_table_recovery_on},
+                            {"jumpTableRecoveryDisabled", function_state.jump_table_recovery_disabled},
+                            {"unimplementedPresent", function_state.unimplemented_present},
+                            {"badDataPresent", function_state.bad_data_present},
+                            {"doublePrecisionOn", function_state.double_precision_on},
+                            {"typeRecoveryExceeded", function_state.type_recovery_exceeded},
+                            {"normalizationOn", function_state.normalization_on}}},
+                          {"flowStart", encode_graph_address(data.getFlowStart())},
+                          {"flowEnd", encode_graph_address(data.getFlowEnd())},
+                          {"startBlock", start_block->second},
+                          {"blockGraphFlags", basic_blocks.getFlags()},
+                          {"varnodes", std::move(encoded_varnodes)},
+                          {"highVariables", std::move(encoded_high_variables)},
+                          {"operations", std::move(encoded_operations)},
+                          {"blocks", std::move(encoded_blocks)},
+                          {"edges", std::move(encoded_edges)},
+                          {"structure", encode_portable_structured_flow(data, block_ids, operation_ids)}};
+}
+
+/// Resolves a provider-described type for portable graph import before the full implementation appears later in the unit.
+/// @param context Provider set supplying the type description, if the native factory does not already know the name.
+/// @param types Importing Architecture type factory that owns the returned native datatype.
+/// @param name Provider-defined name used to find or construct the type.
+/// @param cache Per-Architecture type memo that preserves recursive and repeated type identity.
+/// @param pointer_size Architecture pointer width used for pointer-shaped provider types without explicit widths.
+/// @param declarations Optional output collection for source declarations required by the resolved type.
+/// @return Native datatype owned by `types`, or null when provider metadata cannot resolve a usable type.
+static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, ghidra::TypeFactory* types,
+                                               const std::string& name, std::map<std::string, ghidra::Datatype*>& cache,
+                                               std::uint32_t pointer_size, std::vector<std::string>* declarations);
+
+/// Parses the stable textual kind used for a structured control-flow node.
+/// @param value JSON node's `type` field.
+/// @return Native block kind corresponding to the versioned portable schema.
+/// @throws std::invalid_argument when the value is unknown or unsupported.
+[[nodiscard]] static ghidra::FlowBlock::block_type parse_portable_structure_type(const nlohmann::json& value) {
+    if (!value.is_string())
+        throw std::invalid_argument("High-Pcode structured node type must be a string");
+    const std::string type = value.get<std::string>();
+    using Type = ghidra::FlowBlock::block_type;
+    if (type == "plain") return Type::t_plain;
+    if (type == "graph") return Type::t_graph;
+    if (type == "copy") return Type::t_copy;
+    if (type == "goto") return Type::t_goto;
+    if (type == "multigoto") return Type::t_multigoto;
+    if (type == "list") return Type::t_ls;
+    if (type == "condition") return Type::t_condition;
+    if (type == "if") return Type::t_if;
+    if (type == "ifelse") return Type::t_ifelse;
+    if (type == "ifnoexit") return Type::t_ifnoexit;
+    if (type == "ifgoto") return Type::t_ifgoto;
+    if (type == "whiledo") return Type::t_whiledo;
+    if (type == "dowhile") return Type::t_dowhile;
+    if (type == "infloop") return Type::t_infloop;
+    if (type == "switch")
+        throw std::invalid_argument("High-Pcode cache structured switch metadata is not supported by this schema");
+    throw std::invalid_argument("High-Pcode cache contains an unsupported structured node type");
+}
+
+/// Restores the final structured flow tree using fresh nodes and function-local references from JSON.
+/// @param data Importing Funcdata whose base graph and PcodeOps have already been restored.
+/// @param encoded Versioned structured graph DTO included in the portable High-Pcode graph.
+/// @param basic_blocks Fresh base-graph blocks addressed by the DTO's stable indices.
+/// @param operations Fresh operations addressed by the DTO's stable indices.
+/// @throws std::invalid_argument when the DTO is malformed, cyclic, incomplete, or references absent IR objects.
+static void restore_portable_structured_flow(ghidra::Funcdata& data, const nlohmann::json& encoded,
+                                             const std::vector<ghidra::BlockBasic*>& basic_blocks,
+                                             const std::vector<ghidra::PcodeOp*>& operations) {
+    if (!encoded.is_object() || encoded.at("schema").get<std::string>() != "recode.decompiler.structured_flow" ||
+        encoded.at("version").get<std::uint32_t>() != 1U || encoded.at("root").get<std::uint32_t>() != 0U)
+        throw std::invalid_argument("High-Pcode structured graph schema or root is unsupported");
+    const nlohmann::json& encoded_nodes = encoded.at("nodes");
+    if (!encoded_nodes.is_array() || encoded_nodes.empty() || encoded_nodes.size() > 1'000'000U)
+        throw std::invalid_argument("High-Pcode structured graph has an invalid node count");
+
+    const auto is_graph_type = [](ghidra::FlowBlock::block_type type) {
+        return type != ghidra::FlowBlock::t_plain && type != ghidra::FlowBlock::t_copy &&
+               type != ghidra::FlowBlock::t_basic;
+    };
+    std::vector<ghidra::FlowBlock::block_type> types;
+    std::vector<std::vector<std::uint32_t>> children(encoded_nodes.size());
+    std::vector<std::uint32_t> parent_counts(encoded_nodes.size());
+    types.reserve(encoded_nodes.size());
+    for (std::size_t index = 0; index < encoded_nodes.size(); ++index) {
+        const nlohmann::json& node = encoded_nodes[index];
+        if (!node.is_object() || node.at("id").get<std::uint32_t>() != index)
+            throw std::invalid_argument("High-Pcode structured node IDs must be dense and ordered");
+        const ghidra::FlowBlock::block_type type = parse_portable_structure_type(node.at("type"));
+        if (type == ghidra::FlowBlock::t_basic)
+            throw std::invalid_argument("High-Pcode structured graph cannot own a basic block directly");
+        if (!node.at("children").is_array() || !node.at("edges").is_array())
+            throw std::invalid_argument("High-Pcode structured node children and edges must be arrays");
+        if (is_graph_type(type)) {
+            if (node.at("children").size() > 1'000'000U || node.at("edges").size() > 8'000'000U)
+                throw std::invalid_argument("High-Pcode structured node exceeds its child or edge limit");
+        } else if (!node.at("children").empty() || !node.at("edges").empty()) {
+            throw std::invalid_argument("High-Pcode leaf node unexpectedly contains children or edges");
+        }
+        for (const nlohmann::json& child_json : node.at("children")) {
+            const std::uint32_t child = child_json.get<std::uint32_t>();
+            if (child >= encoded_nodes.size() || child == 0U || ++parent_counts[child] != 1U)
+                throw std::invalid_argument("High-Pcode structured node has an invalid or multiply-owned child");
+            children[index].push_back(child);
+        }
+        if (type == ghidra::FlowBlock::t_copy &&
+            node.at("basicBlock").get<std::uint32_t>() >= basic_blocks.size())
+            throw std::invalid_argument("High-Pcode structured copy references an absent basic block");
+        if (type == ghidra::FlowBlock::t_condition) {
+            const auto opcode = node.at("conditionOpcode").get<std::uint32_t>();
+            if (opcode != ghidra::CPUI_BOOL_AND && opcode != ghidra::CPUI_BOOL_OR)
+                throw std::invalid_argument("High-Pcode structured condition has an unsupported boolean opcode");
+        }
+        if (type == ghidra::FlowBlock::t_whiledo) {
+            for (const std::string_view field : {"initializerOperation", "iteratorOperation", "loopDefinitionOperation"}) {
+                if (!node.at(field).is_null() && node.at(field).get<std::uint32_t>() >= operations.size())
+                    throw std::invalid_argument("High-Pcode structured loop references an absent operation");
+            }
+        }
+        if (type == ghidra::FlowBlock::t_goto || type == ghidra::FlowBlock::t_ifgoto) {
+            if (node.at("gotoTarget").get<std::uint32_t>() >= encoded_nodes.size())
+                throw std::invalid_argument("High-Pcode structured goto references an absent node");
+            static_cast<void>(node.at("gotoType").get<std::uint32_t>());
+        }
+        if (type == ghidra::FlowBlock::t_multigoto) {
+            if (!node.at("gotoTargets").is_array())
+                throw std::invalid_argument("High-Pcode multi-goto targets must be an array");
+            static_cast<void>(node.at("defaultGoto").get<bool>());
+            for (const nlohmann::json& target : node.at("gotoTargets")) {
+                if (target.get<std::uint32_t>() >= encoded_nodes.size())
+                    throw std::invalid_argument("High-Pcode multi-goto references an absent node");
+            }
+        }
+        types.push_back(type);
+    }
+    if (types.front() != ghidra::FlowBlock::t_graph || parent_counts.front() != 0U ||
+        std::ranges::any_of(std::views::iota(std::size_t{1}, encoded_nodes.size()),
+                            [&](std::size_t index) { return parent_counts[index] != 1U; }))
+        throw std::invalid_argument("High-Pcode structured graph is not a single rooted tree");
+
+    // Validate edge ordinals and endpoints before allocating any graph nodes, so malformed cache data cannot leave
+    // partially adopted native children in the Architecture-owned Funcdata.
+    for (std::size_t node_index = 0; node_index < encoded_nodes.size(); ++node_index) {
+        const nlohmann::json& edge_list = encoded_nodes[node_index].at("edges");
+        std::vector<std::vector<bool>> outgoing(children[node_index].size());
+        std::vector<std::vector<bool>> incoming(children[node_index].size());
+        for (const nlohmann::json& edge : edge_list) {
+            const std::uint32_t source = edge.at("source").get<std::uint32_t>();
+            const std::uint32_t target = edge.at("target").get<std::uint32_t>();
+            const std::uint32_t out_index = edge.at("outgoingOrdinal").get<std::uint32_t>();
+            const std::uint32_t in_index = edge.at("incomingOrdinal").get<std::uint32_t>();
+            if (source >= children[node_index].size() || target >= children[node_index].size() ||
+                out_index >= edge_list.size() || in_index >= edge_list.size())
+                throw std::invalid_argument("High-Pcode structured edge references an absent component");
+            outgoing[source].resize(std::max(outgoing[source].size(), static_cast<std::size_t>(out_index + 1U)));
+            incoming[target].resize(std::max(incoming[target].size(), static_cast<std::size_t>(in_index + 1U)));
+            if (outgoing[source][out_index] || incoming[target][in_index])
+                throw std::invalid_argument("High-Pcode structured edges contain duplicate ordinals");
+            outgoing[source][out_index] = true;
+            incoming[target][in_index] = true;
+        }
+        for (const auto* sides : {&outgoing, &incoming}) {
+            for (const auto& side : *sides) {
+                if (std::ranges::find(side, false) != side.end())
+                    throw std::invalid_argument("High-Pcode structured edge ordinals contain a gap");
+            }
+        }
+    }
+
+    ghidra::BlockGraph& root = data.getStructure();
+    if (root.getSize() != 0)
+        throw std::invalid_argument("High-Pcode structured restore requires an empty native structure graph");
+    std::vector<ghidra::FlowBlock*> nodes(encoded_nodes.size(), nullptr);
+    nodes[0] = &root;
+    for (std::size_t index = 1; index < encoded_nodes.size(); ++index) {
+        const nlohmann::json& node = encoded_nodes[index];
+        ghidra::FlowBlock* copied_basic = nullptr;
+        if (types[index] == ghidra::FlowBlock::t_copy)
+            copied_basic = basic_blocks[node.at("basicBlock").get<std::uint32_t>()];
+        nodes[index] = ghidra::BlockGraph::createCachedStructureNode(types[index], copied_basic);
+        nodes[index]->restoreFlags(node.at("flags").get<std::uint32_t>());
+        nodes[index]->restoreIndex(node.at("flowIndex").get<ghidra::int4>());
+    }
+    const nlohmann::json& root_json = encoded_nodes[0];
+    root.restoreFlags(root_json.at("flags").get<std::uint32_t>());
+    root.restoreIndex(root_json.at("flowIndex").get<ghidra::int4>());
+
+    for (std::size_t index = 0; index < encoded_nodes.size(); ++index) {
+        const nlohmann::json& node = encoded_nodes[index];
+        if (types[index] == ghidra::FlowBlock::t_condition) {
+            static_cast<ghidra::BlockCondition*>(nodes[index])->restoreCachedOpcode(
+                static_cast<ghidra::OpCode>(node.at("conditionOpcode").get<std::uint32_t>()));
+        } else if (types[index] == ghidra::FlowBlock::t_goto) {
+            static_cast<ghidra::BlockGoto*>(nodes[index])->restoreCachedGoto(
+                nodes[node.at("gotoTarget").get<std::uint32_t>()], node.at("gotoType").get<std::uint32_t>());
+        } else if (types[index] == ghidra::FlowBlock::t_multigoto) {
+            auto* branch = static_cast<ghidra::BlockMultiGoto*>(nodes[index]);
+            for (const nlohmann::json& target : node.at("gotoTargets"))
+                branch->addEdge(nodes[target.get<std::uint32_t>()]);
+            if (node.at("defaultGoto").get<bool>())
+                branch->setDefaultGoto();
+        } else if (types[index] == ghidra::FlowBlock::t_ifgoto) {
+            static_cast<ghidra::BlockIfGoto*>(nodes[index])->restoreCachedGoto(
+                nodes[node.at("gotoTarget").get<std::uint32_t>()], node.at("gotoType").get<std::uint32_t>());
+        } else if (types[index] == ghidra::FlowBlock::t_whiledo) {
+            const auto read_operation = [&](std::string_view field) -> ghidra::PcodeOp* {
+                const nlohmann::json& reference = node.at(field);
+                return reference.is_null() ? nullptr : operations[reference.get<std::uint32_t>()];
+            };
+            static_cast<ghidra::BlockWhileDo*>(nodes[index])->restoreCachedLoopOperations(
+                read_operation("initializerOperation"), read_operation("iteratorOperation"),
+                read_operation("loopDefinitionOperation"));
+        }
+    }
+
+    std::vector<std::uint8_t> restore_state(nodes.size());
+    const auto restore_node = [&](const auto& self, std::uint32_t index) -> void {
+        if (restore_state[index] == 2U)
+            return;
+        if (restore_state[index] == 1U)
+            throw std::invalid_argument("High-Pcode structured graph contains a cycle in its ownership tree");
+        restore_state[index] = 1U;
+        if (is_graph_type(types[index])) {
+            std::vector<ghidra::FlowBlock*> components;
+            components.reserve(children[index].size());
+            for (const std::uint32_t child : children[index]) {
+                self(self, child);
+                components.push_back(nodes[child]);
+            }
+            std::vector<ghidra::BlockEdgeRestore> edges;
+            const nlohmann::json& edge_list = encoded_nodes[index].at("edges");
+            edges.reserve(edge_list.size());
+            for (const nlohmann::json& edge : edge_list) {
+                edges.push_back(ghidra::BlockEdgeRestore{edge.at("source").get<std::uint32_t>(),
+                                                          edge.at("target").get<std::uint32_t>(),
+                                                          edge.at("outgoingOrdinal").get<std::uint32_t>(),
+                                                          edge.at("incomingOrdinal").get<std::uint32_t>(),
+                                                          edge.at("flags").get<std::uint32_t>()});
+            }
+            auto* graph = dynamic_cast<ghidra::BlockGraph*>(nodes[index]);
+            if (graph == nullptr)
+                throw ghidra::LowlevelError("Portable structured graph node has an invalid native type");
+            graph->restoreCachedStructure(components, edges,
+                                          encoded_nodes[index].at("flowIndex").get<ghidra::int4>(),
+                                          encoded_nodes[index].at("flags").get<std::uint32_t>());
+        }
+        restore_state[index] = 2U;
+    };
+    restore_node(restore_node, 0U);
+}
+
+/// Rebuilds a portable datatype value with fresh Architecture-owned references.
+/// @param descriptor Pointer-free datatype description emitted by `encode_portable_datatype`.
+/// @param architecture Importing Architecture that owns the reconstructed type factory and spaces.
+/// @param context Provider metadata used to resolve named types absent from the native core types.
+/// @param type_cache Per-Architecture cache shared by ordinary provider type construction.
+/// @param pointer_size Architecture pointer width in bytes.
+/// @param declarations Receives source declarations for named provider datatypes.
+/// @param depth Current recursive dependency depth, bounded to prevent pathological input.
+/// @return Fresh Architecture-owned Datatype matching the portable description, or null for JSON null.
+static ghidra::Datatype* decode_portable_datatype(
+    const nlohmann::json& descriptor, ghidra::Architecture* architecture, const ProviderContext& context,
+    std::map<std::string, ghidra::Datatype*>& type_cache, std::uint32_t pointer_size,
+    std::vector<std::string>* declarations, std::uint32_t depth = 0U);
+
+/// Resolves a unique native p-code enum name instead of the printer mnemonic, which is not one-to-one.
+/// @param encoded_opcode Stable operation name stored in the portable graph.
+/// @return The importing build's corresponding native opcode.
+/// @throws std::invalid_argument when the name is unknown, blank, or not canonical.
+[[nodiscard]] static ghidra::OpCode parse_portable_opcode(const nlohmann::json& encoded_opcode) {
+    if (!encoded_opcode.is_string())
+        throw std::invalid_argument("High-Pcode cache opcode must be a stable name");
+    const std::string name = encoded_opcode.get<std::string>();
+    const ghidra::OpCode opcode = ghidra::get_opcode(name);
+    if (opcode <= 0 || opcode >= ghidra::CPUI_MAX || name != ghidra::get_opname(opcode))
+        throw std::invalid_argument("High-Pcode cache references an unknown or non-canonical opcode");
+    return opcode;
+}
+
+/// Reconstructs a complete native High-Pcode graph from validated cache-local IDs in a fresh Architecture.
+/// @param data Empty root Funcdata already configured with its original provider prototype and symbols.
+/// @param architecture Importing Architecture that owns all newly resolved pointers and types.
+/// @param graph Versioned portable graph object parsed from JSON and checked by its canonical digest.
+/// @param resolve_function Creates or returns a fresh function object for a stable target address.
+/// @param context Providers used to resolve any named data-types referenced by graph values.
+/// @param type_cache Per-Architecture provider type cache used by the normal decompiler frontend.
+/// @param pointer_size Architecture pointer width in bytes.
+/// @param declarations Receives source declarations required by resolved provider types.
+/// @param body_ranges Exact half-open code regions captured with the cache identity.
+/// @throws std::invalid_argument when graph IDs, types, spaces, opcodes, or references are invalid.
+/// @throws LowlevelError when native graph ownership or linking invariants reject a record.
+static void restore_portable_high_pcode_graph(
+    ghidra::Funcdata& data, ghidra::Architecture* architecture, const nlohmann::json& graph,
+    const std::function<ghidra::Funcdata*(const ghidra::Address&)>& resolve_function,
+    const ProviderContext& context, std::map<std::string, ghidra::Datatype*>& type_cache,
+    std::uint32_t pointer_size, std::vector<std::string>* declarations,
+    const std::vector<FunctionCodeRange>& body_ranges) {
+    // Preserve the native restoration phase in unexpected LowlevelError diagnostics; the serialized DTO itself stays
+    // pointer-free and contains no exception or architecture state.
+    std::string restore_stage = "validating graph header";
+    try {
+    if (!graph.is_object() || graph.at("schema").get<std::string>() != "recode.decompiler.high_pcode_graph" ||
+        graph.at("version").get<std::uint32_t>() != high_pcode_cache_graph_version)
+        throw std::invalid_argument("High-Pcode cache graph schema or version is unsupported");
+
+    const nlohmann::json& encoded_blocks = graph.at("blocks");
+    const nlohmann::json& encoded_operations = graph.at("operations");
+    const nlohmann::json& encoded_varnodes = graph.at("varnodes");
+    const nlohmann::json& encoded_high_variables = graph.at("highVariables");
+    const nlohmann::json& encoded_edges = graph.at("edges");
+    if (!encoded_blocks.is_array() || encoded_blocks.empty() || encoded_blocks.size() > 1'000'000U ||
+        !encoded_operations.is_array() || encoded_operations.size() > 4'000'000U ||
+        !encoded_varnodes.is_array() || encoded_varnodes.size() > 8'000'000U ||
+        !encoded_high_variables.is_array() || encoded_high_variables.size() > encoded_varnodes.size() ||
+        !encoded_edges.is_array() || encoded_edges.size() > 8'000'000U) {
+        throw std::invalid_argument("High-Pcode cache graph has invalid or excessive record counts");
+    }
+
+    ghidra::BlockGraph& basic_blocks = data.getBasicBlocks();
+    if (basic_blocks.getSize() != 0)
+        throw std::invalid_argument("High-Pcode cache import requires an empty root Funcdata graph");
+    restore_stage = "restoring basic blocks and CFG edges";
+    std::vector<ghidra::BlockBasic*> blocks;
+    blocks.reserve(encoded_blocks.size());
+    for (std::size_t index = 0; index < encoded_blocks.size(); ++index) {
+        const nlohmann::json& record = encoded_blocks[index];
+        if (!record.is_object() || record.at("id").get<std::uint32_t>() != index)
+            throw std::invalid_argument("High-Pcode cache block IDs must be dense and ordered");
+        ghidra::BlockBasic* block = basic_blocks.newBlockBasic(&data);
+        block->restoreFlags(record.at("flags").get<std::uint32_t>());
+        block->restoreIndex(record.at("flowIndex").get<ghidra::int4>());
+        const nlohmann::json& ranges = record.at("ranges");
+        if (!ranges.is_array() || ranges.size() > 1'000'000U)
+            throw std::invalid_argument("High-Pcode cache block ranges must be a bounded array");
+        for (std::size_t range_index = 0; range_index < ranges.size(); ++range_index) {
+            const nlohmann::json& range = ranges[range_index];
+            const std::string range_path = "portableGraph.blocks[" + std::to_string(index) + "].ranges[" +
+                                           std::to_string(range_index) + "]";
+            const std::string space_name = range.at("space").get<std::string>();
+            ghidra::AddrSpace* space = architecture->getSpaceByName(space_name);
+            const std::uint64_t first = parse_json_address(range.at("first"), range_path + ".first");
+            const std::uint64_t last = parse_json_address(range.at("last"), range_path + ".last");
+            if (space == nullptr || last < first || last > space->getHighest())
+                throw std::invalid_argument("High-Pcode cache block range has invalid address-space bounds");
+            block->restoreCoverRange(ghidra::Range(space, first, last));
+        }
+        blocks.push_back(block);
+    }
+
+    std::vector<ghidra::BlockEdgeRestore> edges;
+    edges.reserve(encoded_edges.size());
+    for (std::size_t index = 0; index < encoded_edges.size(); ++index) {
+        const nlohmann::json& record = encoded_edges[index];
+        if (!record.is_object())
+            throw std::invalid_argument("High-Pcode cache edge record must be an object");
+        edges.push_back(ghidra::BlockEdgeRestore{record.at("source").get<std::uint32_t>(),
+                                                  record.at("target").get<std::uint32_t>(),
+                                                  record.at("outgoingOrdinal").get<std::uint32_t>(),
+                                                  record.at("incomingOrdinal").get<std::uint32_t>(),
+                                                  record.at("flags").get<std::uint32_t>()});
+    }
+    basic_blocks.restoreEdges(edges);
+    const std::uint32_t start_block = graph.at("startBlock").get<std::uint32_t>();
+    if (start_block >= blocks.size())
+        throw std::invalid_argument("High-Pcode cache start block is outside the graph");
+    basic_blocks.setStartBlock(blocks[start_block]);
+    basic_blocks.restoreFlags(graph.at("blockGraphFlags").get<std::uint32_t>());
+    for (std::size_t index = 0; index < blocks.size(); ++index)
+        blocks[index]->restoreFlags(encoded_blocks[index].at("flags").get<std::uint32_t>());
+
+    restore_stage = "creating Pcode operations";
+    std::vector<ghidra::PcodeOp*> operations;
+    std::vector<ghidra::OpCode> operation_codes;
+    operations.reserve(encoded_operations.size());
+    operation_codes.reserve(encoded_operations.size());
+    for (std::size_t index = 0; index < encoded_operations.size(); ++index) {
+        const nlohmann::json& record = encoded_operations[index];
+        if (!record.is_object() || record.at("id").get<std::uint32_t>() != index)
+            throw std::invalid_argument("High-Pcode cache operation IDs must be dense and ordered");
+        const ghidra::OpCode opcode = parse_portable_opcode(record.at("opcode"));
+        const std::uint32_t block_id = record.at("block").get<std::uint32_t>();
+        if (block_id >= blocks.size())
+            throw std::invalid_argument("High-Pcode cache operation references an invalid basic block");
+        const nlohmann::json& inputs = record.at("inputs");
+        if (!inputs.is_array() || inputs.size() > 4096U)
+            throw std::invalid_argument("High-Pcode cache operation has an invalid input list");
+        const ghidra::Address address =
+            parse_graph_address(record.at("address"), architecture,
+                                "portableGraph.operations[" + std::to_string(index) + "].address");
+        const std::uint64_t time = parse_json_address(record.at("time"),
+                                                      "portableGraph.operations[" + std::to_string(index) + "].time");
+        ghidra::PcodeOp* operation = data.newOp(static_cast<ghidra::int4>(inputs.size()),
+                                                ghidra::SeqNum(address, static_cast<ghidra::uintm>(time)));
+        data.opSetOpcode(operation, opcode);
+        operations.push_back(operation);
+        operation_codes.push_back(opcode);
+    }
+
+    restore_stage = "restoring call specifications";
+    std::map<std::uint32_t, ghidra::FuncCallSpecs*> call_specs_by_operation;
+    for (std::size_t index = 0; index < encoded_operations.size(); ++index) {
+        const nlohmann::json& record = encoded_operations[index];
+        const ghidra::OpCode opcode = operation_codes[index];
+        if (opcode != ghidra::CPUI_CALL && opcode != ghidra::CPUI_CALLIND) {
+            continue;
+        }
+        ghidra::Address target;
+        const nlohmann::json& target_json = record.at("callTarget");
+        if (!target_json.is_null())
+            target = parse_graph_address(target_json, architecture,
+                                         "portableGraph.operations[" + std::to_string(index) + "].callTarget");
+        auto specs = std::make_unique<ghidra::FuncCallSpecs>(operations[index], target);
+        if (!target.isInvalid()) {
+            ghidra::Funcdata* callee = resolve_function(target);
+            if (callee == nullptr)
+                throw std::invalid_argument("High-Pcode cache could not resolve a call target in the importing session");
+            specs->setFuncdata(callee);
+            specs->copy(callee->getFuncProto());
+        }
+        ghidra::FuncCallSpecs* const native_specs = specs.get();
+        data.addCachedCallSpecs(native_specs);
+        call_specs_by_operation.emplace(static_cast<std::uint32_t>(index), specs.release());
+    }
+
+    /// Keeps a pointer into the immutable JSON document beside its cache-local identity and native ordering fact.
+    /// The pointer is only an import-time view and is never copied into the serialized graph or retained after import.
+    struct VarnodeRestoreRecord final {
+        /// Non-owning reference to this record in the JSON document for the duration of graph materialization.
+        const nlohmann::json* json{};
+        /// Dense cache-local ID used by operation operands and high-variable membership references.
+        std::uint32_t id{};
+        /// Original Varnode creation ordinal used to reproduce native ordering without storing a pointer.
+        std::uint32_t creation_index{};
+    };
+    std::vector<VarnodeRestoreRecord> varnode_records;
+    varnode_records.reserve(encoded_varnodes.size());
+    for (std::size_t index = 0; index < encoded_varnodes.size(); ++index) {
+        const nlohmann::json& record = encoded_varnodes[index];
+        if (!record.is_object() || record.at("id").get<std::uint32_t>() != index)
+            throw std::invalid_argument("High-Pcode cache Varnode IDs must be dense and ordered");
+        varnode_records.push_back(VarnodeRestoreRecord{&record, static_cast<std::uint32_t>(index),
+                                                        record.at("creationIndex").get<std::uint32_t>()});
+    }
+    std::ranges::sort(varnode_records, {}, &VarnodeRestoreRecord::creation_index);
+    for (std::size_t index = 1; index < varnode_records.size(); ++index) {
+        if (varnode_records[index - 1U].creation_index == varnode_records[index].creation_index)
+            throw std::invalid_argument("High-Pcode cache Varnode creation ordinals must be unique");
+    }
+
+    restore_stage = "creating Varnodes and resolving their types";
+    std::vector<ghidra::Varnode*> varnodes(encoded_varnodes.size(), nullptr);
+    std::vector<std::pair<ghidra::Varnode*, std::uint32_t>> high_memberships;
+    high_memberships.reserve(encoded_varnodes.size());
+    std::vector<ghidra::Varnode*> untyped_varnodes;
+    untyped_varnodes.reserve(encoded_varnodes.size());
+    for (const VarnodeRestoreRecord& restore_record : varnode_records) {
+        const nlohmann::json& record = *restore_record.json;
+        const std::string kind = record.at("kind").get<std::string>();
+        const std::uint32_t size = record.at("size").get<std::uint32_t>();
+        if (size == 0U || size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+            throw std::invalid_argument("High-Pcode cache Varnode size is invalid");
+        ghidra::Datatype* type = nullptr;
+        const std::string type_name = record.at("type").get<std::string>();
+        const nlohmann::json& datatype_descriptor = record.at("datatype");
+        type = decode_portable_datatype(datatype_descriptor, architecture, context, type_cache, pointer_size,
+                                        declarations);
+        if ((type == nullptr && !type_name.empty()) ||
+            (type != nullptr && type->getName() != type_name))
+            throw std::invalid_argument("High-Pcode cache Varnode datatype does not match its display name");
+        const bool has_recorded_type = type != nullptr;
+
+        ghidra::Varnode* varnode = nullptr;
+        if (kind == "iop") {
+            const std::uint32_t operation_id = record.at("operation").get<std::uint32_t>();
+            if (operation_id >= operations.size())
+                throw std::invalid_argument("High-Pcode cache IOP annotation references an invalid operation");
+            varnode = data.newVarnodeIop(operations[operation_id]);
+        } else if (kind == "fspec") {
+            const std::uint32_t operation_id = record.at("operation").get<std::uint32_t>();
+            const auto specs = call_specs_by_operation.find(operation_id);
+            if (specs == call_specs_by_operation.end())
+                throw std::invalid_argument("High-Pcode cache FSPEC annotation references a non-call operation");
+            varnode = data.newVarnodeCallSpecs(specs->second);
+        } else if (kind == "space") {
+            const std::string space_name = record.at("space").get<std::string>();
+            ghidra::AddrSpace* space = architecture->getSpaceByName(space_name);
+            if (space == nullptr)
+                throw std::invalid_argument("High-Pcode cache address-space selector names an unknown space");
+            varnode = data.newVarnodeSpace(space);
+        } else if (kind == "codeReference") {
+            const ghidra::Address target = parse_graph_address(
+                record.at("address"), architecture,
+                "portableGraph.varnodes[" + std::to_string(restore_record.id) + "].address");
+            varnode = data.newCodeRef(target);
+        } else if (kind == "constant" || kind == "storage") {
+            const std::string space_name = record.at("space").get<std::string>();
+            ghidra::AddrSpace* space = architecture->getSpaceByName(space_name);
+            const std::uint64_t offset = parse_json_address(
+                record.at("offset"), "portableGraph.varnodes[" + std::to_string(restore_record.id) + "].offset");
+            if (space == nullptr || offset > space->getHighest())
+                throw std::invalid_argument("High-Pcode cache Varnode names an unknown or out-of-range space");
+            if (kind == "constant") {
+                varnode = data.newConstant(static_cast<ghidra::int4>(size), offset);
+            } else {
+                varnode = data.newVarnode(static_cast<ghidra::int4>(size), ghidra::Address(space, offset), type);
+            }
+        } else {
+            throw std::invalid_argument("High-Pcode cache Varnode kind is unsupported");
+        }
+        if (varnode == nullptr)
+            throw ghidra::LowlevelError("Native Varnode construction returned null");
+        if (!has_recorded_type)
+            untyped_varnodes.push_back(varnode);
+        else if (kind != "iop" && kind != "fspec" && kind != "space" && type != varnode->getType())
+            varnode->updateType(type, false, true);
+        varnodes[restore_record.id] = varnode;
+        if (!record.at("highVariable").is_null())
+            high_memberships.emplace_back(varnode, record.at("highVariable").get<std::uint32_t>());
+    }
+
+    for (const VarnodeRestoreRecord& restore_record : varnode_records) {
+        const nlohmann::json& record = *restore_record.json;
+        const std::uint32_t flags = record.at("flags").get<std::uint32_t>();
+        if ((flags & ghidra::Varnode::input) != 0U) {
+            ghidra::Varnode* input = data.setInputVarnode(varnodes[restore_record.id]);
+            if (input != varnodes[restore_record.id])
+                throw std::invalid_argument("High-Pcode cache input Varnode overlaps a different restored value");
+        }
+    }
+
+    restore_stage = "linking operation operands and outputs";
+    for (std::size_t operation_id = 0; operation_id < encoded_operations.size(); ++operation_id) {
+        const nlohmann::json& record = encoded_operations[operation_id];
+        ghidra::PcodeOp* operation = operations[operation_id];
+        const nlohmann::json& output = record.at("output");
+        if (!output.is_null()) {
+            const std::uint32_t output_id = output.get<std::uint32_t>();
+            if (output_id >= varnodes.size())
+                throw std::invalid_argument("High-Pcode cache operation has an invalid output Varnode ID");
+            data.opSetOutput(operation, varnodes[output_id]);
+            if (operation->getOut() != varnodes[output_id])
+                throw std::invalid_argument("High-Pcode cache output Varnode conflicts with an existing definition");
+        }
+        const nlohmann::json& inputs = record.at("inputs");
+        for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
+            const std::uint32_t input_id = inputs[slot].get<std::uint32_t>();
+            if (input_id >= varnodes.size())
+                throw std::invalid_argument("High-Pcode cache operation has an invalid input Varnode ID");
+            data.opSetInput(operation, varnodes[input_id], static_cast<ghidra::int4>(slot));
+            if (operation->getIn(static_cast<ghidra::int4>(slot)) != varnodes[input_id])
+                throw std::invalid_argument("High-Pcode cache input Varnode requires a non-portable duplicate");
+        }
+        const std::uint32_t block_id = record.at("block").get<std::uint32_t>();
+        const nlohmann::json& block_operations = encoded_blocks[block_id].at("operations");
+        if (!block_operations.is_array() ||
+            std::ranges::count_if(block_operations, [operation_id](const nlohmann::json& item) {
+                return item.is_number_unsigned() && item.get<std::uint32_t>() == operation_id;
+            }) != 1) {
+            throw std::invalid_argument("High-Pcode cache operation membership is inconsistent with its block");
+        }
+        data.opInsertEnd(operation, blocks[block_id]);
+        data.restoreCachedOperationState(operation, record.at("flags").get<std::uint32_t>(),
+                                         record.at("additionalFlags").get<std::uint32_t>(),
+                                         parse_json_address(record.at("order"), "portableGraph.operations.order"));
+    }
+
+    for (const nlohmann::json& block_record : encoded_blocks) {
+        const nlohmann::json& block_operations = block_record.at("operations");
+        if (!block_operations.is_array())
+            throw std::invalid_argument("High-Pcode cache block operation list must be an array");
+        for (const nlohmann::json& operation_id_json : block_operations) {
+            const std::uint32_t operation_id = operation_id_json.get<std::uint32_t>();
+            if (operation_id >= encoded_operations.size() ||
+                encoded_operations[operation_id].at("block").get<std::uint32_t>() !=
+                    block_record.at("id").get<std::uint32_t>()) {
+                throw std::invalid_argument("High-Pcode cache block lists an operation owned by another block");
+            }
+        }
+    }
+
+    for (const VarnodeRestoreRecord& restore_record : varnode_records) {
+        const nlohmann::json& record = *restore_record.json;
+        data.restoreCachedVarnodeState(varnodes[restore_record.id], record.at("flags").get<std::uint32_t>(),
+                                       record.at("additionalFlags").get<std::uint16_t>(),
+                                       record.at("mergeGroup").get<std::int16_t>(),
+                                       parse_json_address(record.at("consumeMask"), "portableGraph.varnodes.consumeMask"),
+                                       parse_json_address(record.at("nonzeroMask"), "portableGraph.varnodes.nonzeroMask"),
+                                       restore_record.creation_index);
+    }
+    restore_stage = "reconstructing HighVariable groups";
+    data.setHighLevel();
+    // Bind persistent provider symbols before coalescing cached HighVariables so symbol discovery cannot split a
+    // restored SSA group while rebuilding the importing Architecture's Scope mappings.
+    data.mapGlobals();
+    data.restoreCachedHighVariableGroups(high_memberships);
+    // HighVariable creation requires a temporary concrete type; restore intentional null types after partitioning.
+    for (ghidra::Varnode* varnode : untyped_varnodes)
+        varnode->updateType(nullptr);
+    // High-level assignment marks Varnodes dirty while creating native groups, so restore serialized stable flags last.
+    for (const VarnodeRestoreRecord& restore_record : varnode_records) {
+        const nlohmann::json& record = *restore_record.json;
+        data.restoreCachedVarnodeState(varnodes[restore_record.id], record.at("flags").get<std::uint32_t>(),
+                                       record.at("additionalFlags").get<std::uint16_t>(),
+                                       record.at("mergeGroup").get<std::int16_t>(),
+                                       parse_json_address(record.at("consumeMask"), "portableGraph.varnodes.consumeMask"),
+                                       parse_json_address(record.at("nonzeroMask"), "portableGraph.varnodes.nonzeroMask"),
+                                       restore_record.creation_index);
+    }
+
+    restore_stage = "restoring HighVariable type state";
+    std::vector<ghidra::Datatype*> high_variable_types(encoded_high_variables.size(), nullptr);
+    std::vector<bool> high_variable_type_finalized(encoded_high_variables.size());
+    for (std::size_t index = 0; index < encoded_high_variables.size(); ++index) {
+        const nlohmann::json& record = encoded_high_variables[index];
+        if (!record.is_object() || record.at("id").get<std::uint32_t>() != index)
+            throw std::invalid_argument("High-Pcode cache HighVariable IDs must be dense and ordered");
+        const std::string type_name = record.at("type").get<std::string>();
+        const std::uint32_t type_size = record.at("size").get<std::uint32_t>();
+        const bool has_type = record.at("hasType").get<bool>();
+        const nlohmann::json& datatype_descriptor = record.at("datatype");
+        const nlohmann::json& type_varnode_json = record.at("typeVarnode");
+        if (!has_type) {
+            if (!type_name.empty())
+                throw std::invalid_argument("High-Pcode cache has a name for an absent HighVariable type");
+            if (type_size != 0U)
+                throw std::invalid_argument("High-Pcode cache has a size for an absent HighVariable type");
+            if (!datatype_descriptor.is_null())
+                throw std::invalid_argument("High-Pcode cache has a datatype descriptor for an absent HighVariable type");
+            if (!type_varnode_json.is_null())
+                throw std::invalid_argument("High-Pcode cache has a member reference for an absent HighVariable type");
+        } else {
+            if (type_size == 0U || type_size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+                throw std::invalid_argument("High-Pcode cache HighVariable type has an invalid size");
+            ghidra::Datatype* type = nullptr;
+            if (!type_varnode_json.is_null()) {
+                const std::uint32_t type_varnode_id = type_varnode_json.get<std::uint32_t>();
+                if (type_varnode_id >= varnodes.size() || varnodes[type_varnode_id] == nullptr ||
+                    encoded_varnodes[type_varnode_id].at("highVariable").get<std::uint32_t>() != index) {
+                    throw std::invalid_argument("High-Pcode cache HighVariable type references an invalid member");
+                }
+                type = varnodes[type_varnode_id]->getType();
+                // A member can have had its annotation cleared by the native HighVariable builder. Its complete
+                // descriptor remains the authority for the derived type in that case.
+            }
+            type = decode_portable_datatype(datatype_descriptor, architecture, context, type_cache, pointer_size,
+                                            declarations);
+            if (type == nullptr || type->getName() != type_name ||
+                type->getSize() != static_cast<ghidra::int4>(type_size) ||
+                static_cast<std::uint32_t>(type->getMetatype()) != record.at("metatype").get<std::uint32_t>())
+                throw std::invalid_argument("High-Pcode cache HighVariable datatype does not match its descriptor");
+            high_variable_types[index] = type;
+        }
+        high_variable_type_finalized[index] = record.at("typeFinalized").get<bool>();
+    }
+    std::vector<ghidra::Funcdata::CachedHighVariableType> high_variable_type_restores;
+    std::vector<bool> high_variable_type_seen(encoded_high_variables.size());
+    for (const auto& [varnode, group_id] : high_memberships) {
+        if (group_id >= encoded_high_variables.size())
+            throw std::invalid_argument("High-Pcode cache Varnode references an invalid HighVariable ID");
+        if (high_variable_type_seen[group_id])
+            continue;
+        high_variable_type_seen[group_id] = true;
+        high_variable_type_restores.push_back(ghidra::Funcdata::CachedHighVariableType{
+            varnode, high_variable_types[group_id], high_variable_type_finalized[group_id]});
+    }
+    if (std::ranges::find(high_variable_type_seen, false) != high_variable_type_seen.end())
+        throw std::invalid_argument("High-Pcode cache includes an unreferenced HighVariable type record");
+    data.restoreCachedHighVariableTypes(high_variable_type_restores);
+
+    restore_stage = "restoring processed flow bounds and structured control flow";
+    const ghidra::Address flow_start = parse_graph_address(graph.at("flowStart"), architecture,
+                                                           "portableGraph.flowStart");
+    const ghidra::Address flow_end = parse_graph_address(graph.at("flowEnd"), architecture,
+                                                         "portableGraph.flowEnd");
+    std::vector<ghidra::FlowRange> native_body_ranges;
+    native_body_ranges.reserve(body_ranges.size());
+    for (const FunctionCodeRange& range : body_ranges) {
+        if (range.end_exclusive <= range.start)
+            throw std::invalid_argument("High-Pcode cache function contains an empty body range");
+        ghidra::AddrSpace* code_space = architecture->getSpaceByName(flow_start.getSpace()->getName());
+        const std::uint64_t last = range.end_exclusive - 1U;
+        if (code_space == nullptr || last > code_space->getHighest())
+            throw std::invalid_argument("High-Pcode cache function body range exceeds its code space");
+        native_body_ranges.push_back(
+            ghidra::FlowRange{ghidra::Address(code_space, range.start), ghidra::Address(code_space, range.end_exclusive)});
+    }
+    const nlohmann::json& state_json = graph.at("functionState");
+    if (!state_json.is_object())
+        throw std::invalid_argument("High-Pcode cache function state must be an object");
+    const ghidra::Funcdata::CachedFunctionState function_state{
+        .blocks_unreachable = state_json.at("blocksUnreachable").get<bool>(),
+        .blocks_generated = state_json.at("blocksGenerated").get<bool>(),
+        .processing_started = state_json.at("processingStarted").get<bool>(),
+        .processing_complete = state_json.at("processingComplete").get<bool>(),
+        .type_recovery_on = state_json.at("typeRecoveryOn").get<bool>(),
+        .type_recovery_started = state_json.at("typeRecoveryStarted").get<bool>(),
+        .no_code = state_json.at("noCode").get<bool>(),
+        .jump_table_recovery_on = state_json.at("jumpTableRecoveryOn").get<bool>(),
+        .jump_table_recovery_disabled = state_json.at("jumpTableRecoveryDisabled").get<bool>(),
+        .unimplemented_present = state_json.at("unimplementedPresent").get<bool>(),
+        .bad_data_present = state_json.at("badDataPresent").get<bool>(),
+        .double_precision_on = state_json.at("doublePrecisionOn").get<bool>(),
+        .type_recovery_exceeded = state_json.at("typeRecoveryExceeded").get<bool>(),
+        .normalization_on = state_json.at("normalizationOn").get<bool>()};
+    data.markCachedGraphProcessed(graph.at("highLevelIndex").get<std::uint32_t>(),
+                                  graph.at("castPhaseIndex").get<std::uint32_t>(),
+                                  graph.at("cleanUpIndex").get<std::uint32_t>(),
+                                  graph.at("nextVarnodeCreationIndex").get<std::uint32_t>(),
+                                  function_state,
+                                  flow_start, flow_end, native_body_ranges);
+    restore_portable_structured_flow(data, graph.at("structure"), blocks, operations);
+    } catch (const ghidra::LowlevelError& error) {
+        throw ghidra::LowlevelError("Portable High-Pcode import failed while " + restore_stage + ": " + error.explain);
+    }
+}
+
+/// Parses and validates the stable JSON envelope before graph restoration allocates native objects.
+/// @param encoded_json Serialized cache envelope, limited to the versioned maximum byte count.
+/// @return Validated function identity, original prototype, architecture identity, and portable graph snapshot.
+/// @throws std::invalid_argument if the JSON syntax, schema, version, field types, or ranges are invalid.
+/// @throws std::length_error if the input exceeds the supported JSON payload size.
+[[nodiscard]] static HighPcodeCacheJsonPayload parse_high_pcode_cache_json(std::string_view encoded_json) {
+    if (encoded_json.size() > high_pcode_cache_json_max_bytes)
+        throw std::length_error("High-Pcode cache JSON exceeds the 64 MiB payload limit");
+
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(encoded_json.begin(), encoded_json.end());
+    } catch (const nlohmann::json::exception& error) {
+        throw std::invalid_argument("High-Pcode cache JSON is malformed: " + std::string{error.what()});
+    }
+    if (!root.is_object())
+        throw std::invalid_argument("High-Pcode cache JSON root must be an object");
+
+    try {
+        if (root.at("schema").get<std::string>() != high_pcode_cache_json_schema)
+            throw std::invalid_argument("High-Pcode cache JSON schema is not supported");
+        if (root.at("version").get<std::uint32_t>() != high_pcode_cache_json_version)
+            throw std::invalid_argument("High-Pcode cache JSON version is not supported");
+
+        const nlohmann::json& function_json = root.at("function");
+        if (!function_json.is_object())
+            throw std::invalid_argument("High-Pcode cache JSON function field must be an object");
+
+        HighPcodeCacheJsonPayload payload;
+        payload.function.name = function_json.at("name").get<std::string>();
+        payload.function.entry = parse_json_address(function_json.at("entry"), "function.entry");
+        payload.function.end = parse_json_address(function_json.at("end"), "function.end");
+        if (payload.function.name.empty() || payload.function.end <= payload.function.entry)
+            throw std::invalid_argument("High-Pcode cache JSON function identity is invalid");
+
+        const nlohmann::json& body_ranges = function_json.at("bodyRanges");
+        if (!body_ranges.is_array())
+            throw std::invalid_argument("High-Pcode cache JSON bodyRanges field must be an array");
+        payload.function.body_ranges.reserve(body_ranges.size());
+        for (std::size_t index = 0; index < body_ranges.size(); ++index) {
+            const nlohmann::json& range_json = body_ranges[index];
+            if (!range_json.is_object())
+                throw std::invalid_argument("High-Pcode cache JSON body range must be an object");
+            const std::string range_path = "function.bodyRanges[" + std::to_string(index) + "]";
+            FunctionCodeRange range;
+            range.start = parse_json_address(range_json.at("start"), range_path + ".start");
+            range.end_exclusive = parse_json_address(range_json.at("endExclusive"), range_path + ".endExclusive");
+            if (range.end_exclusive <= range.start)
+                throw std::invalid_argument("High-Pcode cache JSON body range must be non-empty");
+            payload.function.body_ranges.push_back(range);
+        }
+
+        const nlohmann::json& instruction_starts = function_json.at("instructionStarts");
+        if (!instruction_starts.is_array())
+            throw std::invalid_argument("High-Pcode cache JSON instructionStarts field must be an array");
+        payload.function.instruction_starts.reserve(instruction_starts.size());
+        for (std::size_t index = 0; index < instruction_starts.size(); ++index) {
+            payload.function.instruction_starts.push_back(parse_json_address(
+                instruction_starts[index], "function.instructionStarts[" + std::to_string(index) + "]"));
+        }
+
+        payload.architecture_fingerprint = root.at("architectureFingerprint").get<std::string>();
+        if (payload.architecture_fingerprint.size() != 64U)
+            throw std::invalid_argument("High-Pcode cache JSON architecture fingerprint is invalid");
+        payload.portable_graph = root.at("portableGraph");
+        if (!payload.portable_graph.is_object())
+            throw std::invalid_argument("High-Pcode cache JSON portableGraph field must be an object");
+        payload.portable_graph_digest = root.at("portableGraphDigest").get<std::string>();
+        if (payload.portable_graph_digest.size() != 64U ||
+            recode::core::hypothesis_digest_hex(payload.portable_graph.dump()) != payload.portable_graph_digest) {
+            throw std::invalid_argument("High-Pcode cache JSON portable graph digest does not match its contents");
+        }
+        payload.root_prototype = parse_provider_prototype(root.at("rootPrototype"));
+        return payload;
+    } catch (const nlohmann::json::exception& error) {
+        throw std::invalid_argument("High-Pcode cache JSON has an invalid field: " + std::string{error.what()});
+    }
+}
 
 /// Summarizes visible warning and error comments in generated C source.
 struct OutputDiagnosticCommentCounts final {
@@ -2770,6 +4210,111 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
     return apply_type_display_format(types, result, description.display_format);
 }
 
+/// Rebuilds one portable datatype value through the importing Architecture's TypeFactory.
+/// @param descriptor Pointer-free object emitted by `encode_portable_datatype`, or JSON null.
+/// @param architecture Architecture that owns every datatype returned by this function.
+/// @param context Provider metadata used when a named type is not part of the native architecture core.
+/// @param type_cache Per-Architecture provider type cache, shared with prototype construction.
+/// @param pointer_size Architecture pointer width used by provider type resolution.
+/// @param declarations Receives any named provider declarations needed by the generated C source.
+/// @param depth Current dependency nesting depth; recursive anonymous shapes are limited to 64 levels.
+/// @return Fresh Architecture-owned datatype equivalent to the serialized value, or null for JSON null.
+/// @throws std::invalid_argument when a shape, metatype, type name, or address space cannot be restored safely.
+/// @throws std::length_error when the type dependency tree exceeds its nesting bound.
+static ghidra::Datatype* decode_portable_datatype(
+    const nlohmann::json& descriptor, ghidra::Architecture* architecture, const ProviderContext& context,
+    std::map<std::string, ghidra::Datatype*>& type_cache, std::uint32_t pointer_size,
+    std::vector<std::string>* declarations, std::uint32_t depth) {
+    if (descriptor.is_null())
+        return nullptr;
+    if (!descriptor.is_object())
+        throw std::invalid_argument("High-Pcode cache datatype descriptor must be an object or null");
+    if (depth > 64U)
+        throw std::length_error("High-Pcode cache datatype dependency exceeds its nesting limit");
+
+    const std::string kind = descriptor.at("kind").get<std::string>();
+    const std::string name = descriptor.at("name").get<std::string>();
+    const std::uint32_t size = descriptor.at("size").get<std::uint32_t>();
+    const std::uint32_t metatype_value = descriptor.at("metatype").get<std::uint32_t>();
+    if (size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()) ||
+        metatype_value > ghidra::TYPE_VOID)
+        throw std::invalid_argument("High-Pcode cache datatype descriptor has an invalid size or metatype");
+
+    ghidra::Datatype* type = nullptr;
+    if (kind == "named") {
+        if (name.empty())
+            throw std::invalid_argument("High-Pcode cache named datatype has an empty name");
+        type = architecture->types->findByName(name);
+        if (type == nullptr) {
+            try {
+                type = resolve_provider_type(context, architecture->types, name, type_cache, pointer_size, declarations);
+            } catch (const std::exception&) {
+                type = nullptr;
+            }
+        }
+    } else if (kind == "base") {
+        if (!name.empty() || size == 0U)
+            throw std::invalid_argument("High-Pcode cache anonymous base datatype has invalid identity");
+        const auto metatype = static_cast<ghidra::type_metatype>(metatype_value);
+        if (metatype != ghidra::TYPE_INT && metatype != ghidra::TYPE_UINT && metatype != ghidra::TYPE_UNKNOWN &&
+            metatype != ghidra::TYPE_BOOL && metatype != ghidra::TYPE_FLOAT)
+            throw std::invalid_argument("High-Pcode cache anonymous base datatype uses a non-base metatype");
+        type = architecture->types->getBase(static_cast<ghidra::int4>(size), metatype);
+    } else if (kind == "pointer") {
+        if (!name.empty() || size == 0U)
+            throw std::invalid_argument("High-Pcode cache anonymous pointer has invalid identity");
+        ghidra::Datatype* target = decode_portable_datatype(descriptor.at("target"), architecture, context, type_cache,
+                                                            pointer_size, declarations, depth + 1U);
+        if (target == nullptr)
+            throw std::invalid_argument("High-Pcode cache pointer has no pointed-to datatype");
+        const std::uint32_t word_size = descriptor.at("wordSize").get<std::uint32_t>();
+        if (word_size == 0U || word_size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+            throw std::invalid_argument("High-Pcode cache pointer has an invalid addressable-unit size");
+        const nlohmann::json& space_json = descriptor.at("space");
+        if (space_json.is_null()) {
+            type = architecture->types->getTypePointer(static_cast<ghidra::int4>(size), target, word_size);
+        } else {
+            const std::string space_name = space_json.get<std::string>();
+            ghidra::AddrSpace* space = architecture->getSpaceByName(space_name);
+            if (space == nullptr || space->getWordSize() != word_size || space->getAddrSize() != size)
+                throw std::invalid_argument("High-Pcode cache pointer names an incompatible address space");
+            type = architecture->types->getTypePointerWithSpace(target, space, name);
+        }
+    } else if (kind == "pointerRelative") {
+        if (!name.empty() || size == 0U)
+            throw std::invalid_argument("High-Pcode cache anonymous relative pointer has invalid identity");
+        ghidra::Datatype* parent = decode_portable_datatype(descriptor.at("parent"), architecture, context, type_cache,
+                                                            pointer_size, declarations, depth + 1U);
+        ghidra::Datatype* target = decode_portable_datatype(descriptor.at("target"), architecture, context, type_cache,
+                                                            pointer_size, declarations, depth + 1U);
+        if (parent == nullptr || target == nullptr)
+            throw std::invalid_argument("High-Pcode cache relative pointer has an invalid parent or target");
+        const std::uint32_t word_size = descriptor.at("wordSize").get<std::uint32_t>();
+        const std::int32_t byte_offset = descriptor.at("byteOffset").get<std::int32_t>();
+        if (word_size == 0U || word_size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+            throw std::invalid_argument("High-Pcode cache relative pointer has an invalid addressable-unit size");
+        type = architecture->types->getTypePointerRel(static_cast<ghidra::int4>(size), parent, target,
+                                                      static_cast<ghidra::int4>(word_size), byte_offset, name);
+    } else if (kind == "array") {
+        if (!name.empty())
+            throw std::invalid_argument("High-Pcode cache anonymous array has an unexpected name");
+        ghidra::Datatype* element = decode_portable_datatype(descriptor.at("element"), architecture, context, type_cache,
+                                                             pointer_size, declarations, depth + 1U);
+        const std::uint32_t element_count = descriptor.at("elementCount").get<std::uint32_t>();
+        if (element == nullptr || element_count == 0U ||
+            element_count > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+            throw std::invalid_argument("High-Pcode cache array has an invalid element type or count");
+        type = architecture->types->getTypeArray(static_cast<ghidra::int4>(element_count), element);
+    } else {
+        throw std::invalid_argument("High-Pcode cache datatype kind is unsupported");
+    }
+
+    if (type == nullptr || type->getName() != name || type->getSize() != static_cast<ghidra::int4>(size) ||
+        static_cast<std::uint32_t>(type->getMetatype()) != metatype_value)
+        throw std::invalid_argument("High-Pcode cache datatype descriptor does not match the importing architecture");
+    return type;
+}
+
 /// Resolves a provider calling-convention name to a native model. The
 /// architecture default is used for the explicit `default` value. Recognized
 /// conventions are registered by the provider compiler-spec bootstrap; any
@@ -3121,17 +4666,22 @@ static ProviderFlowOverrideCounts apply_flow_description(ghidra::Architecture* a
 /// Owns providers, native architecture state, and reusable High-Pcode graph handles for a decompilation session.
 class Decompiler::State {
 public:
-    /// Associates one completed High P-Code cache token with its owning native function graph and source prototype.
+    /// Associates one analyzed function graph with its serialized identity, source prototype, and live weak handles.
     struct CachedHighPcode final {
         /// Native function object retained by the owning Architecture.
         ghidra::Funcdata* function_data{};
         /// Provider prototype whose source-level types can be updated without changing its ABI layout.
         std::optional<PrototypeDescription> provider_prototype;
-        /// Weak token identity avoids a second owner-side copy of potentially large High-Pcode text.
-        std::weak_ptr<const HighPcodeCache> cache_token;
+        /// Function bounds and flow evidence used to reject stale serialized snapshots.
+        FunctionDescription function_identity;
+        /// Weak cache handles retain graph-registration identity without copying the native graph or pinning dropped snapshots.
+        std::vector<std::weak_ptr<const HighPcodeCache>> cache_tokens;
     };
 
-    /// Constructs one standalone native architecture and a focused action group for cached type recovery.
+    /// Constructs one standalone native architecture and a focused action group for imported-graph type recovery.
+    /// @param description Architecture facts used to initialize the native engine.
+    /// @param context Providers and options that supply this decompiler session's inputs.
+    /// @throws std::exception if native architecture or action-group initialization fails.
     State(ArchitectureDescription description, ProviderContext context)
         : description(std::move(description)), context(std::move(context)), provider(this->context.pcode),
           memory(this->context.memory),
@@ -3143,6 +4693,8 @@ public:
         // source-type changes without replaying provider flow or unrelated transformations.
         static const char* high_pcode_type_groups[] = {"typerecovery", "casts", ""};
         architecture->allacts.setGroup("high_pcode_typerecovery", high_pcode_type_groups);
+        // Structured blocks are rebuilt by the individual structure actions after import; replaying the full
+        // blockrecovery group would normalize an already-final High-Pcode CFG a second time.
     }
 
     ArchitectureDescription description;
@@ -3351,12 +4903,13 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         decompile_span.fail("Function body range is invalid");
         throw std::invalid_argument("FunctionDescription requires an end address greater than entry");
     }
-    /// Identifies expired cache records and old graphs before this full pass mutates the Funcdata state.
-    /// @param cache_entry Session cache record paired with its weak token and native function graph.
-    /// @return True when the record cannot safely identify the next graph state for this function entry.
+    /// Invalidates a cached graph before full analysis mutates the Funcdata state for that same function.
+    /// @param cache_entry Session cache record paired with its native function graph and serialized identity.
+    /// @return True when the graph belongs to the function being reanalyzed.
     const auto cache_entry_is_stale = [&](const auto& cache_entry) {
-        const std::shared_ptr<const HighPcodeCache> token = cache_entry.second.cache_token.lock();
-        return !token || token->function_entry_ == function.entry;
+        // Keep the small identity record after public handles expire so a previously serialized JSON value can
+        // recover a fresh handle; a new full pass at the same entry replaces the graph and makes that record stale.
+        return cache_entry.second.function_identity.entry == function.entry;
     };
     std::erase_if(state_->high_pcode_cache_entries, cache_entry_is_stale);
     decompile_span.attribute("recode.function.body_bytes", static_cast<std::int64_t>(function.end - function.entry));
@@ -4099,7 +5652,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     ghidra::FunctionSymbol* symbol = native_functions.at(function.entry);
     ghidra::Funcdata* data = symbol->getFunction();
     const std::string function_name = symbol->getName();
-    /// Retains only a successfully analyzed root graph; the opaque token prevents reuse outside this Architecture.
+    /// Retains a successfully analyzed root graph and its compact identity after public handles expire; the opaque
+    /// token prevents reuse outside this Architecture, while JSON stores only its pointer-free value representation.
+    /// @return No value; updates the session cache and the pending decompilation result when a usable root exists.
+    /// @throws std::overflow_error if the session-local cache identifier space is exhausted.
     const auto attach_high_pcode_cache = [&] {
         if (result.high_pcode.empty() || !root_provider_prototype)
             return;
@@ -4109,7 +5665,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         auto cache_token = std::shared_ptr<const HighPcodeCache>(
             new HighPcodeCache{state_->high_pcode_cache_owner, cache_id, function, result.high_pcode});
         state_->high_pcode_cache_entries.insert_or_assign(
-            cache_id, State::CachedHighPcode{data, root_provider_prototype, cache_token});
+            cache_id, State::CachedHighPcode{data, root_provider_prototype, function, {cache_token}});
         result.high_pcode_cache = std::move(cache_token);
     };
     const auto follow_body = [&](ghidra::Funcdata& body_data, const FunctionDescription& body) {
@@ -4866,9 +6422,418 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     }
 }
 
+/// Serializes a registered High-Pcode graph as process-independent JSON with cache-local IDs and named spaces.
+/// @param cache Cache handle whose owner, registration, and retained root graph must match this decompiler.
+/// @return Versioned JSON that can be persisted and restored by a later Decompiler with the same architecture.
+/// @throws std::invalid_argument when the handle is foreign, expired, or no longer registered.
+/// @throws std::length_error when the snapshot or encoded JSON exceeds the supported payload limit.
+std::string Decompiler::serialize_high_pcode_cache(const HighPcodeCache& cache) const {
+    telemetry::Span serialization_span{"decompiler.high_pcode.json.serialize", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "decompiler"};
+    serialization_span.attribute("recode.decompiler.high_pcode.json.schema_version",
+                                  static_cast<std::int64_t>(detail::high_pcode_cache_json_version));
+    serialization_span.attribute("recode.decompiler.high_pcode.graph_registered", true);
+
+    /// Records only bounded cache identity and failure category; the IR snapshot itself is never logged.
+    /// @param category Stable low-cardinality classification for the failed serialization attempt.
+    const auto record_failure = [&](std::string_view category) {
+        serialization_span.attribute("recode.error.category", category);
+        serialization_span.fail("High-Pcode cache JSON serialization failed");
+        telemetry::log_required(
+            telemetry::Severity::error, "decompiler", "High-Pcode cache JSON serialization failed",
+            std::array{telemetry::Field{"recode.diagnostic.code", "high_pcode_cache_json_serialize_failed"},
+                       telemetry::Field{"recode.error.category", std::string{category}},
+                       telemetry::Field{"recode.decompiler.high_pcode.json.schema_version",
+                                        static_cast<std::int64_t>(detail::high_pcode_cache_json_version)}});
+    };
+
+    try {
+        if (!state_)
+            throw std::invalid_argument("High-Pcode cache serialization requires a live decompiler");
+        const std::shared_ptr<const std::uint8_t> cache_owner = cache.owner_.lock();
+        if (!cache_owner || cache_owner != state_->high_pcode_cache_owner)
+            throw std::invalid_argument("High-Pcode cache belongs to a different or expired decompiler session");
+        const auto cached = state_->high_pcode_cache_entries.find(cache.cache_id_);
+        if (cached == state_->high_pcode_cache_entries.end())
+            throw std::invalid_argument("High-Pcode cache graph is no longer retained by this decompiler");
+        const State::CachedHighPcode& cached_graph = cached->second;
+        const bool registered_handle = std::ranges::any_of(cached_graph.cache_tokens, [&](const auto& cache_token) {
+            const std::shared_ptr<const HighPcodeCache> registered = cache_token.lock();
+            return registered && registered.get() == &cache;
+        });
+        if (!registered_handle || cached_graph.function_data == nullptr ||
+            cached_graph.provider_prototype == std::nullopt || cache.high_pcode_.empty()) {
+            throw std::invalid_argument("High-Pcode cache handle does not identify a retained root function graph");
+        }
+        nlohmann::json body_ranges = nlohmann::json::array();
+        for (const FunctionCodeRange& range : cache.body_ranges_) {
+            body_ranges.push_back(nlohmann::json{{"start", std::to_string(range.start)},
+                                                 {"endExclusive", std::to_string(range.end_exclusive)}});
+        }
+        nlohmann::json instruction_starts = nlohmann::json::array();
+        for (const std::uint64_t address : cache.instruction_starts_)
+            instruction_starts.push_back(std::to_string(address));
+
+        nlohmann::json portable_graph = detail::encode_portable_high_pcode_graph(*cached_graph.function_data);
+        const std::string portable_graph_digest = recode::core::hypothesis_digest_hex(portable_graph.dump());
+
+        const nlohmann::json envelope{
+            {"schema", detail::high_pcode_cache_json_schema},
+            {"version", detail::high_pcode_cache_json_version},
+            {"function", {{"name", cache.function_name_},
+                           {"entry", std::to_string(cache.function_entry_)},
+                           {"end", std::to_string(cache.function_end_)},
+                           {"bodyRanges", std::move(body_ranges)},
+                           {"instructionStarts", std::move(instruction_starts)}}},
+            {"architectureFingerprint", detail::high_pcode_architecture_fingerprint(state_->description)},
+            {"rootPrototype", detail::encode_provider_prototype(*cached_graph.provider_prototype)},
+            {"portableGraph", std::move(portable_graph)},
+            {"portableGraphDigest", portable_graph_digest}};
+
+        std::string encoded_json;
+        try {
+            encoded_json = envelope.dump();
+        } catch (const nlohmann::json::exception& error) {
+            throw std::invalid_argument("High-Pcode cache cannot be represented as UTF-8 JSON: " +
+                                        std::string{error.what()});
+        }
+        if (encoded_json.size() > detail::high_pcode_cache_json_max_bytes)
+            throw std::length_error("High-Pcode cache JSON exceeds the 64 MiB payload limit");
+
+        serialization_span.attribute("recode.decompiler.high_pcode.json.payload_bytes",
+                                     static_cast<std::int64_t>(encoded_json.size()));
+        serialization_span.result("ok");
+        if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+            telemetry::log(
+                telemetry::Severity::trace, "decompiler", "High-Pcode cache JSON serialized",
+                std::array{telemetry::Field{"recode.decompiler.high_pcode.json.schema_version",
+                                            static_cast<std::int64_t>(detail::high_pcode_cache_json_version)},
+                           telemetry::Field{"recode.decompiler.high_pcode.json.payload_bytes",
+                                            static_cast<std::int64_t>(encoded_json.size())}});
+        }
+        return encoded_json;
+    } catch (const std::length_error&) {
+        record_failure("high_pcode_cache_json_too_large");
+        throw;
+    } catch (const std::invalid_argument&) {
+        record_failure("high_pcode_cache_json_invalid_handle");
+        throw;
+    } catch (const std::exception&) {
+        record_failure("high_pcode_cache_json_serialize_error");
+        throw;
+    } catch (...) {
+        record_failure("high_pcode_cache_json_unknown_error");
+        throw;
+    }
+}
+
+/// Restores a validated portable graph in this Architecture and registers a process-local handle for later re-rendering.
+/// @param encoded_json Versioned JSON previously returned by `serialize_high_pcode_cache`, including a stable graph DTO.
+/// @return New local cache handle bound to the freshly materialized native graph.
+/// @throws std::invalid_argument when JSON, architecture, graph records, metadata, or native references are incompatible.
+/// @throws std::length_error when the JSON input exceeds the supported payload limit.
+std::shared_ptr<const HighPcodeCache> Decompiler::deserialize_high_pcode_cache(std::string_view encoded_json) {
+    telemetry::Span deserialization_span{"decompiler.high_pcode.json.deserialize", telemetry::current_operation_id(),
+                                        telemetry::SpanKind::internal, "decompiler"};
+    deserialization_span.attribute("recode.decompiler.high_pcode.json.schema_version",
+                                   static_cast<std::int64_t>(detail::high_pcode_cache_json_version));
+    deserialization_span.attribute("recode.decompiler.high_pcode.json.input_bytes",
+                                   static_cast<std::int64_t>(std::min(encoded_json.size(), detail::high_pcode_cache_json_max_bytes)));
+
+    /// Records a bounded import failure without copying untrusted JSON or parser text into telemetry.
+    /// @param category Stable low-cardinality classification for the failed deserialization attempt.
+    const auto record_failure = [&](std::string_view category) {
+        deserialization_span.attribute("recode.error.category", category);
+        deserialization_span.fail("High-Pcode cache JSON deserialization failed");
+        telemetry::log_required(
+            telemetry::Severity::error, "decompiler", "High-Pcode cache JSON deserialization failed",
+            std::array{telemetry::Field{"recode.diagnostic.code", "high_pcode_cache_json_deserialize_failed"},
+                       telemetry::Field{"recode.error.category", std::string{category}},
+                       telemetry::Field{"recode.decompiler.high_pcode.json.schema_version",
+                                        static_cast<std::int64_t>(detail::high_pcode_cache_json_version)}});
+    };
+
+    try {
+        if (!state_)
+            throw std::invalid_argument("High-Pcode cache import requires a live decompiler");
+        detail::HighPcodeCacheJsonPayload payload = detail::parse_high_pcode_cache_json(encoded_json);
+        const std::string current_architecture_fingerprint =
+            detail::high_pcode_architecture_fingerprint(state_->description);
+        if (payload.architecture_fingerprint != current_architecture_fingerprint)
+            throw std::invalid_argument("High-Pcode cache architecture fingerprint does not match this Decompiler");
+        if (state_->next_high_pcode_cache_id == 0U)
+            throw std::overflow_error("High-Pcode cache handle counter is exhausted");
+
+        ghidra::Architecture* architecture = state_->architecture.get();
+        ghidra::AddrSpace* code_space = architecture->getSpaceByName(state_->description.code_space);
+        if (code_space == nullptr || payload.function.entry > code_space->getHighest())
+            throw std::invalid_argument("High-Pcode cache function entry is outside the importing code space");
+        ghidra::Scope* global_scope = architecture->symboltab->getGlobalScope();
+        std::map<std::uint64_t, ghidra::FunctionSymbol*> function_symbols;
+
+        /// Creates a fresh native function shell or updates its provider-owned display name.
+        /// @param address Stable function entry address from provider metadata or a call target.
+        /// @param name Preferred function name, or empty to use a deterministic generated fallback.
+        /// @param namespace_name Optional source namespace retained by the provider.
+        /// @return Architecture-owned FunctionSymbol for the target function.
+        /// @throws std::runtime_error when the native symbol database rejects the function mapping.
+        const auto add_native_function = [&](std::uint64_t address, std::string name,
+                                             const std::string& namespace_name) -> ghidra::FunctionSymbol* {
+            const ghidra::Address native_address(code_space, address);
+            if (ghidra::Funcdata* existing = global_scope->queryFunction(native_address)) {
+                ghidra::FunctionSymbol* symbol = existing->getSymbol();
+                if (symbol != nullptr && !name.empty() && symbol->getName() != name)
+                    symbol->setProviderInfo(name, symbol->getType());
+                function_symbols[address] = symbol;
+                return symbol;
+            }
+            if (name.empty())
+                name = "FUN_" + std::to_string(address);
+            ghidra::Scope* owner = global_scope;
+            std::string basename = name;
+            if (!namespace_name.empty())
+                owner = architecture->symboltab->findCreateScopeFromSymbolName(namespace_name + "::" + name,
+                                                                                 basename, owner);
+            ghidra::FunctionSymbol* symbol = owner->addFunction(native_address, basename);
+            if (symbol == nullptr)
+                throw std::runtime_error("Native symbol database rejected a function required by the High-Pcode cache");
+            if (symbol->getName() != name)
+                symbol->setProviderInfo(name, symbol->getType());
+            if (owner != global_scope)
+                architecture->symboltab->addRange(owner, code_space, address, address);
+            function_symbols[address] = symbol;
+            return symbol;
+        };
+
+        std::map<std::uint64_t, SymbolDescription> function_descriptions;
+        std::map<std::uint64_t, SymbolDescription> data_descriptions;
+        if (state_->context.symbols != nullptr) {
+            for (const SymbolDescription& symbol : state_->context.symbols->symbols()) {
+                if (symbol.kind == SymbolKind::function)
+                    function_descriptions.try_emplace(symbol.address, symbol);
+                else
+                    data_descriptions.try_emplace(symbol.address, symbol);
+            }
+        }
+        if (state_->context.functions != nullptr) {
+            for (const FunctionDescription& function : state_->context.functions->functions()) {
+                function_descriptions.try_emplace(
+                    function.entry, SymbolDescription{function.entry, function.name, "", SymbolKind::function});
+            }
+        }
+        for (const auto& [address, description] : function_descriptions)
+            add_native_function(address, description.name, description.namespace_name);
+        add_native_function(payload.function.entry, payload.function.name, "");
+
+        const nlohmann::json& encoded_operations = payload.portable_graph.at("operations");
+        if (!encoded_operations.is_array())
+            throw std::invalid_argument("High-Pcode cache operation records are missing");
+        for (const nlohmann::json& operation : encoded_operations) {
+            if (!operation.is_object() || operation.at("callTarget").is_null())
+                continue;
+            const ghidra::Address target = detail::parse_graph_address(
+                operation.at("callTarget"), architecture, "portableGraph.operations.callTarget");
+            if (target.getSpace() != code_space)
+                throw std::invalid_argument("High-Pcode cache call target is not in the architecture code space");
+            const auto description = function_descriptions.find(target.getOffset());
+            const std::string name = description == function_descriptions.end() ? std::string{} : description->second.name;
+            const std::string namespace_name = description == function_descriptions.end()
+                                                   ? std::string{}
+                                                   : description->second.namespace_name;
+            add_native_function(target.getOffset(), name, namespace_name);
+        }
+
+        // Reinstall only provider data symbols referenced by persistent graph Varnodes. This preserves global names
+        // and source types while avoiding unrelated project symbols and all old-session MapEntry pointers.
+        std::set<std::pair<std::string, std::uint64_t>> referenced_globals;
+        for (const nlohmann::json& varnode : payload.portable_graph.at("varnodes")) {
+            if (varnode.at("kind").get<std::string>() == "storage" &&
+                (varnode.at("flags").get<std::uint32_t>() & ghidra::Varnode::persist) != 0U) {
+                referenced_globals.emplace(varnode.at("space").get<std::string>(),
+                                           detail::parse_json_address(varnode.at("offset"), "portableGraph.varnodes.offset"));
+            }
+        }
+        for (const auto& [space_name, address] : referenced_globals) {
+            std::optional<SymbolDescription> description;
+            const auto enumerated = std::ranges::find_if(data_descriptions, [&](const auto& entry) {
+                const SymbolDescription& candidate = entry.second;
+                const std::string candidate_space = candidate.space.empty() ? state_->description.data_space
+                                                                              : candidate.space;
+                return candidate.address == address && candidate_space == space_name;
+            });
+            if (enumerated != data_descriptions.end())
+                description = enumerated->second;
+            else if (state_->context.symbols != nullptr)
+                description = state_->context.symbols->symbol_at(address);
+            if (!description || description->kind != SymbolKind::data || description->name.empty())
+                continue;
+            const std::string symbol_space_name = description->space.empty() ? state_->description.data_space
+                                                                              : description->space;
+            ghidra::AddrSpace* symbol_space = architecture->getSpaceByName(symbol_space_name);
+            if (symbol_space == nullptr || symbol_space_name != space_name)
+                throw std::invalid_argument("High-Pcode cache global symbol references an unknown address space");
+            ghidra::Datatype* symbol_type = nullptr;
+            if (!description->type_name.empty())
+                symbol_type = detail::resolve_provider_type(state_->context, architecture->types,
+                                                            description->type_name, state_->type_cache,
+                                                            state_->description.pointer_size,
+                                                            &state_->type_declarations);
+            if (symbol_type == nullptr) {
+                const std::uint32_t size = description->size == 0U ? 1U : description->size;
+                if (size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+                    throw std::invalid_argument("High-Pcode cache global symbol has an invalid size");
+                symbol_type = architecture->types->getBase(static_cast<ghidra::int4>(size), ghidra::TYPE_UNKNOWN);
+            }
+            ghidra::Scope* owner = global_scope;
+            std::string basename = description->name;
+            if (!description->namespace_name.empty())
+                owner = architecture->symboltab->findCreateScopeFromSymbolName(
+                    description->namespace_name + "::" + description->name, basename, owner);
+            ghidra::MapEntry* mapping = owner->addSymbol(basename, symbol_type,
+                                                         ghidra::Address(symbol_space, description->address),
+                                                         ghidra::Address());
+            if (mapping == nullptr)
+                throw std::runtime_error("Native symbol database rejected a global required by the High-Pcode cache");
+            const std::uint64_t identity = description->alias_identity != 0 ? description->alias_identity
+                                                                             : description->identity;
+            if (identity != 0U || (description->read_only && symbol_type->getMetatype() == ghidra::TYPE_FLOAT)) {
+                mapping->getSymbol()->setProviderInfo(description->name, symbol_type, identity);
+            } else {
+                // Identity-free names remain unlocked by type recovery, matching the full-analysis provider path.
+                owner->setAttribute(mapping->getSymbol(), ghidra::Varnode::namelock);
+            }
+            if (description->read_only)
+                owner->setAttribute(mapping->getSymbol(), ghidra::Varnode::readonly);
+            if (description->display_format != DisplayFormat::none)
+                owner->setDisplayFormat(mapping->getSymbol(), detail::native_display_format(description->display_format));
+            if (!description->namespace_name.empty())
+                architecture->symboltab->addRange(owner, symbol_space, description->address,
+                                                  description->address + static_cast<std::uint64_t>(symbol_type->getSize()) - 1U);
+        }
+
+        std::map<std::uint64_t, ghidra::Funcdata*> native_functions;
+        for (const auto& [address, symbol] : function_symbols) {
+            if (symbol == nullptr)
+                throw std::runtime_error("High-Pcode cache function symbol has no native owner");
+            ghidra::Funcdata* function_data = symbol->getFunction();
+            if (address == payload.function.entry) {
+                detail::apply_provider_prototype(architecture, function_data, payload.function.name,
+                                                 payload.root_prototype, state_->context,
+                                                 state_->description.pointer_size, state_->type_cache,
+                                                 &state_->type_declarations);
+            } else if (state_->context.prototypes != nullptr) {
+                const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(address);
+                if (prototype)
+                    detail::apply_provider_prototype(architecture, function_data, symbol->getName(), *prototype,
+                                                     state_->context, state_->description.pointer_size,
+                                                     state_->type_cache, &state_->type_declarations);
+            }
+            native_functions.emplace(address, function_data);
+        }
+        ghidra::Funcdata* root_data = native_functions.at(payload.function.entry);
+        const auto resolve_function = [&](const ghidra::Address& target) -> ghidra::Funcdata* {
+            if (target.isInvalid() || target.getSpace() != code_space)
+                return nullptr;
+            const std::uint64_t address = target.getOffset();
+            const auto existing = native_functions.find(address);
+            if (existing != native_functions.end())
+                return existing->second;
+            ghidra::FunctionSymbol* symbol = add_native_function(address, {}, "");
+            ghidra::Funcdata* function_data = symbol->getFunction();
+            if (state_->context.prototypes != nullptr) {
+                const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(address);
+                if (prototype)
+                    detail::apply_provider_prototype(architecture, function_data, symbol->getName(), *prototype,
+                                                     state_->context, state_->description.pointer_size,
+                                                     state_->type_cache, &state_->type_declarations);
+            }
+            native_functions.emplace(address, function_data);
+            return function_data;
+        };
+
+        telemetry::Span restore_span{"decompiler.high_pcode.graph.restore", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "decompiler"};
+        restore_span.attribute("recode.function.name", payload.function.name.substr(0, 256));
+        restore_span.attribute("recode.decompiler.provider_decode_skipped", true);
+        std::string restored_high_text;
+        try {
+            detail::restore_portable_high_pcode_graph(*root_data, architecture, payload.portable_graph,
+                                                      resolve_function, state_->context, state_->type_cache,
+                                                      state_->description.pointer_size, &state_->type_declarations,
+                                                      payload.function.body_ranges);
+            // Re-encoding before native recovery actions must reproduce the same value-only graph. This catches a
+            // missing field or accidental native default before later actions can hide a lossy cache import.
+            const nlohmann::json restored_snapshot = detail::encode_portable_high_pcode_graph(*root_data);
+            if (restored_snapshot != payload.portable_graph) {
+                const nlohmann::json differences = nlohmann::json::diff(payload.portable_graph, restored_snapshot);
+                const std::string path = differences.empty() ? "unknown" : differences.front().value("path", "unknown");
+                const std::string details = path == "/varnodes/0/type"
+                                                ? " (cached=" + payload.portable_graph.at("varnodes")[0].at("type").get<std::string>() +
+                                                      ", restored=" + restored_snapshot.at("varnodes")[0].at("type").get<std::string>() + ")"
+                                                : std::string{};
+                throw std::invalid_argument("Portable High-Pcode graph did not reproduce its serialized snapshot at " +
+                                            path + details);
+            }
+            std::ostringstream restored_high_pcode;
+            root_data->printVarnodeTree(restored_high_pcode);
+            // This listing is a fresh process-local diagnostic view; only the graph DTO crosses persistence boundaries.
+            restored_high_text = restored_high_pcode.str();
+            // The serialized structured tree already preserves final branch, loop, and label decisions. Provider
+            // globals were rebound before HighVariable groups were restored; only local/parameter names remain here.
+            ghidra::int4 changes{};
+            ghidra::ActionNameVars name_variables("merge");
+            name_variables.reset(*root_data);
+            if (name_variables.perform(*root_data) < 0)
+                throw std::runtime_error("Native High-Pcode local-symbol restoration stopped before completion");
+
+            restore_span.attribute("recode.decompiler.action.change_count", static_cast<std::int64_t>(changes));
+            restore_span.result("ok");
+        } catch (...) {
+            restore_span.fail("Portable High-Pcode graph restoration failed");
+            throw;
+        }
+
+        if (state_->next_high_pcode_cache_id == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("High-Pcode cache handle counter is exhausted");
+        const std::uint64_t cache_id = state_->next_high_pcode_cache_id++;
+        auto cache = std::shared_ptr<const HighPcodeCache>(
+            new HighPcodeCache{state_->high_pcode_cache_owner, cache_id, payload.function,
+                               std::move(restored_high_text)});
+        State::CachedHighPcode cached_graph{root_data, payload.root_prototype, payload.function,
+                                            {cache}};
+        state_->high_pcode_cache_entries.emplace(cache_id, std::move(cached_graph));
+
+        deserialization_span.attribute("recode.decompiler.high_pcode.cache_hit", true);
+        deserialization_span.attribute("recode.decompiler.provider_decode_skipped", true);
+        deserialization_span.attribute("recode.decompiler.high_pcode.json.restore_mode", "portable_graph");
+        deserialization_span.result("ok");
+        if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+            telemetry::log(
+                telemetry::Severity::trace, "decompiler", "Portable High-Pcode cache graph restored",
+                std::array{telemetry::Field{"recode.decompiler.high_pcode.json.schema_version",
+                                            static_cast<std::int64_t>(detail::high_pcode_cache_json_version)},
+                           telemetry::Field{"recode.decompiler.high_pcode.json.restore_mode", "portable_graph"},
+                           telemetry::Field{"recode.decompiler.provider_decode_skipped", true}});
+        }
+        return cache;
+    } catch (const std::length_error&) {
+        record_failure("high_pcode_cache_json_too_large");
+        throw;
+    } catch (const std::invalid_argument&) {
+        record_failure("high_pcode_cache_json_invalid_or_unmatched");
+        throw;
+    } catch (const std::exception&) {
+        record_failure("high_pcode_cache_json_deserialize_error");
+        throw;
+    } catch (...) {
+        record_failure("high_pcode_cache_json_unknown_error");
+        throw;
+    }
+}
+
 /// Reuses the retained native High-Pcode graph, reapplies type recovery, and renders C with a type-only prototype update.
 /// @param function Function identity and body constraints that must match the cached graph.
-/// @param cache Session-bound High-Pcode snapshot and native graph handle from a successful full decompilation.
+/// @param cache Decompiler-local High-Pcode handle from a full decompilation or portable JSON import.
 /// @param prototype Updated prototype; ABI layout and widths are checked before the native FuncProto is changed.
 /// @return C source rendered from the cached graph without decoding instructions or rerunning the full native pipeline.
 /// @throws std::invalid_argument when the cache does not match this session/function or when prototype layout changes.
@@ -4916,9 +6881,12 @@ std::string Decompiler::redecompile_from_high_pcode(const FunctionDescription& f
         if (cached == state_->high_pcode_cache_entries.end())
             throw std::invalid_argument("High-Pcode cache is no longer available in this decompiler session");
         const State::CachedHighPcode& cached_graph = cached->second;
-        // The map keeps a weak token so dropping the caller's result releases its large text snapshot immediately.
-        const std::shared_ptr<const HighPcodeCache> registered_token = cached_graph.cache_token.lock();
-        if (!registered_token || registered_token.get() != &cache)
+        // Several weak handles may identify one native graph after JSON import; only a live registered handle is valid.
+        const bool registered_cache_handle = std::ranges::any_of(cached_graph.cache_tokens, [&](const auto& cache_token) {
+            const std::shared_ptr<const HighPcodeCache> registered_token = cache_token.lock();
+            return registered_token && registered_token.get() == &cache;
+        });
+        if (!registered_cache_handle)
             throw std::invalid_argument("High-Pcode cache token has expired or does not identify the retained graph");
         if (function.entry != cache.function_entry_ || function.end != cache.function_end_ ||
             function.name != cache.function_name_ || function.body_ranges.size() != cache.body_ranges_.size() ||

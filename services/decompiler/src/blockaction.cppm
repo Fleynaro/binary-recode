@@ -27,6 +27,74 @@ namespace telemetry = recode::runtime::telemetry;
 
 namespace ghidra {
 
+/// Constructs a structure node with a fresh native owner for portable High-Pcode import.
+/// @param type Stable block kind recorded by the JSON schema.
+/// @param copied_basic_block Fresh basic block referenced by a copy node; ignored by other kinds.
+/// @return An unowned structured node that its parent graph will adopt during restoration.
+/// @throws LowlevelError when the block kind has native state that this portable schema cannot restore.
+FlowBlock* BlockGraph::createCachedStructureNode(FlowBlock::block_type type, FlowBlock* copied_basic_block) {
+    switch (type) {
+        case FlowBlock::t_plain:
+            return new FlowBlock();
+        case FlowBlock::t_graph:
+            return new BlockGraph();
+        case FlowBlock::t_copy:
+            if (copied_basic_block == nullptr || copied_basic_block->getType() != FlowBlock::t_basic)
+                throw LowlevelError("Portable structured copy references an invalid basic block");
+            return new BlockCopy(copied_basic_block);
+        case FlowBlock::t_goto:
+            return new BlockGoto(nullptr);
+        case FlowBlock::t_multigoto:
+            return new BlockMultiGoto(nullptr);
+        case FlowBlock::t_ls:
+            return new BlockList();
+        case FlowBlock::t_condition:
+            return new BlockCondition(CPUI_BOOL_AND);
+        case FlowBlock::t_if:
+            return new BlockIf();
+        case FlowBlock::t_ifelse:
+            return new BlockIfElse();
+        case FlowBlock::t_ifnoexit:
+            return new BlockIfNoExit();
+        case FlowBlock::t_ifgoto:
+            return new BlockIfGoto(nullptr);
+        case FlowBlock::t_whiledo:
+            return new BlockWhileDo();
+        case FlowBlock::t_dowhile:
+            return new BlockDoWhile();
+        case FlowBlock::t_infloop:
+            return new BlockInfLoop();
+        case FlowBlock::t_switch:
+            throw LowlevelError("Portable High-Pcode cache cannot restore structured switch metadata yet");
+        case FlowBlock::t_basic:
+            break;
+    }
+    throw LowlevelError("Portable High-Pcode cache references an unsupported structured block kind");
+}
+
+/// Adopts restored children and edges while retaining the exact structured hierarchy from the source process.
+/// @param components Fresh child nodes in their original order; this graph assumes their ownership.
+/// @param edges Cache-local edge endpoints and labels indexed by positions in `components`.
+/// @param restored_index Source flow order used by deterministic printing and loop metadata.
+/// @param restored_flags Source block flags needed to preserve final branch and label decisions.
+/// @throws LowlevelError if the graph already owns children or any edge record is inconsistent.
+void BlockGraph::restoreCachedStructure(const vector<FlowBlock*>& components,
+                                       const vector<BlockEdgeRestore>& edges, int4 restored_index,
+                                       uint4 restored_flags) {
+    if (!list.empty())
+        throw LowlevelError("Portable structured graph restoration requires an empty native block");
+    leafCount = 0;
+    structureDepth = 0;
+    for (FlowBlock* component : components) {
+        if (component == nullptr)
+            throw LowlevelError("Portable structured graph contains a null component");
+        addBlock(component);
+    }
+    restoreEdges(edges);
+    index = restored_index;
+    flags = restored_flags;
+}
+
 /// Retrieve the current edge (as a \e top FlowBlock and the index of the outgoing edge).
 /// If the end-points have been collapsed together, this returns NULL.
 /// The top and bottom nodes of the edge are updated to FlowBlocks in the current collapsed graph.

@@ -2164,9 +2164,12 @@ TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
 
 /// Verifies complex control flow, typed memory, globals, and a scripted direct callee survive cached C re-rendering.
 /// The root parameter changes from opaque void * to CacheWidget *, so complete C goldens show the structure declaration
-/// and typed signature with field expressions after reuse while provider-read and stage-span counts prove High-Pcode
-/// was not rebuilt.
+/// and typed signature with field expressions after reuse. Direct repeated renders reuse one graph; JSON import into a
+/// fresh Decompiler proves the persisted graph can be reconstructed without decoding instructions or retaining pointers
+/// from the producing session.
 TEST(DecompilerFrontend, RedecompilesFromCachedHighPcodeAfterParameterTypeChange) {
+    std::string active_step = "constructing the scripted functions and providers";
+    try {
     telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t entry = 0x5200;
     constexpr std::uint64_t helper_entry = 0x5300;
@@ -2284,40 +2287,113 @@ TEST(DecompilerFrontend, RedecompilesFromCachedHighPcodeAfterParameterTypeChange
                 return std::unexpected(ProviderError{"CachedHighPcodeTest has no instruction at the requested address"});
             return *found;
         });
-    Decompiler decompiler(advanced_low_pcode_architecture(), std::move(providers));
+    ProviderContext import_providers = providers;
     const FunctionDescription function{"cached_widget_update", entry, entry + root_instruction_count};
-
-    const DecompilationResult full_result = decompiler.decompile(function);
-
-    ASSERT_NE(full_result.high_pcode_cache, nullptr);
-    ASSERT_FALSE(full_result.high_pcode.empty());
-    EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
-    EXPECT_EQ(full_result.raw_instructions.size(), root_instruction_count);
-    EXPECT_NE(std::ranges::find(*decoded_addresses, helper_entry), decoded_addresses->end());
-    EXPECT_NE(std::ranges::find(*decoded_addresses, entry), decoded_addresses->end());
-    const std::size_t provider_reads_after_full_analysis = *decoded_record_count;
-    const std::size_t raw_flow_span_count_after_full_analysis = std::ranges::count(
-        spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name);
-    const std::size_t action_span_count_after_full_analysis = std::ranges::count(
-        spans.spans(), "decompiler.native_action_pipeline", &telemetry::CapturedSpanRecord::name);
-    EXPECT_GT(provider_reads_after_full_analysis, 0U);
-    EXPECT_EQ(raw_flow_span_count_after_full_analysis, 2U);
-    EXPECT_EQ(action_span_count_after_full_analysis, 1U);
-
     const PrototypeDescription updated_prototype = make_prototype(
         "generic_lowpcode_cc", "uint32", Storage{"registers", 0, 4},
         advanced_parameters({{"item", "CacheWidget *", 0x10, 8}, {"iterations", "uint32", 0x18, 4}}));
-    const std::string redecompiled_c =
-        decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
-    // A second cached render checks that the first render leaves the shared High-Pcode input reusable.
-    const std::string second_recompiled_c =
-        decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
+    std::string original_c_source;
+    std::string serialized_cache_json;
+    const std::filesystem::path persisted_cache_path = std::filesystem::temp_directory_path() /
+        ("recode-high-pcode-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+    std::string redecompiled_c;
+    std::string second_recompiled_c;
+    std::weak_ptr<const HighPcodeCache> original_cache_handle;
+    std::size_t provider_reads_after_full_analysis{};
+    std::size_t raw_flow_span_count_after_full_analysis{};
+    std::size_t action_span_count_after_full_analysis{};
+    {
+        Decompiler decompiler(advanced_low_pcode_architecture(), std::move(providers));
+        DecompilationResult full_result = decompiler.decompile(function);
+
+        ASSERT_NE(full_result.high_pcode_cache, nullptr);
+        ASSERT_FALSE(full_result.high_pcode.empty());
+        EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
+        EXPECT_EQ(full_result.raw_instructions.size(), root_instruction_count);
+        EXPECT_NE(std::ranges::find(*decoded_addresses, helper_entry), decoded_addresses->end());
+        EXPECT_NE(std::ranges::find(*decoded_addresses, entry), decoded_addresses->end());
+        original_c_source = full_result.c_source;
+        provider_reads_after_full_analysis = *decoded_record_count;
+        raw_flow_span_count_after_full_analysis = std::ranges::count(
+            spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name);
+        action_span_count_after_full_analysis = std::ranges::count(
+            spans.spans(), "decompiler.native_action_pipeline", &telemetry::CapturedSpanRecord::name);
+        EXPECT_GT(provider_reads_after_full_analysis, 0U);
+        EXPECT_EQ(raw_flow_span_count_after_full_analysis, 2U);
+        EXPECT_EQ(action_span_count_after_full_analysis, 1U);
+
+        // Capture the untouched graph so both direct reuse and later JSON import start from the original IR state.
+        active_step = "serializing the portable cache";
+        serialized_cache_json = decompiler.serialize_high_pcode_cache(*full_result.high_pcode_cache);
+        // Diagnostic listings contain native object addresses, so persisted JSON must contain the value-only graph and no listing.
+        EXPECT_EQ(serialized_cache_json.find("\"sessionId\""), std::string::npos);
+        EXPECT_EQ(serialized_cache_json.find("\"highPcode\""), std::string::npos);
+        EXPECT_EQ(serialized_cache_json.find("internal="), std::string::npos);
+        // The portable operation name must distinguish BRANCH from CBRANCH even though both print as `goto`.
+        EXPECT_NE(serialized_cache_json.find("\"opcode\":\"BRANCH\""), std::string::npos);
+        EXPECT_NE(serialized_cache_json.find("\"opcode\":\"CBRANCH\""), std::string::npos);
+        // Write the value-only cache to disk so the next importer reads the same artifact a later launch would load.
+        std::ofstream persisted_cache_file(persisted_cache_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(persisted_cache_file.is_open());
+        persisted_cache_file.write(serialized_cache_json.data(),
+                                   static_cast<std::streamsize>(serialized_cache_json.size()));
+        persisted_cache_file.close();
+        ASSERT_TRUE(persisted_cache_file.good());
+        active_step = "rendering the first direct cache reuse";
+        redecompiled_c =
+            decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
+        // A second cached render checks that the first render leaves the shared High-Pcode input reusable.
+        active_step = "rendering the second direct cache reuse";
+        second_recompiled_c =
+            decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
+        original_cache_handle = full_result.high_pcode_cache;
+        full_result.high_pcode_cache.reset();
+        ASSERT_TRUE(original_cache_handle.expired());
+    }
+    // Leaving scope destroys the source Architecture and its Funcdata graph before JSON import begins.
+    EXPECT_TRUE(original_cache_handle.expired());
+    // Reload only the persisted bytes after native source objects have been destroyed.
+    {
+        std::ifstream persisted_cache_file(persisted_cache_path, std::ios::binary);
+        ASSERT_TRUE(persisted_cache_file.is_open());
+        serialized_cache_json.assign(std::istreambuf_iterator<char>(persisted_cache_file),
+                                     std::istreambuf_iterator<char>());
+        ASSERT_FALSE(persisted_cache_file.bad());
+        ASSERT_FALSE(serialized_cache_json.empty());
+    }
+    std::error_code persisted_cache_remove_error;
+    std::filesystem::remove(persisted_cache_path, persisted_cache_remove_error);
+    EXPECT_FALSE(persisted_cache_remove_error);
+
+    // A corrupted graph digest is rejected before the importing Architecture creates any native graph objects.
+    active_step = "checking the corrupted cache digest";
+    std::string altered_cache_json = serialized_cache_json;
+    const std::size_t digest_field = altered_cache_json.find("\"portableGraphDigest\":\"");
+    ASSERT_NE(digest_field, std::string::npos);
+    const std::size_t digest_value = digest_field + std::string_view{"\"portableGraphDigest\":\""}.size();
+    ASSERT_LT(digest_value, altered_cache_json.size());
+    altered_cache_json[digest_value] = altered_cache_json[digest_value] == '0' ? '1' : '0';
+    active_step = "constructing a fresh importing decompiler";
+    Decompiler importing_decompiler(advanced_low_pcode_architecture(), std::move(import_providers));
+    EXPECT_THROW(static_cast<void>(importing_decompiler.deserialize_high_pcode_cache(altered_cache_json)),
+                 std::invalid_argument);
+    active_step = "restoring the portable cache JSON";
+    const std::shared_ptr<const HighPcodeCache> cache_restored_from_json =
+        importing_decompiler.deserialize_high_pcode_cache(serialized_cache_json);
+    ASSERT_NE(cache_restored_from_json, nullptr);
+    // The JSON import reconstructs graph objects after the original Architecture and Funcdata have been destroyed.
+    EXPECT_FALSE(cache_restored_from_json->high_pcode().empty());
+    // Re-serializing the rebuilt graph must reproduce the exact persisted bytes without process-local identities.
+    EXPECT_EQ(importing_decompiler.serialize_high_pcode_cache(*cache_restored_from_json), serialized_cache_json);
+    active_step = "rendering from the restored portable cache";
+    const std::string json_recompiled_c =
+        importing_decompiler.redecompile_from_high_pcode(function, *cache_restored_from_json, updated_prototype);
 
     EXPECT_EQ(*decoded_record_count, provider_reads_after_full_analysis);
-    EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
-    EXPECT_NE(full_result.c_source, redecompiled_c);
+    EXPECT_TRUE(original_cache_handle.expired());
+    EXPECT_NE(original_c_source, redecompiled_c);
     // The initial render has no structure type for item, while the cached render adopts the new composite pointer.
-    EXPECT_NE(full_result.c_source.find("cached_widget_update(void * item"), std::string::npos);
+    EXPECT_NE(original_c_source.find("cached_widget_update(void * item"), std::string::npos);
     EXPECT_NE(redecompiled_c.find("cached_widget_update(CacheWidget * item"), std::string::npos);
     EXPECT_NE(redecompiled_c.find("item->value"), std::string::npos);
     EXPECT_NE(redecompiled_c.find("item->mode"), std::string::npos);
@@ -2388,18 +2464,19 @@ uint32 generic_lowpcode_cc cached_widget_update(CacheWidget * item,uint32 iterat
   return accumulator;
 }
 )golden";
-    EXPECT_EQ(full_result.c_source, expected_full_c);
+    EXPECT_EQ(original_c_source, expected_full_c);
     EXPECT_EQ(redecompiled_c, expected_recompiled_c);
     EXPECT_EQ(second_recompiled_c, expected_recompiled_c);
+    EXPECT_EQ(json_recompiled_c, expected_recompiled_c);
     EXPECT_EQ(decoded_addresses->size(), provider_reads_after_full_analysis);
     EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name),
               raw_flow_span_count_after_full_analysis);
     EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.native_action_pipeline",
                                  &telemetry::CapturedSpanRecord::name),
               action_span_count_after_full_analysis);
-    // Exactly two successful cache renders demonstrate that the same cache was accepted twice.
+    // Three successful cache renders cover two direct uses and one separately reconstructed portable graph.
     EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name),
-              2U);
+              3U);
     const auto reuse_span =
         std::ranges::find(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(reuse_span, spans.spans().end());
@@ -2416,6 +2493,23 @@ uint32 generic_lowpcode_cc cached_widget_update(CacheWidget * item,uint32 iterat
         return field.key == "recode.decompiler.high_pcode.cache_hit" &&
                std::get_if<bool>(&field.value) != nullptr && std::get<bool>(field.value);
     }));
+    // Separate stage outcomes prove JSON was encoded and parsed before its handle entered the normal reuse path.
+    const auto json_serialize_span =
+        std::ranges::find(spans.spans(), "decompiler.high_pcode.json.serialize", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(json_serialize_span, spans.spans().end());
+    EXPECT_EQ(json_serialize_span->outcome, "ok");
+    // The intentionally corrupted-digest attempt produces an earlier error span; inspect the successful import.
+    const auto json_deserialize_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "decompiler.high_pcode.json.deserialize" && span.outcome == "ok";
+        });
+    ASSERT_NE(json_deserialize_span, spans.spans().end());
+    EXPECT_EQ(json_deserialize_span->outcome, "ok");
+    EXPECT_TRUE(std::ranges::any_of(json_deserialize_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.decompiler.high_pcode.json.restore_mode" &&
+               std::get_if<std::string>(&field.value) != nullptr &&
+               std::get<std::string>(field.value) == "portable_graph";
+    }));
     // Confirms cached type recovery removed stale source casts and ran as its own bounded phase.
     const auto type_recovery_span = std::ranges::find(spans.spans(), "decompiler.high_pcode.type_recovery",
                                                        &telemetry::CapturedSpanRecord::name);
@@ -2425,6 +2519,27 @@ uint32 generic_lowpcode_cc cached_widget_update(CacheWidget * item,uint32 iterat
         const auto* cast_count = std::get_if<std::int64_t>(&field.value);
         return field.key == "recode.decompiler.synthesized_cast_count" && cast_count != nullptr && *cast_count > 0;
     }));
+    } catch (const ghidra::LowlevelError& error) {
+        FAIL() << "Native failure while " << active_step << ": " << error.explain;
+    } catch (const std::exception& error) {
+        FAIL() << "Failure while " << active_step << ": " << error.what();
+    } catch (...) {
+        FAIL() << "Unknown exception while " << active_step;
+    }
+}
+
+/// Verifies malformed JSON and unsupported versions are rejected before portable graph materialization begins.
+/// The test constructs a normal importer but provides neither a valid envelope nor graph records, proving the public
+/// JSON boundary reports invalid input without asking the provider to decode a function body.
+TEST(DecompilerFrontend, RejectsMalformedHighPcodeCacheJson) {
+    auto provider = single_instruction_provider();
+    auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0x90});
+    Decompiler decompiler(test_architecture(), provider, memory);
+
+    EXPECT_THROW(static_cast<void>(decompiler.deserialize_high_pcode_cache("{")), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(decompiler.deserialize_high_pcode_cache(
+                     R"({"schema":"recode.decompiler.high_pcode_cache","version":3})")),
+                 std::invalid_argument);
 }
 
 /// Verifies that malformed provider ranges fail before native analysis starts.
