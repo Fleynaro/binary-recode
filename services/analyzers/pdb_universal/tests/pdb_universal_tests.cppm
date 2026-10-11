@@ -20,6 +20,23 @@ namespace {
     return std::filesystem::path(ANALYZER_FIXTURE_DIR) / "pdb_universal" / "tests" / "data" / "test_pdb_universal.pdb";
 }
 
+/// Resolves a parsed CodeView procedure's section offset to the preferred-image virtual address.
+/// @param image Loaded PE image whose section table defines the PDB procedure coordinates.
+/// @param procedure Parsed CodeView procedure record whose one-based section and offset are validated.
+/// @return Preferred-image virtual address for the procedure entry.
+/// @throws std::runtime_error when the PDB procedure references an invalid section or unmapped RVA.
+[[nodiscard]] std::uint64_t procedure_va(const pe::LoadedPeImage& image,
+                                         const recode::pdb::universal::PdbSymbol& procedure) {
+    if (procedure.section == 0U || procedure.section > image.sections().size())
+        throw std::runtime_error("Fixture PDB procedure section is invalid");
+    const auto& section = image.sections()[procedure.section - 1U];
+    const auto rva = static_cast<std::uint64_t>(section.virtual_address) + procedure.offset;
+    const auto address = image.rva_to_va(static_cast<pe::Rva>(rva));
+    if (!address)
+        throw std::runtime_error("Fixture PDB procedure address is not mapped by its PE image");
+    return *address;
+}
+
 } // namespace
 
 /// Verifies identity, named records, procedure symbols, and global data symbols from the real fixture.
@@ -262,7 +279,7 @@ TEST(PdbUniversal, RejectsNonPdbInput) {
     EXPECT_NE(parsed.error().message.find("not a Microsoft PDB"), std::string::npos);
 }
 
-/// Verifies an imported PDB procedure label replaces a same-priority decorated label without erasing that symbol.
+/// Verifies readable PDB labels replace decorated aliases, preserve C++ namespaces, and normalize invalid spaces.
 TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
     constexpr std::uint64_t expected_entry = 0x140002C18ULL;
     constexpr std::string_view decorated_name = "?construct_ptd_array@@YAXQEAU__acrt_ptd@@@Z";
@@ -278,17 +295,33 @@ TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
         return symbol.function && symbol.name == "construct_ptd_array";
     });
     ASSERT_NE(procedure, parsed->symbols.end());
-    ASSERT_GT(procedure->section, 0U);
-    ASSERT_LE(procedure->section, image->sections().size());
-    const auto& section = image->sections()[procedure->section - 1U];
-    const auto rva = static_cast<std::uint64_t>(section.virtual_address) + procedure->offset;
-    const auto entry = image->optional_header().image_base + rva;
+    const auto entry = procedure_va(*image, *procedure);
     ASSERT_EQ(entry, expected_entry);
+
+    const auto member_procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "demangle_fixture::Calculator::add";
+    });
+    const auto delete_procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "operator delete";
+    });
+    const auto destructor_procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "std::bad_exception::`scalar deleting destructor'";
+    });
+    ASSERT_NE(member_procedure, parsed->symbols.end());
+    ASSERT_NE(delete_procedure, parsed->symbols.end());
+    ASSERT_NE(destructor_procedure, parsed->symbols.end());
+    const auto member_entry = procedure_va(*image, *member_procedure);
+    const auto delete_entry = procedure_va(*image, *delete_procedure);
+    const auto destructor_entry = procedure_va(*image, *destructor_procedure);
+    ASSERT_EQ(member_entry, 0x140001070ULL);
+    ASSERT_EQ(delete_entry, 0x1400090ACULL);
+    ASSERT_EQ(destructor_entry, 0x140008204ULL);
 
     recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
     context.options().pdb_universal = true;
     context.options().pdb_path = ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH;
-    context.options().pdb_function_rvas = {rva};
+    context.options().pdb_function_rvas = {entry - 0x140000000ULL, member_entry - 0x140000000ULL,
+                                           delete_entry - 0x140000000ULL, destructor_entry - 0x140000000ULL};
     ASSERT_TRUE(context.disassemble_flow(entry));
     ASSERT_TRUE(context.create_function(entry, std::string{decorated_name}));
     ASSERT_TRUE(context.set_function_name(entry, std::string{decorated_name},
@@ -304,6 +337,7 @@ TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "construct_ptd_array");
+    EXPECT_TRUE(function->namespace_name.empty());
     EXPECT_EQ(function->name_source, recode::analyzer::SymbolSource::imported);
     const auto readable_symbol = std::ranges::find_if(context.symbols(), [entry](const auto& symbol) {
         return symbol.address == entry && symbol.demangled_name == "construct_ptd_array" && symbol.primary &&
@@ -313,6 +347,31 @@ TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
     EXPECT_TRUE(std::ranges::any_of(context.symbols(), [entry, decorated_name](const auto& symbol) {
         return symbol.address == entry && symbol.mangled_name == decorated_name && !symbol.primary;
     }));
+
+    const auto* member = context.function_at(member_entry);
+    ASSERT_NE(member, nullptr);
+    EXPECT_EQ(member->name, "add");
+    EXPECT_EQ(member->namespace_name, "demangle_fixture::Calculator");
+    const auto member_record = std::ranges::find_if(context.pdb_symbols(), [member_entry](const auto& symbol) {
+        return symbol.address == member_entry && symbol.function;
+    });
+    ASSERT_NE(member_record, context.pdb_symbols().end());
+    EXPECT_EQ(member_record->name, "demangle_fixture::Calculator::add");
+    EXPECT_EQ(member_record->namespace_name, "demangle_fixture::Calculator");
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [member_entry](const auto& symbol) {
+        return symbol.address == member_entry && symbol.demangled_name == "add" &&
+               symbol.namespace_name == "demangle_fixture::Calculator" && symbol.primary;
+    }));
+
+    const auto* deleting_operator = context.function_at(delete_entry);
+    ASSERT_NE(deleting_operator, nullptr);
+    EXPECT_EQ(deleting_operator->name, "operator_delete");
+    EXPECT_TRUE(deleting_operator->namespace_name.empty());
+
+    const auto* scalar_destructor = context.function_at(destructor_entry);
+    ASSERT_NE(scalar_destructor, nullptr);
+    EXPECT_EQ(scalar_destructor->name, "`scalar_deleting_destructor'");
+    EXPECT_EQ(scalar_destructor->namespace_name, "std::bad_exception");
 }
 
 /// Verifies that PDB application imports names and ordinary procedure ABI facts without importing aggregate layouts.

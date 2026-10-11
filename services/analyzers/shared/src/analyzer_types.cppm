@@ -225,6 +225,8 @@ struct Function {
     SymbolSource signature_source{SymbolSource::default_source};
     /// Whether this analysis context has already run a successful parameter pass without a commit-capable result.
     bool parameter_id_attempted{};
+    /// Namespace path associated with the primary function label, kept separate for scoped decompiler symbols.
+    std::string namespace_name;
 };
 
 /// Retains one discovered function interpretation before the legacy selected map trims overlapping body ranges.

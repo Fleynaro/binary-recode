@@ -1663,13 +1663,15 @@ public:
         return true;
     }
 
-    /// Changes the primary function name while retaining its body and respecting stronger source metadata.
+    /// Changes a primary function label and its optional namespace while retaining its body and source priority.
     /// @param entry Entry address of the function to rename.
     /// @param name New nonempty primary name to apply.
     /// @param source Provenance whose priority is compared with the existing name.
-    /// @return True when the name or its source priority changes.
+    /// @param namespace_name Optional namespace path to store with the name; omitted preserves the current path.
+    /// @return True when the name, namespace, or source priority changes.
     [[nodiscard]] bool set_function_name(Address entry, std::string name,
-                                         SymbolSource source = SymbolSource::analysis) {
+                                         SymbolSource source = SymbolSource::analysis,
+                                         std::optional<std::string> namespace_name = std::nullopt) {
         MutationScope mutation{*this, "function_name"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || name.empty()) {
@@ -1679,12 +1681,18 @@ public:
             mutation.finish("superseded_by_priority");
             return false;
         }
-        if (function->second.name == name && function->second.name_source == source) {
+        const bool name_changed = function->second.name != name || function->second.name_source != source;
+        const bool namespace_changed = namespace_name && function->second.namespace_name != *namespace_name;
+        if (!name_changed && !namespace_changed) {
             mutation.finish("duplicate_noop");
             return false;
         }
-        function->second.name = std::move(name);
-        function->second.name_source = source;
+        if (name_changed) {
+            function->second.name = std::move(name);
+            function->second.name_source = source;
+        }
+        if (namespace_name)
+            function->second.namespace_name = std::move(*namespace_name);
         emit(EventKind::function_changed, entry);
         mutation.finish("applied");
         return true;

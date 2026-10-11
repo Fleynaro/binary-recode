@@ -166,6 +166,7 @@ TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcross
     core::FunctionSnapshot function;
     function.key = core::FunctionKey{core::EntityId{"discontiguous-function"}, entry};
     function.name = "qsort";
+    function.namespace_name = "std::internal";
     function.body.add(core::AddressRange{entry, core::Address{ram, 0x244bU}});
     function.body.add(core::AddressRange{core::Address{ram, 0x2450U}, core::Address{ram, 0x2597U}});
 
@@ -189,11 +190,13 @@ TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcross
     EXPECT_EQ(identity->name, "qsort");
     const auto projected = projection.function_at(entry);
     ASSERT_TRUE(projected.has_value());
+    EXPECT_EQ(projected->namespace_name, "std::internal");
     EXPECT_EQ(projected->body.ranges(), function.body.ranges());
     EXPECT_FALSE(projected->body.contains(core::Address{ram, 0x244cU}));
     ASSERT_TRUE(projection.rebuild(history));
     const auto replayed = projection.function_at(entry);
     ASSERT_TRUE(replayed.has_value());
+    EXPECT_EQ(replayed->namespace_name, "std::internal");
     EXPECT_EQ(replayed->body.ranges(), function.body.ranges());
     EXPECT_FALSE(replayed->body.contains(core::Address{ram, 0x244cU}));
 }

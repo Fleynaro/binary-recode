@@ -3982,8 +3982,10 @@ private:
                                     : rendered.name;
         const auto calling_convention = function.signature ? function.signature->calling_convention.name : std::string{};
         if (!calling_convention.empty() && calling_convention != "unknown") {
-            const auto function_name_offset = signature.find(rendered.name);
-            // The native declaration omits ABI tokens; add a known one only when the signature has a clear name slot.
+            const auto argument_list = signature.find('(');
+            const auto function_name_offset = signature.rfind(rendered.name, argument_list);
+            // The final name occurrence before arguments is the function identifier; an earlier one may belong to a
+            // qualified return type such as `engine::Asset*` for the `Asset` constructor.
             if (function_name_offset != std::string::npos)
                 signature.insert(function_name_offset, calling_convention + " ");
         }

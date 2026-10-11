@@ -2915,6 +2915,74 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     EXPECT_EQ(watson_markdown.find("TerminateProcess("), std::string::npos) << watson_markdown;
 }
 
+/// Verifies PDB-backed C++ methods retain namespace paths while function declarations use their short basenames.
+TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethodNamespaces) {
+    const auto close_shared_project = [this](void*) noexcept {
+        try {
+            if (service().handle("project/status", object({})).at("state").string() == "open")
+                static_cast<void>(service().handle("project/close", object({})));
+        } catch (...) {
+            // Cleanup must not hide a namespace or report assertion from the isolated method-label scenario.
+        }
+    };
+    const std::unique_ptr<void, decltype(close_shared_project)> close_shared_project_on_exit{this,
+                                                                                           close_shared_project};
+
+    const auto catalog = service().handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array()) {
+        const auto& analyzer_id = analyzer.at("id").string();
+        // The raw PDB provider is sufficient for this scope test and does not depend on registered DIA COM.
+        if (analyzer_id != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer_id);
+    }
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    const auto analysis = start_analysis_when_idle(
+        object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
+                {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+
+    constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> member_namespaces{{
+        {"0x140001070", "add", "demangle_fixture::Calculator"},
+        {"0x140001E90", "Asset", "engine::Asset"},
+        {"0x140002090", "kind", "engine::Entity"},
+    }};
+    JsonValue::Array member_function_ids;
+    for (const auto& member : member_namespaces)
+        member_function_ids.emplace_back(function_id_at_entry(std::get<0>(member)));
+    const auto member_reports = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue{std::move(member_function_ids)}}}));
+    ASSERT_EQ(member_reports.at("generatedFunctionCount").integer(), 3) << member_reports.stringify();
+    for (const auto& [address, expected_name, expected_namespace] : member_namespaces) {
+        const auto report = std::ranges::find_if(
+            member_reports.at("reports").array(), [&](const JsonValue& candidate) {
+                return candidate.at("entryAddress").string() == address;
+            });
+        ASSERT_NE(report, member_reports.at("reports").array().end()) << address;
+        EXPECT_EQ(report->at("name").string(), expected_name) << address;
+        const auto& markdown = report->at("markdown").string();
+        EXPECT_NE(markdown.find(std::string{"# Function `"} + std::string{expected_name} + "` at `" +
+                                std::string{address} + "`"),
+                  std::string::npos)
+            << markdown;
+        EXPECT_NE(markdown.find(std::string{"- **Namespace:** `"} + std::string{expected_namespace} + "`"),
+                  std::string::npos)
+            << markdown;
+        if (address == "0x140001E90")
+            EXPECT_NE(markdown.find("- **Signature:** `engine::Asset* __thiscall Asset("), std::string::npos)
+                << markdown;
+        const auto c_fence_start = markdown.find("```c", markdown.find("## Decompiled C"));
+        ASSERT_NE(c_fence_start, std::string::npos) << markdown;
+        const auto c_source_start = c_fence_start + std::string_view{"```c"}.size();
+        const auto c_source_end = markdown.find("```", c_source_start);
+        ASSERT_NE(c_source_end, std::string::npos) << markdown;
+        const auto c_source = std::string_view{markdown}.substr(c_source_start, c_source_end - c_source_start);
+        EXPECT_NE(c_source.find(std::string{expected_name} + "("), std::string_view::npos) << markdown;
+    }
+}
+
 /// Verifies that named PE exports reach the native symbol table used by single-function report generation.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesNamedExportGlobalNames) {
     // The project loader materializes PE exports before analyzers run; use that stable state to keep this name check

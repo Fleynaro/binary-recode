@@ -480,6 +480,9 @@ public:
                 function.key = core::FunctionKey{core::EntityId{core::make_identifier("function", entry)},
                                                  core::Address{core::AddressSpaceId{"ram"}, entry}};
                 function.name = legacy_function.name.empty() ? "FUN_" + std::to_string(entry) : legacy_function.name;
+                // PDB namespace ownership survives legacy promotion so the project and decompiler can keep a method
+                // basename distinct from its containing class or C++ namespace.
+                function.namespace_name = legacy_function.namespace_name;
                 function.analysis_status = "analyzed";
                 function.no_return = legacy_function.no_return;
                 const auto current_function = snapshot.query

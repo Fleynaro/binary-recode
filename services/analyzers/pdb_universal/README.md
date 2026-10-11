@@ -14,7 +14,11 @@ can be represented independently from the target architecture.
 The analyzer applies function and global variable names with `imported` source
 priority, allowing readable PDB procedure names to replace same-priority
 decorated labels while retaining those labels as secondary symbols. This
-matches Ghidra's PDB function symbol applier. It also imports the explicit
+matches Ghidra's PDB function symbol applier. Qualified CodeView procedure
+spellings are split into a basename and namespace path with template-aware
+scope parsing; whitespace and local-scope labels follow Ghidra's PDB symbol
+normalization so reports and decompiler declarations use scoped function
+identities. It also imports the explicit
 CodeView `CV_PROCFLAGS.IsNoReturn` bit from procedure records. For ordinary
 procedures, it applies supported
 `LF_PROCEDURE` return types, argument types, calling conventions, and variadic

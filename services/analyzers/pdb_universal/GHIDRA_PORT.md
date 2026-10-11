@@ -30,6 +30,7 @@ Snapshot ABI boundary coverage is in
 - **Complete:** DBI module symbol streams and the DBI global/public symbol stream for procedure, data, public, and COFF-group records.
 - **Complete within the supported symbol scope:** Native application of PDB procedure names, global data names, the identity bookmark, supported ordinary `LF_PROCEDURE` signatures, and the positive `CV_PROCFLAGS.IsNoReturn` procedure attribute. Procedure bodies are disassembled only when needed to represent a named procedure.
 - **Complete:** PDB procedure names use imported source priority when promoted to the primary function label. A readable CodeView procedure spelling therefore replaces a decorated primary label from the same imported source while preserving the decorated spelling as a secondary symbol, matching `FunctionSymbolApplier` and `DefaultPdbApplicator`.
+- **Complete within the fixture's supported name syntax:** Qualified CodeView procedure labels are divided into a function basename and namespace path using the template-aware rules of `SymbolPathParser`; PDB local scopes and invalid whitespace are normalized before applying the primary name. The project snapshot retains both fields independently, so decompiler scopes survive project promotion and replay. The parser intentionally does not attempt Ghidra's complete Microsoft demangler grammar or Unicode symbol-character classification.
 - **Complete:** Procedure `IsNoReturn` is read from the CodeView procedure-record flag byte (bit 3) and retained while duplicate public/procedure records are coalesced. This mirrors `FunctionSymbolApplier.isNonReturning()` and `LabelSymbolApplier.isNonReturning()` in the original PDB applicator.
 - **Partial scheduling adaptation:** The PDB analyzer stores the explicit function attribute; the event-driven no-return analyzer consumes the resulting PDB-symbol event to apply `CALL_RETURN` overrides and rebuild caller bodies. The native split makes those call-flow side effects explicit rather than relying on a direct PDB-to-listing mutation.
 - **Partial provider coverage:** The raw universal PDB parser exposes the procedure flag. The DIA projection currently does not expose that CodeView bit and records it as false, so explicit PDB no-return evidence depends on the raw provider being selected.
@@ -84,6 +85,13 @@ primary label and the decorated spelling remains available as an alternate.
 Ghidra's `FunctionSymbolApplier.processSymbol` creates that function label
 through `DefaultPdbApplicator` with `SourceType.IMPORTED`; the native regression
 test seeds the decorated label first and verifies this reconciliation.
+Qualified function spellings follow `FunctionSymbolApplier.getReconciledSymbolPath`,
+`SymbolPathParser`, `DefaultPdbApplicator.createSymbol`, and
+`MDMangUtils.standarizeSymbolPathUnderscores`: the native path stores the final
+component as the function name and preceding components as its namespace, while
+normalizing the fixture's local-scope and whitespace spellings. The reusable
+project function snapshot already models namespaces separately, so this change
+preserves that distinction through canonical promotion and native decompilation.
 The explicit no-return attribute is monotonic across duplicate providers: a
 names-only record cannot clear a positive procedure flag. This preserves the
 CodeView fact when DBI module and global/public streams contain aliases for the
@@ -107,6 +115,10 @@ Original Ghidra source paths are relative to `$GHIDRA_SOURCE_DIR`; repository pa
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/ProcedureFlags.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/AbstractProcedureStartMsSymbol.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java`
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/DefaultPdbApplicator.java`
+- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/util/SymbolPathParser.java`
+- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/SymbolUtilities.java`
+- `Ghidra/Features/MicrosoftDmang/src/main/java/mdemangler/MDMangUtils.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/AbstractFunctionTypeApplier.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/MemberFunctionTypeApplier.java`
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/LabelSymbolApplier.java`

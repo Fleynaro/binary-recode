@@ -1856,6 +1856,8 @@ private:
             function.key = core::FunctionKey{core::EntityId{std::move(*id)},
                                              core::Address{core::AddressSpaceId{std::move(*space)}, *entry}};
             function.name = std::move(*name);
+            // Historical function events had no namespace field, so absence remains the global namespace.
+            function.namespace_name = fields.contains("namespace") ? fields.at("namespace") : std::string{};
             function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
             function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
             // Old snapshots omit these optional fields; new ones replay the complete CFG instead of losing it.

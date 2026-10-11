@@ -1354,6 +1354,85 @@ namespace {
 
 namespace telemetry = recode::runtime::telemetry;
 
+/// Carries one normalized function basename and the namespace path parsed from its CodeView spelling.
+struct PdbFunctionSymbolPath {
+    /// Function basename used as the primary label and decompiler declaration.
+    std::string name;
+    /// Ordered namespace components, joined with `::`, or empty for global functions.
+    std::string namespace_name;
+};
+
+/// Splits a CodeView C++ procedure spelling like Ghidra's template-aware `SymbolPathParser`.
+/// @param spelling Original readable PDB procedure label, which may contain nested templates and local scopes.
+/// @return Sanitized basename and namespace path; unqualified labels remain global.
+[[nodiscard]] PdbFunctionSymbolPath pdb_function_symbol_path(std::string_view spelling) {
+    std::vector<std::string_view> components;
+    const auto split = [&](bool honor_nesting) {
+        components.clear();
+        std::size_t component_start{};
+        std::int32_t template_depth{};
+        std::int32_t parentheses_depth{};
+        for (std::size_t index = 0U; index + 1U < spelling.size(); ++index) {
+            if (spelling[index] == ':' && spelling[index + 1U] == ':' &&
+                (!honor_nesting || (template_depth == 0 && parentheses_depth == 0))) {
+                if (index > component_start)
+                    components.push_back(spelling.substr(component_start, index - component_start));
+                component_start = index + 2U;
+                ++index;
+                continue;
+            }
+            if (!honor_nesting)
+                continue;
+            if (spelling[index] == '<')
+                ++template_depth;
+            else if (spelling[index] == '>')
+                --template_depth;
+            else if (spelling[index] == '(')
+                ++parentheses_depth;
+            else if (spelling[index] == ')')
+                --parentheses_depth;
+        }
+        components.push_back(spelling.substr(component_start));
+        return template_depth == 0 && parentheses_depth == 0;
+    };
+    if (!split(true))
+        static_cast<void>(split(false));
+
+    const auto normalize_component = [](std::string_view component) {
+        // Ghidra converts anonymous-namespace spelling and embedded local scopes before replacing invalid spaces.
+        std::string normalized{component};
+        constexpr std::string_view anonymous_namespace{"`anonymous-namespace'"};
+        for (std::size_t position = normalized.find(anonymous_namespace); position != std::string::npos;
+             position = normalized.find(anonymous_namespace, position + 1U))
+            normalized.replace(position, anonymous_namespace.size(), "`anonymous namespace'");
+
+        if (normalized.size() >= 3U && normalized.front() == '`' && normalized.back() == '\'') {
+            const auto digits = std::string_view{normalized}.substr(1U, normalized.size() - 2U);
+            if (!digits.empty() && std::ranges::all_of(digits, [](char value) {
+                    return value >= '0' && value <= '9';
+                }))
+                normalized = "__l" + std::string{digits};
+        }
+        for (auto& character : normalized) {
+            // CodeView names in this path are UTF-8 text; ASCII whitespace covers the PDB spellings Ghidra rewrites.
+            if (character == ' ' || character == '\t' || character == '\r' || character == '\n')
+                character = '_';
+        }
+        return normalized;
+    };
+
+    PdbFunctionSymbolPath result;
+    result.name = normalize_component(components.back());
+    for (std::size_t index = 0U; index + 1U < components.size(); ++index) {
+        if (!result.namespace_name.empty())
+            result.namespace_name += "::";
+        result.namespace_name += normalize_component(components[index]);
+    }
+    if (result.name.empty())
+        result.name = normalize_component(spelling);
+    return result;
+}
+
 /// Summarizes imported names, procedure ABI signatures, and explicit procedure flags without per-symbol telemetry.
 struct PdbApplySummary {
     /// Number of function records examined from the parsed symbol stream.
@@ -1421,6 +1500,8 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
             ++summary.unmapped_symbols;
             continue;
         }
+        const auto function_symbol_path = symbol.function ? pdb_function_symbol_path(symbol.name)
+                                                          : PdbFunctionSymbolPath{symbol.name, {}};
         if (symbol.function && !context.options().pdb_function_rvas.empty()) {
             // A focused analysis still imports data names but disassembles only the caller-selected PDB procedures.
             const auto image_base = context.image().optional_header().image_base;
@@ -1431,9 +1512,11 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         }
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
         summary.pdb_records_added += context.add_pdb_symbol(
-            PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false, symbol.no_return});
+            PdbSymbolRecord{*address, symbol.name, function_symbol_path.namespace_name, type, symbol.size,
+                            symbol.function, false, symbol.no_return});
         const bool imported_symbol_added = context.add_symbol(
-            SymbolRecord{*address, {}, symbol.name, {}, type, false, true, SymbolSource::imported});
+            SymbolRecord{*address, {}, function_symbol_path.name, function_symbol_path.namespace_name, type, false,
+                         true, SymbolSource::imported});
         summary.imported_symbols_added += imported_symbol_added;
         if (!symbol.function) {
             summary.global_names_promoted += imported_symbol_added;
@@ -1442,11 +1525,12 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         if (!context.instructions().contains(*address))
             static_cast<void>(context.disassemble_flow(*address));
         if (!context.functions().contains(*address))
-            summary.functions_created += context.create_function(*address, symbol.name);
+            summary.functions_created += context.create_function(*address, function_symbol_path.name);
         // Ghidra applies the PDB label with imported source priority; analysis priority would leave a same-priority
-        // decorated/imported primary label in place and hide this readable procedure spelling from reports.
+        // decorated/imported primary label in place and hide this readable, unqualified spelling from reports.
         summary.function_names_promoted +=
-            context.set_function_name(*address, symbol.name, SymbolSource::imported);
+            context.set_function_name(*address, function_symbol_path.name, SymbolSource::imported,
+                                      function_symbol_path.namespace_name);
         const auto has_supported_spelling = [](std::string_view type) {
             return !type.empty() && type != "unknown" && !type.starts_with("undefined") &&
                    !type.starts_with("type_0x");
