@@ -975,21 +975,32 @@ public:
     /// @param pcode Provider that supplies persisted p-code or decodes missing evidence from the root instruction.
     /// @param address_space Code/data address space used by this native x86-64 image.
     /// @param root Function snapshot whose exact body bounds restrict import resolution.
+    /// @param exception_stage Bounded request-stage label updated before each project query or recovery phase.
     QueryImportedTailCallProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
                                   std::shared_ptr<recode::decompiler::PcodeProvider> pcode,
-                                  core::AddressSpaceId address_space, core::FunctionSnapshot root)
+                                  core::AddressSpaceId address_space, core::FunctionSnapshot root,
+                                  std::string& exception_stage)
         : address_space_(std::move(address_space)) {
         if (!query)
             return;
         // Global names remain available even when this request has no p-code body to inspect for imports.
+        exception_stage = "imported_symbol_query";
         const auto project_symbols = query->symbols();
+        exception_stage = "imported_cfg_symbol_selection";
         guard_dispatch_function_entries_ = guard_dispatch_function_entries(project_symbols, address_space_);
+        exception_stage = "imported_data_object_query";
         const auto project_data_objects = query->data_objects();
+        exception_stage = "imported_global_symbol_projection";
         named_data_symbols_ = project_data_symbol_descriptions(project_symbols, project_data_objects, address_space_);
+        // Keep this owned snapshot alive while the pointer view feeds direct-callee and import analysis below.
+        // The project query returns instructions by value, so keeping its temporary inside the body query block
+        // would leave every pointer dangling before either recovery pass inspects it.
+        std::vector<core::Instruction> root_body_instructions;
         std::vector<const core::Instruction*> scoped_instructions;
         if (!root.body.empty()) {
-            const auto body_instructions = query->instructions_in(root.body);
-            for (const auto& instruction : body_instructions) {
+            exception_stage = "imported_root_instruction_query";
+            root_body_instructions = query->instructions_in(root.body);
+            for (const auto& instruction : root_body_instructions) {
                 if (!root.instruction_starts.empty() &&
                     std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
                         root.instruction_starts.end())
@@ -998,6 +1009,7 @@ public:
             }
         }
         if (!pcode || scoped_instructions.empty()) {
+            exception_stage = "imported_direct_callee_projection";
             direct_callee_symbols_ = direct_callee_symbol_descriptions(
                 std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
                 [&](core::Address target) { return query->function_at(std::move(target)); },
@@ -1026,6 +1038,7 @@ public:
             }
             return cached->second ? std::addressof(*cached->second) : nullptr;
         };
+        exception_stage = "imported_direct_callee_projection";
         direct_callee_symbols_ = direct_callee_symbol_descriptions(
             std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
             [&](core::Address target) { return query->function_at(std::move(target)); },
@@ -1048,6 +1061,7 @@ public:
             std::vector<core::DecodedInstruction> indirect_jumps;
             // A one-instruction body is cheap to decode and can recover BRANCHIND when persisted listing metadata
             // retained the bytes but omitted the mnemonic or indirect-flow classification.
+            exception_stage = "imported_tail_jump_decode";
             const auto* decoded = decoded_instruction_at(instruction);
             if (decoded != nullptr) {
                 const bool has_branch_indirect = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
@@ -1068,12 +1082,14 @@ public:
         for (const auto* instruction : scoped_instructions) {
             if (instruction->flow.kind != core::FlowKind::indirect_call)
                 continue;
+            exception_stage = "imported_indirect_call_decode";
             const auto* decoded = decoded_instruction_at(*instruction);
             if (decoded == nullptr)
                 continue;
             auto target = identify_imported_indirect_call(*decoded, project_symbols, address_space_);
             if (!target)
                 continue;
+            exception_stage = "imported_no_return_reference_query";
             target->no_return = imported_call_is_non_returning(
                 *query, instruction->key.address.offset, target->imported_symbol.address->offset, address_space_,
                 root.no_return, terminal_instruction);
@@ -2456,12 +2472,14 @@ public:
                                                                 hex_offset(request.function.key.entry.offset)}});
         };
         // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
+        std::string exception_stage{"request_setup"};
         const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage,
                                                        std::string_view exception_class) {
             auto result = fallback(request, std::move(diagnostic));
             const bool fallback_returned = static_cast<bool>(result);
             span.event("native_decompiler_failed");
             span.attribute("recode.decompiler.failure_stage", failure_stage);
+            span.attribute("recode.decompiler.exception_stage", exception_stage);
             span.attribute("recode.decompiler.fallback", fallback_returned);
             if (fallback_returned) {
                 span.attribute("recode.decompiler.output_status", "failed");
@@ -2493,6 +2511,7 @@ public:
                                                                           : std::string{"ERROR"}},
                 telemetry::Field{"recode.diagnostic.recoverable", fallback_returned},
                 telemetry::Field{"recode.error.exception_class", std::string{exception_class}},
+                telemetry::Field{"recode.decompiler.exception_stage", exception_stage},
                 telemetry::Field{"recode.function.id", function_id},
                 telemetry::Field{"recode.function.address", function_address},
                 telemetry::Field{"recode.decompiler.failure_stage", std::string{failure_stage}},
@@ -2507,6 +2526,7 @@ public:
         };
 
         try {
+            exception_stage = "provider_memory_setup";
             const auto provider_memory = request.providers.memory ? request.providers.memory : memory_;
             if (!provider_memory) {
                 span.fail("Decompiler memory provider is unavailable");
@@ -2618,8 +2638,10 @@ public:
             architecture_prepare_span.attribute("recode.decompiler.architecture.register_count",
                                                   static_cast<std::int64_t>(architecture.registers.size()));
             architecture_prepare_span.result(provider_architecture_selected ? "provider_selected" : "default_selected");
+            exception_stage = "imported_symbol_recovery";
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
-                provider_project, legacy_pcode, address_space, request.function);
+                provider_project, legacy_pcode, address_space, request.function, exception_stage);
+            exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
             span.attribute("recode.decompiler.direct_callee_symbol_count",
@@ -2666,6 +2688,7 @@ public:
             span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_ranges.size()));
             span.attribute("recode.decompiler.readonly_propagate", native_context.analysis_options.readonly_propagate);
             native_context.symbols = imported_tail_calls;
+            exception_stage = "project_type_snapshot";
             const auto project_types = project_type_snapshot();
             native_context.types = std::make_shared<QueryTypeProvider>(project_types);
             auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
@@ -2678,6 +2701,7 @@ public:
             if (guard_dispatch_fixup)
                 native_context.injections = std::make_shared<GuardDispatchInjectionProvider>(
                     std::move(*guard_dispatch_fixup));
+            exception_stage = "function_and_flow_provider_setup";
             const auto function_provider =
                 std::make_shared<QueryFunctionProvider>(provider_project, request.function);
             native_context.functions = function_provider;
@@ -2687,6 +2711,7 @@ public:
             native_context.flow = flow_provider;
             // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
             // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
+            exception_stage = "native_architecture_initialization";
             telemetry::Span architecture_initialize_span{"decompiler.architecture.initialize",
                                                         telemetry::current_operation_id(),
                                                         telemetry::SpanKind::internal, "decompiler"};
@@ -2695,6 +2720,7 @@ public:
                                                    provider_architecture_selected ? "provider" : "default_x86_64");
             recode::decompiler::Decompiler native{architecture, native_context};
             architecture_initialize_span.result("initialized");
+            exception_stage = "native_function_range_setup";
             const auto ranges = request.function.body.ranges();
             if (ranges.empty()) {
                 span.fail("Function body is empty");
@@ -2721,7 +2747,9 @@ public:
                 native_function.body_ranges = candidate_body_ranges;
                 native_function.instruction_starts = candidate_instruction_starts;
             }
+            exception_stage = "native_function_decompilation";
             auto result = native.decompile(native_function);
+            exception_stage = "post_decompilation_recovery";
             std::vector<core::FunctionSnapshot> tail_dispatch_functions;
             IndexedTailDispatchEvidence indexed_tail_evidence;
             tail_dispatch_functions = recovered_tail_dispatch_functions(
