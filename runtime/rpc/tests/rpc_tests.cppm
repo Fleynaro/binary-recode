@@ -243,6 +243,101 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesCanonicalCallOperatorName) {
     EXPECT_EQ(artifact.source.find("operator()()"), std::string::npos) << artifact.source;
 }
 
+/// Verifies an inter-function tail branch is reported as a callee while a branch inside the current body is not.
+TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
+    ScopedHypothesisRpcProject project;
+    ASSERT_TRUE(project.facade());
+
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot caller;
+    caller.key = core::FunctionKey{core::EntityId{"report-tail-branch-caller"}, core::Address{ram, 0x1000U}};
+    caller.name = "__acrt_AppPolicyGetProcessTerminationMethodInternal";
+    caller.body.add(core::AddressRange{caller.key.entry, caller.key.entry});
+    caller.instruction_starts.push_back(caller.key.entry.offset);
+
+    core::FunctionSnapshot callee;
+    callee.key = core::FunctionKey{core::EntityId{"report-tail-branch-callee"}, core::Address{ram, 0x2000U}};
+    callee.name = "_guard_dispatch_icall";
+    std::vector<core::FunctionSnapshot> functions{caller, callee};
+
+    core::Instruction branch;
+    branch.key = core::InstructionKey{core::EntityId{"report-tail-branch-instruction"}, caller.key.entry};
+    branch.length = 5U;
+    branch.mnemonic = "JMP";
+    branch.assembly = "0x2000";
+    branch.flow.kind = core::FlowKind::branch;
+    branch.flow.target = callee.key.entry;
+    std::vector<core::Instruction> instructions{branch};
+    const std::map<core::Address, std::size_t> instruction_positions{{branch.key.address, 0U}};
+    const std::string image_id{"report-tail-branch-image"};
+    const std::uint64_t listing_version{};
+    const std::string project_id{"report-tail-branch-project"};
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::uint64_t source_revision{};
+
+    // Resolve only the two stable fixture identities requested or reached by this report.
+    const auto find_function = [&functions](std::string_view requested_id) -> const core::FunctionSnapshot& {
+        const auto found = std::ranges::find_if(functions, [requested_id](const auto& function) {
+            return function.key.entity.value() == requested_id;
+        });
+        if (found == functions.end())
+            throw std::out_of_range("Unknown report fixture function");
+        return *found;
+    };
+    // Keep relationship links deterministic by using the same uppercase hexadecimal form as production reports.
+    const auto address_string = [](const core::Address& address) {
+        return std::format("0x{:X}", address.offset);
+    };
+    rpc_service::FunctionRpcContext context{
+        .functions = functions,
+        .instructions = instructions,
+        .instruction_index_by_address = instruction_positions,
+        .image_id = image_id,
+        .listing_version = listing_version,
+        .facade = project.facade(),
+        .find_function = find_function,
+        // A stable minimal signature lets this test focus on caller/callee relationship rendering.
+        .function_metadata = [](const core::FunctionSnapshot& function) {
+            return object({{"signature", "void " + function.name + "(void)"}});
+        },
+        .address_string = address_string,
+        .project_id = project_id,
+        .variable_renames = variable_renames,
+        .parameter_symbol_names = parameter_symbol_names,
+        .source_revision = source_revision,
+        // A minimal source body keeps decompilation output from obscuring the relationship assertions.
+        .generated_source = [](const core::FunctionSnapshot& function, bool& cache_hit) {
+            cache_hit = false;
+            return "void " + function.name + "(void)\n{\n  return;\n}\n";
+        },
+    };
+    rpc_service::FunctionRpcService endpoint{std::move(context)};
+    // Restrict the export to the caller so the target must be linked as a relationship instead of another report.
+    const auto generate_caller_report = [&endpoint, &functions] {
+        return endpoint.function_reports_generate(
+            object({{"functionIds", JsonValue::Array{JsonValue{functions.front().key.entity.value()}}}}));
+    };
+    const std::string callee_link{"- [FUN_2000.md](FUN_2000.md)"};
+
+    const auto tail_branch = generate_caller_report();
+    ASSERT_EQ(tail_branch.at("generatedFunctionCount").integer(), 1);
+    const auto& tail_branch_markdown = tail_branch.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(tail_branch_markdown.find(callee_link), std::string::npos) << tail_branch_markdown;
+    EXPECT_NE(tail_branch_markdown.find("_guard_dispatch_icall"), std::string::npos) << tail_branch_markdown;
+
+    // Overlapping function bodies identify this same destination as local flow, so it must not become a call edge.
+    functions.front().body.add(core::AddressRange{caller.key.entry, callee.key.entry});
+    const auto in_body_branch = generate_caller_report();
+    EXPECT_EQ(in_body_branch.at("reports").array().front().at("markdown").string().find(callee_link),
+              std::string::npos);
+
+    // Ordinary decoded CALL flow remains a callee relationship independent of body overlap.
+    instructions.front().flow.kind = core::FlowKind::call;
+    const auto direct_call = generate_caller_report();
+    EXPECT_NE(direct_call.at("reports").array().front().at("markdown").string().find(callee_link), std::string::npos);
+}
+
 /// Ensures a synthetic snapshot label does not erase a semantic name already present in native output.
 TEST(RuntimeRpcGeneratedFunctionArtifact, RetainsNativeNameWhenSnapshotHasOnlyAddressFallback) {
     const core::AddressSpaceId ram{"ram"};
