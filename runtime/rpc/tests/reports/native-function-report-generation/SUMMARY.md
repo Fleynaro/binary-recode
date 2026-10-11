@@ -283,7 +283,7 @@
 | 186 | `_msize` | `0x140005BC0` | 1 | 1 | [`FUN_140005BC0.md`](FUN_140005BC0.md) |
 | 187 | `_realloc_base` | `0x140005BD0` | 38 | 149 | [`FUN_140005BD0.md`](FUN_140005BD0.md) |
 | 188 | `memset_repstos` | `0x140005C60` | 8 | 26 | [`FUN_140005C60.md`](FUN_140005C60.md) |
-| 189 | `memset` | `0x140005C80` | 138 | 742 | [`FUN_140005C80.md`](FUN_140005C80.md) |
+| 189 | `memset` | `0x140005C80` | 150 | 883 | [`FUN_140005C80.md`](FUN_140005C80.md) |
 | 190 | `__DestructExceptionObject` | `0x140006008` | 33 | 169 | [`FUN_140006008.md`](FUN_140006008.md) |
 | 191 | `_CallMemberFunction0` | `0x140006078` | 1 | 1 | [`FUN_140006078.md`](FUN_140006078.md) |
 | 192 | `_IsExceptionObjectToBeDestroyed` | `0x14000607C` | 17 | 76 | [`FUN_14000607C.md`](FUN_14000607C.md) |
@@ -308,7 +308,7 @@
 | 211 | `memcmp` | `0x140006920` | 68 | 565 | [`FUN_140006920.md`](FUN_140006920.md) |
 | 212 | `__C_specific_handler_noexcept` | `0x1400069E8` | 21 | 91 | [`FUN_1400069E8.md`](FUN_1400069E8.md) |
 | 213 | `memcpy_repmovs` | `0x140006A50` | 9 | 37 | [`FUN_140006A50.md`](FUN_140006A50.md) |
-| 214 | `memcpy` | `0x140006A70` | 284 | 1390 | [`FUN_140006A70.md`](FUN_140006A70.md) |
+| 214 | `memcpy` | `0x140006A70` | 303 | 1566 | [`FUN_140006A70.md`](FUN_140006A70.md) |
 | 215 | `__vcrt_getptd` | `0x1400070E8` | 7 | 37 | [`FUN_1400070E8.md`](FUN_1400070E8.md) |
 | 216 | `__vcrt_getptd_noexit` | `0x140007104` | 53 | 198 | [`FUN_140007104.md`](FUN_140007104.md) |
 | 217 | `_NLG_Notify` | `0x1400071E0` | 5 | 11 | [`FUN_1400071E0.md`](FUN_1400071E0.md) |

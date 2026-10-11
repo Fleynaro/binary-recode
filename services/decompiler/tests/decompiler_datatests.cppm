@@ -4100,6 +4100,50 @@ TEST(DecompilerDatatests, StartsDisjointFlowAtDeclaredEntry) {
     expect_excludes(result.c_source, "Function flows out of bounds");
 }
 
+/// Follows a direct conditional edge into a known sibling body without treating that reached code as unbounded.
+/// Ghidra's FlowInfo follows explicit in-space branches across function-entry boundaries; exact child-body evidence
+/// lets the native flow graph preserve that behavior while still refusing to decode arbitrary gaps.
+TEST(DecompilerDatatests, FollowsConditionalBranchIntoKnownChildBody) {
+    const std::uint64_t child = 0x485FE0;
+    const std::uint64_t entry = 0x486000;
+    std::vector<Instruction> instructions{
+        Instruction{entry,
+                    1,
+                    "conditional branch",
+                    "conditional branch",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::cbranch), std::nullopt,
+                      {Storage{"ram", child, 8}, Storage{"register", 0, 1}}}}},
+        Instruction{entry + 1U,
+                    1,
+                    "return",
+                    "return",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt,
+                      {Storage{"const", 0, 8}}}}},
+        Instruction{child,
+                    1,
+                    "return",
+                    "return",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt,
+                      {Storage{"const", 0, 8}}}}},
+    };
+    instructions.front().flow = recode::core::DecodedFlowInfo{
+        recode::core::FlowKind::conditional_branch, Storage{"ram", child, 8}, true, false};
+    ProviderContext metadata;
+    metadata.pcode = std::make_shared<ScriptedPcodeProvider>(instructions);
+    metadata.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"conditional_tail_target", child, child + 1U}});
+    Decompiler decompiler{make_x86_64_architecture(), std::move(metadata)};
+    FunctionDescription function{"conditional_tail_root", entry, entry + 2U};
+    function.body_ranges = {{entry, entry + 2U}};
+
+    const DecompilationResult result = decompiler.decompile(function);
+
+    expect_complete_analysis(result);
+    expect_excludes(result.c_source, "Function flows out of bounds");
+    expect_excludes(result.c_source, "halt_missing()");
+}
+
 /// Exercises the call-fixup input context used by injectoverride: the payload
 /// copies the concrete call argument rather than a hard-coded register name.
 /// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/injectoverride.xml`.

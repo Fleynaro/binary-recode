@@ -3638,6 +3638,52 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
 
     ghidra::AddrSpace* code_space = state_->architecture->getDefaultCodeSpace();
     const ghidra::Address entry(code_space, function.entry);
+    // Ghidra follows explicit in-space branches even when the destination is another function's entry. Restrict that
+    // compatibility to exact provider bodies so a branch never grants access to unrelated bytes in an outer gap.
+    const auto owner_flow_ranges = [&](const FunctionDescription& body) {
+        ghidra::vector<ghidra::FlowRange> ranges;
+        if (body.body_ranges.empty()) {
+            ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, body.entry),
+                                               ghidra::Address(code_space, body.end)});
+            return ranges;
+        }
+        ranges.reserve(body.body_ranges.size());
+        for (const auto& range : body.body_ranges)
+            ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, range.start),
+                                               ghidra::Address(code_space, range.end_exclusive)});
+        return ranges;
+    };
+    std::map<std::uint64_t, ghidra::vector<ghidra::FlowRange>> reached_ranges_by_entry;
+    for (const FunctionDescription& owner : bodies) {
+        const auto decoded_owner = decoded_bodies.find(owner.entry);
+        if (decoded_owner == decoded_bodies.end())
+            continue;
+        std::set<std::uint64_t> reached_entries;
+        for (const Instruction& instruction : decoded_owner->second) {
+            if (!instruction.flow.target ||
+                (instruction.flow.kind != recode::core::FlowKind::branch &&
+                 instruction.flow.kind != recode::core::FlowKind::conditional_branch) ||
+                instruction.flow.target->space.name() != code_space->getName())
+                continue;
+
+            const std::uint64_t target = instruction.flow.target->offset;
+            const auto child = std::ranges::find_if(bodies, [&](const FunctionDescription& candidate) {
+                return candidate.entry == target && candidate.entry != owner.entry;
+            });
+            if (child != bodies.end())
+                reached_entries.insert(child->entry);
+        }
+        ghidra::vector<ghidra::FlowRange>& reached_ranges = reached_ranges_by_entry[owner.entry];
+        for (const std::uint64_t child_entry : reached_entries) {
+            const auto child = std::ranges::find_if(bodies, [&](const FunctionDescription& candidate) {
+                return candidate.entry == child_entry;
+            });
+            if (child == bodies.end())
+                continue;
+            const auto child_ranges = owner_flow_ranges(*child);
+            reached_ranges.insert(reached_ranges.end(), child_ranges.begin(), child_ranges.end());
+        }
+    }
     native_stage = "metadata_install";
     telemetry::Span metadata_span{"decompiler.metadata.install", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "decompiler"};
@@ -4065,19 +4111,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     ghidra::FunctionSymbol* symbol = native_functions.at(function.entry);
     ghidra::Funcdata* data = symbol->getFunction();
     const std::string function_name = symbol->getName();
-    const auto follow_body = [&](ghidra::Funcdata& body_data, const FunctionDescription& body) {
-        if (body.body_ranges.empty()) {
-            body_data.followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
-            return;
-        }
+    // The body owns its own intervals; directly reached child intervals remain edge-only and are never seeded.
+    const auto follow_body = [&](ghidra::Funcdata& body_data, const FunctionDescription& body,
+                                 const ghidra::vector<ghidra::FlowRange>& reached_ranges) {
         // Start at the declared entry even when an auxiliary tail-dispatch block sorts before it; exact ranges still
         // permit reachable cross-region flow while preventing the lower-address block from becoming a false entry.
-        ghidra::vector<ghidra::FlowRange> native_ranges;
-        native_ranges.reserve(body.body_ranges.size());
-        for (const auto& range : body.body_ranges)
-            native_ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, range.start),
-                                                       ghidra::Address(code_space, range.end_exclusive)});
-        body_data.followFlow(ghidra::Address(code_space, body.entry), native_ranges.back().end_exclusive, native_ranges);
+        const auto native_ranges = owner_flow_ranges(body);
+        body_data.followFlow(ghidra::Address(code_space, body.entry), native_ranges.back().end_exclusive,
+                             native_ranges, reached_ranges);
     };
 
     {
@@ -4101,9 +4142,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 if (body.entry == function.entry) {
                     continue;
                 }
-                follow_body(*native_functions.at(body.entry)->getFunction(), body);
+                follow_body(*native_functions.at(body.entry)->getFunction(), body,
+                            reached_ranges_by_entry.at(body.entry));
             }
-            follow_body(*data, function);
+            follow_body(*data, function, reached_ranges_by_entry.at(function.entry));
             // Keep native jump-table destinations structured so analyzer callers can repair omitted case blocks
             // without parsing rendered C or guessing targets from instruction shapes.
             for (ghidra::int4 table_index = 0; table_index < data->numJumpTables(); ++table_index) {
@@ -4259,7 +4301,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         // the normal decompiler action can still produce C output without
         // contaminating the already-captured signature snapshot.
         data->clear();
-        follow_body(*data, function);
+        follow_body(*data, function, reached_ranges_by_entry.at(function.entry));
     }
     if (action != nullptr) {
     native_stage = "native_action_pipeline";
