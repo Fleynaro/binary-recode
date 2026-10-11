@@ -1127,6 +1127,53 @@ private:
     std::shared_ptr<const ProjectTypeSnapshot> types_;
 };
 
+/// Exposes the request snapshot's mapped function variables to native stack/register type recovery.
+/// Locals edited from generated source are passed in the request snapshot so native type locks can affect casts,
+/// member selection, and source rendering before the C printer runs.
+class QueryVariableProvider final : public recode::decompiler::VariableProvider {
+public:
+    /// Copies representable single-storage locals from the immutable function snapshot.
+    /// @param function Revision-bound function snapshot, including any caller-supplied local type overrides.
+    explicit QueryVariableProvider(const core::FunctionSnapshot& function) : entry_(function.key.entry.offset) {
+        variables_.reserve(function.variables.size());
+        for (const core::VariableDescription& variable : function.variables) {
+            if (variable.storage.pieces.size() != 1U)
+                continue;
+            const auto& storage = variable.storage.pieces.front();
+            variables_.push_back(recode::decompiler::VariableDescription{
+                variable.name, variable.type.value(),
+                recode::decompiler::Storage{storage.space.name(), storage.offset, storage.size},
+                stable_identity(variable.id.value()), variable.isolated});
+        }
+    }
+
+    /// Returns the mapped variable records only for the function snapshot that owns them.
+    /// @param address Function entry address queried by native scope initialization.
+    /// @return Copied source/local descriptors for the matching entry, otherwise an empty list.
+    [[nodiscard]] std::vector<recode::decompiler::VariableDescription>
+    variables_at(std::uint64_t address) const override {
+        return address == entry_ ? variables_ : std::vector<recode::decompiler::VariableDescription>{};
+    }
+
+private:
+    /// Entry offset that scopes this provider to the root function request.
+    std::uint64_t entry_{};
+    /// Native-compatible variable descriptors copied from the immutable request.
+    std::vector<recode::decompiler::VariableDescription> variables_;
+
+    /// Maps a stable project variable ID to a deterministic nonzero native identity.
+    /// @param identity Stable textual project identity supplied with the variable snapshot.
+    /// @return FNV-1a identity suitable for native provider metadata.
+    [[nodiscard]] static std::uint64_t stable_identity(std::string_view identity) noexcept {
+        std::uint64_t value = 14695981039346656037ULL;
+        for (const unsigned char byte : identity) {
+            value ^= byte;
+            value *= 1099511628211ULL;
+        }
+        return value == 0U ? 1U : value;
+    }
+};
+
 /// Exposes projected function signatures as address-keyed native prototypes.
 class QueryPrototypeProvider final : public recode::decompiler::PrototypeProvider {
 public:
@@ -2315,6 +2362,7 @@ public:
             native_context.symbols = imported_tail_calls;
             const auto project_types = project_type_snapshot();
             native_context.types = std::make_shared<QueryTypeProvider>(project_types);
+            native_context.variables = std::make_shared<QueryVariableProvider>(request.function);
             const auto prototype_provider = std::make_shared<QueryPrototypeProvider>(
                 provider_project, address_space, request.function, imported_tail_calls, architecture, project_types);
             native_context.prototypes = prototype_provider;

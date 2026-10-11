@@ -48,6 +48,8 @@ struct SourceMutationContext final {
     std::map<std::string, std::string>& global_type_overrides;
     /// User-selected source types indexed by stable function-scoped local identity.
     std::map<std::string, std::string>& local_type_overrides;
+    /// Local type overrides paired with the mapped storage required by native type-lock analysis.
+    std::map<std::string, core::VariableDescription>& local_variable_type_bindings;
     /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
     /// Generated-source repository that owns artifact caching and lookup.
@@ -241,7 +243,63 @@ public:
                 });
                 if (function == context.functions.end())
                     throw RpcError{-32602, "Local variable owner function is unavailable: " + function_id};
+                const auto existing_binding = context.local_variable_type_bindings.find(id);
+                std::optional<core::VariableDescription> native_binding;
+                if (existing_binding != context.local_variable_type_bindings.end())
+                    native_binding = existing_binding->second;
+                if (!native_binding) {
+                    const auto& artifact = context.generated_function_artifact(*function);
+                    const JsonValue* storage_value = nullptr;
+                    for (const auto& value : artifact.high_pcode_values) {
+                        if (value.find("symbolId") == nullptr || value.at("symbolId").string() != id)
+                            continue;
+                        const auto& space = value.at("space").string();
+                        // Prefer stack storage, then a named register-space mapping. Unique-space values require a
+                        // PC-plus-DynamicHash type recommendation and are deliberately not mistaken for storage.
+                        if (space == "stack") {
+                            storage_value = &value;
+                            break;
+                        }
+                        if (space != "unique" && space != "const" && space != "ram" && storage_value == nullptr)
+                            storage_value = &value;
+                    }
+                    if (storage_value != nullptr) {
+                        try {
+                            const std::string& offset_text = storage_value->at("offset").string();
+                            std::size_t parsed_characters{};
+                            const auto offset = std::stoull(offset_text, &parsed_characters, 0);
+                            const auto source_size = storage_value->at("size").integer();
+                            if (parsed_characters != offset_text.size() || source_size <= 0 ||
+                                type->size > std::numeric_limits<std::uint32_t>::max())
+                                throw std::invalid_argument("mapped local storage metadata is not representable");
+                            core::VariableDescription binding;
+                            binding.id = core::EntityId{id};
+                            binding.name = context.local_symbol_names.at(id);
+                            binding.type = core::DataTypeId{target};
+                            binding.storage.pieces.emplace_back(
+                                storage_value->at("space").string(), offset,
+                                static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                                    static_cast<std::uint64_t>(source_size), type->size)));
+                            binding.source = "generated-source-local-type";
+                            binding.isolated = true;
+                            native_binding = std::move(binding);
+                        } catch (const std::exception&) {
+                            throw RpcError{-32602, "The selected local variable storage could not be mapped for " + id};
+                        }
+                    }
+                }
+                if (!native_binding || native_binding->storage.pieces.size() != 1U)
+                    throw RpcError{-32602,
+                                   "The selected local variable has no mapped storage for native type recovery: " + id};
+                native_binding->name = context.local_symbol_names.at(id);
+                native_binding->type = core::DataTypeId{target};
+                if (type->size > std::numeric_limits<std::uint32_t>::max())
+                    throw RpcError{-32602, "The selected local type is too large for native storage mapping: " + target};
+                native_binding->storage.pieces.front().size =
+                    static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                        native_binding->storage.pieces.front().size, type->size));
                 context.local_type_overrides[id] = target;
+                context.local_variable_type_bindings[id] = std::move(*native_binding);
                 ++context.source_revision;
                 context.refresh_model(true);
                 context.invalidate_function_source_artifacts(function_id);

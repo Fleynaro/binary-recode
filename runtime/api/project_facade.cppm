@@ -272,11 +272,14 @@ public:
     /// @param function Function identity or snapshot to process.
     /// @param priority Scheduling class; background source materialization must not starve interactive requests.
     /// @param wait_for_capacity Whether submission waits for worker queue capacity before returning.
+    /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::FunctionKey function,
               core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
-              bool wait_for_capacity = false) {
-        return session_->decompile(std::move(function), priority, wait_for_capacity);
+              bool wait_for_capacity = false,
+              std::vector<core::VariableDescription> local_variable_overrides = {}) {
+        return session_->decompile(std::move(function), priority, wait_for_capacity,
+                                   std::move(local_variable_overrides));
     }
 
     /// Queues decompilation of one supported body hypothesis and keeps its stable ID on the result.

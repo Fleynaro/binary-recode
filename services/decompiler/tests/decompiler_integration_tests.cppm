@@ -470,6 +470,80 @@ advanced_parameters(std::initializer_list<std::tuple<std::string, std::string, s
     return make_metadata(std::move(symbols), std::move(types), std::move(prototypes), std::move(locals));
 }
 
+/// Verifies that a user-selected stack-structure type controls native C member selection.
+/// The Low P-Code loads one complete stack aggregate, extracts both adjacent fields, and returns their sum. Type
+/// metadata locks the stack object to `Ped`; the C assertion and complete report protect behavior that must occur
+/// before the printer, rather than merely changing the declaration text afterward.
+TEST(DecompilerLowPcode, AppliesStructureTypeToStackLocal) {
+    constexpr std::uint64_t entry = 0x4050;
+    constexpr std::uint64_t ped_stack_offset = static_cast<std::uint64_t>(-0x20);
+    AdvancedLowPcodeProgram program{entry};
+    const auto ped_address = advanced_unique(0x100, 8);
+    const auto ped_value = advanced_unique(0x108, 8);
+    const auto health_value = advanced_unique(0x110, 4);
+    const auto ammo_value = advanced_unique(0x118, 4);
+    const auto fields_sum = advanced_unique(0x120, 4);
+    // The full-width stack access lets the native type recommendation lock one mapped Ped value before SUBPIECE
+    // recovery interprets the two 4-byte windows as its declared fields.
+    program.add(low_pcode::INT_ADD(ped_address, advanced_reg(8), advanced_const(ped_stack_offset)));
+    program.add(low_pcode::LOAD(ped_value, ped_address, "data"));
+    program.add(low_pcode::SUBPIECE(health_value, ped_value, advanced_const(0)));
+    program.add(low_pcode::SUBPIECE(ammo_value, ped_value, advanced_const(4)));
+    program.add(low_pcode::INT_ADD(fields_sum, health_value, ammo_value));
+    program.add(low_pcode::COPY(advanced_reg(0, 4), fields_sum));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription ped_type;
+    ped_type.name = "Ped";
+    ped_type.size = 8;
+    ped_type.declaration = "struct Ped { uint32 health; uint32 ammo; };";
+    ped_type.kind = TypeKind::structure;
+    ped_type.fields = {TypeFieldDescription{"health", "uint32", 0},
+                       TypeFieldDescription{"ammo", "uint32", 4}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(ped_type));
+    auto providers = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4}, {}, std::move(types), {}, {},
+        {{entry, {variable("ped", "Ped", Storage{"stack", ped_stack_offset, 8})}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_stack_ped", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeTypedStackStructureLocal", "typed_stack_ped",
+                                     "A provider-assigned stack structure type selects both named fields in C output.",
+                                     {"ped.health", "ped.ammo"});
+}
+
+/// Verifies a wide stack-local type makes a Low P-Code truncation visible as a native C cast.
+/// The stack value is loaded at its full eight-byte storage width, locked to `uint64_t`, and narrowed to the function's
+/// four-byte result with SUBPIECE. This protects the native cast path from declaration-only type presentation edits.
+TEST(DecompilerLowPcode, CastsWideTypedStackLocalAtNarrowReturn) {
+    constexpr std::uint64_t entry = 0x4060;
+    constexpr std::uint64_t result_stack_offset = static_cast<std::uint64_t>(-0x28);
+    AdvancedLowPcodeProgram program{entry};
+    const auto result_address = advanced_unique(0x200, 8);
+    const auto loaded_value = advanced_unique(0x208, 8);
+    const auto low_value = advanced_unique(0x210, 4);
+    const auto high_value = advanced_unique(0x218, 4);
+    const auto returned_value = advanced_unique(0x220, 4);
+    program.add(low_pcode::INT_ADD(result_address, advanced_reg(8), advanced_const(result_stack_offset)));
+    program.add(low_pcode::LOAD(loaded_value, result_address, "data"));
+    // Consume both halves so stack recovery must retain the full eight-byte input instead of folding it into a
+    // four-byte local. The selected uint64 type can then drive casts on the two explicit Low P-Code projections.
+    program.add(low_pcode::SUBPIECE(low_value, loaded_value, advanced_const(0)));
+    program.add(low_pcode::SUBPIECE(high_value, loaded_value, advanced_const(4)));
+    program.add(low_pcode::INT_ADD(returned_value, low_value, high_value));
+    program.add(low_pcode::COPY(advanced_reg(0, 4), returned_value));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto providers = advanced_metadata(
+        entry, "int32", Storage{"registers", 0, 4}, {}, advanced_common_types(), {}, {},
+        {{entry, {variable("resultCode", "uint64_t", Storage{"stack", result_stack_offset, 8})}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_wide_local_return", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeWideTypedStackLocalNarrowReturn", "typed_wide_local_return",
+                                     "A uint64 stack-local type preserves explicit narrow projections in C output.",
+                                     {"uint64_t resultCode;", "(int4)resultCode"});
+}
+
 /// Emits an operation with an output and ordered inputs, including opcodes without named builder wrappers.
 /// @param opcode Canonical Low P-Code operation identifier.
 /// @param output Destination varnode written by the operation.

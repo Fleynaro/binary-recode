@@ -5975,7 +5975,8 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
 }
 
 /// Verifies a decompiled local keeps one storage-based RPC identity across rename, type assignment, and source rebuild.
-/// The real analyzer fixture owns update_entity_pointer, whose selected local is absent from the function signature.
+/// The real analyzer fixture owns update_entity_pointer, whose selected local is absent from the function signature;
+/// its selected type must be supplied to native type recovery as well as the generated declaration renderer.
 TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_export("update_entity_pointer");
@@ -6041,6 +6042,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
                entry.at("name").string() == "resultCode";
     });
     EXPECT_NE(resolved_local, final_map.at("entries").array().end()) << final_map.stringify();
+    const auto local_type_token = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(local_type_token, final_map.at("entries").array().end()) << final_map.stringify();
+    const auto resolved_type_token = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", source_path},
+                {"line", local_type_token->at("range").at("startLine").integer()},
+                {"character", local_type_token->at("range").at("startCharacter").integer()}}));
+    ASSERT_FALSE(resolved_type_token.is_null());
+    EXPECT_EQ(resolved_type_token.at("entityId").string(), local_id);
+    EXPECT_EQ(resolved_type_token.at("editTarget").string(), "type");
 }
 
 /// Verifies prototype search finds signature types and functions while bounding the returned page.

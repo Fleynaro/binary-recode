@@ -421,6 +421,26 @@ public:
     }
 
 private:
+    /// Replaces snapshot variables whose storage start is superseded by a source-selected local type.
+    /// @param function Immutable function snapshot copied for one decompilation request.
+    /// @param overrides Process-local local-variable descriptions derived from the selected source symbol. The function
+    /// changes only in this request snapshot; canonical project state remains untouched.
+    static void apply_local_variable_overrides(core::FunctionSnapshot& function,
+                                               std::vector<core::VariableDescription> overrides) {
+        for (auto& override : overrides) {
+            if (override.storage.pieces.size() != 1U)
+                continue;
+            const auto& selected_storage = override.storage.pieces.front();
+            std::erase_if(function.variables, [&](const core::VariableDescription& existing) {
+                return existing.id == override.id ||
+                       (existing.storage.pieces.size() == 1U &&
+                        existing.storage.pieces.front().space == selected_storage.space &&
+                        existing.storage.pieces.front().offset == selected_storage.offset);
+            });
+            function.variables.push_back(std::move(override));
+        }
+    }
+
     /// Wraps every typed/combined publication so callers receive one structured commit outcome in addition to the
     /// inner span's detailed validation events, including publication paths initiated outside analysis runs.
     /// @param ordinary_drafts Compatibility or native event drafts in this atomic publication.
@@ -5806,10 +5826,12 @@ public:
     /// @param function Function identity or snapshot to process.
     /// @param priority Scheduling priority assigned to the work.
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
+    /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::FunctionKey function,
               core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
-              bool wait_for_capacity = false) {
+              bool wait_for_capacity = false,
+              std::vector<core::VariableDescription> local_variable_overrides = {}) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.prepare", operation_id, telemetry::SpanKind::internal, "project"};
@@ -5865,11 +5887,13 @@ public:
             span.attribute("recode.decompile.route", "exact_body_candidate");
             span.attribute("recode.hypothesis.candidate_id", exact_candidate->value());
             span.result("delegated_candidate");
-            return decompile_candidate(*exact_candidate, priority, wait_for_capacity, *current);
+            return decompile_candidate(*exact_candidate, priority, wait_for_capacity, *current,
+                                       std::move(local_variable_overrides));
         }
 
         core::contracts::DecompileRequest request;
         request.function = *current;
+        apply_local_variable_overrides(request.function, std::move(local_variable_overrides));
         request.read_revision = projection_->checkpoint();
         request.providers =
             core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
@@ -5903,12 +5927,14 @@ public:
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
     /// @param compatibility_function Optional current function metadata whose body exactly matches this selected
     /// candidate; it is preserved only for compatibility decompilation, while direct candidate requests stay isolated.
+    /// @param local_variable_overrides Function-scoped local type selections applied to this candidate request.
     /// @return A task tagged with the exact body hypothesis, or a failed task when ownership/evidence is stale.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile_candidate(core::HypothesisId candidate_id,
                         core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
                         bool wait_for_capacity = false,
-                        std::optional<core::FunctionSnapshot> compatibility_function = std::nullopt) {
+                        std::optional<core::FunctionSnapshot> compatibility_function = std::nullopt,
+                        std::vector<core::VariableDescription> local_variable_overrides = {}) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.candidate.prepare", operation_id, telemetry::SpanKind::internal,
@@ -5998,6 +6024,7 @@ public:
             function->name = "FUN_" + std::format("{:X}", body->entry.offset);
         const auto candidate_instructions = projection_->instructions_in(function->body);
         function->blocks = core::build_basic_blocks(*function, candidate_instructions);
+        apply_local_variable_overrides(*function, std::move(local_variable_overrides));
 
         core::contracts::DecompileRequest request;
         request.function = std::move(*function);

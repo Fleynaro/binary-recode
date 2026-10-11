@@ -31,6 +31,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     const std::map<std::string, std::string>& global_type_overrides;
     /// User-selected source types indexed by stable function-scoped local identity.
     const std::map<std::string, std::string>& local_type_overrides;
+    /// User-selected local type overrides paired with the exact mapped storage used by native decompilation.
+    const std::map<std::string, core::VariableDescription>& local_variable_type_bindings;
     /// Resolved global symbol names indexed by stable symbol identity.
     std::map<std::string, std::string>& global_symbol_names;
     /// Stable symbol names assigned to function parameters.
@@ -76,6 +78,28 @@ public:
         artifact.source = result->c_source;
         artifact.signature = context.signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
+        std::map<std::string, std::string> effective_local_type_overrides = context.local_type_overrides;
+        std::map<std::string, std::string> current_local_names;
+        const std::string local_scope_prefix = function.key.entity.value() + ".local.";
+        // A mapped storage address is the durable fallback when assigning a wider structure changes the native
+        // HighSymbol entry size, and therefore changes the serialized symbol identity on the next decompilation.
+        const auto local_type_override_for = [&](std::string_view symbol_id,
+                                                 const core::DecompilationVarnodeProvenance& varnode)
+            -> std::optional<std::string> {
+            if (const auto exact = effective_local_type_overrides.find(std::string{symbol_id});
+                exact != effective_local_type_overrides.end())
+                return exact->second;
+            for (const auto& [binding_id, binding] : context.local_variable_type_bindings) {
+                if (!binding_id.starts_with(local_scope_prefix))
+                    continue;
+                for (const auto& storage : binding.storage.pieces) {
+                    if (storage.space.name() == varnode.space && varnode.offset >= storage.offset &&
+                        varnode.offset - storage.offset < storage.size)
+                        return binding.type.value();
+                }
+            }
+            return std::nullopt;
+        };
         const auto data_objects = context.data_objects;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
@@ -131,6 +155,11 @@ public:
                         rename != context.variable_renames.end())
                         symbol_name = rename->second.second;
                 }
+                if (!global && !parameter_ordinal && symbol_id) {
+                    current_local_names[*symbol_id] = symbol_name;
+                    if (const auto selected_type = local_type_override_for(*symbol_id, varnode))
+                        effective_local_type_overrides[*symbol_id] = *selected_type;
+                }
 
                 std::string type_id;
                 if (global) {
@@ -145,11 +174,9 @@ public:
                     if (type_id.empty())
                         type_id = primitive_global_type_id(varnode.size);
                 } else {
-                    if (!parameter_ordinal && symbol_id) {
-                        if (const auto type = context.local_type_overrides.find(*symbol_id);
-                            type != context.local_type_overrides.end())
-                            type_id = type->second;
-                    }
+                    if (!parameter_ordinal && symbol_id)
+                        if (const auto type = local_type_override_for(*symbol_id, varnode))
+                            type_id = *type;
                     const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
                         return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
                     });
@@ -304,10 +331,15 @@ public:
 
         // Native C rendering still owns local declaration types, so apply the selected source type to its full
         // declarator after native rendering while retaining the variable's initializer and stable identity.
-        for (const auto& [symbol_id, type_id] : context.local_type_overrides) {
-            const auto local_name = context.local_symbol_names.find(symbol_id);
-            if (!symbol_id.starts_with(function.key.entity.value() + ".local.") ||
-                local_name == context.local_symbol_names.end())
+        for (const auto& [symbol_id, type_id] : effective_local_type_overrides) {
+            const auto current_local_name = current_local_names.find(symbol_id);
+            const auto stored_local_name = context.local_symbol_names.find(symbol_id);
+            const std::string* local_name = current_local_name != current_local_names.end()
+                                                ? &current_local_name->second
+                                                : stored_local_name != context.local_symbol_names.end()
+                                                      ? &stored_local_name->second
+                                                      : nullptr;
+            if (!symbol_id.starts_with(local_scope_prefix) || local_name == nullptr)
                 continue;
             const auto type_resolver = [&context](std::string_view requested_id)
                 -> std::optional<core::DataTypeDescriptor> {
@@ -316,12 +348,12 @@ public:
                 });
                 return type == context.data_types.end() ? std::nullopt : std::optional{*type};
             };
-            const auto declaration = TypeRendering::source_declaration(type_id, local_name->second, type_resolver);
+            const auto declaration = TypeRendering::source_declaration(type_id, *local_name, type_resolver);
             const auto function_rename = context.function_renames.find(function.key.entity.value());
             const auto& effective_function_name = function_rename == context.function_renames.end()
                                                       ? function.name
                                                       : function_rename->second.second;
-            if (!replace_local_declaration(artifact.source, effective_function_name, local_name->second, declaration))
+            if (!replace_local_declaration(artifact.source, effective_function_name, *local_name, declaration))
                 throw RpcError{-32001, "Could not find the generated declaration for local symbol " + symbol_id};
         }
 
@@ -969,6 +1001,39 @@ public:
                                                    {"entityType", "local"},
                                                    {"entityId", symbol_id},
                                                    {"name", symbol_name}}));
+            const auto type_token =
+                find_local_declaration_type_range(artifact.source, effective_function_name, symbol_name);
+            if (!type_token)
+                continue;
+            const auto type_range = range_for(type_token->first, type_token->second);
+            const bool type_already_mapped = std::ranges::any_of(artifact.entries, [&](const auto& entry) {
+                if (entry.at("entityId").string() != symbol_id || entry.find("editTarget") == nullptr ||
+                    entry.at("editTarget").string() != "type")
+                    return false;
+                const auto& existing_range = entry.at("range");
+                return existing_range.at("startLine").integer() == type_range.at("startLine").integer() &&
+                       existing_range.at("startCharacter").integer() ==
+                           type_range.at("startCharacter").integer() &&
+                       existing_range.at("endLine").integer() == type_range.at("endLine").integer() &&
+                       existing_range.at("endCharacter").integer() == type_range.at("endCharacter").integer();
+            });
+            if (type_already_mapped)
+                continue;
+            auto type_entry = object({{"range", type_range},
+                                      {"entityType", "local"},
+                                      {"entityId", symbol_id},
+                                      {"name", symbol_name},
+                                      {"editTarget", "type"}})
+                                  .object();
+            if (const auto type = effective_local_type_overrides.find(symbol_id);
+                type != effective_local_type_overrides.end())
+                type_entry.emplace("typeId", type->second);
+            else if (const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                         return candidate.name == symbol_name;
+                     });
+                     variable != function.variables.end())
+                type_entry.emplace("typeId", variable->type.value());
+            artifact.entries.emplace_back(JsonValue{std::move(type_entry)});
         }
         return artifact;
     }
@@ -1043,6 +1108,28 @@ public:
             return std::pair{cursor, end};
         }
         return std::nullopt;
+    }
+
+    /// Finds the declaration's complete type token so F2 can assign a local type from its visible type spelling.
+    /// @param source Generated C text containing the selected local declaration.
+    /// @param function_name Function declaration name used to begin scanning inside its body.
+    /// @param variable_name Current generated identifier for the local variable.
+    /// @return The half-open byte range covering type specifiers and pointer/reference markers, or no value when the
+    /// declaration is not recognized.
+    [[nodiscard]] static std::optional<std::pair<std::size_t, std::size_t>>
+    find_local_declaration_type_range(std::string_view source, std::string_view function_name,
+                                      std::string_view variable_name) {
+        const auto variable_range = find_local_declaration_range(source, function_name, variable_name);
+        if (!variable_range || variable_range->first == 0U)
+            return std::nullopt;
+        const auto line_start = source.rfind('\n', variable_range->first);
+        const auto line_begin = line_start == std::string_view::npos ? 0U : line_start + 1U;
+        const auto type_begin = source.find_first_not_of(" \t\r", line_begin);
+        const auto type_end = source.find_last_not_of(" \t\r", variable_range->first - 1U);
+        if (type_begin == std::string_view::npos || type_begin >= variable_range->first ||
+            type_end == std::string_view::npos || type_end < type_begin)
+            return std::nullopt;
+        return std::pair{type_begin, type_end + 1U};
     }
 
     /// Replaces a local's type and declarator while retaining its initializer and surrounding indentation.

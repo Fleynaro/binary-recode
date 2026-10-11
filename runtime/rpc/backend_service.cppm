@@ -3252,6 +3252,7 @@ private:
         source_state_.global_renames.clear();
         source_state_.global_type_overrides.clear();
         source_state_.local_type_overrides.clear();
+        source_state_.local_variable_type_bindings.clear();
         source_state_.global_symbol_names.clear();
         source_state_.repository.clear_generated_global_symbols();
         source_state_.parameter_symbol_names.clear();
@@ -5297,10 +5298,19 @@ private:
         }
         if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
+        std::vector<core::VariableDescription> local_variable_overrides;
+        const std::string local_prefix = function.key.entity.value() + ".local.";
+        for (const auto& [symbol_id, variable] : source_state_.local_variable_type_bindings)
+            if (symbol_id.starts_with(local_prefix))
+                local_variable_overrides.push_back(variable);
+        const bool requires_native_local_type_overrides = !local_variable_overrides.empty();
         const core::Decompilation* result = supplied_decompilation;
         std::optional<core::Decompilation> owned_decompilation;
-        if (!result) {
-            auto task = project_state_.facade->decompile(function.key);
+        if (!result || requires_native_local_type_overrides) {
+            // Batch callers do not yet carry per-function source overlays, so an edited local gets one request-local
+            // native pass instead of reusing output that predates its type lock.
+            auto task = project_state_.facade->decompile(function.key, core::contracts::WorkPriority::interactive, false,
+                                                          std::move(local_variable_overrides));
             if (!task.valid())
                 throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
             auto decompiled = task.get();
@@ -5322,6 +5332,7 @@ private:
             .function_renames = source_state_.function_renames,
             .global_type_overrides = source_state_.global_type_overrides,
             .local_type_overrides = source_state_.local_type_overrides,
+            .local_variable_type_bindings = source_state_.local_variable_type_bindings,
             .global_symbol_names = source_state_.global_symbol_names,
             .parameter_symbol_names = source_state_.parameter_symbol_names,
             .local_symbol_names = source_state_.local_symbol_names,
@@ -5919,6 +5930,7 @@ private:
                 .local_symbol_names = source_state_.local_symbol_names,
                 .global_type_overrides = source_state_.global_type_overrides,
                 .local_type_overrides = source_state_.local_type_overrides,
+                .local_variable_type_bindings = source_state_.local_variable_type_bindings,
                 .source_revision = source_state_.source_revision,
                 .repository = source_state_.repository,
                 .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
@@ -6142,6 +6154,8 @@ private:
         std::map<std::string, std::string> global_type_overrides;
         /// User-selected source types indexed by stable function-scoped local identity.
         std::map<std::string, std::string> local_type_overrides;
+        /// User-selected local variables with the mapped storage and type sent to native decompilation.
+        std::map<std::string, core::VariableDescription> local_variable_type_bindings;
         /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
         /// Stable symbol names assigned to function parameters.
