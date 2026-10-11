@@ -3637,6 +3637,269 @@ TEST(DecompilerDatatests, SignedBytePointerConstantsRenderReadOnlyStrings) {
                                   "string_consumer(\"GTA-like native analysis integration fixture\")");
 }
 
+/// Exercises a read-only string passed through a non-character pointer type.
+/// The actual image bytes provide stronger evidence than the incomplete `uint4 *` pointee type, so the call must
+/// retain the literal after the string terminator and read-only range are validated.
+TEST(DecompilerDatatests, GenericPointerConstantsRenderReadOnlyStrings) {
+    const std::uint64_t entry = 0x4a0200;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::string_view message = "AppPolicyGetProcessTerminationMethod";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8;
+    image[11] = 0x01;
+    image[15] = 0xc3;
+    image[16] = 0xc3;
+    std::ranges::copy(message, image.begin() + 0x100);
+    image[0x100U + message.size()] = 0U;
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint4 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "generic_string_root", ""}, {consumer, "string_consumer", ""}},
+                      {integer_type("uint4", 4U, false), pointer_type("uint4 *", "uint4")},
+                      {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "generic_string_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "generic_string_root",
+                                  "string_consumer(\"AppPolicyGetProcessTerminationMethod\")");
+}
+
+/// Exercises a string address that analysis currently exposes as an integer-sized value.
+/// A pointer-width constant in immutable memory is emitted as a literal only after the bytes pass string checks;
+/// this recovers names passed through incomplete imported-function prototypes without rewriting small integers.
+TEST(DecompilerDatatests, PointerSizedIntegerConstantsRenderReadOnlyStrings) {
+    const std::uint64_t entry = 0x4a0300;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::string_view message = "CorExitProcess";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8;
+    image[11] = 0x01;
+    image[15] = 0xc3;
+    image[16] = 0xc3;
+    std::ranges::copy(message, image.begin() + 0x100);
+    image[0x100U + message.size()] = 0U;
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint8", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata = make_metadata({{entry, "integer_string_root", ""}, {consumer, "opaque_consumer", ""}},
+                                             {integer_type("uint8", 8U, false)},
+                                             {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "integer_string_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "integer_string_root", "opaque_consumer(\"CorExitProcess\")");
+}
+
+/// Exercises encoding inference for a UTF-16 string passed through a generic pointer type.
+/// The initial ASCII code units distinguish the wide representation before the string cache records the address.
+TEST(DecompilerDatatests, GenericPointerConstantsRenderReadOnlyWideStrings) {
+    const std::uint64_t entry = 0x4a0400;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::u16string_view message = u"mscoree.dll";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8;
+    image[11] = 0x01;
+    image[15] = 0xc3;
+    image[16] = 0xc3;
+    for (std::size_t index = 0; index < message.size(); ++index) {
+        image[0x100U + index * 2U] = static_cast<std::uint8_t>(message[index] & 0xffU);
+        image[0x100U + index * 2U + 1U] = static_cast<std::uint8_t>(message[index] >> 8U);
+    }
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint4 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "wide_string_root", ""}, {consumer, "wide_string_consumer", ""}},
+                      {integer_type("uint4", 4U, false), pointer_type("uint4 *", "uint4")},
+                      {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "wide_string_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "wide_string_root", "wide_string_consumer(L\"mscoree.dll\")");
+}
+
+/// Keeps a read-only table base numeric even when its first bytes happen to look like a terminated string.
+/// This guards against turning indexed data references into string literals while retaining inference for direct
+/// call arguments whose imported prototypes lost their character-pointer types.
+TEST(DecompilerDatatests, GenericPointerConstantsKeepReadOnlyTableAddresses) {
+    const std::uint64_t entry = 0x4a0500;
+    const std::uint64_t table_address = entry + 0x100;
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb8;
+    write_fixture_u64(image, 2U, table_address);
+    image[10] = 0x8b;
+    image[11] = 0x04;
+    image[12] = 0x88; // mov eax, dword ptr [rax + rcx * 4]
+    image[13] = 0xc3;
+    image[0x100] = static_cast<std::uint8_t>('B');
+    image[0x101] = 0U;
+
+    const PrototypeDescription root =
+        make_prototype("__cdecl", "uint4", Storage{"register", 0U, 4U},
+                       {PrototypeParameterDescription{"index", "uint4", Storage{"register", 8U, 4U}}});
+    ProviderContext metadata = make_metadata({{entry, "lookup_value", ""}},
+                                             {integer_type("uint4", 4U, false)}, {{entry, root}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 14U, "lookup_value", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", table_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_excludes(result.c_source, "\"B\"");
+}
+
+/// Preserves ordinary strings stored through an untyped pointer while refusing short, control-byte, and empty data
+/// passed through generic imported-call prototypes.
+/// The object-field stores and opaque calls model the distinct false-positive shapes found in the oracle corpus.
+TEST(DecompilerDatatests, GenericPointerConstantsFilterNonTextAndRenderStoredStrings) {
+    const std::uint64_t call_entry = 0x4a0600;
+    const std::uint64_t call_consumer = call_entry + 0x80;
+    const std::uint64_t control_address = call_entry + 0x100;
+    const std::uint64_t empty_address = call_entry + 0x110;
+    std::vector<std::uint8_t> call_image(0x200U, 0U);
+    call_image[0] = 0x48;
+    call_image[1] = 0xb9;
+    write_fixture_u64(call_image, 2U, control_address);
+    call_image[10] = 0xe8;
+    call_image[11] = 0x71; // Call the opaque sink with the control-byte address.
+    call_image[15] = 0x48;
+    call_image[16] = 0xb9;
+    write_fixture_u64(call_image, 17U, empty_address);
+    call_image[25] = 0xe8;
+    call_image[26] = 0x62; // Call the opaque sink with an empty-data address.
+    call_image[30] = 0xc3;
+    call_image[call_consumer - call_entry] = 0xc3;
+    call_image[0x100U] = 0x15;
+    call_image[0x101U] = 0U;
+
+    const PrototypeDescription call_root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint4 *", Storage{"register", 8U, 8U}}});
+    ProviderContext call_metadata =
+        make_metadata({{call_entry, "non_text_call_root", ""}, {call_consumer, "opaque_consumer", ""}},
+                      {integer_type("uint4", 4U, false), pointer_type("uint4 *", "uint4")},
+                      {{call_entry, call_root}, {call_consumer, sink}});
+    call_metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult call_result = decompile_embedded(
+        call_entry, std::move(call_image), 31U, "non_text_call_root", std::move(call_metadata),
+        make_x86_64_architecture(), {MemoryRangeDescription{"ram", control_address, 0x20U}});
+
+    expect_complete_analysis(call_result);
+    expect_excludes(call_result.c_source, "\"\\x15\"");
+    expect_excludes(call_result.c_source, "\"\"");
+
+    const std::uint64_t store_entry = 0x4a0700;
+    const std::uint64_t string_address = store_entry + 0x100;
+    const std::uint64_t short_data_address = store_entry + 0x120;
+    constexpr std::string_view message = "bad exception";
+    std::vector<std::uint8_t> store_image(0x100U + 64U, 0U);
+    store_image[0] = 0x48;
+    store_image[1] = 0xb8;
+    write_fixture_u64(store_image, 2U, string_address);
+    store_image[10] = 0x48;
+    store_image[11] = 0x89;
+    store_image[12] = 0x41;
+    store_image[13] = 0x08; // Store the full string in a pointer-sized object field.
+    store_image[14] = 0x48;
+    store_image[15] = 0xb8;
+    write_fixture_u64(store_image, 16U, short_data_address);
+    store_image[24] = 0x48;
+    store_image[25] = 0x89;
+    store_image[26] = 0x01; // Store short metadata at offset zero, as constructors do with vtable data.
+    store_image[27] = 0xc3;
+    std::ranges::copy(message, store_image.begin() + 0x100);
+    store_image[0x100U + message.size()] = 0U;
+    store_image[0x120U] = static_cast<std::uint8_t>('@');
+    store_image[0x121U] = static_cast<std::uint8_t>('!');
+    store_image[0x122U] = 0U;
+
+    const PrototypeDescription store_root =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"object", "uint8 *", Storage{"register", 8U, 8U}}});
+    ProviderContext store_metadata =
+        make_metadata({{store_entry, "stored_string_root", ""}},
+                      {integer_type("uint8", 8U, false), pointer_type("uint8 *", "uint8")},
+                      {{store_entry, store_root}});
+    store_metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult store_result = decompile_embedded(
+        store_entry, std::move(store_image), 28U, "stored_string_root", std::move(store_metadata),
+        make_x86_64_architecture(), {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(store_result);
+    expect_function_body_contains(store_result, "stored_string_root", "\"bad exception\"");
+    expect_excludes(store_result.c_source, "\"@!\"");
+}
+
+/// Renders the empty-string fallback when a byte pointer is selected through a control-flow merge.
+/// The null-input path points to a read-only zero terminator, while an ordinary empty call argument remains rejected
+/// by the preceding regression case because call context alone cannot distinguish it from zero-filled metadata.
+TEST(DecompilerDatatests, GenericBytePointerMergeRendersEmptyStringFallback) {
+    const std::uint64_t entry = 0x4a0800;
+    const std::uint64_t empty_string_address = entry + 0x100;
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0x85;
+    image[2] = 0xc9; // test rcx, rcx
+    image[3] = 0x74;
+    image[4] = 0x05; // Select the empty fallback when the byte-pointer parameter is null.
+    image[5] = 0x48;
+    image[6] = 0x89;
+    image[7] = 0xc8; // mov rax, rcx
+    image[8] = 0xeb;
+    image[9] = 0x0a; // Join after the fallback address is loaded.
+    image[10] = 0x48;
+    image[11] = 0xb8;
+    write_fixture_u64(image, 12U, empty_string_address);
+    image[20] = 0x0f;
+    image[21] = 0xb6;
+    image[22] = 0x00; // Read one byte through the merged pointer so the selected value stays visible.
+    image[23] = 0xc3;
+
+    const PrototypeDescription root =
+        make_prototype("__cdecl", "uint1", Storage{"register", 0U, 1U},
+                       {PrototypeParameterDescription{"text", "uint1 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "empty_string_fallback", ""}},
+                      {integer_type("uint1", 1U, false), pointer_type("uint1 *", "uint1")}, {{entry, root}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 24U, "empty_string_fallback", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", empty_string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "empty_string_fallback", "\"\"");
+}
+
 /// Exercises the original indirect switch shape with three real child bodies.
 /// The table is recovered by native JumpTable/FlowInfo logic, while the child
 /// FunctionProvider ranges ensure calls do not decode through neighboring code.
