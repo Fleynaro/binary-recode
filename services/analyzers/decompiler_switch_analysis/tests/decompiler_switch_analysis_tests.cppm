@@ -158,8 +158,8 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
         EXPECT_TRUE(function->body.contains(target)) << std::hex << target;
 }
 
-/// Verifies a compiler helper's jump-table cases are decoded and added to its owner despite fragmented provider rows.
-TEST(DecompilerSwitchAnalysis, RecoversMemsetCaseBlocksFromNativeJumpTable) {
+/// Verifies every indirect jump table in a fragmented CRT helper adds its case blocks to the owning function body.
+TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables) {
     const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
                       "test_analyzers_integration.exe";
     auto image = pe::PeLoader::load_file(path);
@@ -173,11 +173,20 @@ TEST(DecompilerSwitchAnalysis, RecoversMemsetCaseBlocksFromNativeJumpTable) {
 
     const auto* function_before_recovery = context.function_at(entry);
     ASSERT_NE(function_before_recovery, nullptr);
-    constexpr recode::analyzer::Address branch = 0x140005CBEULL;
-    const auto branch_range = std::ranges::find_if(function_before_recovery->body_ranges, [branch](const auto& range) {
-        return range.contains(branch);
-    });
+    constexpr recode::analyzer::Address first_branch = 0x140005CBEULL;
+    constexpr recode::analyzer::Address second_branch = 0x140005ED4ULL;
+    ASSERT_TRUE(function_before_recovery->body.contains(first_branch));
+    ASSERT_TRUE(function_before_recovery->body.contains(second_branch));
+    const auto branch_range =
+        std::ranges::find_if(function_before_recovery->body_ranges, [first_branch](const auto& range) {
+            return range.contains(first_branch);
+        });
     ASSERT_NE(branch_range, function_before_recovery->body_ranges.end());
+    const auto second_branch_range =
+        std::ranges::find_if(function_before_recovery->body_ranges, [second_branch](const auto& range) {
+            return range.contains(second_branch);
+        });
+    ASSERT_NE(second_branch_range, function_before_recovery->body_ranges.end());
     // Match the analyzer's full body bound so table destinations outside the dispatch fragment remain admissible.
     recode::decompiler::FunctionDescription description;
     description.name = function_before_recovery->name;
@@ -188,10 +197,26 @@ TEST(DecompilerSwitchAnalysis, RecoversMemsetCaseBlocksFromNativeJumpTable) {
                                              std::make_shared<AnalysisContextMemory>(context));
     const auto exploratory = frontend.decompile(description);
     ASSERT_FALSE(exploratory.recovered_jump_tables.empty()) << exploratory.c_source;
-    const auto table = std::ranges::find_if(exploratory.recovered_jump_tables, [branch](const auto& candidate) {
-        return candidate.branch_address == branch;
-    });
+    const auto table =
+        std::ranges::find_if(exploratory.recovered_jump_tables, [first_branch](const auto& candidate) {
+            return candidate.branch_address == first_branch;
+        });
     ASSERT_NE(table, exploratory.recovered_jump_tables.end()) << exploratory.c_source;
+    // Match the analyzer's interval bound because a whole-function probe can merge the unrelated tables first.
+    recode::decompiler::FunctionDescription second_description;
+    second_description.name = function_before_recovery->name;
+    second_description.entry = entry;
+    second_description.end = second_branch_range->end + 1U;
+    // Each exploratory pass receives a fresh frontend so its transient flow state cannot leak from the first table.
+    recode::decompiler::Decompiler second_frontend(recode::decompiler::make_x86_64_architecture(),
+                                                    std::make_shared<AnalysisContextPcode>(context),
+                                                    std::make_shared<AnalysisContextMemory>(context));
+    const auto second_exploratory = second_frontend.decompile(second_description);
+    const auto second_table =
+        std::ranges::find_if(second_exploratory.recovered_jump_tables, [second_branch](const auto& candidate) {
+            return candidate.branch_address == second_branch;
+        });
+    ASSERT_NE(second_table, second_exploratory.recovered_jump_tables.end()) << second_exploratory.c_source;
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
@@ -216,8 +241,22 @@ TEST(DecompilerSwitchAnalysis, RecoversMemsetCaseBlocksFromNativeJumpTable) {
                                                        0x140005CD7ULL, 0x140005D2AULL, 0x140005D17ULL,
                                                        0x140005D20ULL, 0x140005D09ULL, 0x140005D00ULL,
                                                        0x140005CF0ULL, 0x140005CD3ULL};
+    // The second table dispatches nine bulk-fill blocks that are inside the Ghidra body but in a native gap.
+    const std::set<recode::analyzer::Address> expected_second_table{
+        0x140005F1BULL, 0x140005F14ULL, 0x140005F0DULL, 0x140005F06ULL, 0x140005EFFULL,
+        0x140005EF5ULL, 0x140005EEBULL, 0x140005EE1ULL, 0x140005ED7ULL};
+    for (const auto target : expected_second_table)
+        EXPECT_NE(std::ranges::find(second_table->target_addresses, target), second_table->target_addresses.end())
+            << std::hex << target;
     for (const auto target : expected)
         EXPECT_TRUE(function->body.contains(target)) << std::hex << target;
+    for (const auto target : expected_second_table)
+        EXPECT_TRUE(function->body.contains(target)) << std::hex << target;
+    std::set<recode::analyzer::Address> actual_second_table;
+    for (const auto& reference : context.references())
+        if (reference.source == second_branch && reference.kind == recode::analyzer::ReferenceKind::computed_jump)
+            actual_second_table.insert(reference.target);
+    EXPECT_EQ(actual_second_table, expected_second_table);
 }
 
 /// Verifies that an executable IAT destination outside a function's body envelope is not adopted as a switch case.
