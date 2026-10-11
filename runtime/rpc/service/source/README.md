@@ -9,6 +9,8 @@ temporary-file publication, permission restoration, and generated-root cleanup.
 function-header rendering. Function declarations use the canonical project
 function name even when native output falls back to an address-derived label,
 including when a long native declaration wraps across lines;
+callable names such as `operator()` are treated as complete names so their
+parentheses are not duplicated during declaration rebuilding;
 when a snapshot contains only its generated address label, an existing native
 semantic name is preserved. Without a recovered signature the renderer keeps
 native ABI text while still correcting a known project name. Function headers

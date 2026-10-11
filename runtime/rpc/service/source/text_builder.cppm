@@ -504,7 +504,7 @@ public:
                 line_end = line_start;
                 continue;
             }
-            const auto open_parenthesis = declaration.find('(');
+            auto open_parenthesis = declaration.find('(');
             if (open_parenthesis == std::string::npos)
                 return omit_unknown_calling_convention(std::move(declaration));
 
@@ -517,9 +517,12 @@ public:
                 if (native_name_start != std::string::npos) {
                     const auto after_name = native_name_start + function.name.size();
                     const auto next = declaration.find_first_not_of(" \t", after_name);
-                    if (next != open_parenthesis)
+                    if (next == std::string::npos || declaration[next] != '(')
                         native_name_start = std::string::npos;
                     else {
+                        // Callable operator names contain parentheses, so the first '(' may belong to the name.
+                        // Advancing past the complete canonical spelling locates the actual parameter list.
+                        open_parenthesis = next;
                         native_name = function.name;
                         native_name_end = after_name;
                     }

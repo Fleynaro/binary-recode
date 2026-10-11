@@ -1,6 +1,7 @@
-// Module purpose: This module verifies JSON-RPC parsing, framing, method dispatch, and structured High P-Code
-// projection contracts shared by stdio and HTTP transports. Its focused graph fixture checks that native High CFG and
-// phi edge identities survive DTO serialization and conservative graph simplification.
+// Module purpose: This module verifies JSON-RPC parsing, framing, method dispatch, structured High P-Code projection,
+// and canonical generated-function declaration contracts shared by stdio and HTTP transports. Its focused graph
+// fixture checks that native High CFG and phi edge identities survive DTO serialization and conservative graph
+// simplification.
 module;
 
 #include <gtest/gtest.h>
@@ -221,6 +222,25 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInMultilineDeclaratio
 
     EXPECT_NE(artifact.source.find("snapshot_eight_argument_caller("), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("FUN_140001BF0("), std::string::npos) << artifact.source;
+}
+
+/// Ensures parentheses inside a callable operator name are not mistaken for the start of its parameter list.
+TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesCanonicalCallOperatorName) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"lambda-call-operator"}, core::Address{ram, 0x140003044U}};
+    function.name = "<lambda_fixture>::operator()";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void <lambda_fixture>::operator()(undefined8 *param_1)\n{\n  return;\n}\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_NE(artifact.source.find("void <lambda_fixture>::operator()(undefined8 *param_1)"), std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("<lambda_fixture><lambda_fixture>"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("operator()()"), std::string::npos) << artifact.source;
 }
 
 /// Ensures a synthetic snapshot label does not erase a semantic name already present in native output.
