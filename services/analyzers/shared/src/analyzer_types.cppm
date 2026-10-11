@@ -548,6 +548,46 @@ enum class AnalyzerProgressState : std::uint8_t {
     failed
 };
 
+/// Reports net cardinality changes across independent analysis artifact collections.
+/// Positive values mean records were added; negative values mean records were removed. Updates to an existing record
+/// that leave its collection size unchanged are intentionally not represented.
+struct AnalyzerProgressEntityDelta {
+    /// Net number of decoded instruction records added or removed.
+    std::int64_t instructions{};
+    /// Net number of discovered function records added or removed.
+    std::int64_t functions{};
+    /// Net number of reference records added or removed.
+    std::int64_t references{};
+    /// Net number of data records added or removed.
+    std::int64_t data_items{};
+    /// Net number of symbol records added or removed.
+    std::int64_t symbols{};
+    /// Net number of stack-variable facts added or removed.
+    std::int64_t stack_variables{};
+    /// Net number of constant facts added or removed.
+    std::int64_t constants{};
+    /// Net number of bookmark records added or removed.
+    std::int64_t bookmarks{};
+    /// Net number of address-table records added or removed.
+    std::int64_t address_tables{};
+    /// Net number of embedded-media records added or removed.
+    std::int64_t embedded_media{};
+    /// Net number of imported PDB symbol records added or removed.
+    std::int64_t pdb_symbols{};
+    /// Net number of imported PDB type records added or removed.
+    std::int64_t pdb_types{};
+    /// Net number of data-archive records added or removed.
+    std::int64_t data_archives{};
+    /// Net number of external-entry records added or removed.
+    std::int64_t external_entries{};
+    /// Net number of recovered string records added or removed.
+    std::int64_t strings{};
+    /// Net number of function-start candidate records added or removed.
+    std::int64_t function_start_candidates{};
+    /// Net number of function-candidate proposal records added or removed.
+    std::int64_t function_candidate_proposals{};
+};
+
 /// Records one registered analyzer's user-visible progress without claiming internal work percentages.
 struct AnalyzerProgressEntry {
     /// Stable native descriptor name used to correlate row updates within the analysis run.
@@ -558,6 +598,16 @@ struct AnalyzerProgressEntry {
     AnalyzerProgressState state{AnalyzerProgressState::pending};
     /// Number of event batches dispatched to this analyzer so far.
     std::size_t invocation_count{};
+    /// Sum of time spent in analyze/removed and analysis-ended callbacks, excluding scheduler/output accounting.
+    std::uint64_t elapsed_microseconds{};
+    /// Number of coalesced event records delivered across all invocations; one record can cover multiple addresses.
+    std::uint64_t input_event_count{};
+    /// Sum of distinct input addresses per invocation; repeated addresses in later runs are counted again.
+    std::uint64_t input_address_count{};
+    /// Number of raw state-change event records emitted across all invocations.
+    std::uint64_t emitted_event_count{};
+    /// Net artifact collection cardinality changes observed around this analyzer's callbacks.
+    AnalyzerProgressEntityDelta entity_delta;
     /// Optional bounded explanation for a skipped or failed stage.
     std::string detail;
 };

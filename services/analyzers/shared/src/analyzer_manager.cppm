@@ -193,6 +193,54 @@ private:
         return counts;
     }
 
+    /// Adds one scheduled analyzer callback's duration, event traffic, and net artifact changes to its row.
+    /// @param analyzer Progress row owned by the current analysis run.
+    /// @param elapsed Callback-only steady-clock duration, excluding scheduler and result-accounting work.
+    /// @param input_event_count Coalesced event records dispatched to this invocation.
+    /// @param input_address_count Distinct addresses named by this invocation's event records.
+    /// @param output_events Raw state-change records emitted before the next scheduler dispatch.
+    /// @param before Artifact collection sizes captured immediately before the callback.
+    /// @param after Artifact collection sizes observed after the callback, including partial state on failure.
+    static void record_progress_metrics(AnalyzerProgressEntry& analyzer, std::chrono::steady_clock::duration elapsed,
+                                        std::size_t input_event_count, std::size_t input_address_count,
+                                        const std::vector<AnalysisEvent>& output_events,
+                                        const ArtifactCounts& before, const ArtifactCounts& after) {
+        add_progress_duration(analyzer, elapsed);
+        analyzer.input_event_count += static_cast<std::uint64_t>(input_event_count);
+        analyzer.input_address_count += static_cast<std::uint64_t>(input_address_count);
+        analyzer.emitted_event_count += static_cast<std::uint64_t>(output_events.size());
+        const auto delta = [&](std::size_t after_count, std::size_t before_count) {
+            return static_cast<std::int64_t>(after_count) - static_cast<std::int64_t>(before_count);
+        };
+        analyzer.entity_delta.instructions += delta(after.instructions, before.instructions);
+        analyzer.entity_delta.functions += delta(after.functions, before.functions);
+        analyzer.entity_delta.references += delta(after.references, before.references);
+        analyzer.entity_delta.data_items += delta(after.data, before.data);
+        analyzer.entity_delta.symbols += delta(after.symbols, before.symbols);
+        analyzer.entity_delta.stack_variables += delta(after.stack_facts, before.stack_facts);
+        analyzer.entity_delta.constants += delta(after.constants, before.constants);
+        analyzer.entity_delta.bookmarks += delta(after.bookmarks, before.bookmarks);
+        analyzer.entity_delta.address_tables += delta(after.address_tables, before.address_tables);
+        analyzer.entity_delta.embedded_media += delta(after.embedded_media, before.embedded_media);
+        analyzer.entity_delta.pdb_symbols += delta(after.pdb_symbols, before.pdb_symbols);
+        analyzer.entity_delta.pdb_types += delta(after.pdb_types, before.pdb_types);
+        analyzer.entity_delta.data_archives += delta(after.archives, before.archives);
+        analyzer.entity_delta.external_entries += delta(after.external_entries, before.external_entries);
+        analyzer.entity_delta.strings += delta(after.strings, before.strings);
+        analyzer.entity_delta.function_start_candidates += delta(after.candidate_starts, before.candidate_starts);
+        analyzer.entity_delta.function_candidate_proposals +=
+            delta(after.candidate_proposals, before.candidate_proposals);
+    }
+
+    /// Accumulates monotonic callback time without charging scheduler dispatch or progress serialization.
+    /// @param analyzer Progress row that owns the elapsed time.
+    /// @param elapsed Nonnegative steady-clock interval measured around one analyzer callback.
+    static void add_progress_duration(AnalyzerProgressEntry& analyzer, std::chrono::steady_clock::duration elapsed) {
+        const auto elapsed_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+        if (elapsed_microseconds > 0)
+            analyzer.elapsed_microseconds += static_cast<std::uint64_t>(elapsed_microseconds);
+    }
+
     /// Records before counts or signed deltas for every stable artifact family.
     /// @param span Active analyzer invocation span receiving the values.
     /// @param counts Artifact snapshot at the selected boundary.
@@ -682,18 +730,21 @@ public:
                                     options.demangler_error_on_remaining_chars);
             // Proposal attribution must name the analyzer that observed the candidate before legacy carving.
             context_.active_analyzer_name_ = task.name;
+            auto analyzer_callback_started = std::chrono::steady_clock::now();
             try {
                 std::vector<AnalysisEvent> added;
                 std::vector<AnalysisEvent> removed;
                 for (const auto& event : events) {
                     (event.removed ? removed : added).push_back(event);
                 }
+                analyzer_callback_started = std::chrono::steady_clock::now();
                 if (!added.empty()) {
                     registry_.analyzers()[task.index]->analyze(context_, added, cancellation_);
                 }
                 if (!removed.empty()) {
                     registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
                 }
+                const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;
                 result.executed_analyzers.push_back(task.name);
                 if (progress_entry != analyzer_progress.end() &&
                     progress_entry->state != AnalyzerProgressState::disabled) {
@@ -705,6 +756,12 @@ public:
                 analyzer_span.attribute("recode.analysis.removed_event_count",
                                         static_cast<std::int64_t>(removed.size()));
                 const auto artifacts_after = artifact_counts(context_);
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
+                    record_progress_metrics(*progress_entry, analyzer_callback_elapsed, events.size(),
+                                            input_addresses.size(), context_.pending_events_, artifacts_before,
+                                            artifacts_after);
+                }
                 record_artifact_counts(analyzer_span, artifacts_after, "output_delta", &artifacts_before);
                 const bool mutation_changed =
                     record_mutation_deltas(analyzer_span, mutations_before, context_.mutation_counts_);
@@ -767,9 +824,15 @@ public:
                                               telemetry::Field{"recode.analysis.result", std::string{"no_state_changes"}}});
                 }
             } catch (const std::exception& error) {
-                if (progress_entry != analyzer_progress.end()) {
+                const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
                     progress_entry->state = AnalyzerProgressState::failed;
                     progress_entry->detail = "Analyzer failed; see the analysis error details.";
+                    const auto artifacts_after = artifact_counts(context_);
+                    record_progress_metrics(*progress_entry, analyzer_callback_elapsed, events.size(),
+                                            input_addresses.size(), context_.pending_events_, artifacts_before,
+                                            artifacts_after);
                 }
                 analyzer_span.fail("Legacy analyzer threw an exception");
                 analyzer_span.exception("std.exception", "Analyzer exception details are omitted from telemetry");
@@ -780,9 +843,15 @@ public:
                 publish_progress(AnalysisProgressPhase::running, "running_analyzers",
                                  "Failed " + task.name);
             } catch (...) {
-                if (progress_entry != analyzer_progress.end()) {
+                const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
                     progress_entry->state = AnalyzerProgressState::failed;
                     progress_entry->detail = "Analyzer failed; see the analysis error details.";
+                    const auto artifacts_after = artifact_counts(context_);
+                    record_progress_metrics(*progress_entry, analyzer_callback_elapsed, events.size(),
+                                            input_addresses.size(), context_.pending_events_, artifacts_before,
+                                            artifacts_after);
                 }
                 analyzer_span.fail("Legacy analyzer failed with an unknown exception");
                 analyzer_span.exception("unknown", "Unknown exception details are omitted from telemetry");
@@ -818,35 +887,60 @@ public:
                          "Finishing analyzer lifecycle callbacks");
         result.completed = !result.cancelled && result.errors.empty();
         for (const auto& analyzer : registry_.analyzers()) {
+            const auto analyzer_name = analyzer->descriptor().name;
+            const auto progress_entry = std::ranges::find(analyzer_progress, analyzer_name,
+                                                          &AnalyzerProgressEntry::id);
+            telemetry::Span finalization_span{"analysis.legacy_analyzer.finalization",
+                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                              "analyzer"};
+            finalization_span.attribute("recode.analysis.analyzer_id", analyzer_name);
+            const auto finalization_started = std::chrono::steady_clock::now();
             try {
                 analyzer->analysis_ended(context_, result.cancelled);
+                const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
+                    add_progress_duration(*progress_entry, finalization_elapsed);
+                }
+                finalization_span.result("ok");
             } catch (const std::exception& error) {
-                if (const auto progress_entry =
-                        std::ranges::find(analyzer_progress, analyzer->descriptor().name,
-                                          &AnalyzerProgressEntry::id);
-                    progress_entry != analyzer_progress.end()) {
+                const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;
+                finalization_span.fail("Analyzer finalization callback failed");
+                finalization_span.exception("std.exception", "Finalization exception details are omitted from telemetry");
+                if (progress_entry != analyzer_progress.end()) {
+                    // Preserve selection state before the failure changes the row to failed; disabled analyzers did
+                    // not run the analyzer stage, so their lifecycle cleanup time is not attributed as analysis work.
+                    const bool analyzer_stage_was_disabled =
+                        progress_entry->state == AnalyzerProgressState::disabled;
                     progress_entry->state = AnalyzerProgressState::failed;
                     progress_entry->detail = "Analyzer finalization failed; see the analysis error details.";
+                    if (!analyzer_stage_was_disabled)
+                        add_progress_duration(*progress_entry, finalization_elapsed);
                 }
-                result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: " + error.what());
+                result.errors.push_back(analyzer_name + ": analysis-ended: " + error.what());
                 result.completed = false;
                 telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
-                               std::array{telemetry::Field{"recode.analysis.analyzer_id", analyzer->descriptor().name},
+                               std::array{telemetry::Field{"recode.analysis.analyzer_id", analyzer_name},
                                           telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
                                           telemetry::Field{"recode.analysis.exception_category",
                                                            std::string{"std.exception"}}});
             } catch (...) {
-                if (const auto progress_entry =
-                        std::ranges::find(analyzer_progress, analyzer->descriptor().name,
-                                          &AnalyzerProgressEntry::id);
-                    progress_entry != analyzer_progress.end()) {
+                const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;
+                finalization_span.fail("Analyzer finalization callback failed");
+                finalization_span.exception("unknown", "Finalization exception details are omitted from telemetry");
+                if (progress_entry != analyzer_progress.end()) {
+                    // Keep disabled-stage accounting consistent with the standard exception path above.
+                    const bool analyzer_stage_was_disabled =
+                        progress_entry->state == AnalyzerProgressState::disabled;
                     progress_entry->state = AnalyzerProgressState::failed;
                     progress_entry->detail = "Analyzer finalization failed; see the analysis error details.";
+                    if (!analyzer_stage_was_disabled)
+                        add_progress_duration(*progress_entry, finalization_elapsed);
                 }
-                result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: unknown exception");
+                result.errors.push_back(analyzer_name + ": analysis-ended: unknown exception");
                 result.completed = false;
                 telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
-                               std::array{telemetry::Field{"recode.analysis.analyzer_id", analyzer->descriptor().name},
+                               std::array{telemetry::Field{"recode.analysis.analyzer_id", analyzer_name},
                                           telemetry::Field{"recode.analysis.stage", std::string{"analysis_ended"}},
                                           telemetry::Field{"recode.analysis.exception_category",
                                                            std::string{"unknown"}}});

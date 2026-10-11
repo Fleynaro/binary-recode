@@ -340,6 +340,16 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
             return analyzer.state == AnalyzerProgressState::completed;
         });
     }));
+    // The terminal scheduler snapshot must retain actual callback time, consumed events, and artifact growth for the
+    // report view; these counters are collected at analyzer boundaries rather than inferred from selected IDs.
+    EXPECT_TRUE(std::ranges::any_of(progress_snapshots.back().analyzers, [](const AnalyzerProgressEntry& analyzer) {
+        return analyzer.state == AnalyzerProgressState::completed && analyzer.elapsed_microseconds > 0U &&
+               analyzer.input_event_count > 0U && analyzer.input_address_count > 0U;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(progress_snapshots.back().analyzers, [](const AnalyzerProgressEntry& analyzer) {
+        return analyzer.entity_delta.functions > 0 || analyzer.entity_delta.instructions > 0 ||
+               analyzer.entity_delta.references > 0 || analyzer.entity_delta.strings > 0;
+    }));
     for (const auto& analyzer : manager.registry().analyzers()) {
         const auto& name = analyzer->descriptor().name;
         EXPECT_TRUE(std::find(first.executed_analyzers.begin(), first.executed_analyzers.end(), name) !=

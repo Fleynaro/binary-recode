@@ -39,6 +39,7 @@ public:
                              "analysis"};
         span.attribute("recode.project.open", project_open);
         span.attribute("recode.analysis.listing_version", static_cast<std::int64_t>(listing_version));
+        const auto analysis_started = std::chrono::steady_clock::now();
         std::string stage{"project_validation"};
         std::optional<legacy::AnalysisProgressSnapshot> latest_progress;
         bool progress_publisher_available = true;
@@ -58,9 +59,12 @@ public:
             }
             ++notification_sequence;
             try {
+                const auto elapsed_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                      std::chrono::steady_clock::now() - analysis_started)
+                                                      .count();
                 std::invoke(publish_progress, make_progress_notification(
                                                   progress, telemetry::current_operation_id().value(),
-                                                  notification_sequence));
+                                                  notification_sequence, elapsed_microseconds));
             } catch (const std::exception&) {
                 // A disconnected UI observer cannot invalidate committed or in-flight analysis work.
                 progress_publisher_available = false;
@@ -210,16 +214,23 @@ private:
     /// @param progress Native progress snapshot produced by the project pipeline.
     /// @param operation_id Correlation identity shared with the analysis/start request.
     /// @param sequence Monotonic notification number scoped to the request.
+    /// @param elapsed_microseconds Total steady-clock time since analysis/start entered the RPC service.
     /// @return JSON parameters for the analysis/progress notification.
     [[nodiscard]] static JsonValue make_progress_notification(const legacy::AnalysisProgressSnapshot& progress,
-                                                              std::string operation_id, std::int64_t sequence) {
+                                                              std::string operation_id, std::int64_t sequence,
+                                                              std::int64_t elapsed_microseconds) {
         JsonValue::Array analyzers;
         analyzers.reserve(progress.analyzers.size());
         for (const auto& analyzer : progress.analyzers) {
             JsonValue::Object row{{"id", analyzer.id},
                                   {"name", analyzer.name},
                                   {"state", std::string{progress_state_name(analyzer.state)}},
-                                  {"invocationCount", static_cast<std::int64_t>(analyzer.invocation_count)}};
+                                  {"invocationCount", static_cast<std::int64_t>(analyzer.invocation_count)},
+                                  {"elapsedMicroseconds", static_cast<std::int64_t>(analyzer.elapsed_microseconds)},
+                                  {"inputEventCount", static_cast<std::int64_t>(analyzer.input_event_count)},
+                                  {"inputAddressCount", static_cast<std::int64_t>(analyzer.input_address_count)},
+                                  {"emittedEventCount", static_cast<std::int64_t>(analyzer.emitted_event_count)},
+                                  {"entityDelta", make_progress_entity_delta(analyzer.entity_delta)}};
             if (!analyzer.detail.empty())
                 row.emplace("detail", analyzer.detail);
             analyzers.emplace_back(std::move(row));
@@ -230,6 +241,7 @@ private:
             {"phase", std::string{progress_phase_name(progress.phase)}},
             {"stage", progress.stage},
             {"message", progress.message},
+            {"elapsedMicroseconds", elapsed_microseconds},
             {"analyzers", JsonValue{std::move(analyzers)}},
             {"completedAnalyzerCount", static_cast<std::int64_t>(progress.completed_analyzer_count)},
             {"totalAnalyzerCount", static_cast<std::int64_t>(progress.total_analyzer_count)},
@@ -239,6 +251,35 @@ private:
         if (progress.last_completed_analyzer_id.has_value())
             notification.emplace("lastCompletedAnalyzerId", *progress.last_completed_analyzer_id);
         return JsonValue{std::move(notification)};
+    }
+
+    /// Serializes only nonzero artifact-family deltas to keep repeated full snapshots compact.
+    /// @param delta Net collection-size changes measured around analyzer callbacks.
+    /// @return Sparse JSON object whose signed values distinguish growth from removal.
+    [[nodiscard]] static JsonValue make_progress_entity_delta(const legacy::AnalyzerProgressEntityDelta& delta) {
+        JsonValue::Object entity_delta;
+        const auto add = [&entity_delta](std::string key, std::int64_t value) {
+            if (value != 0)
+                entity_delta.emplace(std::move(key), value);
+        };
+        add("instructions", delta.instructions);
+        add("functions", delta.functions);
+        add("references", delta.references);
+        add("dataItems", delta.data_items);
+        add("symbols", delta.symbols);
+        add("stackVariables", delta.stack_variables);
+        add("constants", delta.constants);
+        add("bookmarks", delta.bookmarks);
+        add("addressTables", delta.address_tables);
+        add("embeddedMedia", delta.embedded_media);
+        add("pdbSymbols", delta.pdb_symbols);
+        add("pdbTypes", delta.pdb_types);
+        add("dataArchives", delta.data_archives);
+        add("externalEntries", delta.external_entries);
+        add("strings", delta.strings);
+        add("functionStartCandidates", delta.function_start_candidates);
+        add("functionCandidateProposals", delta.function_candidate_proposals);
+        return JsonValue{std::move(entity_delta)};
     }
 
     /// Bounds and flattens an error before it is repeated in a progress notification.

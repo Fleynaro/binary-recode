@@ -1283,12 +1283,20 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
     ASSERT_GE(progress_updates.size(), 4U);
     EXPECT_EQ(progress_updates.front().at("phase").string(), "preparing");
     EXPECT_EQ(progress_updates.back().at("phase").string(), "finalizing");
+    EXPECT_GT(progress_updates.back().at("elapsedMicroseconds").integer(), 0);
     for (std::size_t index = 0U; index < progress_updates.size(); ++index) {
         EXPECT_EQ(progress_updates[index].at("sequence").integer(), static_cast<std::int64_t>(index + 1U));
     }
     EXPECT_TRUE(std::ranges::any_of(progress_updates, [](const JsonValue& update) {
         return update.at("phase").string() == "running" && !update.at("analyzers").array().empty() &&
                update.at("totalAnalyzerCount").integer() > 0;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(progress_updates, [](const JsonValue& update) {
+        return std::ranges::any_of(update.at("analyzers").array(), [](const JsonValue& analyzer) {
+            return analyzer.at("elapsedMicroseconds").integer() > 0 &&
+                   analyzer.at("inputEventCount").integer() > 0 &&
+                   analyzer.at("inputAddressCount").integer() > 0 && analyzer.at("entityDelta").is_object();
+        });
     }));
 
     const auto workspace = field_service.handle("workspace/load", object({}));
