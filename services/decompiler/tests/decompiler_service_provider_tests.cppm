@@ -986,6 +986,20 @@ TEST(DecompilerServiceSymbolProvider, NamesDirectTailTargetsFromRawFunctionIdent
     EXPECT_EQ(symbols.front().kind, recode::decompiler::SymbolKind::function);
 }
 
+/// Keeps conditional jumps out of call-return rewriting even when a conditional target is another function entry.
+TEST(DecompilerServiceFlowProvider, RewritesOnlyUnconditionalDirectBranchesAsTailCalls) {
+    EXPECT_TRUE(can_apply_direct_tail_call_override(core::FlowKind::branch));
+
+    // A conditional target may coincide with a known function, but the fallthrough path means it remains Jcc.
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::conditional_branch));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::conditional_call));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::call));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::indirect_branch));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::indirect_call));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::return_op));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::none));
+}
+
 /// Allows CALL_RETURN only when every exact computed-jump edge names a compatible returning function outside the root.
 TEST(DecompilerServiceFlowProvider, RequiresCompleteCompatibleIndirectTailTargets) {
     const core::AddressSpaceId code_space{"ram"};

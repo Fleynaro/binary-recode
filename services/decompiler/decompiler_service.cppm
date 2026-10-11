@@ -2018,7 +2018,16 @@ struct IndexedTailDispatchEvidence {
     return result;
 }
 
-/// Marks bounded direct calls and verified IAT tail jumps for native flow analysis.
+/// Determines whether a decoded flow kind can safely receive a Ghidra-style CALL_RETURN override.
+/// @param kind Decoded flow classification from the canonical instruction listing.
+/// @return True only for an unconditional direct branch, which is the sole direct transfer treated as a tail call.
+[[nodiscard]] bool can_apply_direct_tail_call_override(core::FlowKind kind) noexcept {
+    return kind == core::FlowKind::branch;
+}
+
+/// Supplies root-scoped CALL_RETURN overrides for exact unconditional tail transfers and verified IAT tail jumps.
+/// Conditional branches remain conditional even when their destination is another function entry, because changing
+/// their flow class would make the native decompiler apply a call override to a CBRANCH.
 class QueryFlowProvider final : public recode::decompiler::FlowProvider {
 public:
     /// Retains the immutable query and root-scoped import evidence used to construct overrides.
@@ -2032,7 +2041,7 @@ public:
         : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
           imported_tail_calls_(std::move(imported_tail_calls)) {}
 
-    /// Returns call flow corrections for direct callees and exact imported tail-jump targets.
+    /// Returns call flow corrections for unconditional direct tails and exact imported tail-jump targets.
     /// @param address Function entry queried by the native flow loader.
     /// @return Root-scoped call targets and CALL_RETURN overrides, or no value when none apply.
     [[nodiscard]] std::optional<recode::decompiler::FlowDescription> flow_at(std::uint64_t address) const override {
@@ -2050,7 +2059,8 @@ public:
                     indirect_transfer_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
                 }
-                if (instruction.mnemonic.empty() || instruction.mnemonic.front() != 'J')
+                // Preserve Jcc as a conditional edge even when its destination is another function entry.
+                if (!can_apply_direct_tail_call_override(instruction.flow.kind))
                     continue;
                 direct_jump_candidate_count_.fetch_add(1U, std::memory_order_relaxed);
                 if (!instruction.flow.target) {
