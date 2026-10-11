@@ -70,6 +70,11 @@ public:
         const core::Decompilation* result = &decompilation;
         GeneratedFunctionArtifact artifact;
         artifact.source = result->c_source;
+        // Long native declarators can wrap the address label onto a line the declaration renderer does not inspect.
+        // Replace only the exact generated fallback first so the canonical identity survives any line wrapping.
+        const auto address_fallback = std::format("FUN_{:X}", function.key.entry.offset);
+        if (!function.name.empty() && function.name != address_fallback)
+            artifact.source = replace_identifier(std::move(artifact.source), address_fallback, function.name);
         artifact.signature = context.signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
         const auto data_objects = context.data_objects;

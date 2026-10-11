@@ -2881,6 +2881,28 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     EXPECT_NE(named_c_source.find("__acrt_errno_map_os_error_ptd("), std::string_view::npos) << named_markdown;
     EXPECT_EQ(named_c_source.find("FUN_140002AB4("), std::string_view::npos) << named_markdown;
 
+    // The eight-argument fixture wraps its native declaration, so this RPC check protects name propagation across lines.
+    const auto multiline_named_function = service().handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x140001BF0")}}}));
+    ASSERT_EQ(multiline_named_function.at("generatedFunctionCount").integer(), 1)
+        << multiline_named_function.stringify();
+    const auto& multiline_named_markdown = multiline_named_function.at("reports").array().front().at("markdown").string();
+    EXPECT_EQ(multiline_named_function.at("reports").array().front().at("name").string(),
+              "snapshot_eight_argument_caller")
+        << multiline_named_markdown;
+    const auto multiline_c_fence_start =
+        multiline_named_markdown.find("```c", multiline_named_markdown.find("## Decompiled C"));
+    ASSERT_NE(multiline_c_fence_start, std::string::npos) << multiline_named_markdown;
+    const auto multiline_c_source_start = multiline_c_fence_start + std::string_view{"```c"}.size();
+    const auto multiline_c_source_end = multiline_named_markdown.find("```", multiline_c_source_start);
+    ASSERT_NE(multiline_c_source_end, std::string::npos) << multiline_named_markdown;
+    const auto multiline_named_c_source = std::string_view{multiline_named_markdown}.substr(
+        multiline_c_source_start, multiline_c_source_end - multiline_c_source_start);
+    EXPECT_NE(multiline_named_c_source.find("snapshot_eight_argument_caller("), std::string_view::npos)
+        << multiline_named_markdown;
+    EXPECT_EQ(multiline_named_c_source.find("FUN_140001BF0("), std::string_view::npos) << multiline_named_markdown;
+
     // This larger function ends in an imported tail branch, but its own zero-parameter ABI is not TerminateProcess's
     // ABI. Its two values must remain sourced from the caller body until an imported prototype is available.
     const auto watson = service().handle(

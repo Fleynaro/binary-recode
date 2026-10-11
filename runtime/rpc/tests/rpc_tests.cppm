@@ -205,6 +205,24 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameWithoutProjectSignatu
     EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
 }
 
+/// Ensures a semantic project name replaces the generated entry label when native parameters wrap across lines.
+TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInMultilineDeclaration) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"eight-argument-caller"}, core::Address{ram, 0x140001BF0U}};
+    function.name = "snapshot_eight_argument_caller";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "uint4 __cdecl\nFUN_140001BF0(uint4 param_1, uint4 param_2,\n             uint4 param_3)\n{\n  return param_1;\n}\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_NE(artifact.source.find("snapshot_eight_argument_caller("), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("FUN_140001BF0("), std::string::npos) << artifact.source;
+}
+
 /// Ensures a synthetic snapshot label does not erase a semantic name already present in native output.
 TEST(RuntimeRpcGeneratedFunctionArtifact, RetainsNativeNameWhenSnapshotHasOnlyAddressFallback) {
     const core::AddressSpaceId ram{"ram"};
