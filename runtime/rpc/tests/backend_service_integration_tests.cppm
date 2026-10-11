@@ -2782,6 +2782,30 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const auto& damage_markdown = damage_reports.at("reports").array().front().at("markdown").string();
     EXPECT_NE(damage_markdown.find("engine::Ped* param_1"), std::string::npos) << damage_markdown;
     EXPECT_NE(damage_markdown.find("param_1->health"), std::string::npos) << damage_markdown;
+    // Imported PDB fields need stable source-map IDs so F2 and Change Type target the real declaration from body uses.
+    const auto pdb_source_tree = pdb_service.handle("source/tree", object({}));
+    const auto damage_source = std::ranges::find_if(
+        pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "function-source" &&
+                   file.at("entityId").string() == damage_function->at("id").string();
+        });
+    ASSERT_NE(damage_source, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    const auto damage_source_map =
+        pdb_service.handle("source/map", object({{"documentPath", damage_source->at("absolutePath")}}));
+    const auto health_use = std::ranges::find_if(
+        damage_source_map.at("entries").array(), [](const JsonValue& entry) {
+            return entry.at("entityType").string() == "field" && entry.at("name").string() == "health";
+        });
+    ASSERT_NE(health_use, damage_source_map.at("entries").array().end()) << damage_source_map.stringify();
+    EXPECT_EQ(health_use->at("entityId").string(), health_field->at("id").string());
+    const auto resolved_health_use = pdb_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", damage_source->at("absolutePath")},
+                {"line", health_use->at("range").at("startLine")},
+                {"character", health_use->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_health_use.is_null()) << damage_source_map.stringify();
+    EXPECT_EQ(resolved_health_use.at("entityType").string(), "field");
+    EXPECT_EQ(resolved_health_use.at("fieldId").string(), health_field->at("id").string());
 
     const auto status = pdb_service.handle("project/status", object({}));
     ASSERT_EQ(status.at("analysisStatus").string(), "ready") << status.stringify();

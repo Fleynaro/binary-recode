@@ -714,6 +714,7 @@ public:
             }
             return std::nullopt;
         };
+        std::set<std::pair<std::size_t, std::size_t>> mapped_field_ranges;
         for (const auto& node : result->markup_nodes) {
             if (node.element != "field" || node.content.empty())
                 continue;
@@ -734,6 +735,7 @@ public:
             if (!field)
                 continue;
             const auto& [owner_type_id, field_id, field_name, field_type_id] = *field;
+            mapped_field_ranges.insert(range->second);
             artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
                                                {"entityType", "field"},
                                                {"entityId", field_id},
@@ -742,6 +744,124 @@ public:
                                                {"parentTypeId", owner_type_id},
                                                {"ownerTypeId", owner_type_id},
                                                {"fieldId", field_id}}));
+        }
+        // Native markup can omit field nodes for a named imported type even when the emitted C++ access is clear.
+        // Recover direct variable member tokens from declared parameter/local types so those uses still carry the
+        // stable imported field identity required by editor rename and type-change actions.
+        // Resolve the visible variable spelling through the same stable IDs used by source rename operations.
+        const auto variable_type_for_name = [&](std::string_view variable_name) -> std::optional<std::string> {
+            if (artifact.signature) {
+                for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
+                    const auto& parameter = artifact.signature->parameters[index];
+                    const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                    const auto rename = context.variable_renames.find(parameter_id);
+                    const auto effective_name =
+                        rename == context.variable_renames.end() ? parameter.name : rename->second.second;
+                    if (parameter.name == variable_name || effective_name == variable_name)
+                        return parameter.type.value();
+                }
+            }
+            for (const auto& variable : function.variables) {
+                const auto rename = context.variable_renames.find(variable.id.value());
+                const auto effective_name =
+                    rename == context.variable_renames.end() ? variable.name : rename->second.second;
+                if (variable.name == variable_name || effective_name == variable_name)
+                    return variable.type.value();
+            }
+            return std::nullopt;
+        };
+        const auto function_body_start = artifact.source.find('{', function_declaration_search_start);
+        if (function_body_start != std::string::npos) {
+            static const std::regex direct_member_access(
+                R"(\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:->|\.)\s*([A-Za-z_][A-Za-z0-9_]*)\b)");
+            const auto body_offset = function_body_start + 1U;
+            // Preserve offsets while blanking comments and literals so text that only describes an access cannot
+            // acquire a semantic field identity.
+            auto code_source = artifact.source;
+            bool in_line_comment{};
+            bool in_block_comment{};
+            bool in_string{};
+            bool in_character{};
+            bool escaped{};
+            for (std::size_t index = body_offset; index < code_source.size(); ++index) {
+                const char current = code_source[index];
+                const char next = index + 1U < code_source.size() ? code_source[index + 1U] : '\0';
+                // Newlines terminate line comments and remain unmasked so all later offsets stay unchanged.
+                if (in_line_comment) {
+                    if (current == '\n')
+                        in_line_comment = false;
+                    else
+                        code_source[index] = ' ';
+                    continue;
+                }
+                // A block-comment close must be consumed as one delimiter before access matching resumes.
+                if (in_block_comment) {
+                    code_source[index] = ' ';
+                    if (current == '*' && next == '/') {
+                        code_source[index + 1U] = ' ';
+                        ++index;
+                        in_block_comment = false;
+                    }
+                    continue;
+                }
+                // Escaped quotes are content, not literal terminators, so they cannot expose fake member tokens.
+                if (in_string || in_character) {
+                    code_source[index] = ' ';
+                    if (escaped) {
+                        escaped = false;
+                    } else if (current == '\\') {
+                        escaped = true;
+                    } else if ((in_string && current == '"') || (in_character && current == '\'')) {
+                        in_string = false;
+                        in_character = false;
+                    }
+                    continue;
+                }
+                // Enter comment and literal states only from ordinary code; their text is blanked in place.
+                if (current == '/' && next == '/') {
+                    code_source[index] = ' ';
+                    code_source[index + 1U] = ' ';
+                    ++index;
+                    in_line_comment = true;
+                } else if (current == '/' && next == '*') {
+                    code_source[index] = ' ';
+                    code_source[index + 1U] = ' ';
+                    ++index;
+                    in_block_comment = true;
+                } else if (current == '"') {
+                    code_source[index] = ' ';
+                    in_string = true;
+                } else if (current == '\'') {
+                    code_source[index] = ' ';
+                    in_character = true;
+                }
+            }
+            for (std::sregex_iterator match(code_source.cbegin() + static_cast<std::ptrdiff_t>(body_offset),
+                                            code_source.cend(), direct_member_access),
+                 end;
+                 match != end; ++match) {
+                const auto variable_name = (*match)[1].str();
+                const auto field_name = (*match)[2].str();
+                const auto variable_type = variable_type_for_name(variable_name);
+                if (!variable_type)
+                    continue;
+                const auto field = find_field_in_type(*variable_type, field_name, std::nullopt);
+                if (!field)
+                    continue;
+                const auto field_start = body_offset + static_cast<std::size_t>((*match).position(2));
+                const auto field_end = field_start + field_name.size();
+                if (!mapped_field_ranges.insert({field_start, field_end}).second)
+                    continue;
+                const auto& [owner_type_id, field_id, resolved_field_name, field_type_id] = *field;
+                artifact.entries.push_back(object({{"range", range_for(field_start, field_end)},
+                                                   {"entityType", "field"},
+                                                   {"entityId", field_id},
+                                                   {"name", resolved_field_name},
+                                                   {"typeId", field_type_id},
+                                                   {"parentTypeId", owner_type_id},
+                                                   {"ownerTypeId", owner_type_id},
+                                                   {"fieldId", field_id}}));
+            }
         }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos

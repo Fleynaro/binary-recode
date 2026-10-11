@@ -46,10 +46,11 @@ namespace runtime_project = recode::runtime::project;
 /// Builds one generated-function artifact with production declaration rendering and isolated empty project state.
 /// @param function Canonical function snapshot whose name and optional signature should appear in the artifact.
 /// @param decompilation Native C source that may still contain an address-derived fallback name.
+/// @param data_types Optional project types needed to resolve member accesses while building source-map entries.
 /// @return Generated source after the production text builder reconciles its declaration.
 [[nodiscard]] source::GeneratedFunctionArtifact build_named_function_artifact(
-    const core::FunctionSnapshot& function, const core::Decompilation& decompilation) {
-    const std::vector<core::DataTypeDescriptor> data_types;
+    const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
+    std::span<const core::DataTypeDescriptor> data_types = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
     const std::map<std::string, std::pair<std::string, std::string>> global_renames;
@@ -214,6 +215,57 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddres
               std::string::npos)
         << artifact.source;
     EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
+}
+
+/// Ensures a direct member use receives a stable field mapping even when native decompiler markup omits field nodes.
+TEST(RuntimeRpcGeneratedFunctionArtifact, MapsTypedMemberUsesWithoutNativeFieldMarkup) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"field-access-without-markup"}, core::Address{ram, 0x140001320U}};
+    function.name = "snapshot_damage";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.int4"};
+    signature.parameters.push_back(
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.pointer.ped"}});
+    function.signature = signature;
+
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.name = "Ped";
+    ped.kind = core::DataTypeKind::structure;
+    ped.fields.push_back(core::DataTypeField{.id = "field.ped.health",
+                                             .name = "health",
+                                             .type_id = "type.int4",
+                                             .offset = 24U,
+                                             .length = 4U});
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.pointer.ped";
+    ped_pointer.name = "PedPointer";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.size = 8U;
+    ped_pointer.element_type = ped.id;
+    const std::array data_types{ped, ped_pointer};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "int4 FUN_140001320(Ped* param_1)\n{\n  // The same spelling in comments is not an editable field use.\n"
+        "  const char* note = \"param_1->health\";\n  return param_1->health;\n}\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation, data_types);
+    const auto field_entry = std::ranges::find_if(artifact.entries, [](const auto& entry) {
+        return entry.at("entityType").string() == "field" && entry.at("entityId").string() == "field.ped.health";
+    });
+
+    ASSERT_NE(field_entry, artifact.entries.end()) << artifact.source;
+    EXPECT_EQ(field_entry->at("name").string(), "health");
+    EXPECT_EQ(field_entry->at("typeId").string(), "type.int4");
+    EXPECT_EQ(field_entry->at("parentTypeId").string(), "type.ped");
+    EXPECT_EQ(std::ranges::count_if(artifact.entries, [](const auto& entry) {
+                  return entry.at("entityType").string() == "field" &&
+                         entry.at("entityId").string() == "field.ped.health";
+              }),
+              1U);
 }
 
 /// Ensures a known project name is retained in generated C even when no analyzed signature is available.
