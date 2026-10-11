@@ -1744,6 +1744,10 @@ TEST(ProjectRuntimeTest, NativeIndependentEntryFieldsLiftToOneNominatedSubject) 
     ASSERT_TRUE(source_x_result) << (source_x_result ? "" : source_x_result.error().message);
     const auto source_w_result = native_entry_field("hypothesis_f10_callee");
     ASSERT_TRUE(source_w_result) << (source_w_result ? "" : source_w_result.error().message);
+    // Candidate completion can queue a final native delta; settle it before capturing the optimistic revision below.
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}))
+        << "Candidate-triggered native analysis must settle before the binding batch is published";
     const auto& source_x = *source_x_result;
     const auto& source_w = *source_w_result;
     ASSERT_NE(source_x.body.id, source_w.body.id);
