@@ -114,7 +114,8 @@ public:
     /// Creates normalized settings defaults shared by new projects and the listing settings endpoint.
     [[nodiscard]] static JsonValue default_settings() {
         return object({
-            {"showPCode", true},
+            // Detailed P-Code is opt-in so the first listing view stays compact.
+            {"showPCode", false},
             {"showAddresses", true},
             {"showHexBytes", true},
             {"showEolComments", true},

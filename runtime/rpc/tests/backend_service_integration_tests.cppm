@@ -5444,7 +5444,7 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
         -32602, "enabled must be boolean");
 
     const auto defaults = service().handle("listing/settings/get", object({}));
-    EXPECT_TRUE(defaults.at("showPCode").boolean());
+    EXPECT_FALSE(defaults.at("showPCode").boolean());
     auto custom = defaults;
     custom.object()["showPCode"] = false;
     custom.object()["maxPCodeLines"] = std::int64_t{5000};
