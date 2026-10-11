@@ -4537,6 +4537,23 @@ FuncCallSpecs::FuncCallSpecs(PcodeOp* call_op) : FuncProto(), activeinput(true),
     isstackoutputlock = false;
 }
 
+/// Builds a fresh call specification using only the address reconstructed from the portable cache.
+/// @param call_op Newly materialized CALL or CALLIND operation.
+/// @param target Callee address recorded by the cache, or invalid when the call remains indirect.
+FuncCallSpecs::FuncCallSpecs(PcodeOp* call_op, const Address& target)
+    : FuncProto(), entryaddress(target), activeinput(true), activeoutput(true) {
+    effective_extrapop = ProtoModel::extrapop_unknown;
+    stackoffset = offset_unknown;
+    stackPlaceholderSlot = -1;
+    paramshift = 0;
+    op = call_op;
+    fd = (Funcdata*)0;
+    isinputactive = false;
+    isoutputactive = false;
+    isbadjumptable = false;
+    isstackoutputlock = false;
+}
+
 void FuncCallSpecs::setFuncdata(Funcdata* f) {
     if (fd != (Funcdata*)0)
         throw LowlevelError("Setting call spec function multiple times");

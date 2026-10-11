@@ -87,6 +87,21 @@ export struct BlockEdge {
     void decode(Decoder& decoder, BlockMap& resolver); ///< Restore \b this edge from a stream
 };
 
+/// Describes one pointer-free CFG edge using block-local identifiers and both endpoint ordinals.
+/// The format preserves parallel edges and is used when a portable High-Pcode graph is materialized.
+export struct BlockEdgeRestore {
+    /// Source block index in the containing BlockGraph list.
+    uint4 source_index{};
+    /// Target block index in the containing BlockGraph list.
+    uint4 target_index{};
+    /// Position in the source block's ordered outgoing-edge list.
+    uint4 outgoing_ordinal{};
+    /// Position in the target block's ordered incoming-edge list.
+    uint4 incoming_ordinal{};
+    /// Stable native edge flag bits; values follow the versioned FlowBlock edge_flags contract.
+    uint4 flags{};
+};
+
 /// \brief Description of a control-flow block containing PcodeOps
 ///
 /// This is the base class for basic blocks (BlockBasic) and the
@@ -227,6 +242,22 @@ public:
     uint4 getFlags(void) const {
         return flags;
     } ///< Get the block_flags properties
+    /// Restores only the native block flag bits recorded by the portable cache schema.
+    /// @param restored_flags Versioned FlowBlock flags with no object addresses or ownership state.
+    void restoreFlags(uint4 restored_flags) {
+        flags = restored_flags;
+    }
+    /// Restores a stable flow-order index after the containing graph is rebuilt.
+    /// @param restored_index Original non-negative FlowBlock index used by deterministic structuring and labels.
+    void restoreIndex(int4 restored_index) {
+        index = restored_index;
+    }
+    /// Returns the stable edge-label bits for one outgoing edge.
+    /// @param edge_index Zero-based outgoing edge ordinal.
+    /// @return Edge labels mirrored on both endpoint records.
+    uint4 getOutEdgeFlags(int4 edge_index) const {
+        return outofthis[edge_index].label;
+    }
 
     /// \brief Get the starting address of code in \b this FlowBlock
     ///
@@ -582,6 +613,20 @@ public:
     const vector<FlowBlock*>& getList(void) const {
         return list;
     } ///< Get the list of component FlowBlock objects
+    /// Allocates a fresh structured-block node for restoration from the portable cache graph.
+    /// @param type Stable native block kind captured with the cache.
+    /// @param copied_basic_block Fresh importing basic block for a `t_copy` node; ignored for other kinds.
+    /// @return Newly allocated node; its lifetime transfers to its containing restored graph.
+    /// @throws LowlevelError when this native build cannot materialize the requested structured block kind.
+    static FlowBlock* createCachedStructureNode(FlowBlock::block_type type, FlowBlock* copied_basic_block);
+    /// Rebuilds one structured graph node from cache-local child indices and edge ordinals.
+    /// @param components Child nodes in their serialized source order; ownership transfers to this graph.
+    /// @param edges Ordered edge endpoints and labels indexed by `components` positions.
+    /// @param restored_index Stable flow order used by the C printer and loop recognition.
+    /// @param restored_flags Stable block properties needed for labels, branch direction, and loop rendering.
+    /// @throws LowlevelError when the graph is not empty or an edge references an invalid child.
+    void restoreCachedStructure(const vector<FlowBlock*>& components, const vector<BlockEdgeRestore>& edges,
+                                int4 restored_index, uint4 restored_flags);
     int4 getSize(void) const {
         return list.size();
     } ///< Get the number of components
@@ -611,6 +656,10 @@ public:
     virtual void decodeBody(Decoder& decoder);
     void decode(Decoder& decoder);                     ///< Decode \b this BlockGraph from a stream
     void addEdge(FlowBlock* begin, FlowBlock* end);    ///< Add a directed edge between component FlowBlocks
+    /// Rebuilds ordered CFG edges from cache-local block IDs without serializing FlowBlock pointers.
+    /// @param edges Edge values whose source/target indices refer to this graph's component order.
+    /// @throws LowlevelError when an endpoint or ordinal is invalid or duplicated.
+    void restoreEdges(const vector<BlockEdgeRestore>& edges);
     void addLoopEdge(FlowBlock* begin, int4 outindex); ///< Mark a given edge as a \e loop edge
     void removeEdge(FlowBlock* begin, FlowBlock* end); ///< Remove an edge between component FlowBlocks
     void switchEdge(FlowBlock* in, FlowBlock* outbefore,
@@ -720,6 +769,16 @@ public:
     }
     virtual void encodeBody(Encoder& encoder) const;
     virtual void decodeBody(Decoder& decoder);
+    /// Exposes original instruction coverage as stable ranges for portable High-Pcode persistence.
+    /// @return Read-only address ranges; callers must serialize each range by address-space name and numeric bounds.
+    const RangeList& getCover(void) const {
+        return cover;
+    }
+    /// Adds one original instruction range while rebuilding a portable basic block.
+    /// @param restored_range Range whose address-space pointer belongs to the importing Architecture.
+    void restoreCoverRange(const Range& restored_range) {
+        cover.insertRange(restored_range);
+    }
     virtual void printHeader(ostream& s) const;
     virtual void printRaw(ostream& s) const;
     virtual void printRawImpliedGoto(ostream& s, const FlowBlock* nextBlock) const;
@@ -830,6 +889,14 @@ public:
         return copy->finalTransform(data, allowOpMoves);
     }
     virtual void encodeHeader(Encoder& encoder) const;
+    /// Rebinds a restored copy node to its freshly materialized basic block.
+    /// @param restored_copy New basic block owned by the importing function.
+    /// @throws LowlevelError if the restored target is null or is not a basic block.
+    void restoreCachedCopy(FlowBlock* restored_copy) {
+        if (restored_copy == nullptr || restored_copy->getType() != t_basic)
+            throw LowlevelError("Portable structured copy references an invalid basic block");
+        copy = restored_copy;
+    }
 };
 
 /// \brief A block that terminates with an unstructured (goto) branch to another block
@@ -854,6 +921,13 @@ public:
         return gototype;
     } ///< Get the type of unstructured branch
     bool gotoPrints(void) const; ///< Should a formal goto statement be emitted
+    /// Rebinds a cached goto to a fresh target node and its saved control-flow meaning.
+    /// @param target Stable target node reconstructed in the same function graph.
+    /// @param type Native goto label kind, such as goto, break, or continue.
+    void restoreCachedGoto(FlowBlock* target, uint4 type) {
+        gototarget = target;
+        gototype = type;
+    }
     virtual block_type getType(void) const {
         return t_goto;
     }
@@ -965,6 +1039,11 @@ public:
     OpCode getOpcode(void) const {
         return opc;
     } ///< Get the boolean operation
+    /// Restores the cached boolean operator after constructing the fresh native condition node.
+    /// @param restored_opcode Native boolean AND or OR opcode recorded by the portable graph.
+    void restoreCachedOpcode(OpCode restored_opcode) {
+        opc = restored_opcode;
+    }
     virtual block_type getType(void) const {
         return t_condition;
     }
@@ -1065,6 +1144,13 @@ public:
     uint4 getGotoType(void) const {
         return gototype;
     } ///< Get the type of unstructured edge
+    /// Rebinds a cached conditional goto to its stable target and label kind.
+    /// @param target Stable target node reconstructed in the importing function graph.
+    /// @param type Native goto label kind, such as goto, break, or continue.
+    void restoreCachedGoto(FlowBlock* target, uint4 type) {
+        gototarget = target;
+        gototype = type;
+    }
     virtual block_type getType(void) const {
         return t_ifgoto;
     }
@@ -1116,6 +1202,20 @@ public:
     PcodeOp* getIterateOp(void) const {
         return iterateOp;
     } ///< Get root of iterate statement or null
+    /// Returns the loop-variable merge operation used by final for-loop printing checks.
+    /// @return Cached MULTIEQUAL operation, or null when the loop has no collapsed iteration variable.
+    PcodeOp* getLoopDefinitionOp(void) const {
+        return loopDef;
+    }
+    /// Restores operations referenced by this loop without retaining source-process pointers.
+    /// @param initializer Stable operation resolved in the importing Funcdata, or null.
+    /// @param iterator Stable operation resolved in the importing Funcdata, or null.
+    /// @param loop_definition Stable MULTIEQUAL operation resolved in the importing Funcdata, or null.
+    void restoreCachedLoopOperations(PcodeOp* initializer, PcodeOp* iterator, PcodeOp* loop_definition) {
+        initializeOp = initializer;
+        iterateOp = iterator;
+        loopDef = loop_definition;
+    }
     bool hasOverflowSyntax(void) const {
         return ((getFlags() & f_whiledo_overflow) != 0);
     } ///< Does \b this require overflow syntax
@@ -4717,6 +4817,48 @@ class Funcdata {
     static bool checkIndirectUse(Varnode* vn);
 
 public:
+    /// Portable type-cache state used after rebuilding HighVariable membership in a new process.
+    struct CachedHighVariableType final {
+        /// One restored member identifies the freshly created HighVariable object without persisting its address.
+        Varnode* member{};
+        /// Importing-Architecture datatype selected by the versioned cache, or null when the source had no type.
+        Datatype* type{};
+        /// Whether native type recovery had finalized this group's datatype at cache creation time.
+        bool type_finalized{};
+    };
+
+    /// Portable boolean state required to continue rendering a completed graph in a new process.
+    struct CachedFunctionState final {
+        /// Whether the source graph had at least one unreachable basic block.
+        bool blocks_unreachable{};
+        /// Whether native basic blocks had been generated from the function's raw flow.
+        bool blocks_generated{};
+        /// Whether native processing had begun for the function.
+        bool processing_started{};
+        /// Whether native processing had completed before the cache was created.
+        bool processing_complete{};
+        /// Whether datatype recovery was enabled for the source function.
+        bool type_recovery_on{};
+        /// Whether datatype recovery had started for the source function.
+        bool type_recovery_started{};
+        /// Whether the function was marked as having no code; portable graph snapshots require this to be false.
+        bool no_code{};
+        /// Whether the function was dedicated to jump-table recovery.
+        bool jump_table_recovery_on{};
+        /// Whether jump-table recovery had been disabled for the function.
+        bool jump_table_recovery_disabled{};
+        /// Whether the source graph contains unimplemented instructions.
+        bool unimplemented_present{};
+        /// Whether the source flow entered bad data.
+        bool bad_data_present{};
+        /// Whether double-precision recovery was active.
+        bool double_precision_on{};
+        /// Whether datatype propagation had reached its iteration limit.
+        bool type_recovery_exceeded{};
+        /// Whether normalization was enabled for the source function.
+        bool normalization_on{};
+    };
+
     Funcdata(const string& nm, const string& disp, Scope* conf, const Address& addr, FunctionSymbol* sym,
              int4 sz = 0); ///< Constructor
     ~Funcdata(void);       ///< Destructor
@@ -4774,6 +4916,9 @@ public:
     bool isNormalizationOn(void) const {
         return ((flags & normalization_on) != 0);
     } ///< Will normalization be performed
+    /// Returns the completed function's stable boolean state for pointer-free cache serialization.
+    /// @return Semantic flags represented as named booleans; transient restart state is deliberately excluded.
+    CachedFunctionState getCachedFunctionState(void) const;
     bool hasNoCode(void) const {
         return ((flags & no_code) != 0);
     } ///< Return \b true if \b this function has no code body
@@ -5005,6 +5150,11 @@ public:
     int4 numVarnodes(void) const {
         return vbank.numVarnodes();
     } ///< Get the total number of Varnodes
+    /// Returns the next function-local Varnode creation ordinal for portable graph persistence.
+    /// @return Counter value that the next Varnode would receive in this Funcdata.
+    [[nodiscard]] uint4 getVarnodeCreateIndex(void) const {
+        return vbank.getCreateIndex();
+    }
     /// Returns PcodeOp counts in constant time for bounded pass profiling.
     /// @return Total retained PcodeOps, including dead operations that have not been retired.
     [[nodiscard]] std::size_t numAllOps(void) const {
@@ -5303,6 +5453,48 @@ public:
     } ///< Free resources for the given \e dead PcodeOp
     void opSetAllInput(PcodeOp* op,
                        const vector<Varnode*>& vvec); ///< Set all input Varnodes for the given PcodeOp simultaneously
+    /// Restores stable Varnode flags and merge-class identity from a validated portable graph record.
+    /// @param vn Fresh Varnode owned by this Funcdata.
+    /// @param restored_flags Versioned Varnode property bits; def/input links must already be constructed.
+    /// @param restored_additional_flags Versioned secondary Varnode bits with no pointer data.
+    /// @param merge_group Original speculative merge class for this value.
+    /// @param consume_mask Full-width consumed-bit mask used by native DCE and expression printing.
+    /// @param nonzero_mask Full-width known-nonzero-bit mask used by native simplification actions.
+    /// @param creation_index Original function-local creation ordinal, used only as a graph-local ordering key.
+    void restoreCachedVarnodeState(Varnode* vn, uint4 restored_flags, uint2 restored_additional_flags,
+                                   int2 merge_group, uintb consume_mask, uintb nonzero_mask,
+                                   uint4 creation_index);
+    /// Restores stable operation flags after its opcode, operands, and block membership are linked.
+    /// @param op Fresh operation owned by this Funcdata.
+    /// @param restored_flags Versioned PcodeOp flags that contain no pointer values.
+    /// @param restored_additional_flags Versioned secondary PcodeOp flags.
+    /// @param restored_order Stable intra-block operation order from the portable graph.
+    void restoreCachedOperationState(PcodeOp* op, uint4 restored_flags, uint4 restored_additional_flags,
+                                     uintm restored_order);
+    /// Rejoins Varnodes into their portable HighVariable groups after setHighLevel creates native objects.
+    /// @param memberships Pairs of Varnode pointer and cache-local group ID, excluding annotations.
+    /// @throws LowlevelError if a member has no fresh HighVariable to join.
+    void restoreCachedHighVariableGroups(const vector<pair<Varnode*, uint4>>& memberships);
+    /// Restores cached HighVariable datatypes after the portable member partitions are rebuilt.
+    /// @param types Stable cache records keyed by one fresh member of each group.
+    /// @throws LowlevelError if a record has no member or conflicting groups disagree on cached type state.
+    void restoreCachedHighVariableTypes(const vector<CachedHighVariableType>& types);
+    /// Marks a fully restored graph as processed so cached type-recovery and rendering actions can operate on it.
+    /// @param high_index Original creation boundary recorded when HighVariables were assigned.
+    /// @param cast_index Original creation boundary recorded when cast insertion began.
+    /// @param clean_up_creation_index Original creation boundary recorded when cleanup began.
+    /// @param next_creation_index Original counter for the next Varnode created in this function.
+    /// @param state Stable semantic function flags captured by the portable cache.
+    /// @param flow_start Inclusive function flow lower bound in the architecture code space.
+    /// @param flow_end Exclusive function flow upper bound in the architecture code space.
+    /// @param flow_ranges Exact non-overlapping flow intervals admitted by the original provider.
+    void markCachedGraphProcessed(uint4 high_index, uint4 cast_index, uint4 clean_up_creation_index,
+                                  uint4 next_creation_index, const CachedFunctionState& state,
+                                  const Address& flow_start, const Address& flow_end,
+                                  const vector<FlowRange>& flow_ranges);
+    /// Takes ownership of a freshly constructed call-spec object for a restored call operation.
+    /// @param specs Call-spec object whose lifetime is bound to this Funcdata.
+    void addCachedCallSpecs(FuncCallSpecs* specs);
     void opRemoveInput(PcodeOp* op, int4 slot);       ///< Remove a specific input slot for the given PcodeOp
     void opInsertInput(PcodeOp* op, Varnode* vn,
                        int4 slot); ///< Insert a new Varnode into the operand list for the given PcodeOp
@@ -5441,6 +5633,11 @@ public:
     const BlockGraph& getBasicBlocks(void) const {
         return bblocks;
     } ///< Get the basic blocks container
+    /// Returns the mutable basic-block graph for controlled graph restoration before cached analysis resumes.
+    /// @return The function-owned graph; callers must preserve block ownership and edge-slot invariants.
+    BlockGraph& getBasicBlocks(void) {
+        return bblocks;
+    }
 
     /// \brief Set the initial ownership range for the given basic block
     ///
@@ -18413,6 +18610,173 @@ void Funcdata::setHighLevel(void) {
         assignHigh(*iter);
 }
 
+/// Replaces native pointer-bearing varnode properties with validated portable fields after graph links are rebuilt.
+/// @param vn Fresh Varnode owned by this Funcdata.
+/// @param restored_flags Versioned Varnode property bits that contain no process addresses.
+/// @param restored_additional_flags Versioned secondary Varnode bits that contain no process addresses.
+/// @param merge_group Original speculative merge-class index for this value.
+/// @param consume_mask Full-width consumed-bit mask used by native DCE and expression printing.
+/// @param creation_index Original function-local creation ordinal used for stable graph ordering.
+void Funcdata::restoreCachedVarnodeState(Varnode* vn, uint4 restored_flags, uint2 restored_additional_flags,
+                                         int2 merge_group, uintb consume_mask, uintb nonzero_mask,
+                                         uint4 creation_index) {
+    if (vn == nullptr)
+        throw LowlevelError("Portable High-Pcode graph contains a null Varnode");
+    vn->flags = restored_flags;
+    vn->addlflags = restored_additional_flags;
+    vn->mergegroup = merge_group;
+    vn->setConsume(consume_mask);
+    vn->nzm = nonzero_mask;
+    vbank.restoreCreateIndex(vn, creation_index);
+}
+
+/// Reapplies serialized operation properties after operands and block membership have been reconstructed.
+/// @param op Fresh operation owned by this Funcdata.
+/// @param restored_flags Versioned PcodeOp flags with no object addresses or owner identity.
+/// @param restored_additional_flags Versioned secondary PcodeOp flags.
+/// @param restored_order Stable intra-block operation order from the portable graph.
+void Funcdata::restoreCachedOperationState(PcodeOp* op, uint4 restored_flags, uint4 restored_additional_flags,
+                                           uintm restored_order) {
+    if (op == nullptr)
+        throw LowlevelError("Portable High-Pcode graph contains a null operation");
+    op->flags = restored_flags;
+    op->addlflags = restored_additional_flags;
+    op->setOrder(restored_order);
+}
+
+/// Restores the cached HighVariable partition without retaining any original HighVariable pointers.
+/// @param memberships Cache-local HighVariable IDs paired with their freshly constructed Varnodes.
+/// @throws LowlevelError when a member is null, annotated, or has no initialized HighVariable.
+void Funcdata::restoreCachedHighVariableGroups(const vector<pair<Varnode*, uint4>>& memberships) {
+    map<uint4, HighVariable*> restored_groups;
+    map<uint4, int4> merge_class_counts;
+    for (const auto& [vn, group_id] : memberships) {
+        if (vn == nullptr || vn->isAnnotation() || vn->getHigh() == nullptr)
+            throw LowlevelError("Portable High-Pcode graph has an invalid HighVariable member");
+        HighVariable* current = vn->getHigh();
+        const auto [group, inserted] = restored_groups.emplace(group_id, current);
+        const int4 merge_class_count = std::max(1, static_cast<int4>(vn->getMergeGroup()) + 1);
+        merge_class_counts[group_id] = std::max(merge_class_counts[group_id], merge_class_count);
+        if (inserted || group->second == current)
+            continue;
+
+        current->remove(vn);
+        group->second->insert(vn, vn->getMergeGroup());
+    }
+
+    for (const auto& [group_id, high] : restored_groups) {
+        high->numMergeClasses = merge_class_counts[group_id];
+        high->flagsDirty();
+        high->coverDirty();
+        high->typeDirty();
+        high->symbolDirty();
+    }
+}
+
+/// Restores derived HighVariable type caches after their Varnode partitions have been rejoined.
+/// @param types Stable records keyed by one Varnode member of each cache-local group.
+/// @throws LowlevelError when a record has no HighVariable or one group receives conflicting state.
+void Funcdata::restoreCachedHighVariableTypes(const vector<CachedHighVariableType>& types) {
+    map<HighVariable*, pair<Datatype*, bool>> restored_types;
+    for (const CachedHighVariableType& record : types) {
+        if (record.member == nullptr || record.member->getHigh() == nullptr)
+            throw LowlevelError("Portable High-Pcode cache has an invalid HighVariable type reference");
+        HighVariable* const high = record.member->getHigh();
+        const auto [found, inserted] = restored_types.emplace(high, pair{record.type, record.type_finalized});
+        if (!inserted && found->second != pair{record.type, record.type_finalized})
+            throw LowlevelError("Portable High-Pcode cache contains conflicting HighVariable type records");
+    }
+
+    for (const auto& [high, state] : restored_types) {
+        high->type = state.first;
+        high->highflags &= ~HighVariable::typedirty;
+        if (state.second)
+            high->highflags |= HighVariable::type_finalized;
+        else
+            high->highflags &= ~HighVariable::type_finalized;
+    }
+}
+
+/// Captures portable semantic properties while excluding transient restart state and process ownership.
+/// @return Named state bits that can be safely represented in a portable High-Pcode graph.
+Funcdata::CachedFunctionState Funcdata::getCachedFunctionState(void) const {
+    return CachedFunctionState{
+        .blocks_unreachable = (flags & blocks_unreachable) != 0,
+        .blocks_generated = (flags & blocks_generated) != 0,
+        .processing_started = (flags & processing_started) != 0,
+        .processing_complete = (flags & processing_complete) != 0,
+        .type_recovery_on = (flags & typerecovery_on) != 0,
+        .type_recovery_started = (flags & typerecovery_start) != 0,
+        .no_code = (flags & no_code) != 0,
+        .jump_table_recovery_on = (flags & jumptablerecovery_on) != 0,
+        .jump_table_recovery_disabled = (flags & jumptablerecovery_dont) != 0,
+        .unimplemented_present = (flags & unimplemented_present) != 0,
+        .bad_data_present = (flags & baddata_present) != 0,
+        .double_precision_on = (flags & double_precis_on) != 0,
+        .type_recovery_exceeded = (flags & typerecovery_exceeded) != 0,
+        .normalization_on = (flags & normalization_on) != 0};
+}
+
+/// Restores the processed-state invariants required by cached type recovery and source rendering.
+/// @param high_index Original creation boundary recorded when HighVariables were assigned.
+/// @param cast_index Original creation boundary recorded when cast insertion began.
+/// @param clean_up_creation_index Original creation boundary recorded when cleanup began.
+/// @param flow_start Inclusive lower flow bound in the architecture code space.
+/// @param flow_end Exclusive upper flow bound in the architecture code space.
+/// @param state Stable semantic flags restored from the versioned portable graph; transient state is never imported.
+/// @param flow_ranges Exact non-overlapping half-open provider intervals retained with the cache.
+void Funcdata::markCachedGraphProcessed(uint4 high_index, uint4 cast_index, uint4 clean_up_creation_index,
+                                        uint4 next_creation_index, const CachedFunctionState& state,
+                                        const Address& flow_start, const Address& flow_end,
+                                        const vector<FlowRange>& flow_ranges) {
+    if (flow_start.isInvalid() || flow_end.isInvalid() || flow_start.getSpace() != flow_end.getSpace() ||
+        flow_end.getOffset() <= flow_start.getOffset()) {
+        throw LowlevelError("Portable High-Pcode graph has invalid flow bounds");
+    }
+    if (!state.blocks_generated || !state.processing_started || !state.processing_complete || state.no_code)
+        throw LowlevelError("Portable High-Pcode graph has invalid completed-function state");
+    // Convert named cache properties into this build's private bit layout instead of persisting native flag values.
+    flags = highlevel_on;
+    const auto restore_flag = [this](bool enabled, uint4 flag) {
+        if (enabled)
+            flags |= flag;
+    };
+    restore_flag(state.blocks_unreachable, blocks_unreachable);
+    restore_flag(state.blocks_generated, blocks_generated);
+    restore_flag(state.processing_started, processing_started);
+    restore_flag(state.processing_complete, processing_complete);
+    restore_flag(state.type_recovery_on, typerecovery_on);
+    restore_flag(state.type_recovery_started, typerecovery_start);
+    restore_flag(state.no_code, no_code);
+    restore_flag(state.jump_table_recovery_on, jumptablerecovery_on);
+    restore_flag(state.jump_table_recovery_disabled, jumptablerecovery_dont);
+    restore_flag(state.unimplemented_present, unimplemented_present);
+    restore_flag(state.bad_data_present, baddata_present);
+    restore_flag(state.double_precision_on, double_precis_on);
+    restore_flag(state.type_recovery_exceeded, typerecovery_exceeded);
+    restore_flag(state.normalization_on, normalization_on);
+    high_level_index = high_index;
+    cast_phase_index = cast_index;
+    clean_up_index = clean_up_creation_index;
+    vbank.restoreCreateCounter(next_creation_index);
+    flowStart = flow_start;
+    flowEnd = flow_end;
+    flowBounded = true;
+    flowRanges = flow_ranges;
+    const uintb flow_size = flow_end.getOffset() - flow_start.getOffset();
+    size = flow_size > static_cast<uintb>(std::numeric_limits<int4>::max()) ? 0 : static_cast<int4>(flow_size);
+}
+
+/// Adds ownership of a call specification restored from portable target metadata.
+/// @param specs Fresh call specification whose call operation belongs to this Funcdata.
+/// @throws LowlevelError if the specification is null, has no operation, or duplicates an existing call site.
+void Funcdata::addCachedCallSpecs(FuncCallSpecs* specs) {
+    if (specs == nullptr || specs->getOp() == nullptr ||
+        std::ranges::any_of(qlst, [specs](const FuncCallSpecs* current) { return current->getOp() == specs->getOp(); }))
+        throw LowlevelError("Portable High-Pcode graph contains an invalid or duplicate call specification");
+    qlst.push_back(specs);
+}
+
 /// \brief Copy properties from an existing Varnode to a new Varnode
 ///
 /// The new Varnode is assumed to overlap the storage of the existing Varnode.
@@ -24387,6 +24751,57 @@ void BlockGraph::addEdge(FlowBlock* begin, FlowBlock* end) {
         throw LowlevelError("Bad edge create");
 #endif
     end->addInEdge(begin, 0);
+}
+
+/// Restores endpoint order and edge labels from cache-local block identities.
+/// @param edges Stable edge records produced from the original graph's paired incoming/outgoing slots.
+/// @throws LowlevelError if indices are out of range, duplicate a slot, or leave a sparse slot behind.
+void BlockGraph::restoreEdges(const vector<BlockEdgeRestore>& edges) {
+    vector<int4> outgoing_counts(list.size(), 0);
+    vector<int4> incoming_counts(list.size(), 0);
+    for (FlowBlock* block : list) {
+        block->outofthis.clear();
+        block->intothis.clear();
+    }
+    for (const BlockEdgeRestore& edge : edges) {
+        if (edge.source_index >= list.size() || edge.target_index >= list.size() ||
+            edge.outgoing_ordinal >= edges.size() || edge.incoming_ordinal >= edges.size()) {
+            throw LowlevelError("Portable CFG edge references an invalid block or ordinal");
+        }
+        outgoing_counts[edge.source_index] =
+            max(outgoing_counts[edge.source_index], static_cast<int4>(edge.outgoing_ordinal + 1U));
+        incoming_counts[edge.target_index] =
+            max(incoming_counts[edge.target_index], static_cast<int4>(edge.incoming_ordinal + 1U));
+    }
+
+    vector<vector<bool>> outgoing_filled(list.size());
+    vector<vector<bool>> incoming_filled(list.size());
+    for (std::size_t index = 0; index < list.size(); ++index) {
+        list[index]->outofthis.resize(static_cast<std::size_t>(outgoing_counts[index]));
+        list[index]->intothis.resize(static_cast<std::size_t>(incoming_counts[index]));
+        outgoing_filled[index].resize(static_cast<std::size_t>(outgoing_counts[index]));
+        incoming_filled[index].resize(static_cast<std::size_t>(incoming_counts[index]));
+    }
+
+    for (const BlockEdgeRestore& edge : edges) {
+        const std::size_t source = edge.source_index;
+        const std::size_t target = edge.target_index;
+        const std::size_t outgoing = edge.outgoing_ordinal;
+        const std::size_t incoming = edge.incoming_ordinal;
+        if (outgoing_filled[source][outgoing] || incoming_filled[target][incoming])
+            throw LowlevelError("Portable CFG edge duplicates an endpoint ordinal");
+        outgoing_filled[source][outgoing] = true;
+        incoming_filled[target][incoming] = true;
+        list[source]->outofthis[outgoing] = BlockEdge{list[target], edge.flags, static_cast<int4>(incoming)};
+        list[target]->intothis[incoming] = BlockEdge{list[source], edge.flags, static_cast<int4>(outgoing)};
+    }
+
+    for (std::size_t index = 0; index < list.size(); ++index) {
+        if (std::ranges::find(outgoing_filled[index], false) != outgoing_filled[index].end() ||
+            std::ranges::find(incoming_filled[index], false) != incoming_filled[index].end()) {
+            throw LowlevelError("Portable CFG edge ordinals must be dense from zero");
+        }
+    }
 }
 
 /// \param begin is a given component FlowBlock

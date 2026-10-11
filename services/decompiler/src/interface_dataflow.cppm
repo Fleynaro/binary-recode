@@ -1319,6 +1319,16 @@ public:
     const SeqNum& getSeqNum(void) const {
         return start;
     } ///< Get the sequence number associated with this op
+    /// Returns stable native operation flags for a portable High-Pcode graph snapshot.
+    /// @return Native flags; process-local pointers are stored as separate stable references.
+    uint4 getFlags(void) const {
+        return flags;
+    }
+    /// Returns stable secondary operation flags for a portable High-Pcode graph snapshot.
+    /// @return Native addlflags, which contain no pointer or owner identity.
+    uint4 getAdditionalFlags(void) const {
+        return addlflags;
+    }
     list<PcodeOp*>::iterator getInsertIter(void) const {
         return insertiter;
     } ///< Get position within alive/dead list
@@ -2033,6 +2043,11 @@ public:
     uint4 getFlags(void) const {
         return flags;
     } ///< Get all the boolean attributes
+    /// Returns the secondary flag bits used by portable High-Pcode graph snapshots.
+    /// @return Native addlflags; this value carries no pointer or ownership data.
+    uint2 getAdditionalFlags(void) const {
+        return addlflags;
+    }
     Datatype* getType(void) const {
         return type;
     } ///< Get the Datatype associated with this Varnode
@@ -2462,6 +2477,24 @@ public:
     uint4 getCreateIndex(void) const {
         return create_index;
     } ///< Get the next creation index to be assigned
+    /// Restores one stable local Varnode creation index while rebuilding a persisted graph.
+    /// @param vn Newly created Varnode already inserted into this bank.
+    /// @param restored_index Function-local creation ordinal recorded in the portable graph.
+    /// @throws LowlevelError when the index cannot be incremented without overflowing the native counter.
+    void restoreCreateIndex(Varnode* vn, uint4 restored_index) {
+        if (vn == nullptr || restored_index == std::numeric_limits<uint4>::max())
+            throw LowlevelError("Portable Varnode creation index is invalid");
+        vn->create_index = restored_index;
+        create_index = std::max(create_index, static_cast<uint4>(restored_index + 1U));
+    }
+    /// Restores the next function-local creation ordinal after all persisted Varnodes have been inserted.
+    /// @param restored_counter Original counter, which must not precede any restored Varnode index.
+    /// @throws LowlevelError when the counter would cause a duplicate creation ordinal.
+    void restoreCreateCounter(uint4 restored_counter) {
+        if (restored_counter < create_index)
+            throw LowlevelError("Portable Varnode creation counter precedes a restored Varnode");
+        create_index = restored_counter;
+    }
     VarnodeLocSet::const_iterator beginLoc(void) const {
         return loc_tree.begin();
     } ///< Beginning of location list
@@ -2622,6 +2655,7 @@ class HighIntersectTest;
 /// two or more different values at the same place in the code. The HighVariable inherits a cover
 /// which is the union of the covers of its Varnodes.
 class HighVariable {
+    friend class Funcdata;
 public:
     /// \brief Dirtiness flags for a HighVariable
     ///
@@ -2800,6 +2834,11 @@ public:
     bool isUnmerged(void) const {
         return ((highflags & unmerged) != 0);
     } ///< Return \b true if \b this has merge problems
+    /// Reports whether this HighVariable's type was finalized by native type recovery.
+    /// @return True when ordinary dirtying no longer replaces its final datatype.
+    bool isTypeFinalized(void) const {
+        return ((highflags & type_finalized) != 0);
+    }
     bool isSameGroup(const HighVariable* op2) const; ///< Is \b this part of the same VariableGroup as \b op2
 
     /// \brief Determine if \b this HighVariable has an associated cover.

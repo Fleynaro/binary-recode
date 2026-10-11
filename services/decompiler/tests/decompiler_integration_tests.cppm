@@ -2162,6 +2162,386 @@ TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
     }
 }
 
+/// Verifies complex control flow, typed memory, globals, and a scripted direct callee survive cached C re-rendering.
+/// The root parameter changes from opaque void * to CacheWidget *, so complete C goldens show the structure declaration
+/// and typed signature with field expressions after reuse. Direct repeated renders reuse one graph; JSON import into a
+/// fresh Decompiler proves the persisted graph can be reconstructed without decoding instructions or retaining pointers
+/// from the producing session.
+TEST(DecompilerFrontend, RedecompilesFromCachedHighPcodeAfterParameterTypeChange) {
+    std::string active_step = "constructing the scripted functions and providers";
+    try {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x5200;
+    constexpr std::uint64_t helper_entry = 0x5300;
+    constexpr std::uint64_t global_bias_address = 0x2200;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
+
+    AdvancedLowPcodeProgram root_program{entry};
+    const Storage object = r(0x80), iteration_limit = r(0x88, 4), seed = r(0x90, 4);
+    const Storage field_value = r(0x98, 4), field_mode = r(0xa0, 4), index = r(0xa8, 4);
+    const Storage accumulator = r(0xb0, 4), condition = r(0xb8, 1), call_argument = r(0xc0, 4);
+    const Storage value_address = advanced_unique(0x20, 8), mode_address = advanced_unique(0x28, 8);
+    const Storage selected_result = r(0xc8, 4);
+    root_program.label("entry");
+    root_program.add(low_pcode::COPY(object, r(0x10)));
+    root_program.add(low_pcode::COPY(iteration_limit, r(0x18, 4)));
+    root_program.add(low_pcode::LOAD(seed, k(global_bias_address), "data"));
+    root_program.add(low_pcode::INT_ADD(value_address, object, k(8, 8)));
+    root_program.add(low_pcode::LOAD(field_value, value_address, "data"));
+    root_program.add(low_pcode::INT_ADD(mode_address, object, k(4, 8)));
+    root_program.add(low_pcode::LOAD(field_mode, mode_address, "data"));
+    root_program.add(low_pcode::INT_ADD(accumulator, seed, field_value));
+    root_program.add(low_pcode::COPY(index, k(0, 4)));
+    root_program.label("loop_head");
+    root_program.add(low_pcode::INT_LESS(condition, index, iteration_limit));
+    root_program.cbranch("loop_body", condition);
+    root_program.branch("loop_done");
+    root_program.label("loop_body");
+    root_program.add(low_pcode::INT_NOTEQUAL(condition, field_mode, k(0, 4)));
+    root_program.cbranch("use_field", condition);
+    root_program.add(low_pcode::COPY(call_argument, index));
+    root_program.branch("call_helper");
+    root_program.label("use_field");
+    root_program.add(low_pcode::COPY(call_argument, field_value));
+    root_program.label("call_helper");
+    // Preserve the original object and iteration count in locals before assigning the helper's ABI argument registers.
+    root_program.add(low_pcode::COPY(r(0x10, 4), call_argument));
+    root_program.add(low_pcode::COPY(r(0x18, 4), accumulator));
+    root_program.add(advanced_effect(PcodeOpcode::call, {Storage{"program", helper_entry, 8}}));
+    root_program.add(low_pcode::COPY(accumulator, r(0, 4)));
+    root_program.add(low_pcode::INT_ADD(index, index, k(1, 4)));
+    root_program.branch("loop_head");
+    root_program.label("loop_done");
+    root_program.add(low_pcode::STORE(value_address, accumulator, "data"));
+    root_program.add(low_pcode::INT_LESS(condition, accumulator, seed));
+    root_program.cbranch("return_seed", condition);
+    root_program.add(low_pcode::COPY(selected_result, accumulator));
+    advanced_return(root_program, selected_result);
+    root_program.label("return_seed");
+    advanced_return(root_program, seed);
+
+    AdvancedLowPcodeProgram helper_program{helper_entry};
+    const Storage helper_argument = r(0x80, 4), helper_accumulator = r(0x88, 4);
+    const Storage helper_condition = r(0x90, 1), helper_result = r(0x98, 4);
+    helper_program.label("entry");
+    helper_program.add(low_pcode::COPY(helper_argument, r(0x10, 4)));
+    helper_program.add(low_pcode::COPY(helper_accumulator, r(0x18, 4)));
+    helper_program.add(low_pcode::INT_EQUAL(helper_condition, helper_argument, k(0, 4)));
+    helper_program.cbranch("return_accumulator", helper_condition);
+    helper_program.add(low_pcode::INT_ADD(helper_result, helper_accumulator, helper_argument));
+    helper_program.branch("return_result");
+    helper_program.label("return_accumulator");
+    helper_program.add(low_pcode::COPY(helper_result, helper_accumulator));
+    helper_program.label("return_result");
+    advanced_return(helper_program, helper_result);
+
+    std::vector<Instruction> instructions = root_program.finish();
+    const std::size_t root_instruction_count = instructions.size();
+    std::vector<Instruction> helper_instructions = helper_program.finish();
+    const std::size_t helper_instruction_count = helper_instructions.size();
+    instructions.insert(instructions.end(), std::make_move_iterator(helper_instructions.begin()),
+                        std::make_move_iterator(helper_instructions.end()));
+    const auto decoded_record_count = std::make_shared<std::size_t>(0);
+    const auto decoded_addresses = std::make_shared<std::vector<std::uint64_t>>();
+
+    TypeDescription widget;
+    widget.name = "CacheWidget";
+    widget.size = 12;
+    widget.declaration = "struct CacheWidget { uint32 reserved; uint32 mode; uint32 value; };";
+    widget.kind = TypeKind::structure;
+    widget.signed_value = false;
+    // Keep both accessed fields off the structure base so cached recovery renders direct member expressions.
+    widget.fields = {{"reserved", "uint32", 0}, {"mode", "uint32", 4}, {"value", "uint32", 8}};
+    auto types = advanced_common_types();
+    types.push_back(widget);
+    // The initial prototype knows the object is an address but intentionally has no structure layout information.
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("CacheWidget *", "CacheWidget"));
+    const PrototypeDescription helper_prototype = make_prototype(
+        "generic_lowpcode_cc", "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"value", "uint32", 0x10, 4}, {"accumulator", "uint32", 0x18, 4}}));
+    const SymbolDescription helper_symbol{helper_entry, "accumulate_if_nonzero", "", SymbolKind::function};
+    const SymbolDescription global_bias_symbol{global_bias_address, "global_bias", "", SymbolKind::data, 4,
+                                               "uint32", false, DisplayFormat::none, "data"};
+    ProviderContext providers = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"item", "void *", 0x10, 8}, {"iterations", "uint32", 0x18, 4}}),
+        std::move(types), {{helper_entry, helper_prototype}}, {helper_symbol, global_bias_symbol});
+    providers.functions = std::make_shared<FunctionTableProvider>(std::vector<FunctionDescription>{
+        FunctionDescription{"accumulate_if_nonzero", helper_entry, helper_entry + helper_instruction_count}});
+    providers.memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>(0x4000));
+    /// Supplies root and helper instructions from a single address-keyed provider and records every decode request.
+    /// @param address Synthetic instruction address requested for one of the declared function bodies.
+    /// @return Matching scripted instruction or a provider error for an undeclared address.
+    /// Each successful lookup records its address so the test can prove the helper body was supplied and reused.
+    providers.pcode = std::make_shared<CallbackPcodeProvider>(
+        [instructions, decoded_record_count, decoded_addresses](std::uint64_t address)
+            -> std::expected<Instruction, ProviderError> {
+            ++*decoded_record_count;
+            decoded_addresses->push_back(address);
+            const auto found = std::ranges::find(instructions, address, &Instruction::address);
+            // A missing address means a bad control-flow target or undeclared child body, so do not invent an instruction.
+            if (found == instructions.end())
+                return std::unexpected(ProviderError{"CachedHighPcodeTest has no instruction at the requested address"});
+            return *found;
+        });
+    ProviderContext import_providers = providers;
+    const FunctionDescription function{"cached_widget_update", entry, entry + root_instruction_count};
+    const PrototypeDescription updated_prototype = make_prototype(
+        "generic_lowpcode_cc", "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"item", "CacheWidget *", 0x10, 8}, {"iterations", "uint32", 0x18, 4}}));
+    std::string original_c_source;
+    std::string serialized_cache_json;
+    const std::filesystem::path persisted_cache_path = std::filesystem::temp_directory_path() /
+        ("recode-high-pcode-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+    std::string redecompiled_c;
+    std::string second_recompiled_c;
+    std::weak_ptr<const HighPcodeCache> original_cache_handle;
+    std::size_t provider_reads_after_full_analysis{};
+    std::size_t raw_flow_span_count_after_full_analysis{};
+    std::size_t action_span_count_after_full_analysis{};
+    {
+        Decompiler decompiler(advanced_low_pcode_architecture(), std::move(providers));
+        DecompilationResult full_result = decompiler.decompile(function);
+
+        ASSERT_NE(full_result.high_pcode_cache, nullptr);
+        ASSERT_FALSE(full_result.high_pcode.empty());
+        EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
+        EXPECT_EQ(full_result.raw_instructions.size(), root_instruction_count);
+        EXPECT_NE(std::ranges::find(*decoded_addresses, helper_entry), decoded_addresses->end());
+        EXPECT_NE(std::ranges::find(*decoded_addresses, entry), decoded_addresses->end());
+        original_c_source = full_result.c_source;
+        provider_reads_after_full_analysis = *decoded_record_count;
+        raw_flow_span_count_after_full_analysis = std::ranges::count(
+            spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name);
+        action_span_count_after_full_analysis = std::ranges::count(
+            spans.spans(), "decompiler.native_action_pipeline", &telemetry::CapturedSpanRecord::name);
+        EXPECT_GT(provider_reads_after_full_analysis, 0U);
+        EXPECT_EQ(raw_flow_span_count_after_full_analysis, 2U);
+        EXPECT_EQ(action_span_count_after_full_analysis, 1U);
+
+        // Capture the untouched graph so both direct reuse and later JSON import start from the original IR state.
+        active_step = "serializing the portable cache";
+        serialized_cache_json = decompiler.serialize_high_pcode_cache(*full_result.high_pcode_cache);
+        // Diagnostic listings contain native object addresses, so persisted JSON must contain the value-only graph and no listing.
+        EXPECT_EQ(serialized_cache_json.find("\"sessionId\""), std::string::npos);
+        EXPECT_EQ(serialized_cache_json.find("\"highPcode\""), std::string::npos);
+        EXPECT_EQ(serialized_cache_json.find("internal="), std::string::npos);
+        // The portable operation name must distinguish BRANCH from CBRANCH even though both print as `goto`.
+        EXPECT_NE(serialized_cache_json.find("\"opcode\":\"BRANCH\""), std::string::npos);
+        EXPECT_NE(serialized_cache_json.find("\"opcode\":\"CBRANCH\""), std::string::npos);
+        // Write the value-only cache to disk so the next importer reads the same artifact a later launch would load.
+        std::ofstream persisted_cache_file(persisted_cache_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(persisted_cache_file.is_open());
+        persisted_cache_file.write(serialized_cache_json.data(),
+                                   static_cast<std::streamsize>(serialized_cache_json.size()));
+        persisted_cache_file.close();
+        ASSERT_TRUE(persisted_cache_file.good());
+        active_step = "rendering the first direct cache reuse";
+        redecompiled_c =
+            decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
+        // A second cached render checks that the first render leaves the shared High-Pcode input reusable.
+        active_step = "rendering the second direct cache reuse";
+        second_recompiled_c =
+            decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
+        original_cache_handle = full_result.high_pcode_cache;
+        full_result.high_pcode_cache.reset();
+        ASSERT_TRUE(original_cache_handle.expired());
+    }
+    // Leaving scope destroys the source Architecture and its Funcdata graph before JSON import begins.
+    EXPECT_TRUE(original_cache_handle.expired());
+    // Reload only the persisted bytes after native source objects have been destroyed.
+    {
+        std::ifstream persisted_cache_file(persisted_cache_path, std::ios::binary);
+        ASSERT_TRUE(persisted_cache_file.is_open());
+        serialized_cache_json.assign(std::istreambuf_iterator<char>(persisted_cache_file),
+                                     std::istreambuf_iterator<char>());
+        ASSERT_FALSE(persisted_cache_file.bad());
+        ASSERT_FALSE(serialized_cache_json.empty());
+    }
+    std::error_code persisted_cache_remove_error;
+    std::filesystem::remove(persisted_cache_path, persisted_cache_remove_error);
+    EXPECT_FALSE(persisted_cache_remove_error);
+
+    // A corrupted graph digest is rejected before the importing Architecture creates any native graph objects.
+    active_step = "checking the corrupted cache digest";
+    std::string altered_cache_json = serialized_cache_json;
+    const std::size_t digest_field = altered_cache_json.find("\"portableGraphDigest\":\"");
+    ASSERT_NE(digest_field, std::string::npos);
+    const std::size_t digest_value = digest_field + std::string_view{"\"portableGraphDigest\":\""}.size();
+    ASSERT_LT(digest_value, altered_cache_json.size());
+    altered_cache_json[digest_value] = altered_cache_json[digest_value] == '0' ? '1' : '0';
+    active_step = "constructing a fresh importing decompiler";
+    Decompiler importing_decompiler(advanced_low_pcode_architecture(), std::move(import_providers));
+    EXPECT_THROW(static_cast<void>(importing_decompiler.deserialize_high_pcode_cache(altered_cache_json)),
+                 std::invalid_argument);
+    active_step = "restoring the portable cache JSON";
+    const std::shared_ptr<const HighPcodeCache> cache_restored_from_json =
+        importing_decompiler.deserialize_high_pcode_cache(serialized_cache_json);
+    ASSERT_NE(cache_restored_from_json, nullptr);
+    // The JSON import reconstructs graph objects after the original Architecture and Funcdata have been destroyed.
+    EXPECT_FALSE(cache_restored_from_json->high_pcode().empty());
+    // Re-serializing the rebuilt graph must reproduce the exact persisted bytes without process-local identities.
+    EXPECT_EQ(importing_decompiler.serialize_high_pcode_cache(*cache_restored_from_json), serialized_cache_json);
+    active_step = "rendering from the restored portable cache";
+    const std::string json_recompiled_c =
+        importing_decompiler.redecompile_from_high_pcode(function, *cache_restored_from_json, updated_prototype);
+
+    EXPECT_EQ(*decoded_record_count, provider_reads_after_full_analysis);
+    EXPECT_TRUE(original_cache_handle.expired());
+    EXPECT_NE(original_c_source, redecompiled_c);
+    // The initial render has no structure type for item, while the cached render adopts the new composite pointer.
+    EXPECT_NE(original_c_source.find("cached_widget_update(void * item"), std::string::npos);
+    EXPECT_NE(redecompiled_c.find("cached_widget_update(CacheWidget * item"), std::string::npos);
+    EXPECT_NE(redecompiled_c.find("item->value"), std::string::npos);
+    EXPECT_NE(redecompiled_c.find("item->mode"), std::string::npos);
+    // Exact goldens protect declarations, fields/globals, loop/branch layout, call arguments, and returns in both passes.
+    // Encode the printer's two-space blank line explicitly so the source file itself has no trailing whitespace.
+    const std::string expected_full_c = R"golden(
+uint32 generic_lowpcode_cc cached_widget_update(void * item,uint32 iterations)
+
+{
+  uint4 uVar1;
+  uint4 uVar2;
+  int4 iVar3;
+  uint4 uVar4;
+  uint32 accumulator;
+  uint32 value;
+)golden"
+        "  \n"
+        R"golden(  uVar2 = *(uint4 *)((int8)item + 8);
+  iVar3 = *(int4 *)((int8)item + 4);
+  accumulator = global_bias + uVar2;
+  uVar1 = global_bias;
+  for (uVar4 = 0; uVar4 < iterations; uVar4 = uVar4 + 1) {
+    if (iVar3 == 0) {
+      value = uVar4;
+    }
+    else {
+      value = uVar2;
+    }
+    accumulator = accumulate_if_nonzero(value,accumulator);
+  }
+  *(uint4 *)((int8)item + 8) = accumulator;
+  if (accumulator < uVar1) {
+    return uVar1;
+  }
+  return accumulator;
+}
+)golden";
+    const std::string expected_recompiled_c = R"golden(struct CacheWidget { uint32 reserved; uint32 mode; uint32 value; };
+
+uint32 generic_lowpcode_cc cached_widget_update(CacheWidget * item,uint32 iterations)
+
+{
+  uint4 uVar1;
+  uint4 uVar2;
+  int4 iVar3;
+  uint4 uVar4;
+  uint32 accumulator;
+  uint32 value;
+)golden"
+        "  \n"
+        R"golden(  uVar2 = item->value;
+  iVar3 = item->mode;
+  accumulator = global_bias + uVar2;
+  uVar1 = global_bias;
+  for (uVar4 = 0; uVar4 < iterations; uVar4 = uVar4 + 1) {
+    if (iVar3 == 0) {
+      value = uVar4;
+    }
+    else {
+      value = uVar2;
+    }
+    accumulator = accumulate_if_nonzero(value,accumulator);
+  }
+  item->value = accumulator;
+  if (accumulator < uVar1) {
+    return uVar1;
+  }
+  return accumulator;
+}
+)golden";
+    EXPECT_EQ(original_c_source, expected_full_c);
+    EXPECT_EQ(redecompiled_c, expected_recompiled_c);
+    EXPECT_EQ(second_recompiled_c, expected_recompiled_c);
+    EXPECT_EQ(json_recompiled_c, expected_recompiled_c);
+    EXPECT_EQ(decoded_addresses->size(), provider_reads_after_full_analysis);
+    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name),
+              raw_flow_span_count_after_full_analysis);
+    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.native_action_pipeline",
+                                 &telemetry::CapturedSpanRecord::name),
+              action_span_count_after_full_analysis);
+    // Three successful cache renders cover two direct uses and one separately reconstructed portable graph.
+    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name),
+              3U);
+    const auto reuse_span =
+        std::ranges::find(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(reuse_span, spans.spans().end());
+    EXPECT_EQ(reuse_span->outcome, "ok");
+    /// Verifies the reuse span records the fast path and skipped provider decoding.
+    /// @param field Captured span attribute inspected for the provider-decode flag.
+    EXPECT_TRUE(std::ranges::any_of(reuse_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.decompiler.provider_decode_skipped" &&
+               std::get_if<bool>(&field.value) != nullptr && std::get<bool>(field.value);
+    }));
+    /// Verifies the cache-hit classification remains a bounded, queryable telemetry attribute.
+    /// @param field Captured span attribute inspected for the cache-hit flag.
+    EXPECT_TRUE(std::ranges::any_of(reuse_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.decompiler.high_pcode.cache_hit" &&
+               std::get_if<bool>(&field.value) != nullptr && std::get<bool>(field.value);
+    }));
+    // Separate stage outcomes prove JSON was encoded and parsed before its handle entered the normal reuse path.
+    const auto json_serialize_span =
+        std::ranges::find(spans.spans(), "decompiler.high_pcode.json.serialize", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(json_serialize_span, spans.spans().end());
+    EXPECT_EQ(json_serialize_span->outcome, "ok");
+    // The intentionally corrupted-digest attempt produces an earlier error span; inspect the successful import.
+    const auto json_deserialize_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "decompiler.high_pcode.json.deserialize" && span.outcome == "ok";
+        });
+    ASSERT_NE(json_deserialize_span, spans.spans().end());
+    EXPECT_EQ(json_deserialize_span->outcome, "ok");
+    EXPECT_TRUE(std::ranges::any_of(json_deserialize_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.decompiler.high_pcode.json.restore_mode" &&
+               std::get_if<std::string>(&field.value) != nullptr &&
+               std::get<std::string>(field.value) == "portable_graph";
+    }));
+    // Confirms cached type recovery removed stale source casts and ran as its own bounded phase.
+    const auto type_recovery_span = std::ranges::find(spans.spans(), "decompiler.high_pcode.type_recovery",
+                                                       &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(type_recovery_span, spans.spans().end());
+    EXPECT_EQ(type_recovery_span->outcome, "ok");
+    EXPECT_TRUE(std::ranges::any_of(type_recovery_span->attributes, [](const telemetry::Field& field) {
+        const auto* cast_count = std::get_if<std::int64_t>(&field.value);
+        return field.key == "recode.decompiler.synthesized_cast_count" && cast_count != nullptr && *cast_count > 0;
+    }));
+    } catch (const ghidra::LowlevelError& error) {
+        FAIL() << "Native failure while " << active_step << ": " << error.explain;
+    } catch (const std::exception& error) {
+        FAIL() << "Failure while " << active_step << ": " << error.what();
+    } catch (...) {
+        FAIL() << "Unknown exception while " << active_step;
+    }
+}
+
+/// Verifies malformed JSON and unsupported versions are rejected before portable graph materialization begins.
+/// The test constructs a normal importer but provides neither a valid envelope nor graph records, proving the public
+/// JSON boundary reports invalid input without asking the provider to decode a function body.
+TEST(DecompilerFrontend, RejectsMalformedHighPcodeCacheJson) {
+    auto provider = single_instruction_provider();
+    auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0x90});
+    Decompiler decompiler(test_architecture(), provider, memory);
+
+    EXPECT_THROW(static_cast<void>(decompiler.deserialize_high_pcode_cache("{")), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(decompiler.deserialize_high_pcode_cache(
+                     R"({"schema":"recode.decompiler.high_pcode_cache","version":3})")),
+                 std::invalid_argument);
+}
+
 /// Verifies that malformed provider ranges fail before native analysis starts.
 TEST(DecompilerFrontend, RejectsInstructionOutsideFunctionRange) {
     try {
