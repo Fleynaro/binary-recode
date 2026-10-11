@@ -68,6 +68,8 @@ struct DecompilationVarnodeProvenance {
     std::vector<std::uint64_t> clang_node_ids;
     /// Stable graph-local operation referenced by an `iop` pseudo-value, when the native pointer resolves.
     std::optional<std::uint64_t> referenced_operation;
+    /// Stable HighSymbol storage identity: mapped storage with first use, or dynamic PC plus DynamicHash.
+    std::string stable_symbol_identity;
 };
 
 /// Provides a direct reverse relation from one machine instruction to native

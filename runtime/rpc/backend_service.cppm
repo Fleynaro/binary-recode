@@ -3251,9 +3251,11 @@ private:
         source_state_.variable_renames.clear();
         source_state_.global_renames.clear();
         source_state_.global_type_overrides.clear();
+        source_state_.local_type_overrides.clear();
         source_state_.global_symbol_names.clear();
         source_state_.repository.clear_generated_global_symbols();
         source_state_.parameter_symbol_names.clear();
+        source_state_.local_symbol_names.clear();
         source_state_.source_revision = 0;
         listing_state_.listing_version = 0;
         project_state_.descriptor = {};
@@ -5319,8 +5321,10 @@ private:
             .global_renames = source_state_.global_renames,
             .function_renames = source_state_.function_renames,
             .global_type_overrides = source_state_.global_type_overrides,
+            .local_type_overrides = source_state_.local_type_overrides,
             .global_symbol_names = source_state_.global_symbol_names,
             .parameter_symbol_names = source_state_.parameter_symbol_names,
+            .local_symbol_names = source_state_.local_symbol_names,
             .signature_for_source =
                 [this](const auto& target, std::string_view source_text) {
                     return function_signature_for_source(target, source_text);
@@ -5912,7 +5916,9 @@ private:
                 .function_renames = source_state_.function_renames,
                 .global_symbol_names = source_state_.global_symbol_names,
                 .parameter_symbol_names = source_state_.parameter_symbol_names,
+                .local_symbol_names = source_state_.local_symbol_names,
                 .global_type_overrides = source_state_.global_type_overrides,
+                .local_type_overrides = source_state_.local_type_overrides,
                 .source_revision = source_state_.source_revision,
                 .repository = source_state_.repository,
                 .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
@@ -6134,10 +6140,14 @@ private:
         std::map<std::string, std::pair<std::string, std::string>> global_renames;
         /// User-selected source types indexed by symbol identity.
         std::map<std::string, std::string> global_type_overrides;
+        /// User-selected source types indexed by stable function-scoped local identity.
+        std::map<std::string, std::string> local_type_overrides;
         /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
         /// Stable symbol names assigned to function parameters.
         mutable std::map<std::string, std::string> parameter_symbol_names;
+        /// Stable symbol names assigned to function locals.
+        mutable std::map<std::string, std::string> local_symbol_names;
         /// Revision from which the generated source was produced.
         std::uint64_t source_revision{};
         /// Project identity for which the current asynchronous function-source generation is running.

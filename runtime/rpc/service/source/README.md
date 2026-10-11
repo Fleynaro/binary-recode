@@ -21,7 +21,10 @@ complete. A status endpoint reports progress/errors, and the manifest lets later
 opens reuse the finished tree without re-decompilation.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
-rename overlays. Function-scoped body, signature, comment, and symbol edits
+rename and local-type overlays. Native local source-map IDs use function scope
+and HighSymbol storage identity: mapped storage includes size and first use,
+while dynamic storage uses its first-use PC and DynamicHash. Function-scoped
+body, signature, comment, and symbol edits
 preserve cached artifacts for unrelated functions and invalidate the edited
 function so its generated files are refreshed on demand. Broader project/type
 mutations retain their wider invalidation scope. `BackendService` retains
@@ -56,8 +59,12 @@ continue through `SourceMutationCoordinator`.
 - [`function_artifact_builder.cppm`](function_artifact_builder.cppm) converts
   one completed native decompilation into generated C text, High P-Code values
   and operations, instruction/source mappings, and editable symbol entries.
-  Its context borrows query snapshots and process-local name overlays; the
-  builder does not queue decompilation or own artifact-cache lifetime.
+  Its context borrows query snapshots and process-local name/type overlays; the
+  builder does not queue decompilation or own artifact-cache lifetime. Local
+  type overlays replace the generated declaration declarator after a stable
+  local ID has been resolved, preserving its initializer. Local declaration
+  tokens receive the same source-map ID as their P-Code uses so F2 and context
+  actions work on the declaration line as well.
 - [`mutations.cppm`](mutations.cppm) owns source edit validation and applies
   type, bit-field, enum, comment, rename, and refresh operations. Canonical
   updates commit through `ProjectFacade`; short-lived callbacks preserve model

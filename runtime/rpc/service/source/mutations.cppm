@@ -42,8 +42,12 @@ struct SourceMutationContext final {
     std::map<std::string, std::string>& global_symbol_names;
     /// Stable symbol names assigned to function parameters.
     std::map<std::string, std::string>& parameter_symbol_names;
+    /// Stable symbol names assigned to function locals.
+    std::map<std::string, std::string>& local_symbol_names;
     /// User-selected source types indexed by stable symbol identity.
     std::map<std::string, std::string>& global_type_overrides;
+    /// User-selected source types indexed by stable function-scoped local identity.
+    std::map<std::string, std::string>& local_type_overrides;
     /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
     /// Generated-source repository that owns artifact caching and lookup.
@@ -215,6 +219,51 @@ public:
                     return type_mutation_result(context, id, revision.value, function_id);
                 }
                 throw RpcError{-32602, "Unknown function parameter: " + id};
+            }
+            if (target_kind == "local") {
+                // Locals are presentation-only edits until the native decompiler exposes a writable symbol database;
+                // keep their type keyed by the storage identity so regeneration cannot silently drop the selection.
+                telemetry::Span span{"source.local_symbol.type", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+                span.attribute("recode.symbol.kind", std::string{"local"});
+                const auto separator = id.find(".local.");
+                if (separator == std::string::npos || !context.local_symbol_names.contains(id))
+                    throw RpcError{-32602, "Unknown generated local variable: " + id};
+                if (!owner_type_id.empty() && owner_type_id != id.substr(0, separator))
+                    throw RpcError{-32602, "Local variable owner does not match its function scope: " + id};
+                const auto type = context.facade->query()->data_type(target);
+                if (!type || type->kind == core::DataTypeKind::void_type ||
+                    type->kind == core::DataTypeKind::unknown || type->kind == core::DataTypeKind::function_definition)
+                    throw RpcError{-32602, "A local variable requires a concrete object data type"};
+                const auto function_id = id.substr(0, separator);
+                const auto function = std::ranges::find_if(context.functions, [&](const auto& candidate) {
+                    return candidate.key.entity.value() == function_id;
+                });
+                if (function == context.functions.end())
+                    throw RpcError{-32602, "Local variable owner function is unavailable: " + function_id};
+                context.local_type_overrides[id] = target;
+                ++context.source_revision;
+                context.refresh_model(true);
+                context.invalidate_function_source_artifacts(function_id);
+                auto result = type_mutation_result(context, id, context.source_version(), target);
+                const auto tree = context.source_tree();
+                for (const auto& file : tree.at("files").array()) {
+                    if (file.at("entityId").string() != function_id ||
+                        file.at("kind").string() != "function-source")
+                        continue;
+                    const auto relative_path = file.at("relativePath").string();
+                    for (const auto key : {"changedFiles", "invalidatedFiles"}) {
+                        auto& paths = result.object().at(key).array();
+                        if (std::ranges::none_of(paths, [&](const auto& path) {
+                                return path.string() == relative_path;
+                            }))
+                            paths.emplace_back(relative_path);
+                    }
+                }
+                span.result("applied");
+                telemetry::log(telemetry::Severity::info, "source", "Local variable type override applied",
+                               std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
+                return result;
             }
             for (auto type : context.facade->query()->data_types()) {
                 if (target_kind == "typedef" && type.id == (owner_type_id.empty() ? id : owner_type_id)) {
@@ -521,6 +570,38 @@ public:
                 ++context.source_revision;
                 context.refresh_model(true);
                 context.invalidate_function_source_artifacts(scope);
+            }
+            if (const auto known = context.local_symbol_names.find(id); known != context.local_symbol_names.end()) {
+                telemetry::Span span{"source.local_symbol.rename", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+                span.attribute("recode.symbol.kind", std::string{"local"});
+                const auto separator = id.find(".local.");
+                if (separator == std::string::npos)
+                    throw RpcError{-32602, "Local variable symbol ID is malformed: " + id};
+                const auto function_id = id.substr(0, separator);
+                // C++ locals and parameters share one function namespace, so reject collisions before replacing text.
+                const auto duplicate = std::ranges::any_of(context.local_symbol_names, [&](const auto& candidate) {
+                    return candidate.first.starts_with(function_id + ".local.") && candidate.first != id &&
+                           candidate.second == name;
+                });
+                const auto duplicate_parameter = std::ranges::any_of(
+                    context.parameter_symbol_names, [&](const auto& candidate) {
+                        return candidate.first.starts_with(function_id + ".parameter.") && candidate.second == name;
+                    });
+                if (duplicate || duplicate_parameter)
+                    throw RpcError{-32602, "A variable with that name already exists in the function"};
+                auto original_name = known->second;
+                if (const auto existing = context.variable_renames.find(id); existing != context.variable_renames.end())
+                    original_name = existing->second.first;
+                context.variable_renames[id] = {std::move(original_name), name};
+                context.local_symbol_names[id] = name;
+                found_symbol = true;
+                ++context.source_revision;
+                context.refresh_model(true);
+                context.invalidate_function_source_artifacts(function_id);
+                span.result("applied");
+                telemetry::log(telemetry::Severity::info, "source", "Local variable renamed",
+                               std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
             }
             if (const auto known = context.global_symbol_names.find(id); known != context.global_symbol_names.end()) {
                 const auto duplicate = std::ranges::any_of(context.global_symbol_names, [&](const auto& candidate) {

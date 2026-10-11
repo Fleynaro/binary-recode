@@ -29,10 +29,14 @@ struct GeneratedFunctionArtifactBuildContext final {
     const std::map<std::string, std::pair<std::string, std::string>>& function_renames;
     /// User-selected source types indexed by stable symbol identity.
     const std::map<std::string, std::string>& global_type_overrides;
+    /// User-selected source types indexed by stable function-scoped local identity.
+    const std::map<std::string, std::string>& local_type_overrides;
     /// Resolved global symbol names indexed by stable symbol identity.
     std::map<std::string, std::string>& global_symbol_names;
     /// Stable symbol names assigned to function parameters.
     std::map<std::string, std::string>& parameter_symbol_names;
+    /// Stable symbol names assigned to function locals.
+    std::map<std::string, std::string>& local_symbol_names;
     /// Callback that resolves the signature used to render a function declaration.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         signature_for_source;
@@ -90,23 +94,42 @@ public:
             if (!varnode.high_variable_name.empty() && (varnode.space == "ram" || varnode.space == "register" ||
                                                         varnode.space == "stack" || varnode.space == "unique")) {
                 const bool global = varnode.space == "ram";
-                symbol_id =
-                    global ? global_symbol_id(varnode.space, varnode.offset)
-                           : function.key.entity.value() +
-                                 (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
-                                 std::to_string(varnode.create_index);
+                std::optional<std::size_t> parameter_ordinal;
+                if (!global && artifact.signature) {
+                    for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
+                        const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                        const auto rename = context.variable_renames.find(parameter_id);
+                        const auto& parameter_name = artifact.signature->parameters[index].name;
+                        const auto& effective_name =
+                            rename == context.variable_renames.end() ? parameter_name : rename->second.second;
+                        if (varnode.high_variable_name == parameter_name ||
+                            varnode.high_variable_name == effective_name) {
+                            parameter_ordinal = index;
+                            break;
+                        }
+                    }
+                }
+                if (global) {
+                    symbol_id = global_symbol_id(varnode.space, varnode.offset);
+                } else if (parameter_ordinal) {
+                    symbol_id = function.key.entity.value() + ".parameter." + std::to_string(*parameter_ordinal);
+                } else if (!varnode.stable_symbol_identity.empty()) {
+                    symbol_id = local_symbol_id(function, varnode.stable_symbol_identity);
+                } else {
+                    const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                        return candidate.name == varnode.high_variable_name;
+                    });
+                    if (variable != function.variables.end())
+                        symbol_id = variable->id.value();
+                }
                 if (global) {
                     if (const auto rename = context.global_renames.find(*symbol_id);
                         rename != context.global_renames.end())
                         symbol_name = rename->second.second;
-                } else {
-                    // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
-                    for (const auto& [renamed_id, rename] : context.variable_renames)
-                        if (renamed_id.starts_with(function.key.entity.value() + ".") &&
-                            rename.first == varnode.high_variable_name) {
-                            symbol_name = rename.second;
-                            break;
-                        }
+                } else if (symbol_id) {
+                    if (const auto rename = context.variable_renames.find(*symbol_id);
+                        rename != context.variable_renames.end())
+                        symbol_name = rename->second.second;
                 }
 
                 std::string type_id;
@@ -122,12 +145,17 @@ public:
                     if (type_id.empty())
                         type_id = primitive_global_type_id(varnode.size);
                 } else {
+                    if (!parameter_ordinal && symbol_id) {
+                        if (const auto type = context.local_type_overrides.find(*symbol_id);
+                            type != context.local_type_overrides.end())
+                            type_id = type->second;
+                    }
                     const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
                         return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
                     });
-                    if (variable != function.variables.end()) {
+                    if (type_id.empty() && variable != function.variables.end()) {
                         type_id = variable->type.value();
-                    } else if (function.signature) {
+                    } else if (type_id.empty() && function.signature) {
                         const auto parameter =
                             std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
                                 return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
@@ -273,6 +301,29 @@ public:
             rename != context.function_renames.end())
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
+
+        // Native C rendering still owns local declaration types, so apply the selected source type to its full
+        // declarator after native rendering while retaining the variable's initializer and stable identity.
+        for (const auto& [symbol_id, type_id] : context.local_type_overrides) {
+            const auto local_name = context.local_symbol_names.find(symbol_id);
+            if (!symbol_id.starts_with(function.key.entity.value() + ".local.") ||
+                local_name == context.local_symbol_names.end())
+                continue;
+            const auto type_resolver = [&context](std::string_view requested_id)
+                -> std::optional<core::DataTypeDescriptor> {
+                const auto type = std::ranges::find_if(context.data_types, [&](const auto& candidate) {
+                    return candidate.id == requested_id;
+                });
+                return type == context.data_types.end() ? std::nullopt : std::optional{*type};
+            };
+            const auto declaration = TypeRendering::source_declaration(type_id, local_name->second, type_resolver);
+            const auto function_rename = context.function_renames.find(function.key.entity.value());
+            const auto& effective_function_name = function_rename == context.function_renames.end()
+                                                      ? function.name
+                                                      : function_rename->second.second;
+            if (!replace_local_declaration(artifact.source, effective_function_name, local_name->second, declaration))
+                throw RpcError{-32001, "Could not find the generated declaration for local symbol " + symbol_id};
+        }
 
         if (context.render_function_declaration && artifact.signature) {
             const auto declaration = context.render_function_declaration(function, artifact.source, artifact.signature);
@@ -848,9 +899,21 @@ public:
                 }
             }
             const bool parameter = parameter_ordinal.has_value();
-            const auto symbol_id = global ? global_symbol_id(varnode->space, varnode->offset)
-                                          : function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
-                                                std::to_string(parameter ? *parameter_ordinal : varnode->create_index);
+            std::string symbol_id;
+            if (global) {
+                symbol_id = global_symbol_id(varnode->space, varnode->offset);
+            } else if (parameter) {
+                symbol_id = function.key.entity.value() + ".parameter." + std::to_string(*parameter_ordinal);
+            } else if (!varnode->stable_symbol_identity.empty()) {
+                symbol_id = local_symbol_id(function, varnode->stable_symbol_identity);
+            } else {
+                const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                    return candidate.name == varnode->high_variable_name;
+                });
+                if (variable == function.variables.end())
+                    continue;
+                symbol_id = variable->id.value();
+            }
             const auto global_rename = global ? context.global_renames.find(symbol_id) : context.global_renames.end();
             const auto variable_rename =
                 global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
@@ -861,8 +924,10 @@ public:
                                                                             : variable_rename->second.second);
             if (global)
                 context.global_symbol_names.try_emplace(symbol_id, varnode->high_variable_name);
-            else
+            else if (parameter)
                 context.parameter_symbol_names[symbol_id] = symbol_name;
+            else
+                context.local_symbol_names[symbol_id] = symbol_name;
             const auto range = node_ranges.find(node.id);
             if (range == node_ranges.end())
                 continue;
@@ -875,10 +940,154 @@ public:
                 {"name", symbol_name},
             }));
         }
+        const auto function_rename = context.function_renames.find(function.key.entity.value());
+        const auto& effective_function_name = function_rename == context.function_renames.end()
+                                                  ? function.name
+                                                  : function_rename->second.second;
+        // Native markup commonly tags local uses but omits declaration tokens; give declarations the same editable
+        // source-map identity so F2 and context actions work at the variable's first visible occurrence.
+        for (const auto& [symbol_id, symbol_name] : context.local_symbol_names) {
+            if (!symbol_id.starts_with(function.key.entity.value() + ".local."))
+                continue;
+            const auto declaration = find_local_declaration_range(artifact.source, effective_function_name, symbol_name);
+            if (!declaration)
+                continue;
+            const auto declaration_range = range_for(declaration->first, declaration->second);
+            const auto already_mapped = std::ranges::any_of(artifact.entries, [&](const auto& entry) {
+                if (entry.at("entityId").string() != symbol_id)
+                    return false;
+                const auto& existing_range = entry.at("range");
+                return existing_range.at("startLine").integer() == declaration_range.at("startLine").integer() &&
+                       existing_range.at("startCharacter").integer() ==
+                           declaration_range.at("startCharacter").integer() &&
+                       existing_range.at("endLine").integer() == declaration_range.at("endLine").integer() &&
+                       existing_range.at("endCharacter").integer() ==
+                           declaration_range.at("endCharacter").integer();
+            });
+            if (!already_mapped)
+                artifact.entries.push_back(object({{"range", declaration_range},
+                                                   {"entityType", "local"},
+                                                   {"entityId", symbol_id},
+                                                   {"name", symbol_name}}));
+        }
         return artifact;
     }
 
-private:
+    /// Finds the exact identifier token for a local declaration inside one generated function body.
+    /// @param source Generated C text that may contain the selected local declaration.
+    /// @param function_name Function declaration name used to begin scanning inside its body.
+    /// @param variable_name Current generated identifier for the local variable.
+    /// @return The half-open byte range of the declaration name, or no value when no declaration is found.
+    [[nodiscard]] static std::optional<std::pair<std::size_t, std::size_t>> find_local_declaration_range(
+        std::string_view source, std::string_view function_name, std::string_view variable_name) {
+        const auto function_name_offset = source.find(function_name);
+        const auto body_open = function_name_offset == std::string::npos
+                                   ? std::string::npos
+                                   : source.find('{', function_name_offset + function_name.size());
+        if (body_open == std::string::npos)
+            return std::nullopt;
+        const auto is_identifier_character = [](char character) {
+            return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+        };
+        const auto forbidden_prefix = [](std::string_view prefix) {
+            // Source maps may contain only use-site tokens, so recognize declarations in generated text while
+            // excluding statement keywords whose operands can look like a typed declarator.
+            constexpr std::array<std::string_view, 8> statements{
+                "return", "if", "else", "for", "while", "switch", "case", "goto"};
+            return std::ranges::any_of(statements, [&](std::string_view keyword) {
+                return prefix == keyword ||
+                       (prefix.starts_with(keyword) && prefix.size() > keyword.size() &&
+                        (prefix[keyword.size()] == ' ' || prefix[keyword.size()] == '\t' ||
+                         prefix[keyword.size()] == '('));
+            });
+        };
+        std::size_t cursor = body_open + 1;
+        while ((cursor = source.find(variable_name, cursor)) != std::string_view::npos) {
+            const auto end = cursor + variable_name.size();
+            const bool left_boundary = cursor == 0 || !is_identifier_character(source[cursor - 1]);
+            const bool right_boundary = end == source.size() || !is_identifier_character(source[end]);
+            if (!left_boundary || !right_boundary) {
+                cursor = end;
+                continue;
+            }
+            const auto line_start = source.rfind('\n', cursor);
+            const auto prefix_start = line_start == std::string::npos ? body_open + 1 : line_start + 1;
+            const auto prefix_end = source.find_last_not_of(" \t\r", cursor - 1);
+            if (prefix_end == std::string::npos || prefix_end < prefix_start) {
+                cursor = end;
+                continue;
+            }
+            const auto prefix = std::string_view{source}.substr(prefix_start, prefix_end - prefix_start + 1);
+            const auto first_nonspace = prefix.find_first_not_of(" \t");
+            const auto declaration_prefix =
+                first_nonspace == std::string_view::npos ? std::string_view{} : prefix.substr(first_nonspace);
+            auto declarator_end = source.find_first_not_of(" \t\r", end);
+            if (declarator_end != std::string_view::npos && source[declarator_end] == '[') {
+                // Include array extents in the declarator so replacing a type does not leave an invalid suffix.
+                std::size_t bracket_depth = 0;
+                do {
+                    if (source[declarator_end] == '[')
+                        ++bracket_depth;
+                    else if (source[declarator_end] == ']')
+                        --bracket_depth;
+                    ++declarator_end;
+                } while (declarator_end < source.size() && bracket_depth != 0U);
+                declarator_end = source.find_first_not_of(" \t\r", declarator_end);
+            }
+            if (declaration_prefix.empty() || forbidden_prefix(declaration_prefix) ||
+                declarator_end == std::string_view::npos ||
+                (source[declarator_end] != ';' && source[declarator_end] != '=')) {
+                cursor = end;
+                continue;
+            }
+            return std::pair{cursor, end};
+        }
+        return std::nullopt;
+    }
+
+    /// Replaces a local's type and declarator while retaining its initializer and surrounding indentation.
+    /// @param source Generated C text containing the selected local declaration.
+    /// @param function_name Function declaration name used to begin scanning inside its body.
+    /// @param variable_name Current generated identifier for the local variable.
+    /// @param declaration Complete source-language type declaration rendered with the selected variable name.
+    /// @return True if a declaration was found and rewritten; false when the source has no matching declaration.
+    [[nodiscard]] static bool replace_local_declaration(std::string& source, std::string_view function_name,
+                                                        std::string_view variable_name,
+                                                        std::string_view declaration) {
+        const auto variable_range = find_local_declaration_range(source, function_name, variable_name);
+        if (!variable_range)
+            return false;
+        const auto line_start = source.rfind('\n', variable_range->first);
+        const auto prefix_start = line_start == std::string::npos ? 0U : line_start + 1U;
+        const auto type_start = source.find_first_not_of(" \t\r", prefix_start);
+        if (type_start == std::string::npos || type_start > variable_range->first)
+            return false;
+        auto replacement_end = source.find_first_not_of(" \t\r", variable_range->second);
+        if (replacement_end != std::string::npos && source[replacement_end] == '[') {
+            std::size_t bracket_depth = 0;
+            do {
+                if (source[replacement_end] == '[')
+                    ++bracket_depth;
+                else if (source[replacement_end] == ']')
+                    --bracket_depth;
+                ++replacement_end;
+            } while (replacement_end < source.size() && bracket_depth != 0U);
+        } else {
+            replacement_end = variable_range->second;
+        }
+        source.replace(type_start, replacement_end - type_start, declaration);
+        return true;
+    }
+
+    /// Builds the RPC identity for a local variable within its owning function scope.
+    /// @param function Function whose namespace owns the variable.
+    /// @param high_symbol_identity Stable mapped-storage or PC-plus-DynamicHash identity.
+    /// @return An opaque local symbol ID stable across generated-source rebuilds.
+    [[nodiscard]] static std::string local_symbol_id(const core::FunctionSnapshot& function,
+                                                     std::string_view high_symbol_identity) {
+        return function.key.entity.value() + ".local." + std::string{high_symbol_identity};
+    }
+
     /// Returns the stable JSON identity for one native SSA Varnode snapshot.
     /// @param create_index Index assigned to the generated source object.
     [[nodiscard]] static std::string high_pcode_value_id(std::uint32_t create_index) {

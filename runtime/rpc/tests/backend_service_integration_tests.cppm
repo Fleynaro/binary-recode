@@ -5974,6 +5974,75 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     EXPECT_EQ(restored.at("entityId").string(), function_id);
 }
 
+/// Verifies a decompiled local keeps one storage-based RPC identity across rename, type assignment, and source rebuild.
+/// The real analyzer fixture owns update_entity_pointer, whose selected local is absent from the function signature.
+TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto source_tree = wait_for_generated_source_tree();
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" &&
+               candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+    const auto source_path = source_file->at("absolutePath").string();
+    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto initial_local = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "local";
+    });
+    ASSERT_NE(initial_local, initial_map.at("entries").array().end()) << initial_map.stringify();
+    const auto local_id = initial_local->at("entityId").string();
+    const auto original_local_name = initial_local->at("name").string();
+    EXPECT_NE(local_id.find(function_id + ".local."), std::string::npos)
+        << "Local IDs must be function-scoped and must not depend on a Clang line or Varnode create index";
+    EXPECT_TRUE(local_id.find(".mapped.") != std::string::npos || local_id.find(".dynamic.") != std::string::npos)
+        << "Local IDs must carry HighSymbol storage or dynamic-hash identity: " << local_id;
+
+    const auto initial_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto declaration_marker = original_local_name + ";";
+    const auto declaration_name_offset = initial_source.at("source").string().find(declaration_marker);
+    ASSERT_NE(declaration_name_offset, std::string::npos) << initial_source.at("source").string();
+    const std::string_view source_text{initial_source.at("source").string()};
+    const auto declaration_line = static_cast<std::int64_t>(
+        std::ranges::count(source_text.substr(0, declaration_name_offset), '\n'));
+    const auto previous_newline = source_text.rfind('\n', declaration_name_offset);
+    const auto declaration_column = declaration_name_offset -
+                                    (previous_newline == std::string_view::npos ? 0U : previous_newline + 1U);
+    const auto declaration_mapping = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
+        const auto& range = entry.at("range");
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               range.at("startLine").integer() == declaration_line &&
+               range.at("startCharacter").integer() <= static_cast<std::int64_t>(declaration_column) &&
+               range.at("endCharacter").integer() > static_cast<std::int64_t>(declaration_column);
+    });
+    EXPECT_NE(declaration_mapping, initial_map.at("entries").array().end())
+        << "The declaration token must resolve to the same stable local symbol ID";
+
+    const auto renamed =
+        service().handle("source/renameSymbol", object({{"symbolId", local_id}, {"newName", "resultCode"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), local_id);
+    const auto rename_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_NE(rename_source.at("source").string().find("resultCode"), std::string::npos);
+    EXPECT_EQ(rename_source.at("source").string().find(original_local_name), std::string::npos);
+
+    const auto retyped = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.uint64"}, {"targetKind", "local"}}));
+    EXPECT_EQ(retyped.at("entityId").string(), local_id);
+    EXPECT_TRUE(std::ranges::any_of(retyped.at("changedFiles").array(), [&](const auto& path) {
+        return path.string() == source_file->at("relativePath").string();
+    })) << retyped.stringify();
+    const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
+        << final_source.at("source").string();
+    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto resolved_local = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.at("name").string() == "resultCode";
+    });
+    EXPECT_NE(resolved_local, final_map.at("entries").array().end()) << final_map.stringify();
+}
+
 /// Verifies prototype search finds signature types and functions while bounding the returned page.
 TEST_F(BackendServiceIntegrationTest, FunctionPrototypeSearchIsBackendFilteredAndBounded) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

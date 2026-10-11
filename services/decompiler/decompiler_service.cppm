@@ -2669,6 +2669,7 @@ public:
                         varnode.high_variable_name,
                         varnode.clang_node_ids,
                         varnode.referenced_operation,
+                        varnode.stable_symbol_identity,
                     });
                 }
                 for (const auto& operation : result.pcode_provenance) {
