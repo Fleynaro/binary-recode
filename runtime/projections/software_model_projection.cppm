@@ -696,10 +696,11 @@ public:
         return resolve_function_body_locked(base, *resource, query, eligible);
     }
 
-    /// Returns the raw legacy snapshot for migration and reconciliation code that must not observe selected overlays.
+    /// Returns durable function identity metadata independently from overlays that may make its body ambiguous.
+    /// Callers can use its exact name for symbol recovery but must resolve the current snapshot before using its ABI.
     /// @param address Entry address of the legacy function row to retrieve.
     /// @return The stored legacy snapshot, or no value when that source row is absent.
-    [[nodiscard]] std::optional<core::FunctionSnapshot> legacy_function_at(core::Address address) const {
+    [[nodiscard]] std::optional<core::FunctionSnapshot> legacy_function_at(core::Address address) const override {
         std::shared_lock lock(mutex_);
         const auto found = functions_.find(address);
         return found == functions_.end() ? std::nullopt : std::optional{found->second};

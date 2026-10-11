@@ -1961,6 +1961,40 @@ TEST(DecompilerDatatests, PortedStructuredCallFixupInjection) {
     expect_contains(result.c_source, "return 7");
 }
 
+/// Replaces a direct call to the Windows CFG dispatcher with an indirect call through RAX.
+/// Original fixup: `Ghidra/Processors/x86/data/languages/x86-64-win.cspec`, `guard_dispatch_icall`.
+TEST(DecompilerDatatests, WindowsGuardDispatchFixupEmitsIndirectCall) {
+    const std::uint64_t entry = 0x450000;
+    const std::uint64_t target = entry + 0x20;
+    std::vector<std::uint8_t> bytes = bytes_from_hex("4889c848c7c1faffffffe811000000c3");
+    bytes.resize(static_cast<std::size_t>(target - entry), 0x90);
+    bytes.push_back(0xc3);
+
+    const PrototypeDescription root =
+        make_prototype("__cdecl", "int64", Storage{"register", 0, 8},
+                       {PrototypeParameterDescription{"function_pointer", "void *", Storage{"register", 8, 8}},
+                        PrototypeParameterDescription{"value", "int64", Storage{"register", 0x10, 8}}});
+    PrototypeDescription dispatcher = make_prototype("__cdecl", "int64", Storage{"register", 0, 8}, {});
+    dispatcher.call_fixup = "guard_dispatch_icall";
+    CallFixupDescription fixup;
+    fixup.name = "guard_dispatch_icall";
+    fixup.operations.push_back(
+        InjectionOperation{std::to_underlying(sleigh_runtime::PcodeOpcode::call_ind), std::nullopt,
+                           {InjectionVarnode{InjectionVarnodeKind::storage, Storage{"register", 0, 8}, 0}}});
+
+    ProviderContext metadata = make_metadata(
+        {{entry, "guard_dispatch_root", ""}, {target, "_guard_dispatch_icall", ""}},
+        {integer_type("int64", 8, true), pointer_type("void *", "int64")},
+        {{entry, root}, {target, dispatcher}});
+    metadata.injections = std::make_shared<InjectionTableProvider>(std::vector<CallFixupDescription>{fixup});
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "guard_dispatch_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "(*");
+    expect_excludes(result.c_source, "_guard_dispatch_icall(");
+}
+
 /// Exercises overlapping union members through a typed load and verifies that
 /// provider field metadata prevents the old undefined-integer fallback.
 /// Original source comment from
