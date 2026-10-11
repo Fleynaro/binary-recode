@@ -58,6 +58,13 @@ public:
         return decoder_ ? decoder_->specification_fingerprint() : std::string{};
     }
 
+    /// Returns the loaded SLA's user-op table for consumers that render persisted CALLOTHER selectors.
+    /// @return Names indexed by the numeric CALLOTHER selector in the loaded language.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const override {
+        std::scoped_lock lock(mutex_);
+        return decoder_ ? decoder_->user_operation_names() : std::vector<std::string>{};
+    }
+
     /// Decodes one bounded instruction while serializing access to the shared native state.
     /// @param request Address, exact instruction bytes, and processor context for one decode.
     /// @return Canonical decoded instruction, or a diagnostic when native decoding fails.

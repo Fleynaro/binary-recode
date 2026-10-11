@@ -1317,9 +1317,10 @@ public:
         }
     }
 
-    /// Returns no architecture-specific user operations.
+    /// Supplies language-declared names so native CALLOTHER rendering matches the loaded Sleigh specification.
+    /// @param result Receives user-op names indexed by the CALLOTHER selector.
     void getUserOpNames(std::vector<ghidra::string>& result) const override {
-        result.clear();
+        result = provider_ ? provider_->user_operation_names() : std::vector<ghidra::string>{};
     }
 
     /// Decodes only enough information to determine instruction length.
@@ -3234,6 +3235,12 @@ std::expected<Instruction, ProviderError> SleighPcodeProvider::decode(std::uint6
         return std::unexpected(ProviderError{error.what()});
     }
     return result;
+}
+
+/// Returns the user-operation selector table from the same SLA used for instruction decoding.
+/// @return SLA user-op names in selector order, or an empty table after the provider was moved from.
+std::vector<std::string> SleighPcodeProvider::user_operation_names() const {
+    return state_ ? state_->decoder.user_operation_names() : std::vector<std::string>{};
 }
 
 /// Initializes native identifier and capability registries before any Architecture owns option handlers.

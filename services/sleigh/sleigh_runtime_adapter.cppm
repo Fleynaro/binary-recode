@@ -956,6 +956,17 @@ public:
         return runtime_->translator_->getRegisterName(space, offset, static_cast<sleigh_runtime::ghidra::int4>(size));
     }
 
+    /// Copies the loaded SLA's indexed operation names while holding the shared parser-state lock.
+    /// @return User-op names in the selector order consumed by native CALLOTHER registration.
+    std::vector<std::string> user_operation_names() const {
+        if (!runtime_)
+            return {};
+        std::scoped_lock runtime_lock(runtime_->mutex);
+        std::vector<std::string> result;
+        runtime_->translator_->getUserOpNames(result);
+        return result;
+    }
+
     /// Resolves a symbolic register through the same translator that materializes instruction storage.
     /// @param name Processor register name as declared by the loaded SLA.
     /// @return Exact register byte storage, or no value when this language lacks the name.
@@ -1013,6 +1024,12 @@ std::expected<Instruction, DecodeError> Decoder::decode(std::uint64_t address, s
         return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
     }
     return implementation_->decode(address, bytes, context);
+}
+
+/// Returns names for the user-defined p-code operations declared by the loaded SLA.
+/// @return User-op names indexed by CALLOTHER selector, or an empty vector after the decoder has been moved from.
+std::vector<std::string> Decoder::user_operation_names() const {
+    return implementation_ ? implementation_->user_operation_names() : std::vector<std::string>{};
 }
 
 /// Resolves an exact named storage range while protecting the shared translator state.

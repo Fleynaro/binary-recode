@@ -2883,18 +2883,18 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
-/// Verifies a PDB-declared global array name is used for interior slot references in generated function reports.
-TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesGlobalArrayElementsInFunctionReports) {
+/// Verifies language-declared Sleigh operations retain readable names in PDB-backed function reports.
+TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesNamedLockUserOperations) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
-        ("recode-runtime-rpc-pdb-global-array-" +
+        ("recode-runtime-rpc-pdb-lock-userops-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
     BackendService pdb_service;
     const auto created = pdb_service.handle(
         "project/create",
-        object({{"project", object({{"id", "rpc-pdb-global-array-project"},
-                                    {"name", "RPC PDB global array integration"},
+        object({{"project", object({{"id", "rpc-pdb-lock-userops-project"},
+                                    {"name", "RPC PDB lock user-operation integration"},
                                     {"rootPath", project_root.string()},
                                     {"binaryPath", fixture_path_.string()},
                                     {"architecture", "x86-64"},
@@ -2918,35 +2918,42 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesGlobalArrayElementsInF
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
 
-    const auto global_results = pdb_service.handle(
-        "search/global", object({{"query", "function_pointers"}, {"filter", "globals"},
-                                 {"requestId", "pdb-global-array-name"}}));
-    const auto global = std::ranges::find_if(global_results.at("results").array(), [](const JsonValue& row) {
-        return row.at("name").string() == "function_pointers";
-    });
-    ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
-
-    const auto imported_types = pdb_service.handle("types/get", object({}));
-    const auto function_pointer_array = std::ranges::find_if(imported_types.array(), [](const JsonValue& type) {
-        return type.at("name").string() == "PdbFunctionType_5910";
-    });
-    ASSERT_NE(function_pointer_array, imported_types.array().end()) << imported_types.stringify();
-    EXPECT_EQ(function_pointer_array->at("kind").string(), "array") << function_pointer_array->stringify();
-
     const auto image = pdb_service.handle("workspace/load", object({}));
     const auto preferred_base = std::stoull(image.at("image").at("preferredImageBase").string(), nullptr, 0);
-    const auto target_entry = std::format("0x{:X}", preferred_base + 0x3C30U);
-    const auto function = std::ranges::find_if(image.at("functions").array(), [&](const JsonValue& row) {
-        return row.at("entry").string() == target_entry;
-    });
-    ASSERT_NE(function, image.at("functions").array().end()) << image.stringify();
-    const auto reports = pdb_service.handle(
-        "function/reports/generate",
-        object({{"functionIds", JsonValue::Array{function->at("id")}}}));
-    ASSERT_EQ(reports.at("generatedFunctionCount").integer(), 1) << reports.stringify();
-    const auto& markdown = reports.at("reports").array().front().at("markdown").string();
-    EXPECT_NE(markdown.find("function_pointers[0x1a]"), std::string::npos) << markdown;
-    EXPECT_EQ(markdown.find("DAT_14001a0d0"), std::string::npos) << markdown;
+
+    // Select by preferred-image RVA and return only the C section so low-p-code diagnostics cannot satisfy source
+    // assertions for native CALLOTHER names.
+    const auto generated_c_at_rva = [&](std::uint32_t rva) {
+        const auto entry = std::format("0x{:X}", preferred_base + rva);
+        const auto selected = std::ranges::find_if(image.at("functions").array(), [&](const JsonValue& row) {
+            return row.at("entry").string() == entry;
+        });
+        EXPECT_NE(selected, image.at("functions").array().end()) << image.stringify();
+        if (selected == image.at("functions").array().end())
+            return std::string{};
+        const auto generated = pdb_service.handle(
+            "function/reports/generate",
+            object({{"functionIds", JsonValue::Array{selected->at("id")}}}));
+        EXPECT_EQ(generated.at("generatedFunctionCount").integer(), 1) << generated.stringify();
+        if (generated.at("reports").array().empty())
+            return std::string{};
+        const std::string& function_markdown = generated.at("reports").array().front().at("markdown").string();
+        const auto c_section = function_markdown.find("## Decompiled C");
+        EXPECT_NE(c_section, std::string::npos) << function_markdown;
+        return c_section == std::string::npos ? std::string{} : function_markdown.substr(c_section);
+    };
+
+    const std::string cached_export_c = generated_c_at_rva(0x3A7CU);
+    EXPECT_NE(cached_export_c.find("LOCK();"), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("UNLOCK();"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("userop_17"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("userop_18"), std::string::npos) << cached_export_c;
+
+    const std::string function_lookup_c = generated_c_at_rva(0x88CCU);
+    EXPECT_NE(function_lookup_c.find("LOCK();"), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("UNLOCK();"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("userop_17"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("userop_18"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 

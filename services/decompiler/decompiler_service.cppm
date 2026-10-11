@@ -278,6 +278,12 @@ public:
         return *decoded;
     }
 
+    /// Preserves the language selector table when project p-code crosses into the private native architecture.
+    /// @return User-op names supplied by the canonical decoder, or an empty table when unavailable.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const override {
+        return decoder_ ? decoder_->user_operation_names() : std::vector<std::string>{};
+    }
+
     /// Returns aggregate source and fallback counts after native body decoding completes.
     /// @return A snapshot of project reuse, evidence rejection, memory read, and decoder outcomes.
     [[nodiscard]] PcodeProviderStatistics statistics() const noexcept {
