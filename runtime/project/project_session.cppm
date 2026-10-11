@@ -5827,11 +5827,15 @@ public:
     /// @param priority Scheduling priority assigned to the work.
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
     /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
+    /// @param signature_override Optional ABI snapshot to keep local type edits from changing an inferred function
+    /// prototype.
+    /// @return A queued decompilation task, or a failed task when the current function is unavailable.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::FunctionKey function,
               core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
               bool wait_for_capacity = false,
-              std::vector<core::VariableDescription> local_variable_overrides = {}) {
+              std::vector<core::VariableDescription> local_variable_overrides = {},
+              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.prepare", operation_id, telemetry::SpanKind::internal, "project"};
@@ -5844,6 +5848,7 @@ public:
                        : priority == core::contracts::WorkPriority::analysis  ? "analysis"
                                                                               : "background");
         span.attribute("recode.decompile.wait_for_capacity", wait_for_capacity);
+        span.attribute("recode.decompile.signature_override", signature_override.has_value());
         auto current = projection_->function_at(function.entry);
         if (!current || !decompiler_) {
             const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -5851,6 +5856,9 @@ public:
             span.fail(error, "prepare_snapshot");
             return submit_error<core::Result<core::Decompilation>>(error);
         }
+        // The root snapshot is the native prototype input, including on exact-body candidate routes below.
+        if (signature_override)
+            current->signature = std::move(signature_override);
 
         const auto hypothesis_view = projection_->hypothesis_query();
         const auto artifact_identity = config_.primary_artifact.sha256.empty()

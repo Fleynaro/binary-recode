@@ -50,6 +50,8 @@ struct SourceMutationContext final {
     std::map<std::string, std::string>& local_type_overrides;
     /// Local type overrides paired with the mapped storage required by native type-lock analysis.
     std::map<std::string, core::VariableDescription>& local_variable_type_bindings;
+    /// Inferred function prototypes captured before local type locks can affect native return recovery.
+    std::map<std::string, core::FunctionSignature>& local_type_signature_overrides;
     /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
     /// Generated-source repository that owns artifact caching and lookup.
@@ -243,6 +245,13 @@ public:
                 });
                 if (function == context.functions.end())
                     throw RpcError{-32602, "Local variable owner function is unavailable: " + function_id};
+                if (!function->signature && !context.local_type_signature_overrides.contains(function_id)) {
+                    // Preserve the currently displayed ABI before a local storage type can widen native return
+                    // inference; the same prototype then drives casts and remains stable through source rebuilds.
+                    const auto& baseline = context.generated_function_artifact(*function);
+                    if (baseline.signature)
+                        context.local_type_signature_overrides.emplace(function_id, *baseline.signature);
+                }
                 const auto existing_binding = context.local_variable_type_bindings.find(id);
                 std::optional<core::VariableDescription> native_binding;
                 if (existing_binding != context.local_variable_type_bindings.end())
@@ -309,6 +318,8 @@ public:
                         native_binding->storage.pieces.front().size, type->size));
                 context.local_type_overrides[id] = target;
                 context.local_variable_type_bindings[id] = std::move(*native_binding);
+                span.attribute("recode.local_type.signature_preserved",
+                               context.local_type_signature_overrides.contains(function_id));
                 ++context.source_revision;
                 context.refresh_model(true);
                 context.invalidate_function_source_artifacts(function_id);

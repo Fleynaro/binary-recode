@@ -78,23 +78,32 @@ public:
         artifact.source = result->c_source;
         artifact.signature = context.signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
-        std::map<std::string, std::string> effective_local_type_overrides = context.local_type_overrides;
+        // Re-key overrides from current native symbols so a size-changed HighSymbol cannot leave both its old and new
+        // identities applying the same storage edit to the generated source.
+        std::map<std::string, std::string> effective_local_type_overrides;
         std::map<std::string, std::string> current_local_names;
         const std::string local_scope_prefix = function.key.entity.value() + ".local.";
-        // A mapped storage address is the durable fallback when assigning a wider structure changes the native
-        // HighSymbol entry size, and therefore changes the serialized symbol identity on the next decompilation.
+        // A mapped storage address plus first-use scope is the durable fallback when assigning a wider type changes
+        // the native HighSymbol entry size, and therefore changes its serialized identity on the next decompilation.
         const auto local_type_override_for = [&](std::string_view symbol_id,
                                                  const core::DecompilationVarnodeProvenance& varnode)
             -> std::optional<std::string> {
-            if (const auto exact = effective_local_type_overrides.find(std::string{symbol_id});
-                exact != effective_local_type_overrides.end())
+            if (const auto exact = context.local_type_overrides.find(std::string{symbol_id});
+                exact != context.local_type_overrides.end())
                 return exact->second;
             for (const auto& [binding_id, binding] : context.local_variable_type_bindings) {
                 if (!binding_id.starts_with(local_scope_prefix))
                     continue;
+                if (binding.first_use_address && varnode.symbol_first_use_address != binding.first_use_address)
+                    continue;
                 for (const auto& storage : binding.storage.pieces) {
-                    if (storage.space.name() == varnode.space && varnode.offset >= storage.offset &&
-                        varnode.offset - storage.offset < storage.size)
+                    const bool same_storage = storage.space.name() == varnode.space && varnode.offset >= storage.offset &&
+                                              varnode.offset - storage.offset < storage.size;
+                    // Without first-use metadata, only the mapped object's base can safely recover the identity;
+                    // an expanded type range can otherwise capture a different local that reuses the stack slot.
+                    const bool same_legacy_base =
+                        binding.first_use_address.has_value() || varnode.offset == storage.offset;
+                    if (same_storage && same_legacy_base)
                         return binding.type.value();
                 }
             }
@@ -158,7 +167,7 @@ public:
                 if (!global && !parameter_ordinal && symbol_id) {
                     current_local_names[*symbol_id] = symbol_name;
                     if (const auto selected_type = local_type_override_for(*symbol_id, varnode))
-                        effective_local_type_overrides[*symbol_id] = *selected_type;
+                        effective_local_type_overrides.try_emplace(*symbol_id, *selected_type);
                 }
 
                 std::string type_id;

@@ -18,7 +18,9 @@ import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
 import recode.core.debugger;
 import recode.core.condition_expression;
 import recode.core.pcode_opcode;
@@ -5976,10 +5978,15 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
 
 /// Verifies a decompiled local keeps one storage-based RPC identity across rename, type assignment, and source rebuild.
 /// The real analyzer fixture owns update_entity_pointer, whose selected local is absent from the function signature;
-/// its selected type must be supplied to native type recovery as well as the generated declaration renderer.
+/// its type lock must preserve the prior ABI, emit a narrowing cast, and leave later symbol renames usable.
 TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto original_function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(original_function.find("prototype"), nullptr);
+    const auto original_prototype = original_function.at("prototype");
+    auto int4_prototype = original_prototype;
+    int4_prototype.object()["returnTypeId"] = "type.int4";
     const auto source_tree = wait_for_generated_source_tree();
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" &&
@@ -6033,8 +6040,29 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     EXPECT_TRUE(std::ranges::any_of(retyped.at("changedFiles").array(), [&](const auto& path) {
         return path.string() == source_file->at("relativePath").string();
     })) << retyped.stringify();
+    // A fresh rename forces source-tree regeneration while the local type lock is active, exercising the failure path
+    // that previously made every subsequent symbol rename return a generated-source error.
+    const auto first_parameter_id = function_id + ".parameter.0";
+    const auto renamed_parameter = service().handle(
+        "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    EXPECT_EQ(renamed_parameter.at("entityId").string(), first_parameter_id);
+    const auto preserved_abi_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_NE(preserved_abi_source.at("source").string().find("undefined8 update_entity_pointer(int8 entity"),
+              std::string::npos)
+        << "A local uint64_t annotation must not replace the fixture's original inferred undefined8 return:\n"
+        << preserved_abi_source.at("source").string();
+    const auto prototype_assigned = service().handle(
+        "function/prototype/set", object({{"functionId", function_id}, {"prototype", int4_prototype}}));
+    EXPECT_EQ(prototype_assigned.at("entityId").string(), function_id);
+    // Prototype edits reconcile parameter spelling, so repeat the user rename against the new canonical declaration.
+    const auto renamed_parameter_with_int4_prototype = service().handle(
+        "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    EXPECT_EQ(renamed_parameter_with_int4_prototype.at("entityId").string(), first_parameter_id);
     const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
     EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
+        << final_source.at("source").string();
+    EXPECT_NE(final_source.at("source").string().find("update_entity_pointer(int8 entity"), std::string::npos)
+        << "The inferred function prototype must survive the local type lock and later parameter rename:\n"
         << final_source.at("source").string();
     EXPECT_NE(final_source.at("source").string().find("(int4)resultCode"), std::string::npos)
         << "The selected uint64 local must be narrowed explicitly at the function's int4 return:\n"
@@ -6058,6 +6086,100 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     ASSERT_FALSE(resolved_type_token.is_null());
     EXPECT_EQ(resolved_type_token.at("entityId").string(), local_id);
     EXPECT_EQ(resolved_type_token.at("editTarget").string(), "type");
+    const auto restored = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id}, {"prototype", original_prototype}}));
+    EXPECT_EQ(restored.at("entityId").string(), function_id);
+}
+
+/// Verifies a widened mapped type does not leak into another local that reuses part of its stack range.
+/// The synthetic artifact changes the selected HighSymbol's storage size while retaining its first-use address;
+/// the overlapping local has a distinct first-use scope and must keep its original scalar declaration.
+TEST(GeneratedFunctionArtifactBuilderTests, MappedLocalTypeOverrideRespectsFirstUseScope) {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function.typed_stack_locals"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x1000U}};
+    function.name = "typed_stack_locals";
+
+    core::Decompilation decompilation;
+    decompilation.c_source = "int4 typed_stack_locals() {\n  int4 ped;\n  int4 other;\n  return other;\n}\n";
+    decompilation.varnode_provenance = {
+        core::DecompilationVarnodeProvenance{.create_index = 1U,
+                                             .space = "stack",
+                                             .offset = 0x10U,
+                                             .size = 8U,
+                                             .high_variable_name = "ped",
+                                             .stable_symbol_identity = "mapped.stack.16.8.ram.4096",
+                                             .symbol_first_use_address = 0x1000U},
+        core::DecompilationVarnodeProvenance{.create_index = 2U,
+                                             .space = "stack",
+                                             .offset = 0x14U,
+                                             .size = 4U,
+                                             .high_variable_name = "other",
+                                             .stable_symbol_identity = "mapped.stack.20.4.ram.4112",
+                                             .symbol_first_use_address = 0x1010U},
+    };
+
+    std::vector<core::DataTypeDescriptor> data_types{
+        core::DataTypeDescriptor{.id = "type.Ped",
+                                 .name = "Ped",
+                                 .kind = core::DataTypeKind::structure,
+                                 .size = 8U,
+                                 .alignment = 4U},
+    };
+    std::vector<core::DataObject> data_objects;
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::pair<std::string, std::string>> global_renames;
+    std::map<std::string, std::pair<std::string, std::string>> function_renames;
+    std::map<std::string, std::string> global_type_overrides;
+    const auto selected_id = function.key.entity.value() + ".local.mapped.stack.16.4.ram.4096";
+    std::map<std::string, std::string> local_type_overrides{{selected_id, "type.Ped"}};
+    core::VariableDescription selected_binding;
+    selected_binding.id = core::EntityId{selected_id};
+    selected_binding.name = "ped";
+    selected_binding.type = core::DataTypeId{"type.Ped"};
+    selected_binding.storage.pieces.emplace_back("stack", 0x10U, 8U);
+    selected_binding.first_use_address = 0x1000U;
+    std::map<std::string, core::VariableDescription> local_variable_type_bindings{{selected_id, selected_binding}};
+    std::map<std::string, std::string> global_symbol_names;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::map<std::string, std::string> local_symbol_names{{selected_id, "ped"}};
+
+    const recode::runtime::rpc::service::source::GeneratedFunctionArtifactBuildContext context{
+        .data_types = data_types,
+        .data_objects = data_objects,
+        .variable_renames = variable_renames,
+        .global_renames = global_renames,
+        .function_renames = function_renames,
+        .global_type_overrides = global_type_overrides,
+        .local_type_overrides = local_type_overrides,
+        .local_variable_type_bindings = local_variable_type_bindings,
+        .global_symbol_names = global_symbol_names,
+        .parameter_symbol_names = parameter_symbol_names,
+        .local_symbol_names = local_symbol_names,
+        .signature_for_source = [](const auto&, std::string_view) -> std::optional<core::FunctionSignature> {
+            return std::nullopt;
+        },
+        .render_function_declaration = {},
+        .type_name = [](std::string_view type_id) { return std::string{type_id}; },
+        .called_functions = [](const auto&) { return std::vector<const core::FunctionSnapshot*>{}; },
+        .function_source_relative_path = [](const auto& target, std::string_view extension) {
+            return std::filesystem::path{target.name + std::string{extension}};
+        },
+        .function_source_name = [](const auto& target) { return target.name; },
+        .preceding_branch_condition_address = [](const auto&, std::uint64_t) -> std::optional<std::string> {
+            return std::nullopt;
+        },
+        .append_declaration_entries = [](auto&, const auto&, const auto&, std::string_view, std::size_t) {},
+    };
+    const auto artifact =
+        recode::runtime::rpc::service::source::GeneratedFunctionArtifactBuilder::build(function, decompilation,
+                                                                                       context);
+
+    EXPECT_NE(artifact.source.find("Ped ped;"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("int4 other;"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("Ped other;"), std::string::npos)
+        << "A widened type's byte range must not claim a local from another first-use scope:\n"
+        << artifact.source;
 }
 
 /// Verifies prototype search finds signature types and functions while bounding the returned page.
