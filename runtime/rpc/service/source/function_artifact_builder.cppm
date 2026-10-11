@@ -470,22 +470,28 @@ public:
         for (const auto& operation : result->pcode_provenance)
             operation_addresses.emplace(operation.sequence, operation.address);
         using ExactOperationRange = std::pair<std::uint64_t, std::pair<std::size_t, std::size_t>>;
-        std::map<std::string, ExactOperationRange> exact_markup_statement_ranges;
+        std::map<std::string, ExactOperationRange> exact_markup_operation_ranges;
         for (const auto& node : result->markup_nodes) {
-            if (!node.primary_operation_ref || !node.statement_id)
+            if (!node.primary_operation_ref)
                 continue;
             const auto operation = operation_addresses.find(*node.primary_operation_ref);
-            const auto source_anchor = source_anchor_ranges.find(*node.statement_id);
-            // Incomplete provenance must leave the address to the debugger-anchor or token fallback below.
-            if (operation == operation_addresses.end() || source_anchor == source_anchor_ranges.end())
+            const auto exact_source_range = node_ranges.find(node.id);
+            const auto source_anchor = node.statement_id ? source_anchor_ranges.find(*node.statement_id)
+                                                         : source_anchor_ranges.end();
+            // Prefer the exact markup token so a condition stays on its IF line when statement-wide anchors overlap
+            // the first command in its body. Use the enclosing statement only when that token span is unavailable.
+            if (operation == operation_addresses.end() ||
+                (exact_source_range == node_ranges.end() && source_anchor == source_anchor_ranges.end()))
                 continue;
+            const auto& source_range = exact_source_range != node_ranges.end() ? exact_source_range->second
+                                                                               : source_anchor->second;
             // The primary Clang op reference distinguishes this node from sibling operations in its statement-wide
             // origin set. When one machine instruction lowers to several such operations, retain the final operation;
-            // if the same operation appears in repeated source text, try_emplace preserves its first occurrence.
-            auto [candidate, inserted] = exact_markup_statement_ranges.try_emplace(
-                address_string(operation->second), ExactOperationRange{*node.primary_operation_ref, source_anchor->second});
+            // if the same operation appears in repeated source text, try_emplace preserves its first token occurrence.
+            auto [candidate, inserted] = exact_markup_operation_ranges.try_emplace(
+                address_string(operation->second), ExactOperationRange{*node.primary_operation_ref, source_range});
             if (!inserted && *node.primary_operation_ref > candidate->second.first)
-                candidate->second = ExactOperationRange{*node.primary_operation_ref, source_anchor->second};
+                candidate->second = ExactOperationRange{*node.primary_operation_ref, source_range};
         }
         std::map<std::string, std::pair<std::size_t, std::size_t>> debug_statement_ranges;
         for (const auto& mapping : result->debug_instruction_mappings) {
@@ -505,9 +511,9 @@ public:
             const auto address = address_string(provenance.address);
             mapped_addresses.insert(address);
             const auto token = token_ranges.find(address);
-            const auto exact_statement = exact_markup_statement_ranges.find(address);
+            const auto exact_operation = exact_markup_operation_ranges.find(address);
             const auto debug_statement = debug_statement_ranges.find(address);
-            if (token == token_ranges.end() && exact_statement == exact_markup_statement_ranges.end() &&
+            if (token == token_ranges.end() && exact_operation == exact_markup_operation_ranges.end() &&
                 debug_statement == debug_statement_ranges.end())
                 continue;
             JsonValue::Array addresses{JsonValue{address}};
@@ -528,8 +534,8 @@ public:
             auto range = token == token_ranges.end() ? std::pair<std::size_t, std::size_t>{} : token->second;
             if (debug_statement != debug_statement_ranges.end())
                 range = debug_statement->second;
-            if (exact_statement != exact_markup_statement_ranges.end())
-                range = exact_statement->second.second;
+            if (exact_operation != exact_markup_operation_ranges.end())
+                range = exact_operation->second.second;
             artifact.instruction_mappings.push_back(object({
                 {"range", range_for(range.first, range.second)},
                 {"functionId", function.key.entity.value()},
