@@ -28865,7 +28865,10 @@ void PrintC::pushConstant(uintb val, const Datatype* ct, tagtype tag, const Varn
                 return;
             }
             subtype = ((TypePointer*)ct)->getPtrTo();
-            if (subtype->isCharPrint()) {
+            // PDB-backed Windows prototypes may normalize a source `char *` to signed `int1 *`. Keep that
+            // spelling in declarations, but still probe its immutable pointee as text; StringManager rejects
+            // unterminated or invalid encodings before a literal is emitted.
+            if (subtype->isCharPrint() || (subtype->getMetatype() == TYPE_INT && subtype->getSize() == 1)) {
                 if (pushPtrCharConstant(val, (const TypePointer*)ct, vn, op))
                     return;
             } else if (subtype->getMetatype() == TYPE_CODE) {

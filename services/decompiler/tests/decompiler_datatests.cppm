@@ -3566,6 +3566,43 @@ TEST(DecompilerDatatests, OffcutReferencesResolveThroughDataSymbols) {
     expect_function_body_contains(result, "offcut", "read_string((char *)0x1000aa)");
 }
 
+/// Exercises a constant string argument whose recovered pointee is a signed one-byte integer type.
+/// The input models a PDB spelling normalized to `int1 *`; the read-only and terminated byte sequence
+/// must still be rendered as a C string, matching Ghidra's character-pointer constant handling.
+TEST(DecompilerDatatests, SignedBytePointerConstantsRenderReadOnlyStrings) {
+    const std::uint64_t entry = 0x4a0100;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::string_view message = "GTA-like native analysis integration fixture";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48; // movabs rcx, string_address (the Windows x64 first argument register)
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8; // call the typed string consumer
+    image[11] = 0x01;
+    image[15] = 0xc3; // root return
+    image[16] = 0xc3; // external consumer body is not part of the root range
+    std::ranges::copy(message, image.begin() + 0x100);
+    image[0x100U + message.size()] = 0U;
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "int1 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "string_argument_root", ""}, {consumer, "string_consumer", ""}},
+                      {integer_type("int1", 1U, true), pointer_type("int1 *", "int1")},
+                      {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "string_argument_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "string_argument_root",
+                                  "string_consumer(\"GTA-like native analysis integration fixture\")");
+}
+
 /// Exercises the original indirect switch shape with three real child bodies.
 /// The table is recovered by native JumpTable/FlowInfo logic, while the child
 /// FunctionProvider ranges ensure calls do not decode through neighboring code.
