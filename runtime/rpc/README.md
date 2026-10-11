@@ -136,6 +136,11 @@ reconstruction remains part of event/history storage.
   and only receive missing primitive aliases. The generated `types/primitives.h`
   also defines the decompiler-compatible `code` function type so unprototyped
   indirect-call expressions compile without source rewriting.
+- Listing navigation can call `source/refreshEntity` for a selected function.
+  The backend materializes only that function's C++ source and header at
+  interactive priority; it leaves the other generated files to the existing
+  low-priority background pass. See [`backend_service.cppm`](backend_service.cppm),
+  [`source/README.md`](service/source/README.md), and [`API.md`](API.md).
 - Fixture-enabled projects bind the sample Player descriptors to
   `types/player.h` and analyzer layouts to
   `types/test_analyzers_integration.h`.

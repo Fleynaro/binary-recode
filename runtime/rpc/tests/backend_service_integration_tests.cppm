@@ -4912,6 +4912,26 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto generated_functions_root = std::filesystem::path(initial_tree.at("rootPath").string()) / "functions";
     ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root))
         << "source/tree must create recode/functions before background decompilation starts";
+
+    // A user opening one listing function must receive its two files without waiting for the project-wide source pass.
+    const auto pending_function_source = std::ranges::find_if(initial_tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "function-source";
+    });
+    ASSERT_NE(pending_function_source, initial_tree.at("files").array().end());
+    const auto selected_function_id = pending_function_source->at("entityId").string();
+    const auto selected_function_source_path = pending_function_source->at("absolutePath").string();
+    const auto selected_function_refresh_started = std::chrono::steady_clock::now();
+    const auto selected_function_refresh =
+        service().handle("source/refreshEntity", object({{"entityId", selected_function_id}}));
+    EXPECT_LT(std::chrono::steady_clock::now() - selected_function_refresh_started, std::chrono::seconds{10})
+        << "One selected function must not wait for every generated source artifact";
+    EXPECT_EQ(selected_function_refresh.at("entityId").string(), selected_function_id);
+    EXPECT_EQ(selected_function_refresh.at("changedFiles").array().size(), 2U);
+    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
+    const auto selected_function_map =
+        service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
+    EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());
+
     const auto concurrent_request_started = std::chrono::steady_clock::now();
     EXPECT_NO_THROW(static_cast<void>(service().handle("workspace/load", object({}))));
     EXPECT_LT(std::chrono::steady_clock::now() - concurrent_request_started, std::chrono::seconds{2})

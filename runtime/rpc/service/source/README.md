@@ -28,6 +28,12 @@ mutations retain their wider invalidation scope. `BackendService` retains
 canonical query adaptation, decompiler scheduling, resource ownership, and the
 lock-scoped callbacks consumed by these services.
 
+For listing navigation, `BackendService` handles `source/refreshEntity` for a
+function directly: it resolves one analyzed function, obtains its interactive
+decompilation artifact, and publishes that function's `.cpp` and `.h` without
+waiting for the low-priority whole-project source worker. Non-function refreshes
+continue through `SourceMutationCoordinator`.
+
 ## Navigation
 
 - [`type_rendering.cppm`](type_rendering.cppm) maps canonical type kinds to

@@ -779,7 +779,7 @@ public:
         if (method == "source/setComment")
             return source_mutation(params, "comment");
         if (method == "source/refreshEntity")
-            return source_mutation(params, "refresh");
+            return refresh_source_entity(params);
         if (method == "types/get")
             return type_rpc_service().types_get();
         if (method == "type/get")
@@ -5738,6 +5738,65 @@ private:
                 }
             }
             segment_start = segment_end + 1U;
+        }
+    }
+
+    /// Materializes only the requested analyzed function so a listing click does not wait for the full source tree.
+    /// @param params JSON-RPC request containing the stable function `entityId`.
+    /// @return Mutation-shaped paths for the generated function implementation and declaration header.
+    /// @throws RpcError when the project is unanalyzed, the function is unknown, or either file cannot be written.
+    [[nodiscard]] JsonValue refresh_source_entity(const JsonValue& params) {
+        const auto entity_id = required_string(params, "entityId");
+        const auto function = std::ranges::find(
+            query_state_.functions, entity_id,
+            [](const core::FunctionSnapshot& candidate) { return candidate.key.entity.value(); });
+        if (function == query_state_.functions.end())
+            return source_mutation(params, "refresh");
+        if (!project_state_.facade || !project_state_.analyzed)
+            throw RpcError{-32001, "Analyze the project before generating function source."};
+
+        telemetry::Span span{"source.function.materialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.materialization.scope", "single_function");
+        try {
+            // A targeted editor request uses the interactive decompiler path and publishes this function immediately;
+            // the project-wide source worker may continue filling the rest of the tree at background priority.
+            const auto& artifact = generated_function_artifact(*function);
+            const auto generated_root = std::filesystem::path{project_state_.descriptor.rootPath} / "recode";
+            const auto source_relative =
+                source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp");
+            const auto header_relative =
+                source::GeneratedSourceRepository::function_source_relative_path(*function, ".h");
+            const auto source_path = generated_root / source_relative;
+            const auto header_path = generated_root / header_relative;
+            std::error_code source_error;
+            source::GeneratedSourceRepository::write_generated(source_path, artifact.source, source_error);
+            if (source_error)
+                throw RpcError{-32001, "Unable to materialize generated function source: " + source_error.message()};
+            std::error_code header_error;
+            source::GeneratedSourceRepository::write_generated(
+                header_path, generated_function_header(*function, artifact.source, artifact.signature), header_error);
+            if (header_error)
+                throw RpcError{-32001, "Unable to materialize generated function header: " + header_error.message()};
+
+            source_state_.materialized_function_ids.insert(entity_id);
+            span.attribute("recode.source.materialization.file_count", std::int64_t{2});
+            span.result("materialized");
+            telemetry::log(telemetry::Severity::info, "source",
+                           "Generated source for one selected function is ready",
+                           std::array{telemetry::Field{"recode.source.materialization.scope",
+                                                       std::string{"single_function"}},
+                                      telemetry::Field{"recode.source.materialization.file_count",
+                                                       std::int64_t{2}}});
+            return object({{"entityId", entity_id},
+                           {"changedFiles", JsonValue::Array{source_relative.generic_string(),
+                                                             header_relative.generic_string()}},
+                           {"removedFiles", JsonValue::Array{}},
+                           {"invalidatedFiles", JsonValue::Array{}},
+                           {"sourceVersion", static_cast<std::int64_t>(source_version())}});
+        } catch (const std::exception&) {
+            span.fail("Selected function source could not be materialized");
+            throw;
         }
     }
 
