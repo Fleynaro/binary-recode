@@ -187,14 +187,14 @@
 | 90 | `abort` | `0x140002B38` | 20 | 66 | [`FUN_140002B38.md`](FUN_140002B38.md) |
 | 91 | `__crt_seh_guarded_call<void>::operator()<<lambda_0ae27a3a962d80f24befdcbee591983d>,<lambda_8d0ee55de4b1038c4002e0adecdf1839> &,<lambda_dc504788e8f1664fe9b84e20bfb512f2> >` | `0x140002B90` | 19 | 74 | [`FUN_140002B90.md`](FUN_140002B90.md) |
 | 92 | `__crt_seh_guarded_call<void>::operator()<<lambda_aa87e3671a710a21b5dc78c0bdf72e11>,<lambda_92619d2358a28f41a33ba319515a20b9> &,<lambda_6992ecaafeb10aed2b74cb1fae11a551> >` | `0x140002BD0` | 22 | 65 | [`FUN_140002BD0.md`](FUN_140002BD0.md) |
-| 93 | `?construct_ptd_array@@YAXQEAU__acrt_ptd@@@Z` | `0x140002C18` | 48 | 143 | [`FUN_140002C18.md`](FUN_140002C18.md) |
+| 93 | `construct_ptd_array` | `0x140002C18` | 48 | 143 | [`FUN_140002C18.md`](FUN_140002C18.md) |
 | 94 | `internal_get_ptd_head_slow` | `0x140002CE8` | 51 | 204 | [`FUN_140002CE8.md`](FUN_140002CE8.md) |
-| 95 | `?replace_current_thread_locale_nolock@@YAXQEAU__acrt_ptd@@QEAU__crt_locale_data@@@Z` | `0x140002DA0` | 27 | 112 | [`FUN_140002DA0.md`](FUN_140002DA0.md) |
+| 95 | `replace_current_thread_locale_nolock` | `0x140002DA0` | 27 | 112 | [`FUN_140002DA0.md`](FUN_140002DA0.md) |
 | 96 | `__acrt_getptd` | `0x140002E08` | 7 | 37 | [`FUN_140002E08.md`](FUN_140002E08.md) |
 | 97 | `__acrt_getptd_head` | `0x140002E24` | 19 | 90 | [`FUN_140002E24.md`](FUN_140002E24.md) |
 | 98 | `__acrt_getptd_noexit` | `0x140002E68` | 43 | 163 | [`FUN_140002E68.md`](FUN_140002E68.md) |
 | 99 | `__acrt_getptd_noexit_explicit` | `0x140002EF8` | 27 | 122 | [`FUN_140002EF8.md`](FUN_140002EF8.md) |
-| 100 | `??$?RV<lambda_410d79af7f07d98d83a3f525b3859a53>@@AEAV<lambda_3e16ef9562a7dcce91392c22ab16ea36>@@V<lambda_38119f0e861e05405d8a144b9b982f0a>@@@?$__crt_seh_guarded_call@X@@QEAAX$$QEAV<lambda_410d79af7f07d98d83a3f525b3859a53>@@AEAV<lambda_3e16ef9562a7dcce91392c22ab16ea36>@@$$QEAV<lambda_38119f0e861e05405d8a144b9b982f0a>@@@Z` | `0x140002F60` | 30 | 102 | [`FUN_140002F60.md`](FUN_140002F60.md) |
+| 100 | `__crt_seh_guarded_call<void>::operator()<<lambda_410d79af7f07d98d83a3f525b3859a53>,<lambda_3e16ef9562a7dcce91392c22ab16ea36> &,<lambda_38119f0e861e05405d8a144b9b982f0a> >` | `0x140002F60` | 30 | 102 | [`FUN_140002F60.md`](FUN_140002F60.md) |
 | 101 | `__acrt_set_locale_changed` | `0x140002FD0` | 3 | 9 | [`FUN_140002FD0.md`](FUN_140002FD0.md) |
 | 102 | `__acrt_uninitialize_locale` | `0x140002FDC` | 12 | 40 | [`FUN_140002FDC.md`](FUN_140002FDC.md) |
 | 103 | `__crt_seh_guarded_call<void>::operator()<<lambda_d80eeec6fff315bfe5c115232f3240e3>,<lambda_6e4b09c48022b2350581041d5f6b0c4c> &,<lambda_2358e3775559c9db80273638284d5e45> >` | `0x14000300C` | 18 | 55 | [`FUN_14000300C.md`](FUN_14000300C.md) |
@@ -228,12 +228,12 @@
 | 131 | `__acrt_LCMapStringEx` | `0x140003CB0` | 57 | 175 | [`FUN_140003CB0.md`](FUN_140003CB0.md) |
 | 132 | `__acrt_LocaleNameToLCID` | `0x140003DA4` | 27 | 90 | [`FUN_140003DA4.md`](FUN_140003DA4.md) |
 | 133 | `__crt_seh_guarded_call<void>::operator()<<lambda_efdfa57d1f175319df784efa44bb7b81>,<lambda_5f0a4c1567f8adc6734073e5d1e1b35c> &,<lambda_2e8a7d3640ea6ccb4c2413664c2db6fd> >` | `0x140003E08` | 122 | 518 | [`FUN_140003E08.md`](FUN_140003E08.md) |
-| 134 | `??0_LocaleUpdate@@QEAA@QEAU__crt_locale_pointers@@@Z` | `0x140003FD8` | 41 | 145 | [`FUN_140003FD8.md`](FUN_140003FD8.md) |
-| 135 | `?getSystemCP@@YAHH@Z` | `0x140004074` | 31 | 145 | [`FUN_140004074.md`](FUN_140004074.md) |
+| 134 | `_LocaleUpdate::_LocaleUpdate` | `0x140003FD8` | 41 | 145 | [`FUN_140003FD8.md`](FUN_140003FD8.md) |
+| 135 | `getSystemCP` | `0x140004074` | 31 | 145 | [`FUN_140004074.md`](FUN_140004074.md) |
 | 136 | `setSBCS` | `0x1400040F4` | 38 | 178 | [`FUN_1400040F4.md`](FUN_1400040F4.md) |
 | 137 | `setSBUpLow` | `0x14000418C` | 132 | 635 | [`FUN_14000418C.md`](FUN_14000418C.md) |
 | 138 | `setmbcp_internal` | `0x140004384` | 157 | 636 | [`FUN_140004384.md`](FUN_140004384.md) |
-| 139 | `?update_thread_multibyte_data_internal@@YAPEAU__crt_multibyte_data@@QEAU__acrt_ptd@@QEAPEAU1@@Z` | `0x1400045F4` | 47 | 208 | [`FUN_1400045F4.md`](FUN_1400045F4.md) |
+| 139 | `update_thread_multibyte_data_internal` | `0x1400045F4` | 47 | 208 | [`FUN_1400045F4.md`](FUN_1400045F4.md) |
 | 140 | `__acrt_initialize_multibyte` | `0x1400046AC` | 19 | 51 | [`FUN_1400046AC.md`](FUN_1400046AC.md) |
 | 141 | `__acrt_update_thread_multibyte_data` | `0x14000470C` | 6 | 24 | [`FUN_14000470C.md`](FUN_14000470C.md) |
 | 142 | `_setmbcp_nolock` | `0x140004728` | 197 | 918 | [`FUN_140004728.md`](FUN_140004728.md) |
@@ -294,7 +294,7 @@
 | 197 | `_CallSETranslator<__FrameHandler3>` | `0x14000633C` | 22 | 86 | [`FUN_14000633C.md`](FUN_14000633C.md) |
 | 198 | `__FrameHandler3::CatchTryBlock` | `0x140006390` | 31 | 142 | [`FUN_140006390.md`](FUN_140006390.md) |
 | 199 | `__FrameHandler3::ExecutionInCatch` | `0x1400063F4` | 14 | 51 | [`FUN_1400063F4.md`](FUN_1400063F4.md) |
-| 200 | `?FrameUnwindToEmptyState@__FrameHandler3@@SAXPEA_KPEAU_xDISPATCHER_CONTEXT@@PEBU_s_FuncInfo@@@Z` | `0x140006420` | 29 | 91 | [`FUN_140006420.md`](FUN_140006420.md) |
+| 200 | `__FrameHandler3::FrameUnwindToEmptyState` | `0x140006420` | 29 | 91 | [`FUN_140006420.md`](FUN_140006420.md) |
 | 201 | `__FrameHandler3::GetEstablisherFrame` | `0x140006484` | 66 | 288 | [`FUN_140006484.md`](FUN_140006484.md) |
 | 202 | `__FrameHandler3::GetRangeOfTrysToCheck` | `0x140006550` | 96 | 420 | [`FUN_140006550.md`](FUN_140006550.md) |
 | 203 | `__FrameHandler3::UnwindNestedFrames` | `0x140006690` | 59 | 232 | [`FUN_140006690.md`](FUN_140006690.md) |
@@ -336,9 +336,9 @@
 | 239 | `std::bad_exception::`scalar deleting destructor'` | `0x140008204` | 19 | 68 | [`FUN_140008204.md`](FUN_140008204.md) |
 | 240 | `std::exception::`scalar deleting destructor'` | `0x140008248` | 19 | 68 | [`FUN_140008248.md`](FUN_140008248.md) |
 | 241 | `__FrameHandler3::CxxCallCatchBlock` | `0x14000828C` | 93 | 364 | [`FUN_14000828C.md`](FUN_14000828C.md) |
-| 242 | `?ExFilterRethrow@@YAHPEAU_EXCEPTION_POINTERS@@PEAUEHExceptionRecord@@PEAH@Z` | `0x140008478` | 42 | 222 | [`FUN_140008478.md`](FUN_140008478.md) |
+| 242 | `ExFilterRethrow` | `0x140008478` | 42 | 222 | [`FUN_140008478.md`](FUN_140008478.md) |
 | 243 | `__FrameHandler3::FrameUnwindToState` | `0x140008500` | 104 | 414 | [`FUN_140008500.md`](FUN_140008500.md) |
-| 244 | `?GetHandlerSearchState@__FrameHandler3@@SAHPEA_KPEAU_xDISPATCHER_CONTEXT@@PEBU_s_FuncInfo@@@Z` | `0x14000868C` | 44 | 109 | [`FUN_14000868C.md`](FUN_14000868C.md) |
+| 244 | `__FrameHandler3::GetHandlerSearchState` | `0x14000868C` | 44 | 109 | [`FUN_14000868C.md`](FUN_14000868C.md) |
 | 245 | `IsInExceptionSpec` | `0x140008724` | 69 | 295 | [`FUN_140008724.md`](FUN_140008724.md) |
 | 246 | `Is_bad_exception_allowed` | `0x140008814` | 41 | 212 | [`FUN_140008814.md`](FUN_140008814.md) |
 | 247 | `_CallMemberFunction1` | `0x14000889C` | 3 | 3 | [`FUN_14000889C.md`](FUN_14000889C.md) |
@@ -385,7 +385,7 @@
 | 288 | `_fcloseall` | `0x1400098B8` | 46 | 237 | [`FUN_1400098B8.md`](FUN_1400098B8.md) |
 | 289 | `__crt_seh_guarded_call<void>::operator()<<lambda_842d9ff0dc9ef11c61343bbaebe7f885>,<lambda_c5860995281e5c4ce005b3de8f5874ee> &,<lambda_d90129c13df834fdcbf8d2b88dafcf2d> >` | `0x14000996C` | 56 | 275 | [`FUN_14000996C.md`](FUN_14000996C.md) |
 | 290 | `__crt_seh_guarded_call<void>::operator()<<lambda_886d6c58226a84441f68b9f2b8217b83>,<lambda_ab61a845afdef5b7c387490eaf3616ee> &,<lambda_f7f22ab5edc0698d5f6905b0d3f44752> >` | `0x140009A08` | 64 | 264 | [`FUN_140009A08.md`](FUN_140009A08.md) |
-| 291 | `?common_flush_all@@YAH_N@Z` | `0x140009AEC` | 26 | 119 | [`FUN_140009AEC.md`](FUN_140009AEC.md) |
+| 291 | `common_flush_all` | `0x140009AEC` | 26 | 119 | [`FUN_140009AEC.md`](FUN_140009AEC.md) |
 | 292 | `__acrt_stdio_flush_nolock` | `0x140009B4C` | 47 | 268 | [`FUN_140009B4C.md`](FUN_140009B4C.md) |
 | 293 | `_fflush_nolock` | `0x140009BD8` | 62 | 315 | [`FUN_140009BD8.md`](FUN_140009BD8.md) |
 | 294 | `_flushall` | `0x140009CAC` | 2 | 2 | [`FUN_140009CAC.md`](FUN_140009CAC.md) |

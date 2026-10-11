@@ -1443,7 +1443,10 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
             static_cast<void>(context.disassemble_flow(*address));
         if (!context.functions().contains(*address))
             summary.functions_created += context.create_function(*address, symbol.name);
-        summary.function_names_promoted += context.set_function_name(*address, symbol.name);
+        // Ghidra applies the PDB label with imported source priority; analysis priority would leave a same-priority
+        // decorated/imported primary label in place and hide this readable procedure spelling from reports.
+        summary.function_names_promoted +=
+            context.set_function_name(*address, symbol.name, SymbolSource::imported);
         const auto has_supported_spelling = [](std::string_view type) {
             return !type.empty() && type != "unknown" && !type.starts_with("undefined") &&
                    !type.starts_with("type_0x");

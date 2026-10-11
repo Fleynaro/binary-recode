@@ -29,6 +29,7 @@ Snapshot ABI boundary coverage is in
 - **Partial:** `LF_PROCEDURE` return/explicit parameter spellings, source calling convention, and variadic sentinel are exposed through `PdbFile::procedure_abi_signature`; `LF_MFUNCTION` additionally exposes class identity and `this` adjustment through `PdbFile::member_function_signature`. The TTD consumer accepts only RSDS identity-matched, executable same-image functions whose scalar or one-level pointer shapes are supported by its Windows x64 validator. End-to-end validation of callbacks and virtual member targets is pending; aggregates by value, nested/function pointers, variadics, adjusted `this`, and non-RSDS identity formats remain unsupported.
 - **Complete:** DBI module symbol streams and the DBI global/public symbol stream for procedure, data, public, and COFF-group records.
 - **Complete within the supported symbol scope:** Native application of PDB procedure names, global data names, the identity bookmark, supported ordinary `LF_PROCEDURE` signatures, and the positive `CV_PROCFLAGS.IsNoReturn` procedure attribute. Procedure bodies are disassembled only when needed to represent a named procedure.
+- **Complete:** PDB procedure names use imported source priority when promoted to the primary function label. A readable CodeView procedure spelling therefore replaces a decorated primary label from the same imported source while preserving the decorated spelling as a secondary symbol, matching `FunctionSymbolApplier` and `DefaultPdbApplicator`.
 - **Complete:** Procedure `IsNoReturn` is read from the CodeView procedure-record flag byte (bit 3) and retained while duplicate public/procedure records are coalesced. This mirrors `FunctionSymbolApplier.isNonReturning()` and `LabelSymbolApplier.isNonReturning()` in the original PDB applicator.
 - **Partial scheduling adaptation:** The PDB analyzer stores the explicit function attribute; the event-driven no-return analyzer consumes the resulting PDB-symbol event to apply `CALL_RETURN` overrides and rebuild caller bodies. The native split makes those call-flow side effects explicit rather than relying on a direct PDB-to-listing mutation.
 - **Partial provider coverage:** The raw universal PDB parser exposes the procedure flag. The DIA projection currently does not expose that CodeView bit and records it as false, so explicit PDB no-return evidence depends on the raw provider being selected.
@@ -77,7 +78,13 @@ documented as pending rather than discarded as if parity existed.
 
 PDB-created function and global names carry imported source priority in the
 shared native model, so later analysis names cannot silently replace them. The
-explicit no-return attribute is monotonic across duplicate providers: a
+same priority is used when a PDB procedure spelling is promoted over an
+already imported decorated label: the readable procedure name becomes the
+primary label and the decorated spelling remains available as an alternate.
+Ghidra's `FunctionSymbolApplier.processSymbol` creates that function label
+through `DefaultPdbApplicator` with `SourceType.IMPORTED`; the native regression
+test seeds the decorated label first and verifies this reconciliation.
+The explicit no-return attribute is monotonic across duplicate providers: a
 names-only record cannot clear a positive procedure flag. This preserves the
 CodeView fact when DBI module and global/public streams contain aliases for the
 same address and spelling. Ghidra applies procedure flags from its PDB symbol
@@ -112,6 +119,8 @@ Original Ghidra source paths are relative to `$GHIDRA_SOURCE_DIR`; repository pa
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/PrimitiveTypeApplier.java`
 - [`src/pdb_universal.cppm`](src/pdb_universal.cppm)
 - [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm)
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java` (procedure-label promotion)
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/DefaultPdbApplicator.java` (imported label source)
 - [`analyzer_context.cppm` PDB-symbol storage and metadata upgrades](../shared/src/analyzer_context.cppm)
 - [`analyzer_types.cppm` PDB symbol model](../shared/src/analyzer_types.cppm)
 - [`non_returning_functions.cppm` call-flow repair for imported PDB flags](../non_returning_functions/src/non_returning_functions.cppm)

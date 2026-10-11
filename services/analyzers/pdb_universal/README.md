@@ -12,8 +12,11 @@ unsupported in the signature-to-project conversion until their storage width
 can be represented independently from the target architecture.
 
 The analyzer applies function and global variable names with `imported` source
-priority and also imports the explicit CodeView `CV_PROCFLAGS.IsNoReturn` bit
-from procedure records. For ordinary procedures, it applies supported
+priority, allowing readable PDB procedure names to replace same-priority
+decorated labels while retaining those labels as secondary symbols. This
+matches Ghidra's PDB function symbol applier. It also imports the explicit
+CodeView `CV_PROCFLAGS.IsNoReturn` bit from procedure records. For ordinary
+procedures, it applies supported
 `LF_PROCEDURE` return types, argument types, calling conventions, and variadic
 state with `imported` signature priority. For `LF_MFUNCTION` methods, it adds
 the hidden receiver from the CodeView `this` pointer type before explicit

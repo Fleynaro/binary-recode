@@ -262,6 +262,59 @@ TEST(PdbUniversal, RejectsNonPdbInput) {
     EXPECT_NE(parsed.error().message.find("not a Microsoft PDB"), std::string::npos);
 }
 
+/// Verifies an imported PDB procedure label replaces a same-priority decorated label without erasing that symbol.
+TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
+    constexpr std::uint64_t expected_entry = 0x140002C18ULL;
+    constexpr std::string_view decorated_name = "?construct_ptd_array@@YAXQEAU__acrt_ptd@@@Z";
+    const auto parsed =
+        recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    const auto image_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image) << image.error().message;
+
+    const auto procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "construct_ptd_array";
+    });
+    ASSERT_NE(procedure, parsed->symbols.end());
+    ASSERT_GT(procedure->section, 0U);
+    ASSERT_LE(procedure->section, image->sections().size());
+    const auto& section = image->sections()[procedure->section - 1U];
+    const auto rva = static_cast<std::uint64_t>(section.virtual_address) + procedure->offset;
+    const auto entry = image->optional_header().image_base + rva;
+    ASSERT_EQ(entry, expected_entry);
+
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().pdb_universal = true;
+    context.options().pdb_path = ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH;
+    context.options().pdb_function_rvas = {rva};
+    ASSERT_TRUE(context.disassemble_flow(entry));
+    ASSERT_TRUE(context.create_function(entry, std::string{decorated_name}));
+    ASSERT_TRUE(context.set_function_name(entry, std::string{decorated_name},
+                                          recode::analyzer::SymbolSource::imported));
+    ASSERT_TRUE(context.add_symbol(recode::analyzer::SymbolRecord{entry, std::string{decorated_name},
+                                                                  std::string{decorated_name}, {}, "function", false,
+                                                                  true, recode::analyzer::SymbolSource::imported}));
+
+    recode::analyzer::PdbUniversalAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "construct_ptd_array");
+    EXPECT_EQ(function->name_source, recode::analyzer::SymbolSource::imported);
+    const auto readable_symbol = std::ranges::find_if(context.symbols(), [entry](const auto& symbol) {
+        return symbol.address == entry && symbol.demangled_name == "construct_ptd_array" && symbol.primary &&
+               symbol.source == recode::analyzer::SymbolSource::imported;
+    });
+    ASSERT_NE(readable_symbol, context.symbols().end());
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [entry, decorated_name](const auto& symbol) {
+        return symbol.address == entry && symbol.mangled_name == decorated_name && !symbol.primary;
+    }));
+}
+
 /// Verifies that PDB application imports names and ordinary procedure ABI facts without importing aggregate layouts.
 TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     auto context = recode::analyzer::tests::load_fixture("pdb_universal");
