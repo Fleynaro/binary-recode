@@ -1,143 +1,57 @@
-# Ghidra Port Evidence
-
-## Scope
-
-The implementation follows `Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbUniversalAnalyzer.java`,
-`PdbAnalyzer.java`, `PdbAnalyzerCommon.java`, the symbol appliers, and the raw reader classes under
-`Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/`.
-The checked-in behavior is exercised by
-[`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm) against
-[`tests/data/test_pdb_universal.pdb`](tests/data/test_pdb_universal.pdb).
-
-The implementation is in [`src/pdb_universal.cppm`](src/pdb_universal.cppm),
-is built by [`CMakeLists.txt`](CMakeLists.txt) and [`build.bat`](build.bat),
-and is included in the [analyzer service collection](../README.md). The RPC
-default-profile integration is covered by
-[`runtime/rpc/tests/backend_service_integration_tests.cppm`](../../../runtime/rpc/tests/backend_service_integration_tests.cppm)
-and its fixture copy rules in
-[`runtime/rpc/tests/CMakeLists.txt`](../../../runtime/rpc/tests/CMakeLists.txt).
-Snapshot ABI boundary coverage is in
-[`runtime/rpc/tests/backend_service_snapshot_tests.cppm`](../../../runtime/rpc/tests/backend_service_snapshot_tests.cppm).
+# Ghidra PDB Universal Port Notes
 
 ## Status
 
-- **Complete:** MSF 7.0 superblock and stream-directory validation.
-- **Complete:** PDB identity (version, signature, age, GUID) parsing.
-- **Complete:** Before mutation, the native PDB Universal path requires one exact loaded-PE CodeView match: RSDS compares raw GUID bytes and age; NB10 compares its timestamp signature and age. Missing, malformed, unsupported, and mismatched identity cases fail closed. The RSDS fixture pair, mismatched executable/PDB pair, and synthetic NB10 values have focused tests.
-- **Complete:** TPI structures, unions, enums, field lists, pointers, arrays, procedures, and argument lists used by the fixture.
-- **Partial primitive-pointer mapping:** CodeView `T_64PFVOID` (`0x0603`) is recognized as `void *`, matching Ghidra's `PrimitiveMsType` plus `PrimitiveTypeApplier` path for a 64-bit pointer to void. Other encoded primitive pointer widths remain unsupported by the canonical prototype adapter because it currently uses the target architecture's pointer width.
-- **Partial:** `LF_PROCEDURE` return/explicit parameter spellings, source calling convention, and variadic sentinel are exposed through `PdbFile::procedure_abi_signature`; `LF_MFUNCTION` additionally exposes class identity and `this` adjustment through `PdbFile::member_function_signature`. The TTD consumer accepts only RSDS identity-matched, executable same-image functions whose scalar or one-level pointer shapes are supported by its Windows x64 validator. End-to-end validation of callbacks and virtual member targets is pending; aggregates by value, nested/function pointers, variadics, adjusted `this`, and non-RSDS identity formats remain unsupported.
-- **Complete:** DBI module symbol streams and the DBI global/public symbol stream for procedure, data, public, and COFF-group records.
-- **Complete within the supported symbol scope:** Native application of PDB procedure names, global data names, the identity bookmark, supported ordinary `LF_PROCEDURE` signatures, and the positive `CV_PROCFLAGS.IsNoReturn` procedure attribute. Procedure bodies are disassembled only when needed to represent a named procedure.
-- **Complete:** PDB procedure names use imported source priority when promoted to the primary function label. A readable CodeView procedure spelling therefore replaces a decorated primary label from the same imported source while preserving the decorated spelling as a secondary symbol, matching `FunctionSymbolApplier` and `DefaultPdbApplicator`.
-- **Complete within the fixture's supported name syntax:** Qualified CodeView procedure labels are divided into a function basename and namespace path using the template-aware rules of `SymbolPathParser`; PDB local scopes and invalid whitespace are normalized before applying the primary name. The project snapshot retains both fields independently, so decompiler scopes survive project promotion and replay. The parser intentionally does not attempt Ghidra's complete Microsoft demangler grammar or Unicode symbol-character classification.
-- **Complete:** Procedure `IsNoReturn` is read from the CodeView procedure-record flag byte (bit 3) and retained while duplicate public/procedure records are coalesced. This mirrors `FunctionSymbolApplier.isNonReturning()` and `LabelSymbolApplier.isNonReturning()` in the original PDB applicator.
-- **Partial scheduling adaptation:** The PDB analyzer stores the explicit function attribute; the event-driven no-return analyzer consumes the resulting PDB-symbol event to apply `CALL_RETURN` overrides and rebuild caller bodies. The native split makes those call-flow side effects explicit rather than relying on a direct PDB-to-listing mutation.
-- **Partial provider coverage:** The raw universal PDB parser exposes the procedure flag. The DIA projection currently does not expose that CodeView bit and records it as false, so explicit PDB no-return evidence depends on the raw provider being selected.
-- **Intentionally different:** The RPC profile exposes an optional `functionRvas` setting to limit procedure creation during focused analysis; the original Ghidra analyzer imports its full selected PDB procedure set. An empty filter preserves the full native import behavior, and the filter does not change data-name import or PDB parsing.
-- **Complete within the supported prototype scope:** Identity-matched ordinary `LF_PROCEDURE` and eligible `LF_MFUNCTION` records are published as imported function prototypes. Member signatures restore the hidden receiver before explicit arguments, map receiver-bearing records to `__thiscall`, and use the receiver pointer as the return type for CodeView-marked constructors. PDB parameter names are unavailable, so the receiver is named `this` and explicit parameters use stable `param_N` names; storage locations remain the responsibility of ABI analysis. Unsupported or incomplete type spellings and nonzero receiver adjustments are skipped. General structure, union, enum, and inferred global-storage application remain deferred.
-- **Partial snapshot ABI adaptation:** Runtime snapshot creation uses the exact PDB class extent for a root or resolved direct member call so its explicit `this` parameter can pass the bounded pointer validator. Dynamically dispatched member candidates retain a one-byte synthetic receiver bound because the runtime object's derived size may exceed the candidate's static class. This is TTD-only; canonical report prototypes still retain the richer receiver type, and no aggregate layout is imported into project state.
-- **Partial canonical projection:** [`runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) carries supported imported prototypes into canonical function snapshots and retains `this_call` for member ABI consumers. Existing primitive aliases are reused, pointer descriptors are stable, unknown named pointees are opaque, unsupported by-value spellings reject the whole prototype, and an existing user-authored signature wins. The conversion is unit-tested in [`runtime/project/tests/project_tests.cppm`](../../../runtime/project/tests/project_tests.cppm); member metadata is checked after real analyzer application and report generation in [`tests/analyzer_global_integration_tests.cppm`](../tests/analyzer_global_integration_tests.cppm) and [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../../../runtime/rpc/tests/backend_service_integration_tests.cppm). Aggregate layout import and recovered storage remain pending.
-- **Partial:** Type records not listed above are rejected or omitted rather than guessed. Line tables, FPO data, locals, source files, and edit-and-continue records are not yet represented by the current native model.
+The PDB reader and identity gate are ported. The TPI parser now preserves a structured type graph, and project promotion publishes supported aggregate layouts, enumerators, aliases, wrapper types, and function prototypes into the canonical type model. Namespaces reach generated C++ declarations and decompiler spellings. This is a substantial but **partial** port of Ghidra's PDB application behavior; unsupported CodeView leaves and ABI-specific layouts remain explicit limitations.
 
-## Design Decisions
+## Original Ghidra Sources
 
-The parser preserves section/offset/type-index provenance so applications can
-match records to the loaded PE image. Bounds checks reject corrupt stream
-lengths and page references. Ordinary procedure parameters keep their PDB types
-and receive synthesized stable names. Member-function types also retain their
-separate receiver pointer and constructor attributes. For a receiver-bearing
-method, application prepends a `this` parameter and selects `__thiscall`; for a
-constructor, it follows `AbstractFunctionTypeApplier.setReturnType` and uses
-the receiver pointer as the result type, matching Ghidra's conversion of a raw
-CodeView `void` constructor result. Storage is intentionally left empty because
-CodeView TPI signatures describe types, not the decompiler's recovered storage
-locations; storage must come from ABI analysis.
-For a same-image TTD call boundary, the consumer first verifies the PE's RSDS
-GUID and age against a sibling PDB selected by the embedded PDB basename. An
-LF_PROCEDURE record describes explicit parameters for an ordinary function;
-LF_MFUNCTION additionally proves the hidden receiver and any `this` adjustment.
-The Windows x64 validator assigns positional registers from this bounded type
-evidence and checks the concrete callsite storage. It accepts scalar and
-supported bounded pointer shapes; unsupported aggregates, variadic calls,
-nonzero `this` adjustments, absent PDBs, and mismatched CodeView identities
-remain fail-closed. The sibling-only lookup avoids treating an untrusted PE
-debug path as permission to read an arbitrary local file.
+Resolve these paths relative to `GHIDRA_SOURCE_DIR`:
 
-`AnalysisContext` exposes the loaded PE's parsed debug entries, so PDB
-application now checks the same immutable image identity used by the analyzer.
-The native automatic/selected path always fails closed for a missing or
-mismatched identity because it has no interactive override dialog. This is
-stricter than Ghidra's interactive legacy `PdbParser.verifyPdbSignature`, which
-can prompt a user to continue after a mismatch; Ghidra headless mode rejects
-that warning. The separate TTD snapshot consumer also checks the loaded PE's
-RSDS GUID and age before using a sibling PDB for call-boundary ABI evidence.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbUniversalAnalyzer.java` — analyzer lifecycle, PDB identity checks, and the call to apply data types before main symbols.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbAnalyzerCommon.java` — shared PDB analyzer configuration and identity behavior.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/DefaultPdbApplicator.java` — application of data types, symbols, function signatures, and program metadata.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb/PdbParser.java` — PDB parsing and stream access.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbParser.java` — raw PDB2/MSF and CodeView record parsing used by the Universal provider.
 
-The current model also has no PDB-loaded property or source/line table API.
-Those records are parsed only where they can be represented faithfully and are
-documented as pending rather than discarded as if parity existed.
+Ghidra's applicator first establishes data types and then applies main symbols. This port follows the same dependency order: retain the TPI graph in the analyzer context, promote canonical type descriptors, then resolve procedure signatures and names against that graph.
 
-PDB-created function and global names carry imported source priority in the
-shared native model, so later analysis names cannot silently replace them. The
-same priority is used when a PDB procedure spelling is promoted over an
-already imported decorated label: the readable procedure name becomes the
-primary label and the decorated spelling remains available as an alternate.
-Ghidra's `FunctionSymbolApplier.processSymbol` creates that function label
-through `DefaultPdbApplicator` with `SourceType.IMPORTED`; the native regression
-test seeds the decorated label first and verifies this reconciliation.
-Qualified function spellings follow `FunctionSymbolApplier.getReconciledSymbolPath`,
-`SymbolPathParser`, `DefaultPdbApplicator.createSymbol`, and
-`MDMangUtils.standarizeSymbolPathUnderscores`: the native path stores the final
-component as the function name and preceding components as its namespace, while
-normalizing the fixture's local-scope and whitespace spellings. The reusable
-project function snapshot already models namespaces separately, so this change
-preserves that distinction through canonical promotion and native decompilation.
-The explicit no-return attribute is monotonic across duplicate providers: a
-names-only record cannot clear a positive procedure flag. This preserves the
-CodeView fact when DBI module and global/public streams contain aliases for the
-same address and spelling. Ghidra applies procedure flags from its PDB symbol
-appliers; the separate native no-return analyzer then repairs callers after the
-event-driven PDB phase. General PDB aggregate-layout import, original database
-persistence, source-line records, and every other PDB markup family remain
-outside the current port. Ordinary procedure signatures are applied only for
-supported spellings and are preserved in the canonical project snapshot
-through the adapter above.
+## Ported Behavior
 
-## Original References
+- The raw PDB parser validates MSF/PDB identity against the loaded PE's RSDS GUID/age or NB10 signature/age before applying records.
+- CodeView aggregate, union, class, enumeration, typedef, modifier, pointer, array, bit-field, and procedure records retain TPI indices and graph edges. Field-list continuation records, base-class offsets, enumerators, and namespace-qualified names are represented explicitly.
+- Project promotion converts named aggregate declarations and reachable anonymous wrappers into canonical type descriptors. Structures and unions receive fields and byte offsets; enums receive their underlying type and values; typedefs retain their target; function types retain result, parameters, variadic state, and calling convention.
+- Existing canonical primitives are reused, preserving project spellings such as `int4` and `uint8`.
+- Namespace paths are persisted with the canonical type, returned from type RPCs, fingerprinted, used by decompiler source-name resolution, and emitted as namespace blocks in generated headers. Each source-safe named PDB declaration has its own `types/pdb/` header; function headers include only declarations used by their signatures, preserving source-map navigation without coupling a function to unrelated PDB records.
+- PDB function and global names, ordinary procedure prototypes, member receiver parameters, calling conventions, variadic state, and no-return procedure flags continue to be applied subject to the existing identity and ABI checks.
 
-Original Ghidra source paths are relative to `$GHIDRA_SOURCE_DIR`; repository paths remain relative Markdown links.
+## Deliberate Differences and Incomplete Areas
 
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbUniversalAnalyzer.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb/PdbParser.java` (legacy signature verification)
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbParser.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbNewDebugInfo.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/SymbolRecords.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/ProcedureFlags.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/symbol/AbstractProcedureStartMsSymbol.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/DefaultPdbApplicator.java`
-- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/util/SymbolPathParser.java`
-- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/SymbolUtilities.java`
-- `Ghidra/Features/MicrosoftDmang/src/main/java/mdemangler/MDMangUtils.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/AbstractFunctionTypeApplier.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/MemberFunctionTypeApplier.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/LabelSymbolApplier.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/MemberFunctionMsType.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/AbstractMemberFunctionMsType.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/FunctionMsAttributes.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/ProcedureMsType.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/AbstractProcedureMsType.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/type/PrimitiveMsType.java`
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/PrimitiveTypeApplier.java`
-- [`src/pdb_universal.cppm`](src/pdb_universal.cppm)
-- [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm)
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java` (procedure-label promotion)
-- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/DefaultPdbApplicator.java` (imported label source)
-- [`analyzer_context.cppm` PDB-symbol storage and metadata upgrades](../shared/src/analyzer_context.cppm)
-- [`analyzer_types.cppm` PDB symbol model](../shared/src/analyzer_types.cppm)
-- [`non_returning_functions.cppm` call-flow repair for imported PDB flags](../non_returning_functions/src/non_returning_functions.cppm)
-- [`analyzer_global_integration_tests.cppm` real-fixture validation](../tests/analyzer_global_integration_tests.cppm)
-- [`backend_service_integration_tests.cppm` RPC report assertions](../../../runtime/rpc/tests/backend_service_integration_tests.cppm)
-- [`pe_loader.cppm` CodeView directory values](../../pe_loader/src/pe_loader.cppm)
-- [`CMakeLists.txt`](CMakeLists.txt)
-- [`README.md`](README.md)
+- **Partial — CodeView coverage.** The parser retains supported type leaves but does not yet model every CodeView record, template instantiation, method overload list, nested-type ownership, or all ABI-specific class metadata. Unsupported nodes can be skipped while other valid records are imported.
+- **Partial — field layout.** Ordinary data members, bit-fields, and non-virtual base subobjects are represented. Static members are metadata-only because they have no in-object offset. Virtual-base relationships are retained by the parser but omitted from the flattened canonical field list because their runtime offsets require ABI/vtable evaluation. Some nested anonymous aggregates and unusual CodeView storage overlays still require explicit ownership/layout modeling before their generated standalone declarations are guaranteed to compile.
+- **Partial — system declarations.** PDB types under `std`/implementation namespaces and other names colliding with standard library declarations are not emitted into the generated header. They may remain parser metadata or be omitted from the project source surface.
+- **Different — source-safe names.** Declarations with names that cannot be expressed as C++ identifiers are not rendered in generated headers. Existing compiler primitive aliases remain canonical project types rather than being renamed to match a PDB's machine-width spelling.
+- **Complete for the exercised source surface — dependency isolation.** The fixture's `snapshot_damage` function compiles with a header for `engine::Ped` and only its declared field dependencies. An unrelated unsupported PDB declaration no longer prevents this function from compiling. This does not prove that every independently generated declaration from a wider PDB is valid C++.
+- **Pending — total import diagnostics.** The adapter counts unsupported/skipped nodes, but does not yet provide a complete per-TPI reason report or prove that every named declaration from an arbitrary PDB has a canonical counterpart.
+- PDB type records do not supply reliable parameter names or machine storage locations. Stable `param_N` names and ABI-derived locations remain the current behavior.
+
+These differences are intentional limits of the current port, not evidence that unsupported layouts match Ghidra. The implementation should not claim complete compatibility until the pending areas are addressed and validated against broader PDB fixtures.
+
+## ReCode Implementation References
+
+- [`src/pdb_universal.cppm`](src/pdb_universal.cppm) parses CodeView TPI records and applies identity-matched analyzer output.
+- [`../../../services/analyzers/shared/src/analyzer_types.cppm`](../shared/src/analyzer_types.cppm) defines the structured PDB type records shared with project promotion.
+- [`../../../services/analyzers/shared/src/analyzer_context.cppm`](../shared/src/analyzer_context.cppm) owns the PDB type graph in the analyzer context.
+- [`../../../runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) promotes TPI records into canonical project types and binds separate `types/pdb/` headers.
+- [`../../../core/domain/data_type.cppm`](../../../core/domain/data_type.cppm), [`../../../core/events/type_events.cppm`](../../../core/events/type_events.cppm), [`../../../runtime/projections/software_model_projection.cppm`](../../../runtime/projections/software_model_projection.cppm), and [`../../../runtime/projections/software_model/model_fingerprint.cppm`](../../../runtime/projections/software_model/model_fingerprint.cppm) persist and fingerprint namespace metadata.
+- [`../../../runtime/rpc/service/types.cppm`](../../../runtime/rpc/service/types.cppm), [`../../../runtime/rpc/service/source/type_rendering.cppm`](../../../runtime/rpc/service/source/type_rendering.cppm), [`../../../runtime/rpc/service/source/text_builder.cppm`](../../../runtime/rpc/service/source/text_builder.cppm), and [`../../../services/decompiler/decompiler_service.cppm`](../../../services/decompiler/decompiler_service.cppm) expose qualified declarations and generate C++ source/header text.
+- [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm), [`../../../runtime/rpc/tests/rpc_tests.cppm`](../../../runtime/rpc/tests/rpc_tests.cppm), and [`../../../runtime/rpc/tests/backend_service_integration_tests.cppm`](../../../runtime/rpc/tests/backend_service_integration_tests.cppm) cover parser records, namespace rendering, fixture type persistence, and `snapshot_damage` field use.
+- [`CMakeLists.txt`](CMakeLists.txt), [`build.bat`](build.bat), [`../../../runtime/rpc/CMakeLists.txt`](../../../runtime/rpc/CMakeLists.txt), and [`../../../build.bat`](../../../build.bat) define the focused test/build paths.
+- [`README.md`](README.md) documents the module's current behavior and compatibility boundaries.
+
+## Validation Required Before Calling the Port Complete
+
+- Run the focused PDB parser tests and focused runtime RPC integration test against the checked-in fixture.
+- Inspect the generated `types/pdb/engine/Ped_*.h` and regenerated `snapshot_damage` report; verify `engine::Ped` fields replace raw offset dereferences and generated source includes remain navigable.
+- Compile the edited `snapshot_damage` function as a runtime patch DLL using the generated `recode/build` CMake project; do not invoke the replacement function during this validation.
+- Run the requested full backend test suite after focused tests pass.

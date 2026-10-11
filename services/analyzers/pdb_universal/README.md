@@ -46,20 +46,38 @@ positional storage for ordinary functions and methods. For an exact root or
 resolved direct method call it uses the identity-matched PDB class extent for
 the explicit receiver; virtual candidates retain a minimal receiver extent so
 a derived runtime object is not rejected by its static base-class size. The
-analyzer does not publish the general TPI aggregate graph or inferred global
-storage to the shared project model. During project promotion, the legacy adapter carries
-supported ordinary and member signatures into the canonical function snapshot,
-including the `this_call` semantic bit, and creates stable pointer descriptors
-for pointer arguments; unavailable pointee layouts remain opaque. The DIA-backed
-analyzer does not expose the CodeView procedure flag and therefore contributes
-no-return=false metadata; procedure ABI facts come from the raw CodeView
-provider.
+analyzer publishes the identity-matched TPI declaration graph to the shared
+project model, including aggregate fields, enums, typedef targets, nested
+namespaces, pointer/array wrappers, bit-fields, and referenced function
+prototypes. The project adapter reuses canonical primitive types (including the
+project's established `int4` and `uint8` spellings) and gives each source-safe
+named PDB declaration its own generated header under `types/pdb/`. Function
+headers include only the declaration headers required by their signatures, so
+an unrelated unsupported PDB record cannot prevent a valid function patch from
+compiling. Namespace-qualified names flow into signatures and generated C++
+bodies, while each type header remains mapped to its declaration for editor
+navigation. Static members and virtual-base layouts are retained in the parser
+graph but omitted from the current ordinary-field model; system-library
+declarations that would collide with standard headers are not emitted as
+project-owned definitions. The analyzer does not infer global storage from type
+records. The DIA-backed analyzer does not expose the CodeView procedure flag
+and therefore contributes no-return=false metadata; procedure ABI facts come
+from the raw CodeView provider.
+
+The canonical graph can describe more CodeView nodes than the generated header
+currently renders. Anonymous wrappers are imported when reachable from named
+declarations or applied function signatures; unsupported primitive encodings,
+templates, virtual inheritance, system declarations, and declarations with
+invalid C++ identifiers may remain metadata-only or be skipped. These gaps
+should be closed before claiming universal PDB type coverage.
 
 ## Navigation
 
 - [`src/pdb_universal.cppm`](src/pdb_universal.cppm) contains the declaration and implementation.
 - [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm) contains hardcoded parser and applicator tests.
 - [`../../../runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) converts imported PDB prototypes into canonical project signatures.
+- [`../../../runtime/rpc/service/source/type_rendering.cppm`](../../../runtime/rpc/service/source/type_rendering.cppm) and [`../../../runtime/rpc/service/source/text_builder.cppm`](../../../runtime/rpc/service/source/text_builder.cppm) render qualified declarations into generated C++ headers.
+- [`GHIDRA_PORT.md`](GHIDRA_PORT.md) records the ported Ghidra behavior, deliberate differences, and current compatibility limits.
 - [`../../../runtime/project/tests/project_tests.cppm`](../../../runtime/project/tests/project_tests.cppm) unit-tests canonical type conversion and unsupported-type handling.
 - [`../../../runtime/rpc/backend_service.cppm`](../../../runtime/rpc/backend_service.cppm) consumes identity-matched PDB procedure and member signatures when analyzed function records are absent.
 - [`../../../runtime/rpc/tests/backend_service_snapshot_tests.cppm`](../../../runtime/rpc/tests/backend_service_snapshot_tests.cppm) verifies PDB-only callback and virtual member targets retain checked explicit arguments and receiver values.

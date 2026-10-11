@@ -13,6 +13,12 @@ namespace core = recode::core;
 /// Resolver callbacks are borrowed only for one call, so the renderer owns no project or cache lifetime.
 class TypeRendering final {
 public:
+    /// Returns the C++ name of a declaration with its namespace path attached.
+    /// @param type Canonical type descriptor whose namespace and identifier form one source name.
+    [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type) {
+        return type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
+    }
+
     /// Maps a canonical data type kind to the stable frontend wire category.
     /// @param kind Data-type category represented by the wire spelling.
     [[nodiscard]] static std::string wire_kind(core::DataTypeKind kind) {
@@ -103,14 +109,14 @@ public:
             if (!type)
                 return std::string{current_id};
             if (!active.insert(type->id).second)
-                return type->name;
+                return qualified_name(*type);
             std::string result;
             if (type->kind == core::DataTypeKind::pointer)
                 result = self(self, type->element_type) + "*";
             else if (type->kind == core::DataTypeKind::array)
                 result = self(self, type->element_type) + "[" + std::to_string(type->element_count) + "]";
             else
-                result = type->name;
+                result = qualified_name(*type);
             active.erase(type->id);
             return result;
         };
@@ -132,7 +138,7 @@ public:
             if (!type)
                 return std::string{current_id} + " " + current_declarator;
             if (!active.insert(type->id).second)
-                return type->name + " " + current_declarator;
+                return qualified_name(*type) + " " + current_declarator;
 
             std::string result;
             if (type->kind == core::DataTypeKind::pointer) {
@@ -146,7 +152,7 @@ public:
                 current_declarator += "[" + std::to_string(type->element_count) + "]";
                 result = self(self, type->element_type, std::move(current_declarator));
             } else {
-                result = type->name + " " + current_declarator;
+                result = qualified_name(*type) + " " + current_declarator;
             }
 
             active.erase(type->id);
@@ -168,7 +174,7 @@ public:
             if (!type)
                 return {std::string{current_id}, core::DataTypeKind::unknown};
             if (!active.insert(type->id).second)
-                return {type->name, type->kind};
+                return {qualified_name(*type), type->kind};
             std::pair<std::string, core::DataTypeKind> result;
             if (type->kind == core::DataTypeKind::pointer) {
                 const auto target = self(self, type->element_type);
@@ -181,7 +187,7 @@ public:
                                                                         : element.first + suffix,
                           type->kind};
             } else {
-                result = {type->name, type->kind};
+                result = {qualified_name(*type), type->kind};
             }
             active.erase(type->id);
             return result;

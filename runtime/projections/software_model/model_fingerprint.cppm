@@ -512,7 +512,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
 /// @return True when every descriptor field fits the individual row budget.
 [[nodiscard]] bool data_type_fields(std::string& output, const core::DataTypeDescriptor& type) {
     if (!field(output, "data_type.id", type.id) || !field(output, "data_type.path", type.path) ||
-        !field(output, "data_type.name", type.name) ||
+        !field(output, "data_type.name", type.name) || !field(output, "data_type.namespace", type.namespace_name) ||
         !number_field(output, "data_type.kind", std::to_underlying(type.kind)) ||
         !number_field(output, "data_type.size", type.size) ||
         !number_field(output, "data_type.alignment", type.alignment) ||

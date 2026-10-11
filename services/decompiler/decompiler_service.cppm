@@ -1284,6 +1284,13 @@ public:
     }
 
 private:
+    /// Produces the source lookup key for a namespaced canonical declaration.
+    /// @param type Canonical descriptor whose namespace and basename form its C++ qualified-id.
+    /// @return Unqualified name for global declarations, otherwise `namespace::name`.
+    [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type) {
+        return type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
+    }
+
     /// Resolves a canonical type graph to the C++ spelling consumed by the native decompiler.
     /// Wrapper descriptors keep stable IDs for RPC mutations, but their source spelling must remain
     /// structural so generated function declarations do not reference an undeclared `Ptr_*` alias.
@@ -1295,7 +1302,7 @@ private:
             return std::string{type_id};
         const auto& type = found->second;
         if (!active.insert(type.id).second)
-            return type.name;
+            return qualified_name(type);
         if (type.kind == core::DataTypeKind::pointer) {
             const auto target = source_name(type.element_type, active);
             active.erase(type.id);
@@ -1306,7 +1313,7 @@ private:
             active.erase(type.id);
             return element + "[" + std::to_string(type.element_count) + "]";
         }
-        const auto result = type.name;
+        const auto result = qualified_name(type);
         active.erase(type.id);
         return result;
     }
@@ -3296,7 +3303,10 @@ private:
             }
             auto snapshot = std::make_shared<ProjectTypeSnapshot>();
             for (auto type : descriptors) {
-                snapshot->id_by_name.try_emplace(type.name, type.id);
+                const auto qualified = type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
+                snapshot->id_by_name.try_emplace(qualified, type.id);
+                if (type.namespace_name.empty())
+                    snapshot->id_by_name.try_emplace(type.name, type.id);
                 snapshot->by_id.emplace(type.id, std::move(type));
             }
             type_snapshot_revision_ = revision;

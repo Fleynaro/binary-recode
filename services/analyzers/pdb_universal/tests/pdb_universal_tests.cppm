@@ -1,5 +1,5 @@
-// Module purpose: Validates the native PDB Universal reader and names-only application contract against a repository
-// fixture, including malformed-input handling and the function/global records used by the analyzer.
+// Module purpose: Validates the native PDB Universal reader and type/symbol application contract against compact and
+// production integration fixtures, including aggregate fields, aliases, function prototypes, and malformed inputs.
 module;
 
 #include <gtest/gtest.h>
@@ -55,6 +55,14 @@ TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     EXPECT_EQ(record->fields[0].first, "identifier");
     EXPECT_EQ(record->fields[1].first, "quantity");
     EXPECT_EQ(record->fields[2].first, "label");
+    const auto graph_record = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == record->index && !type.forward_reference;
+    });
+    ASSERT_NE(graph_record, parsed->type_records.end());
+    EXPECT_EQ(graph_record->kind, "struct");
+    ASSERT_EQ(graph_record->fields.size(), 3U);
+    EXPECT_EQ(graph_record->fields[0].name, "identifier");
+    EXPECT_EQ(graph_record->fields[0].offset, 0U);
     const auto function = std::find_if(parsed->symbols.begin(), parsed->symbols.end(),
                                        [](const auto& symbol) { return symbol.name == "pdb_universal_compute"; });
     ASSERT_NE(function, parsed->symbols.end());
@@ -70,6 +78,44 @@ TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     EXPECT_EQ(global->kind, "data");
     EXPECT_EQ(global->section, 3U);
     EXPECT_EQ(global->offset, 0U);
+}
+
+/// Verifies the production integration PDB retains namespaced structure members, typedefs, and function prototypes.
+TEST(PdbUniversal, ParsesIntegrationFixtureTypesAndNamespaces) {
+    const auto parsed = recode::pdb::universal::PdbReader::parse(
+        std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+
+    const auto ped = std::ranges::find_if(parsed->type_records, [](const auto& type) {
+        return type.name == "Ped" && type.namespace_name == "engine" && type.kind == "struct" &&
+               !type.forward_reference;
+    });
+    ASSERT_NE(ped, parsed->type_records.end()) << "the complete engine::Ped TPI record is needed for member recovery";
+    const auto health = std::ranges::find_if(ped->fields, [](const auto& field) { return field.name == "health"; });
+    ASSERT_NE(health, ped->fields.end());
+    EXPECT_EQ(health->offset, 24U);
+    EXPECT_FALSE(health->base_class);
+
+    const auto function = std::ranges::find(parsed->symbols, std::string{"snapshot_damage"},
+                                            &recode::pdb::universal::PdbSymbol::name);
+    ASSERT_NE(function, parsed->symbols.end());
+    const auto prototype = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == function->type_index;
+    });
+    ASSERT_NE(prototype, parsed->type_records.end());
+    EXPECT_EQ(prototype->kind, "procedure");
+    ASSERT_EQ(prototype->parameter_type_indices.size(), 2U);
+    const auto parameter_pointer = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == prototype->parameter_type_indices.front();
+    });
+    ASSERT_NE(parameter_pointer, parsed->type_records.end());
+    EXPECT_EQ(parameter_pointer->kind, "pointer");
+    const auto parameter_target = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == parameter_pointer->element_type_index;
+    });
+    ASSERT_NE(parameter_target, parsed->type_records.end());
+    EXPECT_EQ(parameter_target->name, "Ped");
+    EXPECT_EQ(parameter_target->namespace_name, "engine");
 }
 
 /// Builds one validated debug-directory fixture so the public identity checker receives the same value shape as PE parsing.
@@ -374,7 +420,7 @@ TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
     EXPECT_EQ(scalar_destructor->namespace_name, "std::bad_exception");
 }
 
-/// Verifies that PDB application imports names and ordinary procedure ABI facts without importing aggregate layouts.
+/// Verifies PDB application imports TPI type graph nodes, names, and ordinary procedure ABI facts together.
 TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     auto context = recode::analyzer::tests::load_fixture("pdb_universal");
     context.options().pdb_universal = true;
@@ -395,7 +441,10 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_EQ(function->parameters[0].type, "PdbUniversalRecord *");
     EXPECT_EQ(function->parameters[1].name, "param_2");
     EXPECT_EQ(function->parameters[1].type, "PdbUniversalMode");
-    EXPECT_TRUE(context.pdb_types().empty());
+    EXPECT_FALSE(context.pdb_types().empty());
+    EXPECT_TRUE(std::ranges::any_of(context.pdb_types(), [](const auto& type) {
+        return type.name == "PdbUniversalRecord" && type.kind == "struct" && type.fields.size() == 3U;
+    }));
     const auto global = std::ranges::find_if(context.pdb_symbols(),
                                              [](const auto& symbol) { return symbol.name == "pdb_universal_global"; });
     ASSERT_NE(global, context.pdb_symbols().end());

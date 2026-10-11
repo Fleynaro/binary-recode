@@ -1401,6 +1401,51 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
         imported, known_types, 8U, "windows-x64"));
 }
 
+/// Verifies CodeView primitive encodings preserve Windows widths while mapping to the project's established aliases.
+TEST(ProjectRuntimeTest, ImportedPdbTypeGraphMapsWindowsLongAndQuadWidthsCorrectly) {
+    const auto make_primitive = [](std::string id, std::string name, core::DataTypeKind kind,
+                                   std::uint32_t size, bool signed_value = false) {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.alignment = size;
+        type.signed_value = signed_value;
+        return type;
+    };
+    const std::map<std::string, core::DataTypeDescriptor> known_types{
+        {"type.int4", make_primitive("type.int4", "int4", core::DataTypeKind::signed_integer, 4U, true)},
+        {"type.uint4", make_primitive("type.uint4", "uint4", core::DataTypeKind::unsigned_integer, 4U)},
+        {"type.int8", make_primitive("type.int8", "int8", core::DataTypeKind::signed_integer, 8U, true)},
+        {"type.uint8", make_primitive("type.uint8", "uint8", core::DataTypeKind::unsigned_integer, 8U)},
+    };
+    recode::analyzer::PdbTypeRecord layout;
+    layout.type_index = 0x1000U;
+    layout.name = "WindowsIntegerWidths";
+    layout.kind = "struct";
+    layout.size = 24U;
+    layout.fields = {{"signedLong", 0x0012U, 0U}, {"unsignedLong", 0x0022U, 4U},
+                     {"signedQuad", 0x0013U, 8U}, {"unsignedQuad", 0x0023U, 16U}};
+
+    const std::array<recode::analyzer::PdbTypeRecord, 1> records{layout};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, known_types, 8U);
+    const auto descriptor = std::ranges::find_if(imported.descriptors, [](const auto& item) {
+        return item.second.name == "WindowsIntegerWidths";
+    });
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    ASSERT_EQ(descriptor->second.fields.size(), 4U);
+    EXPECT_EQ(descriptor->second.fields[0].type_id, "type.int4");
+    EXPECT_EQ(descriptor->second.fields[0].length, 4U);
+    EXPECT_EQ(descriptor->second.fields[1].type_id, "type.uint4");
+    EXPECT_EQ(descriptor->second.fields[1].length, 4U);
+    EXPECT_EQ(descriptor->second.fields[2].type_id, "type.int8");
+    EXPECT_EQ(descriptor->second.fields[2].length, 8U);
+    EXPECT_EQ(descriptor->second.fields[3].type_id, "type.uint8");
+    EXPECT_EQ(descriptor->second.fields[3].length, 8U);
+}
+
 /// Verifies adjacent PDB bytes enter the durable read set and that parsing uses a disposable verified snapshot.
 TEST(ProjectRuntimeTest, OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupStaging) {
     const auto fixture_directory = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" /

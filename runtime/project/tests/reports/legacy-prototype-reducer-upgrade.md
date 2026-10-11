@@ -38,9 +38,9 @@ Not applicable; no conditions are inferred.
 |---|---|---|
 | Existing body | `hyp-sha256-v1-dfe6a572acdcad62bdada878c7d3f528` | None |
 | Existing name | `hyp-sha256-v1-1625b71275b56f6368efd4b21658d830` | current body |
-| Imported prototype | `hyp-sha256-v1-d9b77f8b542b411f0bc0156e52c70691` | current body plus both type hypotheses |
-| Return type | `hyp-sha256-v1-21dfb700f12f1fcfb9e7d90e84dcbeed` | exact descriptor |
-| Parameter type | `hyp-sha256-v1-10224a3271d4dcd4cc294cc4a17b3773` | exact descriptor |
+| Imported prototype | `hyp-sha256-v1-91d087c8738d6b78b9b47b259e09807c` | current body plus both type hypotheses |
+| Return type | `hyp-sha256-v1-5123849e5f4d8d08ee847ad2ef460a34` | exact descriptor |
+| Parameter type | `hyp-sha256-v1-c5c998b4a1edd72720b19b16139a10cb` | exact descriptor |
 
 The upgrade adds two descriptor records and their support, one prototype record and its body-premise recipe and activation, and a new manifest. It appends no body or name record.
 

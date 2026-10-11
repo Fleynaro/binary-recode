@@ -121,6 +121,8 @@ struct DataTypeDescriptor {
     std::string path;
     /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Optional C++ namespace path, stored without the final `::` separator or type identifier.
+    std::string namespace_name;
     /// Kind discriminator for the represented value.
     DataTypeKind kind{DataTypeKind::unknown};
     /// Size of values of this data type, in bytes.

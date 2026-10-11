@@ -42,11 +42,11 @@ Not applicable: the type graph has no conditional evidence.
 | Role | Hypothesis ID | Initial state | After type repair | After signature edit |
 |---|---|---|---|---|
 | Function body | `hyp-sha256-v1-0354f54dfbf351de01bb0a54eaefcbdc` | eligible | eligible | eligible |
-| Recursive node, original | `hyp-sha256-v1-6df0f2f1df3def1d98d47ede6a025a22` | eligible | unsupported | unsupported |
-| Recursive node, repaired | `hyp-sha256-v1-9df35315780a5c4463c466d5745ca8b0` | absent | eligible | unsupported |
-| Recursive pointer | `hyp-sha256-v1-809ec723ae9bb4bf609b0d32a43ed26c` | eligible | eligible | user-supported |
-| Nested scalar leaf | `hyp-sha256-v1-25398f11e50a4d27aa7e7d85d922b4c0` | eligible | eligible | eligible |
-| Current prototype | `hyp-sha256-v1-78a4a0dadcb22f2c0d5a7cfac608a8ac` | absent | absent | eligible; body + leaf references |
+| Recursive node, original | `hyp-sha256-v1-e286511476409ef3f1da910e59435fe9` | eligible | unsupported | unsupported |
+| Recursive node, repaired | `hyp-sha256-v1-37c913aa53412b75da32e57a3b83ad49` | absent | eligible | unsupported |
+| Recursive pointer | `hyp-sha256-v1-4f19937d47dc49d8ae12ab87897bfa7d` | eligible | eligible | user-supported |
+| Nested scalar leaf | `hyp-sha256-v1-a5f133753b2682a45f24388b2dcbaa43` | eligible | eligible | eligible |
+| Current prototype | `hyp-sha256-v1-f29eaae086ef22e9c05a4f92031a3e5e` | absent | absent | eligible; body + leaf references |
 | Unresolved child | `missing-nested-scalar` | no candidate | resolved by source edit | not referenced |
 
 The final function signature names only the leaf descriptor. The previous prototype IDs remain immutable, but the importer-owned activation for each is withdrawn.

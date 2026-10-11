@@ -1644,6 +1644,7 @@ private:
             core::DataTypeDescriptor type;
             type.id = std::move(*id);
             type.name = std::move(*name);
+            type.namespace_name = fields.contains("namespace") ? fields.at("namespace") : "";
             type.kind = *parsed_kind;
             type.size = static_cast<std::uint32_t>(*size);
             type.alignment = static_cast<std::uint32_t>(*alignment);

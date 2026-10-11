@@ -890,10 +890,19 @@ protected:
     /// @return The completed RPC analysis response.
     /// @throws std::exception If the backend reports another error or automatic analysis does not quiesce in 30 seconds.
     [[nodiscard]] static JsonValue start_analysis_when_idle(JsonValue params) {
+        return start_analysis_when_idle(service(), std::move(params));
+    }
+
+    /// Starts analysis on an explicit service while respecting its single-run lifecycle slot.
+    /// @param backend Independent backend instance whose analysis run may still be draining after project creation.
+    /// @param params Validated analysis/start request whose analyzer selection remains unchanged across retries.
+    /// @return The completed RPC analysis response.
+    /// @throws std::exception If the backend reports another error or automatic analysis does not quiesce in 30 seconds.
+    [[nodiscard]] static JsonValue start_analysis_when_idle(BackendService& backend, JsonValue params) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
         while (true) {
             try {
-                return service().handle("analysis/start", params);
+                return backend.handle("analysis/start", params);
             } catch (const std::exception& error) {
                 // Project load and hypothesis publication can enqueue a native-only delta; the RPC contract asks
                 // callers to wait, so retry only this transient lifecycle conflict and preserve all other failures.
@@ -2694,7 +2703,7 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     EXPECT_EQ(closed.at("state").string(), "closed");
 }
 
-/// Verifies a ready-mode project resolves source function and global names through the PDB-enabled profile.
+/// Verifies a PDB-enabled project imports namespaced aggregate fields and uses them in decompiled function reports.
 TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlobalNames) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
@@ -2724,11 +2733,55 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     auto pdb_path = fixture_path_;
     pdb_path.replace_extension(".pdb");
     ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
-    const auto analysis = pdb_service.handle(
-        "analysis/start",
+    // Project creation can enqueue native analysis before the explicit PDB profile starts.
+    const auto analysis = start_analysis_when_idle(
+        pdb_service,
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+
+    const auto type_summaries = pdb_service.handle("types/get", object({}));
+    const auto ped_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
+        return type.at("name").string() == "Ped" && type.at("namespaceName").string() == "engine";
+    });
+    ASSERT_NE(ped_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(ped_type->at("fileId").string().starts_with("type-file.pdb.")) << ped_type->stringify();
+    const auto type_files = pdb_service.handle("type/file/list", object({}));
+    EXPECT_FALSE(std::ranges::any_of(type_files.array(), [](const JsonValue& file) {
+        return file.at("relativePath").string() == "types/pdb_imported.h";
+    })) << type_files.stringify();
+    const auto ped_file = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == ped_type->at("fileId").string();
+    });
+    ASSERT_NE(ped_file, type_files.array().end()) << type_files.stringify();
+    EXPECT_TRUE(ped_file->at("relativePath").string().starts_with("types/pdb/engine/Ped_"))
+        << ped_file->stringify();
+    const auto type_source_map =
+        pdb_service.handle("source/map", object({{"documentPath", ped_file->at("absolutePath").string()}}));
+    EXPECT_TRUE(std::ranges::any_of(type_source_map.at("entries").array(), [&](const JsonValue& entry) {
+        return entry.at("entityId").string() == ped_type->at("id").string();
+    })) << type_source_map.stringify();
+    const auto ped_detail = pdb_service.handle("type/get", object({{"typeId", ped_type->at("id")}}));
+    const auto health_field = std::ranges::find_if(ped_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "health";
+    });
+    ASSERT_NE(health_field, ped_detail.at("fields").array().end()) << ped_detail.stringify();
+    EXPECT_EQ(health_field->at("offset").integer(), 24);
+
+    const auto damage_results = pdb_service.handle(
+        "search/global", object({{"query", "snapshot_damage"}, {"filter", "functions"},
+                                 {"requestId", "pdb-snapshot-damage-type"}}));
+    const auto damage_function = std::ranges::find_if(damage_results.at("results").array(), [](const JsonValue& row) {
+        return row.at("name").string() == "snapshot_damage";
+    });
+    ASSERT_NE(damage_function, damage_results.at("results").array().end()) << damage_results.stringify();
+    const auto damage_reports = pdb_service.handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue::Array{damage_function->at("id")}}}));
+    ASSERT_EQ(damage_reports.at("generatedFunctionCount").integer(), 1) << damage_reports.stringify();
+    const auto& damage_markdown = damage_reports.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(damage_markdown.find("engine::Ped* param_1"), std::string::npos) << damage_markdown;
+    EXPECT_NE(damage_markdown.find("param_1->health"), std::string::npos) << damage_markdown;
 
     const auto status = pdb_service.handle("project/status", object({}));
     ASSERT_EQ(status.at("analysisStatus").string(), "ready") << status.stringify();

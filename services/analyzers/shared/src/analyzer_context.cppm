@@ -1580,11 +1580,12 @@ public:
         return true;
     }
 
-    /// Stores one PDB type without replacing an existing declaration.
+    /// Stores one PDB type-graph node without replacing a declaration at the same TPI identity.
     [[nodiscard]] bool add_pdb_type(PdbTypeRecord type) {
         MutationScope mutation{*this, "pdb_type"};
-        const auto duplicate = std::find_if(pdb_types_.begin(), pdb_types_.end(),
-                                            [&](const auto& existing) { return existing.name == type.name; });
+        const auto duplicate = std::find_if(pdb_types_.begin(), pdb_types_.end(), [&](const auto& existing) {
+            return existing.type_index == type.type_index;
+        });
         if (duplicate != pdb_types_.end()) {
             mutation.finish("duplicate_noop");
             return false;

@@ -22,6 +22,7 @@ import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.service.source.text_builder;
 import recode.runtime.rpc.service.functions;
+import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.debugger.dto;
 import recode.runtime.api.project;
@@ -116,6 +117,32 @@ namespace runtime_project = recode::runtime::project;
     };
     return source::GeneratedFunctionArtifactBuilder::build(function, decompilation, build_context);
 }
+
+/// Owns a disposable project root for tests that materialize backend-generated runtime-patch artifacts.
+class ScopedRuntimePatchTestDirectory final {
+public:
+    /// Reserves one unique temporary directory before the patch artifact service writes any generated files.
+    ScopedRuntimePatchTestDirectory()
+        : directory_(std::filesystem::temp_directory_path() /
+                     ("recode-rpc-runtime-patch-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {}
+
+    /// Removes the isolated project and copied SDK without masking the test's original result.
+    ~ScopedRuntimePatchTestDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory_, ignored);
+    }
+
+    /// Returns the project root used by the patch artifact test.
+    /// @return Unique temporary project path owned until this helper is destroyed.
+    [[nodiscard]] const std::filesystem::path& root() const {
+        return directory_;
+    }
+
+private:
+    /// Temporary project directory whose generated SDK and sources are removed at test exit.
+    std::filesystem::path directory_;
+};
 
 /// Owns an isolated event-backed project so RPC serialization tests can publish durable hypotheses directly.
 class ScopedHypothesisRpcProject final {
@@ -660,6 +687,150 @@ TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
     EXPECT_EQ(source::TypeRendering::parse_wire_kind("unsupported"), std::nullopt);
     EXPECT_EQ(source::TypeRendering::find_identifier("Player player Player2", "player"), 7U);
     EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
+}
+
+/// Verifies PDB namespaces render as valid C++ scopes and the generated function header includes the owning type file.
+TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.signed_value = true;
+    integer.file_id = "type-file.primitives";
+    types.emplace(integer.id, integer);
+
+    core::DataTypeDescriptor ped;
+    ped.id = "type.pdb.named.engine-ped";
+    ped.name = "Ped";
+    ped.namespace_name = "engine";
+    ped.kind = core::DataTypeKind::structure;
+    ped.size = 32U;
+    ped.alignment = 1U;
+    ped.file_id = "type-file.pdb.engine-ped";
+    ped.fields.push_back(core::DataTypeField{.id = ped.id + ".field.health",
+                                             .name = "health",
+                                             .type_id = integer.id,
+                                             .offset = 24U,
+                                             .length = 4U,
+                                             .ordinal = 0U});
+    types.emplace(ped.id, ped);
+
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.pdb.pointer.engine-ped";
+    ped_pointer.name = "PedPointer";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.size = 8U;
+    ped_pointer.alignment = 8U;
+    ped_pointer.element_type = ped.id;
+    types.emplace(ped_pointer.id, ped_pointer);
+
+    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto found = types.find(id);
+        return found == types.end() ? std::nullopt : std::optional{found->second};
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.pdb.engine-ped", "types/pdb/engine/Ped_engine-ped.h", {ped.id}, true,
+                                  0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array<core::DataTypeDescriptor, 1> declarations{ped};
+    const auto type_header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/pdb/engine/Ped_engine-ped.h", context);
+    EXPECT_NE(type_header.find("namespace engine {"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("struct alignas(1) Ped {"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("int4 health;"), std::string::npos) << type_header;
+
+    core::FunctionSnapshot function;
+    function.name = "snapshot_damage";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{.name = "param_1",
+                                                           .type = core::DataTypeId{ped_pointer.id},
+                                                           .ordinal = 0U});
+    function.signature = signature;
+    const std::string body{"int4 snapshot_damage(engine::Ped* param_1) { return param_1->health; }"};
+    const auto function_header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, body, function.signature, context);
+    EXPECT_NE(function_header.find("#include \"types/pdb/engine/Ped_engine-ped.h\""), std::string::npos)
+        << function_header;
+    EXPECT_NE(function_header.find("engine::Ped* param_1"), std::string::npos) << function_header;
+}
+
+/// Verifies patch rewriting preserves a qualified PDB type even when a binary function has the same basename.
+TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctionCalls) {
+    ScopedRuntimePatchTestDirectory project;
+    const auto root = project.root();
+    const auto recode_root = root / "recode";
+    const auto function_directory = recode_root / "functions" / "FUN_140001320";
+    const auto type_directory = recode_root / "types";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(function_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    std::filesystem::create_directories(type_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    const auto type_header = type_directory / "pdb_imported.h";
+    {
+        std::ofstream output{type_header, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(output) << type_header.string();
+        output << "namespace engine { struct Ped { int health; }; }\n";
+    }
+    const auto function_header = function_directory / "FUN_140001320.h";
+    {
+        std::ofstream output{function_header, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(output) << function_header.string();
+        output << "#pragma once\n#include \"types/pdb_imported.h\"\n"
+                  "namespace engine { struct Ped; }\nint4 Ped();\n"
+                  "int4 __cdecl snapshot_damage(engine::Ped* param_1);\n";
+    }
+
+    rpc_service::RuntimePatchFunctionSource function{
+        .function_name = "snapshot_damage",
+        .function_stem = "FUN_140001320",
+        .canonical_header_relative_path = "functions/FUN_140001320/FUN_140001320.h",
+        .canonical_source = "#include \"functions/FUN_140001320/FUN_140001320.h\"\n"
+                            "int4 __cdecl snapshot_damage(engine::Ped* param_1) {\n"
+                            "    if (param_1 == (engine::Ped*)0) return 0;\n"
+                            "    return Ped();\n"
+                            "}\n",
+        .entry_address = 0x140001320ULL,
+        .preferred_image_base = 0x140000000ULL,
+        .module_name = "pdb-type-fixture.exe",
+        .relative_entry = "4896",
+        .prototype_fingerprint = "pdb-type-fixture-prototype",
+        .return_type = "int4",
+        .parameter_names = {"param_1"},
+        .function_addresses = {{"Ped", 0x140001ed0ULL}},
+    };
+    const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
+    const auto created = rpc_service::RuntimePatchArtifactService::edit_function(
+        function, root, sdk_source_root, rpc_service::RuntimePatchImplementation::replacement);
+    ASSERT_EQ(created.at("status").string(), "created") << created.stringify();
+
+    const auto editable_path = std::filesystem::path{created.at("sourcePath").string()};
+    std::ifstream input{editable_path, std::ios::binary};
+    ASSERT_TRUE(input) << editable_path.string();
+    const std::string editable_source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_source.find("engine::Ped* param_1"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("(engine::Ped*)0"), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("engine::Ped_*"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("function_reference<decltype(&Ped)>"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("return Ped_();"), std::string::npos) << editable_source;
 }
 
 /// Verifies source change values preserve path order, wire field names, and an optional canonical revision.

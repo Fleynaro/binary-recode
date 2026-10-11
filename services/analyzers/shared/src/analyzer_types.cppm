@@ -358,12 +358,77 @@ struct PdbSymbolRecord {
     bool no_return{};
 };
 
-/// Stores one PDB type declaration retained by the applicator.
-struct PdbTypeRecord {
+/// Describes one CodeView member or base-class edge in a PDB type graph.
+struct PdbTypeFieldRecord {
+    /// Source-level member spelling, empty for an unnamed base class or padding declaration.
     std::string name;
+    /// CodeView type index that determines the member's declared type and storage width.
+    std::uint32_t type_index{};
+    /// Byte offset of the member within its complete object layout.
+    std::uint32_t offset{};
+    /// Least-significant-bit offset within the member's storage unit for bit-fields.
+    std::uint32_t bit_offset{};
+    /// Number of declared bits for a bit-field; zero denotes an ordinary member.
+    std::uint32_t bit_size{};
+    /// True when this edge contributes an inherited base-subobject layout.
+    bool base_class{};
+    /// True when the base is virtual and its object offset cannot be represented as a fixed field offset.
+    bool virtual_base{};
+    /// True when this record describes a static member with no instance-layout offset.
+    bool static_member{};
+};
+
+/// Describes one named enumerator and its signed 64-bit value from an LF_FIELDLIST.
+struct PdbTypeEnumValueRecord {
+    /// Source-level enumerator identifier.
+    std::string name;
+    /// Exact signed numeric value decoded from the CodeView numeric leaf.
+    std::int64_t value{};
+};
+
+/// Stores one resolvable CodeView TPI node retained by the analyzer applicator.
+/// Unnamed pointer/array/procedure nodes are kept because named aliases and fields can refer to them by index.
+struct PdbTypeRecord {
+    /// Stable one-based TPI identity used by references from fields, aliases, and prototypes.
+    std::uint32_t type_index{};
+    /// Source spelling for named records, or an empty string for anonymous graph nodes.
+    std::string name;
+    /// Namespace portion of a qualified PDB name, excluding the final type identifier.
+    std::string namespace_name;
+    /// Semantic CodeView category such as `struct`, `enum`, `typedef`, `pointer`, or `procedure`.
     std::string kind;
+    /// Declared byte size when CodeView carries a fixed size; zero means incomplete or target-dependent.
     std::uint32_t size{};
-    std::vector<std::pair<std::string, std::string>> fields;
+    /// Referenced type for aliases, modifiers, pointers, arrays, and bit-fields.
+    std::uint32_t element_type_index{};
+    /// Number of elements for array nodes when its dimension is known.
+    std::uint32_t element_count{};
+    /// Return type index for ordinary or member-function prototype records.
+    std::uint32_t return_type_index{};
+    /// Containing class type index for LF_MFUNCTION records.
+    std::uint32_t class_type_index{};
+    /// Ordered explicit parameter type indices; the hidden member receiver is recorded separately.
+    std::vector<std::uint32_t> parameter_type_indices;
+    /// Ordered instance members, base-class edges, and static members of named aggregates.
+    std::vector<PdbTypeFieldRecord> fields;
+    /// Ordered enumerators for named enumeration declarations.
+    std::vector<PdbTypeEnumValueRecord> enum_values;
+    /// Source calling-convention spelling retained from CodeView procedure metadata.
+    std::string calling_convention;
+    /// Bit width and position for a standalone LF_BITFIELD node.
+    std::uint32_t bit_size{};
+    /// Bit position for a standalone LF_BITFIELD node.
+    std::uint32_t bit_offset{};
+    /// True when CodeView marks the declaration as a forward reference.
+    bool forward_reference{};
+    /// True when CodeView marks a composite as explicitly packed, which constrains its ABI alignment to one byte.
+    bool packed{};
+    /// True when CodeView marks the composite itself as nested in another type.
+    bool nested{};
+    /// True when a procedure's final argument-list entry is the variadic sentinel.
+    bool variadic{};
+    /// True for LF_MFUNCTION records whose first logical parameter is the implicit receiver.
+    bool member_function{};
 };
 
 /// Represents one analysis bookmark retained in the observable state.
