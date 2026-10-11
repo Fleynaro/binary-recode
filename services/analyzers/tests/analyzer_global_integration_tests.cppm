@@ -309,12 +309,18 @@ struct AnalysisFingerprint {
     return false;
 }
 
-/// Runs every registered analyzer together and verifies interactions among its artifacts.
+/// Loads the aggregate PE, enables the full analyzer profile, and verifies its cross-analyzer artifacts.
+/// Captured stage snapshots must identify real running/completed work, while a throwing observer on re-analysis must
+/// be isolated so the same artifact fingerprint remains stable.
 TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable) {
     auto context = load_integration_fixture();
     configure_complete_pipeline(context);
     AutoAnalysisManager manager(context);
     manager.register_builtin_analyzers();
+    std::vector<AnalysisProgressSnapshot> progress_snapshots;
+    manager.set_progress_handler([&](const AnalysisProgressSnapshot& progress) {
+        progress_snapshots.push_back(progress);
+    });
 
     ASSERT_EQ(manager.registry().analyzers().size(), 34U);
     const auto first = manager.analyze();
@@ -323,6 +329,17 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
         [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
     EXPECT_TRUE(first.errors.empty());
     EXPECT_FALSE(first.executed_analyzers.empty());
+    ASSERT_FALSE(progress_snapshots.empty());
+    EXPECT_EQ(progress_snapshots.front().stage, "analyzer_pipeline");
+    EXPECT_EQ(progress_snapshots.back().phase, AnalysisProgressPhase::finalizing);
+    EXPECT_TRUE(std::ranges::any_of(progress_snapshots, [](const AnalysisProgressSnapshot& progress) {
+        return progress.active_analyzer_id.has_value() && progress.phase == AnalysisProgressPhase::running;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(progress_snapshots, [](const AnalysisProgressSnapshot& progress) {
+        return std::ranges::any_of(progress.analyzers, [](const AnalyzerProgressEntry& analyzer) {
+            return analyzer.state == AnalyzerProgressState::completed;
+        });
+    }));
     for (const auto& analyzer : manager.registry().analyzers()) {
         const auto& name = analyzer->descriptor().name;
         EXPECT_TRUE(std::find(first.executed_analyzers.begin(), first.executed_analyzers.end(), name) !=
@@ -420,6 +437,10 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
                             [](const auto& item) { return item.second.no_return; }));
 
     const auto before_repeat = fingerprint(context);
+    // The manager must isolate observer errors so a disposed progress surface cannot interrupt a re-analysis.
+    manager.set_progress_handler([](const AnalysisProgressSnapshot&) {
+        throw std::runtime_error("progress observer is unavailable");
+    });
     const auto repeated = manager.re_analyze_all();
     ASSERT_TRUE(repeated.completed) << std::accumulate(
         repeated.errors.begin(), repeated.errors.end(), std::string{},

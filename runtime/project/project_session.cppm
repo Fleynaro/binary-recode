@@ -5676,14 +5676,24 @@ public:
         return analyze_impl(std::move(options));
     }
 
+    /// Runs the selected analyzer profile while forwarding best-effort progress to its RPC owner.
+    /// @param options Effective native analyzer settings selected by the caller.
+    /// @param progress_handler Callback for bounded analyzer and project-publication snapshots.
+    [[nodiscard]] core::Result<AnalysisSummary>
+    analyze(legacy::AnalysisOptions options, legacy::AnalysisProgressHandler progress_handler) {
+        return analyze_impl(std::move(options), std::nullopt, true, std::move(progress_handler));
+    }
+
     /// Runs the project analysis lifecycle and commits the selected analyzer results.
     /// @param selected_options Optional compatibility-profile settings selected by the caller.
     /// @param trigger_batch Optional new-event batch for native-only incremental scheduling.
     /// @param include_legacy_profile Whether this run also executes compatibility analyzers.
+    /// @param progress_handler Best-effort observer for manual RPC analysis progress.
     [[nodiscard]] core::Result<AnalysisSummary>
     analyze_impl(std::optional<legacy::AnalysisOptions> selected_options,
                  std::optional<core::events::EventBatch> trigger_batch = std::nullopt,
-                 bool include_legacy_profile = true) {
+                 bool include_legacy_profile = true,
+                 legacy::AnalysisProgressHandler progress_handler = {}) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.analysis", operation_id, telemetry::SpanKind::internal, "analysis"};
@@ -5741,7 +5751,8 @@ public:
             result = project_analysis::AnalysisCoordinator::run(
                 config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
                 std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
-                commit_callback, publish_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation);
+                commit_callback, publish_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
+                std::move(progress_handler));
         } catch (const std::exception& error) {
             if (!lock.owns_lock())
                 lock.lock();

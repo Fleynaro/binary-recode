@@ -293,6 +293,12 @@ public:
         register_builtin_analyzers_impl(*this);
     }
 
+    /// Installs a best-effort observer for scheduler stage snapshots.
+    /// @param handler Callback that receives small lifecycle snapshots; an empty handler disables progress reporting.
+    void set_progress_handler(AnalysisProgressHandler handler) {
+        progress_handler_ = std::move(handler);
+    }
+
     /// Requests cancellation of the current or next run.
     void cancel() noexcept {
         cancellation_.cancel();
@@ -452,6 +458,59 @@ public:
             cancellation_.reset();
             return result;
         }
+        std::vector<AnalyzerProgressEntry> analyzer_progress;
+        analyzer_progress.reserve(registry_.analyzers().size());
+        std::size_t enabled_analyzer_count{};
+        for (const auto& analyzer : registry_.analyzers()) {
+            const auto name = analyzer->descriptor().name;
+            const bool enabled = analyzer_enabled(context_.options(), name).value_or(true);
+            analyzer_progress.push_back(AnalyzerProgressEntry{
+                .id = name,
+                .name = name,
+                .state = enabled ? AnalyzerProgressState::pending : AnalyzerProgressState::disabled,
+            });
+            enabled_analyzer_count += enabled ? 1U : 0U;
+        }
+        std::set<std::string> completed_analyzers;
+        std::optional<std::string> last_completed_analyzer;
+        bool progress_observer_available = static_cast<bool>(progress_handler_);
+        const auto publish_progress =
+            [&](AnalysisProgressPhase phase, std::string stage, std::string message,
+                std::optional<std::string> active_analyzer = std::nullopt) {
+                if (!progress_observer_available)
+                    return;
+                const AnalysisProgressSnapshot snapshot{
+                    .phase = phase,
+                    .stage = std::move(stage),
+                    .message = std::move(message),
+                    .analyzers = analyzer_progress,
+                    .active_analyzer_id = std::move(active_analyzer),
+                    .last_completed_analyzer_id = last_completed_analyzer,
+                    .completed_analyzer_count = completed_analyzers.size(),
+                    .total_analyzer_count = enabled_analyzer_count,
+                };
+                try {
+                    progress_handler_(snapshot);
+                } catch (const std::exception&) {
+                    // A UI or transport observer must never turn a valid analyzer run into a failed analysis.
+                    progress_observer_available = false;
+                    telemetry::log(
+                        telemetry::Severity::warning, "analyzer",
+                        "Analysis progress observer failed; continuing without further updates",
+                        std::array{telemetry::Field{"recode.analysis.progress_observer_status",
+                                                   std::string{"disabled_after_exception"}}});
+                } catch (...) {
+                    // Treat non-standard observer failures the same way because there is no safe recovery contract.
+                    progress_observer_available = false;
+                    telemetry::log(
+                        telemetry::Severity::warning, "analyzer",
+                        "Analysis progress observer failed; continuing without further updates",
+                        std::array{telemetry::Field{"recode.analysis.progress_observer_status",
+                                                   std::string{"disabled_after_unknown_exception"}}});
+                }
+            };
+        publish_progress(AnalysisProgressPhase::running, "analyzer_pipeline",
+                         "The analyzer pipeline is ready to process the executable");
         if (context_.options().seed_provider_functions) {
             context_.seed_provider_functions();
         }
@@ -522,6 +581,17 @@ public:
             scheduled.erase(task.index);
             auto events = std::move(pending[task.index]);
             pending.erase(task.index);
+            const auto progress_entry = std::ranges::find(analyzer_progress, task.name,
+                                                          &AnalyzerProgressEntry::id);
+            if (progress_entry != analyzer_progress.end()) {
+                ++progress_entry->invocation_count;
+                if (progress_entry->state != AnalyzerProgressState::disabled) {
+                    progress_entry->state = AnalyzerProgressState::running;
+                    progress_entry->detail.clear();
+                    publish_progress(AnalysisProgressPhase::running, "running_analyzers",
+                                     "Running " + task.name, task.name);
+                }
+            }
             telemetry::Span analyzer_span{"analysis.legacy_analyzer", telemetry::current_operation_id(),
                                           telemetry::SpanKind::internal, "analyzer"};
             analyzer_span.attribute("recode.analysis.analyzer_id", task.name);
@@ -625,6 +695,12 @@ public:
                     registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
                 }
                 result.executed_analyzers.push_back(task.name);
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
+                    progress_entry->state = AnalyzerProgressState::completed;
+                    completed_analyzers.insert(task.name);
+                    last_completed_analyzer = task.name;
+                }
                 analyzer_span.attribute("recode.analysis.added_event_count", static_cast<std::int64_t>(added.size()));
                 analyzer_span.attribute("recode.analysis.removed_event_count",
                                         static_cast<std::int64_t>(removed.size()));
@@ -675,6 +751,12 @@ public:
                 analyzer_span.attribute("recode.analysis.state_changed", changed);
                 analyzer_span.attribute("recode.analysis.cancelled", cancellation_.is_cancelled());
                 analyzer_span.result(cancellation_.is_cancelled() ? "cancelled" : changed ? "ok_with_changes" : "no_state_changes");
+                // Disabled analyzers can still receive a no-op scheduler callback, but that must not look like work.
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state == AnalyzerProgressState::completed) {
+                    publish_progress(AnalysisProgressPhase::running, "running_analyzers",
+                                     "Completed " + task.name);
+                }
                 if (changed) {
                     telemetry::log(telemetry::Severity::info, "analyzer", "Legacy analyzer completed with changes",
                                    std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
@@ -685,19 +767,31 @@ public:
                                               telemetry::Field{"recode.analysis.result", std::string{"no_state_changes"}}});
                 }
             } catch (const std::exception& error) {
+                if (progress_entry != analyzer_progress.end()) {
+                    progress_entry->state = AnalyzerProgressState::failed;
+                    progress_entry->detail = "Analyzer failed; see the analysis error details.";
+                }
                 analyzer_span.fail("Legacy analyzer threw an exception");
                 analyzer_span.exception("std.exception", "Analyzer exception details are omitted from telemetry");
                 telemetry::log(telemetry::Severity::error, "analyzer", "Legacy analyzer failed",
                                std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
                                           telemetry::Field{"recode.analysis.exception_category", std::string{"std.exception"}}});
                 result.errors.push_back(task.name + ": " + error.what());
+                publish_progress(AnalysisProgressPhase::running, "running_analyzers",
+                                 "Failed " + task.name);
             } catch (...) {
+                if (progress_entry != analyzer_progress.end()) {
+                    progress_entry->state = AnalyzerProgressState::failed;
+                    progress_entry->detail = "Analyzer failed; see the analysis error details.";
+                }
                 analyzer_span.fail("Legacy analyzer failed with an unknown exception");
                 analyzer_span.exception("unknown", "Unknown exception details are omitted from telemetry");
                 telemetry::log(telemetry::Severity::error, "analyzer", "Legacy analyzer failed with an unknown exception",
                                std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
                                           telemetry::Field{"recode.analysis.exception_category", std::string{"unknown"}}});
                 result.errors.push_back(task.name + ": unknown exception");
+                publish_progress(AnalysisProgressPhase::running, "running_analyzers",
+                                 "Failed " + task.name);
             }
             context_.active_analyzer_name_.clear();
             dispatch(std::exchange(context_.pending_events_, std::vector<AnalysisEvent>{}));
@@ -713,11 +807,27 @@ public:
             }
             context_.pending_events_.clear();
         }
+        for (auto& analyzer : analyzer_progress) {
+            if (analyzer.state != AnalyzerProgressState::pending)
+                continue;
+            analyzer.state = AnalyzerProgressState::skipped;
+            analyzer.detail = result.cancelled ? "Not started because analysis was cancelled."
+                                               : "No matching events reached this analyzer.";
+        }
+        publish_progress(AnalysisProgressPhase::finalizing, "finalizing_analyzers",
+                         "Finishing analyzer lifecycle callbacks");
         result.completed = !result.cancelled && result.errors.empty();
         for (const auto& analyzer : registry_.analyzers()) {
             try {
                 analyzer->analysis_ended(context_, result.cancelled);
             } catch (const std::exception& error) {
+                if (const auto progress_entry =
+                        std::ranges::find(analyzer_progress, analyzer->descriptor().name,
+                                          &AnalyzerProgressEntry::id);
+                    progress_entry != analyzer_progress.end()) {
+                    progress_entry->state = AnalyzerProgressState::failed;
+                    progress_entry->detail = "Analyzer finalization failed; see the analysis error details.";
+                }
                 result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: " + error.what());
                 result.completed = false;
                 telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
@@ -726,6 +836,13 @@ public:
                                           telemetry::Field{"recode.analysis.exception_category",
                                                            std::string{"std.exception"}}});
             } catch (...) {
+                if (const auto progress_entry =
+                        std::ranges::find(analyzer_progress, analyzer->descriptor().name,
+                                          &AnalyzerProgressEntry::id);
+                    progress_entry != analyzer_progress.end()) {
+                    progress_entry->state = AnalyzerProgressState::failed;
+                    progress_entry->detail = "Analyzer finalization failed; see the analysis error details.";
+                }
                 result.errors.push_back(analyzer->descriptor().name + ": analysis-ended: unknown exception");
                 result.completed = false;
                 telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
@@ -735,6 +852,8 @@ public:
                                                            std::string{"unknown"}}});
             }
         }
+        publish_progress(AnalysisProgressPhase::finalizing, "analyzer_results_ready",
+                         "Analyzer stages are complete; collecting their results");
         cancellation_.reset();
         analysis_span.attribute("recode.analysis.analyzer_count",
                                 static_cast<std::int64_t>(result.executed_analyzers.size()));
@@ -867,6 +986,8 @@ private:
     AnalysisContext& context_;
     AnalyzerRegistry registry_;
     CancellationToken cancellation_;
+    /// Observer retained for one manager lifetime and invoked only at aggregate analyzer lifecycle boundaries.
+    AnalysisProgressHandler progress_handler_;
 };
 
 } // namespace recode::analyzer

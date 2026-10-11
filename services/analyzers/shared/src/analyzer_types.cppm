@@ -520,4 +520,69 @@ struct AnalysisResult {
     std::vector<std::string> executed_analyzers;
 };
 
+/// Identifies the coarse native lifecycle stage represented by a progress snapshot.
+enum class AnalysisProgressPhase : std::uint8_t {
+    /// Inputs are being loaded or validated before analyzer dispatch.
+    preparing,
+    /// The event-driven analyzer scheduler is dispatching work.
+    running,
+    /// Analyzer dispatch ended and the adapter is collecting or publishing its results.
+    finalizing,
+    /// The enclosing analysis operation ended with a validation, analyzer, or publication error.
+    failed
+};
+
+/// Describes the latest known state of one registered analyzer implementation.
+enum class AnalyzerProgressState : std::uint8_t {
+    /// The enabled analyzer has not yet received a scheduler event.
+    pending,
+    /// The analyzer is currently processing one scheduled event batch.
+    running,
+    /// At least one scheduled invocation completed without an error.
+    completed,
+    /// The pipeline ended before this enabled analyzer received an event.
+    skipped,
+    /// The user's effective options disable this analyzer.
+    disabled,
+    /// An invocation of this analyzer failed.
+    failed
+};
+
+/// Records one registered analyzer's user-visible progress without claiming internal work percentages.
+struct AnalyzerProgressEntry {
+    /// Stable native descriptor name used to correlate row updates within the analysis run.
+    std::string id;
+    /// Human-readable analyzer descriptor name shown in the progress ledger.
+    std::string name;
+    /// Latest lifecycle state of the analyzer row.
+    AnalyzerProgressState state{AnalyzerProgressState::pending};
+    /// Number of event batches dispatched to this analyzer so far.
+    std::size_t invocation_count{};
+    /// Optional bounded explanation for a skipped or failed stage.
+    std::string detail;
+};
+
+/// Carries one full, small scheduler snapshot from native analysis toward the RPC progress notification.
+struct AnalysisProgressSnapshot {
+    /// Coarse pipeline phase that frames the active stage message.
+    AnalysisProgressPhase phase{AnalysisProgressPhase::preparing};
+    /// Stable machine-readable identifier for the current coarse stage.
+    std::string stage;
+    /// Short user-facing description of the current work.
+    std::string message;
+    /// One row for each analyzer registered in the native legacy profile.
+    std::vector<AnalyzerProgressEntry> analyzers;
+    /// Stable analyzer ID for the currently running row, when dispatch is active.
+    std::optional<std::string> active_analyzer_id;
+    /// Stable analyzer ID whose most recent invocation completed successfully.
+    std::optional<std::string> last_completed_analyzer_id;
+    /// Number of distinct enabled analyzers that completed at least one invocation.
+    std::size_t completed_analyzer_count{};
+    /// Number of distinct analyzers enabled by the effective profile.
+    std::size_t total_analyzer_count{};
+};
+
+/// Receives best-effort analysis snapshots; observers must not control native analysis correctness.
+using AnalysisProgressHandler = std::function<void(const AnalysisProgressSnapshot&)>;
+
 } // namespace recode::analyzer

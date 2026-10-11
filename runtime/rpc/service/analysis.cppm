@@ -25,20 +25,70 @@ public:
         return analysis_catalog();
     }
 
-    /// Validates selected analyzer options, executes the native analysis callback, and maps its lifecycle response.
+    /// Validates selected analyzer options, streams native stage snapshots, and maps the final lifecycle response.
     /// @param params RPC parameters containing analyzer IDs and per-analyzer settings.
     /// @param project_open Whether the composition root currently owns an open native project.
     /// @param listing_version Stable presentation version included in the analysis identity.
-    /// @param run_analysis Callback that executes the validated native analyzer profile.
-    /// @return A completed analysis response with ordered start, progress, and completion events.
-    template <typename RunAnalysis>
+    /// @param run_analysis Callback that executes the validated native analyzer profile with a progress observer.
+    /// @param publish_progress Best-effort publisher for one standard JSON-RPC progress notification.
+    /// @return A completed analysis response with final states from the actual native analyzer pipeline.
+    template <typename RunAnalysis, typename PublishProgress>
     [[nodiscard]] static JsonValue start(const JsonValue& params, bool project_open, std::uint64_t listing_version,
-                                         RunAnalysis&& run_analysis) {
+                                         RunAnalysis&& run_analysis, PublishProgress&& publish_progress) {
         telemetry::Span span{"rpc.analysis.start", telemetry::current_operation_id(), telemetry::SpanKind::server,
                              "analysis"};
         span.attribute("recode.project.open", project_open);
         span.attribute("recode.analysis.listing_version", static_cast<std::int64_t>(listing_version));
         std::string stage{"project_validation"};
+        std::optional<legacy::AnalysisProgressSnapshot> latest_progress;
+        bool progress_publisher_available = true;
+        std::int64_t notification_sequence{};
+        const auto emit_progress = [&](legacy::AnalysisProgressSnapshot progress) {
+            if (!progress_publisher_available)
+                return;
+            // Non-scheduler stages omit the ledger so each notification can reuse the last complete scheduler view.
+            if (progress.analyzers.empty() && latest_progress.has_value()) {
+                progress.analyzers = latest_progress->analyzers;
+                progress.active_analyzer_id = latest_progress->active_analyzer_id;
+                progress.last_completed_analyzer_id = latest_progress->last_completed_analyzer_id;
+                progress.completed_analyzer_count = latest_progress->completed_analyzer_count;
+                progress.total_analyzer_count = latest_progress->total_analyzer_count;
+            } else if (!progress.analyzers.empty()) {
+                latest_progress = progress;
+            }
+            ++notification_sequence;
+            try {
+                std::invoke(publish_progress, make_progress_notification(
+                                                  progress, telemetry::current_operation_id().value(),
+                                                  notification_sequence));
+            } catch (const std::exception&) {
+                // A disconnected UI observer cannot invalidate committed or in-flight analysis work.
+                progress_publisher_available = false;
+                telemetry::log(telemetry::Severity::warning, "rpc",
+                               "Analysis progress notification failed; continuing without further updates",
+                               std::array{telemetry::Field{"recode.analysis.progress_delivery",
+                                                          std::string{"disabled_after_exception"}}});
+            } catch (...) {
+                // Disable a publisher with an unknown failure rather than retrying an unsafe transport operation.
+                progress_publisher_available = false;
+                telemetry::log(telemetry::Severity::warning, "rpc",
+                               "Analysis progress notification failed; continuing without further updates",
+                               std::array{telemetry::Field{"recode.analysis.progress_delivery",
+                                                          std::string{"disabled_after_unknown_exception"}}});
+            }
+        };
+        const auto emit_phase = [&](legacy::AnalysisProgressPhase phase, std::string stage_id, std::string message) {
+            legacy::AnalysisProgressSnapshot progress{
+                .phase = phase,
+                .stage = std::move(stage_id),
+                .message = std::move(message),
+            };
+            emit_progress(std::move(progress));
+        };
+        std::vector<JsonValue> final_events;
+        legacy::AnalysisProgressHandler progress_handler = [&](const legacy::AnalysisProgressSnapshot& progress) {
+            emit_progress(progress);
+        };
         try {
             if (!project_open)
                 throw RpcError{-32001, "No project is open"};
@@ -46,33 +96,49 @@ public:
             stage = "option_validation";
             auto options = selected_analysis_options(params);
             span.attribute("recode.analysis.requested_analyzer_count", static_cast<std::int64_t>(ids->array().size()));
+            emit_phase(legacy::AnalysisProgressPhase::preparing, "validating_analysis_profile",
+                       "Validating the selected analysis profile");
             stage = "analysis_execution";
-            std::invoke(std::forward<RunAnalysis>(run_analysis), std::move(options));
-            stage = "response_mapping";
-            JsonValue::Array events;
-            for (const auto& id : ids->array()) {
-                events.push_back(
-                    object({{"analyzerId", id.string()}, {"phase", "started"}, {"message", "Started analyzer"}}));
-                events.push_back(object(
-                    {{"analyzerId", id.string()}, {"phase", "progress"}, {"message", "Committed analyzer results"}}));
-                events.push_back(
-                    object({{"analyzerId", id.string()}, {"phase", "completed"}, {"message", "Analyzer completed"}}));
+            if constexpr (std::is_invocable_v<RunAnalysis, legacy::AnalysisOptions,
+                                              legacy::AnalysisProgressHandler>) {
+                std::invoke(std::forward<RunAnalysis>(run_analysis), std::move(options), progress_handler);
+            } else {
+                std::invoke(std::forward<RunAnalysis>(run_analysis), std::move(options));
             }
-            span.attribute("recode.analysis.response_event_count", static_cast<std::int64_t>(events.size()));
+            stage = "response_mapping";
+            emit_phase(legacy::AnalysisProgressPhase::finalizing, "analysis_response_ready",
+                       "Analysis results are committed; preparing the final status");
+            if (latest_progress.has_value()) {
+                for (const auto& analyzer : latest_progress->analyzers) {
+                    const auto phase = progress_event_phase(analyzer.state);
+                    if (phase.empty())
+                        continue;
+                    final_events.push_back(object({{"analyzerId", analyzer.id},
+                                                   {"phase", std::string{phase}},
+                                                   {"message", progress_event_message(analyzer)}}));
+                }
+            }
+            span.attribute("recode.analysis.response_event_count", static_cast<std::int64_t>(final_events.size()));
             span.result("completed");
             return object({{"analysisId", "analysis." + std::to_string(listing_version)},
                            {"status", "completed"},
-                           {"events", std::move(events)}});
+                           {"events", std::move(final_events)}});
         } catch (const RpcError& error) {
+            emit_phase(legacy::AnalysisProgressPhase::failed, "analysis_failed",
+                       bounded_progress_error(error.what()));
             span.attribute("recode.analysis.failure_stage", stage);
             span.attribute("rpc.error.code", error.code());
             span.fail(error.what());
             throw;
         } catch (const std::exception& error) {
+            emit_phase(legacy::AnalysisProgressPhase::failed, "analysis_failed",
+                       bounded_progress_error(error.what()));
             span.attribute("recode.analysis.failure_stage", stage);
             span.exception("std.exception", error.what());
             throw;
         } catch (...) {
+            emit_phase(legacy::AnalysisProgressPhase::failed, "analysis_failed",
+                       "Analysis failed with an unexpected backend error");
             span.attribute("recode.analysis.failure_stage", stage);
             span.exception("unknown", "Analysis RPC failed with a non-standard exception");
             throw;
@@ -80,6 +146,112 @@ public:
     }
 
 private:
+    /// Maps the native analyzer lifecycle phase to its versioned JSON notification value.
+    /// @param phase Native phase from the project and analyzer lifecycle.
+    /// @return Stable lowercase value consumed by the frontend contract.
+    [[nodiscard]] static std::string_view progress_phase_name(legacy::AnalysisProgressPhase phase) noexcept {
+        switch (phase) {
+            case legacy::AnalysisProgressPhase::preparing: return "preparing";
+            case legacy::AnalysisProgressPhase::running: return "running";
+            case legacy::AnalysisProgressPhase::finalizing: return "finalizing";
+            case legacy::AnalysisProgressPhase::failed: return "failed";
+        }
+        return "finalizing";
+    }
+
+    /// Maps one native analyzer state to its versioned JSON notification value.
+    /// @param state Native lifecycle state for one registered analyzer.
+    /// @return Stable lowercase value consumed by the frontend contract.
+    [[nodiscard]] static std::string_view progress_state_name(legacy::AnalyzerProgressState state) noexcept {
+        switch (state) {
+            case legacy::AnalyzerProgressState::pending: return "pending";
+            case legacy::AnalyzerProgressState::running: return "running";
+            case legacy::AnalyzerProgressState::completed: return "completed";
+            case legacy::AnalyzerProgressState::skipped: return "skipped";
+            case legacy::AnalyzerProgressState::disabled: return "disabled";
+            case legacy::AnalyzerProgressState::failed: return "failed";
+        }
+        return "failed";
+    }
+
+    /// Maps one final native stage state to the backward-compatible analysis event phase.
+    /// @param state Final state retained for the analyzer row.
+    /// @return Final event phase, or an empty view for a row that is not terminal.
+    [[nodiscard]] static std::string_view progress_event_phase(legacy::AnalyzerProgressState state) noexcept {
+        switch (state) {
+            case legacy::AnalyzerProgressState::completed: return "completed";
+            case legacy::AnalyzerProgressState::skipped: return "skipped";
+            case legacy::AnalyzerProgressState::disabled: return "disabled";
+            case legacy::AnalyzerProgressState::failed: return "failed";
+            case legacy::AnalyzerProgressState::pending:
+            case legacy::AnalyzerProgressState::running: return {};
+        }
+        return {};
+    }
+
+    /// Explains one terminal analyzer row in the final analysis/start response.
+    /// @param analyzer Analyzer snapshot retained when the response is assembled.
+    /// @return Short stable outcome text suitable for event history.
+    [[nodiscard]] static std::string progress_event_message(const legacy::AnalyzerProgressEntry& analyzer) {
+        if (!analyzer.detail.empty())
+            return analyzer.detail;
+        switch (analyzer.state) {
+            case legacy::AnalyzerProgressState::completed: return "Analyzer completed";
+            case legacy::AnalyzerProgressState::skipped: return "No matching events reached this analyzer";
+            case legacy::AnalyzerProgressState::disabled: return "Analyzer is disabled by the selected profile";
+            case legacy::AnalyzerProgressState::failed: return "Analyzer failed; see the analysis diagnostic";
+            case legacy::AnalyzerProgressState::pending:
+            case legacy::AnalyzerProgressState::running: return "Analyzer did not reach a terminal state";
+        }
+        return "Analyzer did not reach a terminal state";
+    }
+
+    /// Builds the bounded JSON-RPC notification for one complete progress snapshot.
+    /// @param progress Native progress snapshot produced by the project pipeline.
+    /// @param operation_id Correlation identity shared with the analysis/start request.
+    /// @param sequence Monotonic notification number scoped to the request.
+    /// @return JSON parameters for the analysis/progress notification.
+    [[nodiscard]] static JsonValue make_progress_notification(const legacy::AnalysisProgressSnapshot& progress,
+                                                              std::string operation_id, std::int64_t sequence) {
+        JsonValue::Array analyzers;
+        analyzers.reserve(progress.analyzers.size());
+        for (const auto& analyzer : progress.analyzers) {
+            JsonValue::Object row{{"id", analyzer.id},
+                                  {"name", analyzer.name},
+                                  {"state", std::string{progress_state_name(analyzer.state)}},
+                                  {"invocationCount", static_cast<std::int64_t>(analyzer.invocation_count)}};
+            if (!analyzer.detail.empty())
+                row.emplace("detail", analyzer.detail);
+            analyzers.emplace_back(std::move(row));
+        }
+        JsonValue::Object notification{
+            {"operationId", std::move(operation_id)},
+            {"sequence", sequence},
+            {"phase", std::string{progress_phase_name(progress.phase)}},
+            {"stage", progress.stage},
+            {"message", progress.message},
+            {"analyzers", JsonValue{std::move(analyzers)}},
+            {"completedAnalyzerCount", static_cast<std::int64_t>(progress.completed_analyzer_count)},
+            {"totalAnalyzerCount", static_cast<std::int64_t>(progress.total_analyzer_count)},
+        };
+        if (progress.active_analyzer_id.has_value())
+            notification.emplace("activeAnalyzerId", *progress.active_analyzer_id);
+        if (progress.last_completed_analyzer_id.has_value())
+            notification.emplace("lastCompletedAnalyzerId", *progress.last_completed_analyzer_id);
+        return JsonValue{std::move(notification)};
+    }
+
+    /// Bounds and flattens an error before it is repeated in a progress notification.
+    /// @param message Backend diagnostic text associated with the failed operation.
+    /// @return Single-line message limited to 512 bytes.
+    [[nodiscard]] static std::string bounded_progress_error(std::string_view message) {
+        std::string bounded{message.substr(0U, 512U)};
+        for (auto& character : bounded)
+            if (character == '\r' || character == '\n')
+                character = ' ';
+        return bounded;
+    }
+
     /// Creates one setting descriptor for the analyzer configuration dialog.
     /// @param id Stable identity of the item to look up or change.
     /// @param label Human-readable analyzer setting label.

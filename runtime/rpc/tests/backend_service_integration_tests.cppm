@@ -1244,7 +1244,9 @@ protected:
     inline static std::uint32_t reopen_count_{};
 };
 
-/// Verifies native field evidence, guarded phi-origin rows, cross-DFG convergence, and explicit union layouts through RPC.
+/// Verifies streamed analysis progress alongside native field evidence and the resulting hypothesis RPC contracts.
+/// The test loads the no-PDB fixture, subscribes at the BackendService publisher boundary, and confirms live scheduler
+/// snapshots are sequenced from preparation through finalization before checking the projected analysis artifacts.
 TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFieldAndSupportsUserNomination) {
     const std::filesystem::path fixture{RECODE_RUNTIME_RPC_HYPOTHESIS_FIXTURE_PATH};
     ASSERT_TRUE(std::filesystem::is_regular_file(fixture)) << "The no-PDB hypothesis F01 fixture was not built";
@@ -1272,8 +1274,22 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
         analyzer_ids.emplace_back(analyzer.at("id").string());
     }
     ASSERT_FALSE(analyzer_ids.empty());
+    std::vector<JsonValue> progress_updates;
+    field_service.set_analysis_progress_publisher([&](JsonValue progress) {
+        progress_updates.push_back(std::move(progress));
+    });
     const auto analysis = field_service.handle("analysis/start", object({{"analyzerIds", JsonValue{analyzer_ids}}}));
     EXPECT_EQ(analysis.at("status").string(), "completed");
+    ASSERT_GE(progress_updates.size(), 4U);
+    EXPECT_EQ(progress_updates.front().at("phase").string(), "preparing");
+    EXPECT_EQ(progress_updates.back().at("phase").string(), "finalizing");
+    for (std::size_t index = 0U; index < progress_updates.size(); ++index) {
+        EXPECT_EQ(progress_updates[index].at("sequence").integer(), static_cast<std::int64_t>(index + 1U));
+    }
+    EXPECT_TRUE(std::ranges::any_of(progress_updates, [](const JsonValue& update) {
+        return update.at("phase").string() == "running" && !update.at("analyzers").array().empty() &&
+               update.at("totalAnalyzerCount").integer() > 0;
+    }));
 
     const auto workspace = field_service.handle("workspace/load", object({}));
     std::optional<std::string> field_function_id;
@@ -2799,8 +2815,15 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
         object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
                 {"settings", object({{"ascii-strings", object({{"minimumLength", std::int64_t{8}}})}})}}));
     ASSERT_EQ(selected_analysis.at("status").string(), "completed");
-    ASSERT_EQ(selected_analysis.at("events").array().size(), 3U);
-    EXPECT_EQ(selected_analysis.at("events").array().front().at("analyzerId").string(), "ascii-strings");
+    ASSERT_FALSE(selected_analysis.at("events").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
+        return event.at("analyzerId").string() == "ASCII Strings" &&
+               event.at("phase").string() == "completed";
+    }));
+    EXPECT_TRUE(std::ranges::all_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
+        const auto phase = event.at("phase").string();
+        return phase == "completed" || phase == "skipped" || phase == "disabled" || phase == "failed";
+    }));
     EXPECT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
 
     // Do not let this intentionally partial analyzer profile contaminate the shared full-analysis fixture.

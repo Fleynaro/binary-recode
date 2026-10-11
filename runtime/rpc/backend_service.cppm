@@ -571,6 +571,12 @@ public:
         debug_sessions_.set_event_publisher(std::move(publisher));
     }
 
+    /// Routes analysis snapshots to the JSON-RPC owner without coupling project services to a transport.
+    /// @param publisher Callback that writes one progress notification through the active RPC server.
+    void set_analysis_progress_publisher(std::function<void(JsonValue)> publisher) {
+        analysis_progress_publisher_ = std::move(publisher);
+    }
+
     /// Stops all core debugger threads while the RPC notification transport is still alive.
     void shutdown_debugger() noexcept {
         debug_sessions_.shutdown();
@@ -3426,18 +3432,22 @@ private:
 
     /// Runs the user-selected native analyzer profile after any load-triggered delta releases the single-run slot.
     /// @param options Options that configure how this operation runs.
+    /// @param progress_handler Observer for selected-profile analyzer and project-publication milestones.
     /// @throws RpcError when the automatic delta does not release the run slot within 30 seconds or the selected
     /// analyzer profile fails.
-    void run_native_analysis(legacy::AnalysisOptions options) {
+    void run_native_analysis(legacy::AnalysisOptions options,
+                             legacy::AnalysisProgressHandler progress_handler = {}) {
         // Project open schedules a native-only delta before the user's explicit analyzer selection can arrive.
-        run_native_analysis_impl(std::move(options), true);
+        run_native_analysis_impl(std::move(options), true, std::move(progress_handler));
     }
 
     /// Waits for a queued automatic delta when requested, and retries one stale revision without changing the profile.
     /// @param options Options that configure how this operation runs.
     /// @param wait_for_automatic_delta Whether a load-triggered native delta may finish before this selected profile.
+    /// @param progress_handler Observer forwarded to a manual selected-profile analysis run.
     /// @throws RpcError when analysis fails, or when an automatic delta does not release the run slot within 30 seconds.
-    void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options, bool wait_for_automatic_delta) {
+    void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options, bool wait_for_automatic_delta,
+                                  legacy::AnalysisProgressHandler progress_handler = {}) {
         if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         telemetry::Span span{"rpc.backend.native_analysis", telemetry::current_operation_id(),
@@ -3448,7 +3458,8 @@ private:
         bool automatic_delta_wait_logged{};
         for (;;) {
             ++attempt_count;
-            auto analyzed = options ? project_state_.facade->analyze(*options) : project_state_.facade->analyze();
+            auto analyzed = options ? project_state_.facade->analyze(*options, progress_handler)
+                                    : project_state_.facade->analyze();
             if (analyzed)
                 break;
 
@@ -3493,10 +3504,20 @@ private:
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
         return AnalysisRpcService::start(
             params, static_cast<bool>(project_state_.facade), listing_state_.listing_version,
-            [this](legacy::AnalysisOptions options) {
-                run_native_analysis(std::move(options));
+            [this](legacy::AnalysisOptions options, legacy::AnalysisProgressHandler progress_handler) {
+                run_native_analysis(std::move(options), progress_handler);
+                if (progress_handler)
+                    progress_handler(legacy::AnalysisProgressSnapshot{
+                        .phase = legacy::AnalysisProgressPhase::finalizing,
+                        .stage = "publishing_generated_source",
+                        .message = "Scheduling generated function source for the completed analysis",
+                    });
                 // Analysis acceptance unlocks lifted function files; opening a project alone must leave them deferred.
                 static_cast<void>(source_tree(true));
+            },
+            [this](JsonValue progress) {
+                if (analysis_progress_publisher_)
+                    analysis_progress_publisher_(std::move(progress));
             });
     }
     /// Finds a function by its stable projected ID.
@@ -6077,6 +6098,8 @@ private:
     std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases_;
     /// Service that owns ordered TTD trace replay for generated function snapshot tests.
     std::shared_ptr<core::contracts::ITraceTestSnapshotService> trace_test_snapshots_;
+    /// Transport callback for best-effort analysis lifecycle updates.
+    std::function<void(JsonValue)> analysis_progress_publisher_;
     /// Current project lifecycle and facade state.
     ProjectLifecycleState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.

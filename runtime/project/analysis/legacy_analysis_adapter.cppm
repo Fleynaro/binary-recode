@@ -222,13 +222,42 @@ public:
     /// @param expected_primary_sha256 Digest of the immutable PE image already loaded by the project session.
     /// @param expected_primary_byte_size Exact source-byte length of the PE image already loaded by the project session.
     /// @param expected_sla_fingerprint Exact compiled-SLA identity retained by the project's decoder runtime.
+    /// @param progress_handler Best-effort observer for input, analyzer, and result-preparation stages.
     /// @return Executed analyzer identities and promoted events, or a diagnostic when loading or execution fails.
     [[nodiscard]] static core::Result<LegacyAnalysisOutput>
     run(const ProjectConfig& config, std::optional<legacy::AnalysisOptions> selected_options,
         const core::CorrelationId& correlation, telemetry::Span& span,
         const core::contracts::IHypothesisQuery& hypothesis_view, bool hypothesis_body_authority,
         const core::contracts::AnalysisSnapshot& snapshot, std::string_view expected_primary_sha256,
-        std::uint64_t expected_primary_byte_size, std::string_view expected_sla_fingerprint) {
+        std::uint64_t expected_primary_byte_size, std::string_view expected_sla_fingerprint,
+        legacy::AnalysisProgressHandler progress_handler) {
+        bool progress_observer_available = static_cast<bool>(progress_handler);
+        const auto report_progress = [&](legacy::AnalysisProgressSnapshot progress) {
+            if (!progress_observer_available)
+                return;
+            try {
+                progress_handler(progress);
+            } catch (const std::exception&) {
+                // UI and transport observers are optional; a delivery error must not discard analyzer output.
+                progress_observer_available = false;
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Analysis progress observer failed; continuing without further updates",
+                               std::array{telemetry::Field{"recode.analysis.progress_observer_status",
+                                                          std::string{"disabled_after_exception"}}});
+            } catch (...) {
+                // Disable a broken observer after its first failure to avoid retrying an unknown callback contract.
+                progress_observer_available = false;
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Analysis progress observer failed; continuing without further updates",
+                               std::array{telemetry::Field{"recode.analysis.progress_observer_status",
+                                                          std::string{"disabled_after_unknown_exception"}}});
+            }
+        };
+        report_progress(legacy::AnalysisProgressSnapshot{
+            .phase = legacy::AnalysisProgressPhase::preparing,
+            .stage = "loading_binary",
+            .message = "Loading the executable and analysis inputs",
+        });
         auto legacy_image = pe::PeLoader::load_file(config.primary_artifact.locator);
         if (!legacy_image) {
             span.fail("Legacy analyzer profile could not load the PE image");
@@ -351,6 +380,11 @@ public:
                 return paths;
             }();
             if (!configured_external_paths.empty()) {
+                report_progress(legacy::AnalysisProgressSnapshot{
+                    .phase = legacy::AnalysisProgressPhase::preparing,
+                    .stage = "staging_external_inputs",
+                    .message = "Verifying and staging configured analyzer inputs",
+                });
                 auto staging = LegacyInputStaging::create(correlation);
                 if (!staging) {
                     span.fail(staging.error(), "legacy_external_input_staging");
@@ -395,7 +429,13 @@ public:
         }
         legacy::AutoAnalysisManager legacy_manager(legacy_context);
         legacy_manager.register_builtin_analyzers();
+        legacy_manager.set_progress_handler(report_progress);
         const auto legacy_result = legacy_manager.analyze();
+        report_progress(legacy::AnalysisProgressSnapshot{
+            .phase = legacy::AnalysisProgressPhase::finalizing,
+            .stage = "preparing_analysis_results",
+            .message = "Collecting analyzer output and preparing project updates",
+        });
         if (!legacy_result.completed || !legacy_result.errors.empty()) {
             span.fail("Legacy analyzer profile failed");
             telemetry::log(

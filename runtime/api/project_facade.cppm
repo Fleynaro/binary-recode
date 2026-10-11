@@ -42,6 +42,15 @@ public:
         return session_->analyze(std::move(options));
     }
 
+    /// Runs selected analysis with progress snapshots forwarded from the native scheduler.
+    /// @param options Analyzer settings selected by the caller.
+    /// @param progress_handler Callback that receives bounded lifecycle snapshots without owning project state.
+    [[nodiscard]] core::Result<project::AnalysisSummary>
+    analyze(recode::analyzer::AnalysisOptions options,
+            recode::analyzer::AnalysisProgressHandler progress_handler) {
+        return session_->analyze(std::move(options), std::move(progress_handler));
+    }
+
     /// Returns a current lifecycle snapshot.
     [[nodiscard]] project::ProjectState state() const {
         return session_->state();
