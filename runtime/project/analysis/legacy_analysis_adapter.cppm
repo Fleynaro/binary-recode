@@ -210,6 +210,8 @@ struct LegacyImportedPdbTypes final {
     std::map<std::string, core::DataTypeDescriptor> descriptors;
     /// Generated per-type headers and ordered IDs for declarations that can be emitted as C++.
     std::vector<core::DataTypeFileBinding> file_bindings;
+    /// Canonical type IDs for raw TPI indexes used by imported procedure return and parameter declarations.
+    std::map<std::uint32_t, std::string> type_ids_by_index;
     /// Number of type graph nodes that could not be represented without guessing.
     std::size_t skipped_type_count{};
 };
@@ -485,9 +487,21 @@ public:
             std::size_t imported_signature_count{};
             std::size_t unsupported_signature_count{};
             std::set<std::string> emitted_signature_type_ids;
+            std::vector<std::uint32_t> pdb_signature_type_indices;
+            for (const auto& [entry, legacy_function] : legacy_context.functions()) {
+                static_cast<void>(entry);
+                if (legacy_function.signature_committed &&
+                    legacy_function.signature_source == legacy::SymbolSource::imported &&
+                    legacy_function.pdb_signature_type_index)
+                    pdb_signature_type_indices.push_back(*legacy_function.pdb_signature_type_index);
+            }
+            std::ranges::sort(pdb_signature_type_indices);
+            pdb_signature_type_indices.erase(
+                std::unique(pdb_signature_type_indices.begin(), pdb_signature_type_indices.end()),
+                pdb_signature_type_indices.end());
             auto pdb_type_graph = import_pdb_type_graph(
                 legacy_context.pdb_types(), signature_types,
-                snapshot.architecture ? snapshot.architecture->pointer_size : 0U);
+                snapshot.architecture ? snapshot.architecture->pointer_size : 0U, pdb_signature_type_indices);
             span.attribute("recode.analysis.pdb_type_graph_node_count",
                            static_cast<std::int64_t>(legacy_context.pdb_types().size()));
             span.attribute("recode.analysis.pdb_imported_type_count",
@@ -553,24 +567,31 @@ public:
                     current_function->signature->source == "user") {
                     // A trusted PDB may refine analyzer output, but it must not replace an explicit user prototype.
                     function.signature = current_function->signature;
-                } else if (auto imported_signature = import_pdb_signature(
-                               legacy_function, signature_types, snapshot.architecture
-                                                    ? snapshot.architecture->pointer_size
-                                                    : 0U,
-                               snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{})) {
-                    function.signature = imported_signature->signature;
-                    for (auto& [type_id, type] : imported_signature->synthesized_types) {
-                        const auto [known, inserted] = signature_types.try_emplace(type_id, std::move(type));
-                        static_cast<void>(known);
-                        if (inserted && emitted_signature_type_ids.insert(type_id).second)
-                            promoted_mutations.push_back(
-                                core::events::type_state_changed(config.id, signature_types.at(type_id), correlation));
+                } else {
+                    auto imported_signature = import_pdb_signature_by_type_index(
+                        legacy_function, legacy_context.pdb_types(), pdb_type_graph.type_ids_by_index,
+                        snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{});
+                    if (!imported_signature)
+                        imported_signature = import_pdb_signature(
+                            legacy_function, signature_types,
+                            snapshot.architecture ? snapshot.architecture->pointer_size : 0U,
+                            snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{});
+                    if (imported_signature) {
+                        function.signature = imported_signature->signature;
+                        for (auto& [type_id, type] : imported_signature->synthesized_types) {
+                            const auto [known, inserted] = signature_types.try_emplace(type_id, std::move(type));
+                            static_cast<void>(known);
+                            if (inserted && emitted_signature_type_ids.insert(type_id).second)
+                                promoted_mutations.push_back(core::events::type_state_changed(
+                                    config.id, signature_types.at(type_id), correlation));
+                        }
+                        ++imported_signature_count;
+                    } else if (legacy_function.signature_committed &&
+                               legacy_function.signature_source == legacy::SymbolSource::imported) {
+                        // Do not publish a partial prototype when either exact TPI references or safe text conversion
+                        // cannot represent every part of the accepted PDB signature.
+                        ++unsupported_signature_count;
                     }
-                    ++imported_signature_count;
-                } else if (legacy_function.signature_committed &&
-                           legacy_function.signature_source == legacy::SymbolSource::imported) {
-                    // Do not publish a partial prototype when one of its PDB spellings cannot be represented safely.
-                    ++unsupported_signature_count;
                 }
                 for (const auto& range : legacy_function.body_ranges)
                     function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, range.start},
@@ -725,6 +746,56 @@ public:
                                     unique_legacy_analyzers.size()};
     }
 
+    /// Converts a committed imported prototype using its exact CodeView child type indexes.
+    /// @param function Legacy function snapshot with the procedure type index attached by the PDB analyzer.
+    /// @param records Indexed PDB nodes that define the procedure return and ordered argument types.
+    /// @param type_ids_by_index Canonical type IDs materialized for this procedure's referenced type indexes.
+    /// @param compiler_spec_id Target compiler-spec identity retained with the calling convention.
+    /// @return Canonical function signature, or no value when the PDB graph is incomplete or not an ordinary
+    /// procedure; member functions fall through to the spelling-based path to preserve constructor return handling.
+    [[nodiscard]] static std::optional<LegacyImportedSignature>
+    import_pdb_signature_by_type_index(const legacy::Function& function,
+                                       std::span<const legacy::PdbTypeRecord> records,
+                                       const std::map<std::uint32_t, std::string>& type_ids_by_index,
+                                       const std::string& compiler_spec_id) {
+        if (!function.signature_committed || function.signature_source != legacy::SymbolSource::imported ||
+            !function.pdb_signature_type_index || function.calling_convention.empty())
+            return std::nullopt;
+        const auto procedure = std::ranges::find_if(records, [&](const legacy::PdbTypeRecord& record) {
+            return record.type_index == *function.pdb_signature_type_index;
+        });
+        if (procedure == records.end() || procedure->kind != "procedure" || procedure->member_function ||
+            procedure->return_type_index == 0U || procedure->parameter_type_indices.size() != function.parameters.size())
+            return std::nullopt;
+        const auto return_type = type_ids_by_index.find(procedure->return_type_index);
+        if (return_type == type_ids_by_index.end())
+            return std::nullopt;
+
+        LegacyImportedSignature imported;
+        imported.signature.return_type = core::DataTypeId{return_type->second};
+        imported.signature.calling_convention =
+            core::CallingConvention{function.calling_convention, compiler_spec_id};
+        imported.signature.variadic = procedure->variadic;
+        imported.signature.no_return = function.no_return;
+        imported.signature.source = "pdb";
+        imported.signature.parameters.reserve(procedure->parameter_type_indices.size());
+        for (std::size_t index = 0U; index < procedure->parameter_type_indices.size(); ++index) {
+            const auto type = type_ids_by_index.find(procedure->parameter_type_indices[index]);
+            if (type == type_ids_by_index.end())
+                return std::nullopt;
+            const auto& legacy_parameter = function.parameters[index];
+            imported.signature.parameters.push_back(core::FunctionParameter{
+                .name = legacy_parameter.name.empty() ? "param_" + std::to_string(index + 1U)
+                                                      : legacy_parameter.name,
+                .type = core::DataTypeId{type->second},
+                .ordinal = static_cast<std::uint32_t>(index),
+                .indirect = legacy_parameter.indirect,
+                .id = "pdb.parameter." + std::to_string(index),
+            });
+        }
+        return imported;
+    }
+
     /// Converts one committed imported legacy prototype into the canonical project signature model.
     /// @param function Legacy function snapshot whose signature source and ABI spellings were accepted by an importer.
     /// @param known_types Current canonical descriptors indexed by stable type ID and used without replacement.
@@ -778,28 +849,45 @@ public:
             spelling = trim(std::move(spelling));
             if (spelling.empty())
                 return std::nullopt;
-            // PDB spellings can place whitespace around stars; normalize pointer depth before scalar lookup.
+            // CodeView may qualify either side of a pointer (`const wchar_t* const`); remove qualifiers and
+            // declarator punctuation before looking up the underlying ABI type.
             std::size_t pointer_depth{};
-            while (!spelling.empty()) {
-                spelling = trim(std::move(spelling));
-                if (spelling.empty() || spelling.back() != '*')
-                    break;
-                ++pointer_depth;
-                spelling.pop_back();
+            std::string base_spelling;
+            std::size_t token_begin{};
+            // Qualifiers do not alter the value representation imported into the function ABI model.
+            const auto append_base_token = [&](std::string_view token) {
+                if (token.empty() || token == "const" || token == "volatile" || token == "restrict" ||
+                    token == "__restrict" || token == "__restrict__" || token == "__ptr64" ||
+                    token == "__unaligned" || token == "__w64" || token == "struct" || token == "class")
+                    return;
+                if (!base_spelling.empty())
+                    base_spelling.push_back(' ');
+                base_spelling.append(token);
+            };
+            // Extract the base token before each pointer/reference marker or whitespace boundary.
+            const auto flush_base_token = [&](std::size_t end) {
+                if (end > token_begin)
+                    append_base_token(std::string_view{spelling}.substr(token_begin, end - token_begin));
+            };
+            for (std::size_t index = 0; index <= spelling.size(); ++index) {
+                const char character = index == spelling.size() ? '\0' : spelling[index];
+                if (character == '*' || character == '&' || character == '\0' ||
+                    std::isspace(static_cast<unsigned char>(character))) {
+                    flush_base_token(index);
+                    if (character == '*' || character == '&') {
+                        ++pointer_depth;
+                        if (character == '&' && index + 1U < spelling.size() && spelling[index + 1U] == '&')
+                            ++index;
+                    }
+                    token_begin = index + 1U;
+                }
             }
-            spelling = trim(std::move(spelling));
-            for (const std::string_view qualifier : {"const ", "volatile "})
-                if (spelling.starts_with(qualifier))
-                    spelling.erase(0U, qualifier.size());
-            for (const std::string_view qualifier : {" const", " volatile"})
-                if (spelling.ends_with(qualifier))
-                    spelling.erase(spelling.size() - qualifier.size());
-            spelling = trim(std::move(spelling));
-            if (spelling.starts_with("struct "))
-                spelling.erase(0U, std::string_view{"struct "}.size());
-            if (spelling.starts_with("class "))
-                spelling.erase(0U, std::string_view{"class "}.size());
-            const auto base_spelling = trim(std::move(spelling));
+            const auto base_begin = base_spelling.find_first_not_of(" \t\r\n");
+            if (base_begin != std::string::npos)
+                base_spelling.erase(0U, base_begin);
+            const auto base_end = base_spelling.find_last_not_of(" \t\r\n");
+            if (base_end != std::string::npos)
+                base_spelling.erase(base_end + 1U);
             std::string normalized = base_spelling;
             for (char& character : normalized)
                 if (character >= 'A' && character <= 'Z')
@@ -812,6 +900,11 @@ public:
                     {"char", "type.int1"},
                     {"signed char", "type.int1"},
                     {"unsigned char", "type.uint1"},
+                    {"wchar_t", "type.pdb.wchar"},
+                    {"char16_t", "type.pdb.char16"},
+                    {"char32_t", "type.pdb.char32"},
+                    {"char8_t", "type.uint1"},
+                    {"hresult", "type.int4"},
                     {"bool", "type.pdb.bool"},
                     {"boolean", "type.pdb.bool"},
                     {"short", "type.int2"},
@@ -854,6 +947,15 @@ public:
                 else if (*primitive == "type.pdb.float8")
                     type_id = add_scalar_type(std::string{*primitive}, "double", core::DataTypeKind::floating_point,
                                               8U);
+                else if (*primitive == "type.pdb.wchar")
+                    type_id = add_scalar_type(std::string{*primitive}, "wchar_t",
+                                              core::DataTypeKind::unsigned_integer, 2U);
+                else if (*primitive == "type.pdb.char16")
+                    type_id = add_scalar_type(std::string{*primitive}, "char16_t",
+                                              core::DataTypeKind::unsigned_integer, 2U);
+                else if (*primitive == "type.pdb.char32")
+                    type_id = add_scalar_type(std::string{*primitive}, "char32_t",
+                                              core::DataTypeKind::unsigned_integer, 4U);
                 else if (find_type(*primitive))
                     type_id = core::DataTypeId{std::string{*primitive}};
             } else {
@@ -953,11 +1055,13 @@ public:
     /// @param records Indexed PDB type nodes, including named declarations and anonymous referenced wrappers.
     /// @param known_types Current project descriptors used to reuse canonical primitive identities.
     /// @param pointer_size Target architecture pointer width in bytes; zero leaves pointer nodes unsupported.
+    /// @param signature_type_indices Procedure indexes whose return and parameter type graph must be materialized.
     /// @return Imported descriptors and a generated header binding for source-compatible declarations.
     [[nodiscard]] static LegacyImportedPdbTypes
     import_pdb_type_graph(std::span<const legacy::PdbTypeRecord> records,
                           const std::map<std::string, core::DataTypeDescriptor>& known_types,
-                          std::uint32_t pointer_size) {
+                          std::uint32_t pointer_size,
+                          std::span<const std::uint32_t> signature_type_indices = {}) {
         constexpr std::string_view pdb_header_id{"type-file.pdb-universal"};
         LegacyImportedPdbTypes result;
 
@@ -1102,7 +1206,11 @@ public:
             core::DataTypeKind kind = core::DataTypeKind::unknown;
             std::uint32_t size{};
             bool signed_value{};
-            switch (index) {
+            constexpr std::uint32_t simple_kind_mask = 0x00FFU;
+            constexpr std::uint32_t simple_mode_mask = 0x0700U;
+            const auto simple_kind = index & simple_kind_mask;
+            const auto simple_mode = index & simple_mode_mask;
+            switch (simple_kind) {
                 case 0x0003U:
                     id = "type.void";
                     name = "void_t";
@@ -1119,6 +1227,7 @@ public:
                     break;
                 case 0x0020U:
                 case 0x0069U:
+                case 0x007CU:
                     id = "type.uint1";
                     name = "uint1";
                     kind = core::DataTypeKind::unsigned_integer;
@@ -1139,8 +1248,21 @@ public:
                     kind = core::DataTypeKind::unsigned_integer;
                     size = 2U;
                     break;
+                case 0x0071U:
+                    id = "type.pdb.wchar";
+                    name = "wchar_t";
+                    kind = core::DataTypeKind::unsigned_integer;
+                    size = 2U;
+                    break;
+                case 0x007AU:
+                    id = "type.pdb.char16";
+                    name = "char16_t";
+                    kind = core::DataTypeKind::unsigned_integer;
+                    size = 2U;
+                    break;
                 case 0x0074U:
                 case 0x0012U:
+                case 0x0008U:
                     id = "type.int4";
                     name = "int4";
                     kind = core::DataTypeKind::signed_integer;
@@ -1151,6 +1273,12 @@ public:
                 case 0x0022U:
                     id = "type.uint4";
                     name = "uint4";
+                    kind = core::DataTypeKind::unsigned_integer;
+                    size = 4U;
+                    break;
+                case 0x007BU:
+                    id = "type.pdb.char32";
+                    name = "char32_t";
                     kind = core::DataTypeKind::unsigned_integer;
                     size = 4U;
                     break;
@@ -1168,12 +1296,6 @@ public:
                     name = "uint8";
                     kind = core::DataTypeKind::unsigned_integer;
                     size = 8U;
-                    break;
-                case 0x0071U:
-                    id = "type.uint2";
-                    name = "uint2";
-                    kind = core::DataTypeKind::unsigned_integer;
-                    size = 2U;
                     break;
                 case 0x0030U:
                     id = "type.pdb.bool";
@@ -1196,7 +1318,50 @@ public:
                 default:
                     return std::nullopt;
             }
-            return add_primitive(std::move(id), std::move(name), kind, size, signed_value);
+            const auto scalar_id = add_primitive(std::move(id), std::move(name), kind, size, signed_value);
+            if (simple_mode == 0U)
+                return scalar_id;
+
+            // Simple CodeView pointers encode their target type and pointer mode in one index instead of an LF_POINTER
+            // record; model only pointer widths compatible with this PE so signatures retain exact storage size.
+            std::uint32_t encoded_pointer_size{};
+            switch (simple_mode) {
+                case 0x0100U:
+                    encoded_pointer_size = pointer_size;
+                    break;
+                case 0x0200U:
+                case 0x0300U:
+                case 0x0400U:
+                    encoded_pointer_size = 4U;
+                    break;
+                case 0x0500U:
+                    encoded_pointer_size = 6U;
+                    break;
+                case 0x0600U:
+                    encoded_pointer_size = 8U;
+                    break;
+                case 0x0700U:
+                    encoded_pointer_size = 16U;
+                    break;
+                default:
+                    return std::nullopt;
+            }
+            if (pointer_size == 0U || encoded_pointer_size != pointer_size)
+                return std::nullopt;
+            const auto pointer_id = "type.pdb.simple_pointer." + std::to_string(index);
+            if (!known_types.contains(pointer_id) && !result.descriptors.contains(pointer_id)) {
+                core::DataTypeDescriptor pointer;
+                pointer.id = pointer_id;
+                pointer.name = "PdbSimplePointer";
+                pointer.kind = core::DataTypeKind::pointer;
+                pointer.size = encoded_pointer_size;
+                pointer.alignment = encoded_pointer_size;
+                pointer.element_type = scalar_id;
+                pointer.source_priority = 3;
+                pointer.source_archive = "PDB Universal";
+                result.descriptors.emplace(pointer.id, std::move(pointer));
+            }
+            return pointer_id;
         };
         std::function<std::optional<std::string>(std::uint32_t)> ensure_type;
         ensure_type = [&](std::uint32_t index) -> std::optional<std::string> {
@@ -1441,6 +1606,20 @@ public:
                 continue;
             if (!ensure_type(record.type_index))
                 ++result.skipped_type_count;
+        }
+        for (const auto signature_index : signature_type_indices) {
+            const auto procedure = by_index.find(signature_index);
+            if (procedure == by_index.end() || procedure->second->kind != "procedure")
+                continue;
+            const auto remember_signature_type = [&](std::uint32_t type_index) {
+                if (const auto type_id = ensure_type(type_index))
+                    result.type_ids_by_index.insert_or_assign(type_index, *type_id);
+            };
+            // Materialize only signature-reachable graph nodes; unrelated anonymous PDB nodes must not flood project
+            // types, while each accepted argument keeps its original CodeView identity through promotion.
+            remember_signature_type(procedure->second->return_type_index);
+            for (const auto parameter_type_index : procedure->second->parameter_type_indices)
+                remember_signature_type(parameter_type_index);
         }
         std::map<std::string, core::DataTypeFileBinding> file_bindings;
         for (const auto& [type_id, type] : result.descriptors) {

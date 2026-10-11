@@ -215,6 +215,8 @@ struct Function {
     bool signature_committed{};
     bool parameter_id_complete{};
     bool switch_recovered{};
+    /// CodeView TPI index that supplied this imported prototype; retained until project promotion resolves exact IDs.
+    std::optional<std::uint32_t> pdb_signature_type_index;
     /// Compiler-spec call-fixup name attached to this function, when one was resolved.
     std::optional<std::string> call_fixup_name;
     /// Whether the attached call-fixup's p-code continues at the caller's fall-through address.

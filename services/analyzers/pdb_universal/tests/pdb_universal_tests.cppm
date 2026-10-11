@@ -272,10 +272,10 @@ TEST(PdbUniversal, ParsesImportedCrtWrapperProcedureAbi) {
         std::size_t parameter_count;
     };
     constexpr std::array<ExpectedWrapperSignature, 3> wrappers{{
-        {"__acrt_FlsGetValue", "void *", {"unsigned __int64", {}, {}}, 1U},
-        {"__acrt_FlsSetValue", "int", {"unsigned __int64", "void *", {}}, 2U},
+        {"__acrt_FlsGetValue", "void *", {"unsigned long", {}, {}}, 1U},
+        {"__acrt_FlsSetValue", "int", {"unsigned long", "void *", {}}, 2U},
         {"__acrt_InitializeCriticalSectionEx", "int",
-         {"_RTL_CRITICAL_SECTION *", "unsigned __int64", "unsigned __int64"}, 3U},
+         {"_RTL_CRITICAL_SECTION *", "unsigned long", "unsigned long"}, 3U},
     }};
     for (const auto& expected : wrappers) {
         const auto symbol = std::ranges::find_if(parsed->symbols, [&](const auto& candidate) {
@@ -291,6 +291,54 @@ TEST(PdbUniversal, ParsesImportedCrtWrapperProcedureAbi) {
         EXPECT_EQ(signature->calling_convention, "__cdecl") << expected.name;
         EXPECT_FALSE(signature->variadic) << expected.name;
     }
+
+    /// Identifies the imported runtime signatures whose missing primitive pointers or function-pointer returns broke
+    /// project promotion and erased live wrapper arguments.
+    struct ExpectedRuntimeSignature {
+        /// PDB function symbol spelling, including its namespace when the CRT owns one.
+        std::string_view name;
+        /// Number of explicit TPI argument entries in the procedure record.
+        std::size_t parameter_count;
+        /// Whether the CodeView return is void rather than an observable result.
+        bool returns_void;
+    };
+    constexpr std::array<ExpectedRuntimeSignature, 8> runtime_signatures{{
+        {"_invalid_parameter", 5U, true},
+        {"__acrt_MultiByteToWideChar", 6U, false},
+        {"__acrt_WideCharToMultiByte", 8U, false},
+        {"__C_specific_handler_noexcept", 4U, false},
+        {"CatchIt<__FrameHandler3>", 12U, true},
+        {"__InternalCxxFrameHandler<__FrameHandler3>", 8U, false},
+        {"__InternalCxxFrameHandlerWrapper<__FrameHandler3>", 8U, false},
+        {"__crt_mbstring::__mbrtowc_utf8", 5U, false},
+    }};
+    for (const auto& expected : runtime_signatures) {
+        const auto symbol = std::ranges::find_if(parsed->symbols, [&](const auto& candidate) {
+            return candidate.function && candidate.name == expected.name;
+        });
+        ASSERT_NE(symbol, parsed->symbols.end()) << expected.name;
+        const auto signature = parsed->procedure_abi_signature(symbol->type_index);
+        ASSERT_TRUE(signature) << expected.name;
+        ASSERT_EQ(signature->parameter_types.size(), expected.parameter_count) << expected.name;
+        EXPECT_EQ(signature->return_type == "void", expected.returns_void) << expected.name << ": "
+                                                                               << signature->return_type;
+        EXPECT_EQ(signature->return_type.find("type_0x"), std::string::npos) << expected.name;
+        for (const auto& parameter_type : signature->parameter_types) {
+            EXPECT_EQ(parameter_type.find("type_0x"), std::string::npos) << expected.name << ": " << parameter_type;
+            EXPECT_NE(parameter_type, "unknown") << expected.name;
+        }
+    }
+
+    // The setter overload returns a function pointer; its declarator must remain observable instead of degrading to
+    // an unknown type or a void result in project reports.
+    const auto new_handler = std::ranges::find_if(parsed->symbols, [](const auto& candidate) {
+        return candidate.function && candidate.name == "_set_new_handler";
+    });
+    ASSERT_NE(new_handler, parsed->symbols.end());
+    const auto new_handler_signature = parsed->procedure_abi_signature(new_handler->type_index);
+    ASSERT_TRUE(new_handler_signature);
+    ASSERT_EQ(new_handler_signature->parameter_types.size(), 1U);
+    EXPECT_NE(new_handler_signature->return_type.find('*'), std::string::npos);
 }
 
 /// Verifies CodeView procedure flags retain explicit non-returning metadata for the six oracle-disputed runtime entries.
@@ -434,6 +482,7 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_EQ(function->name, "pdb_universal_compute");
     ASSERT_TRUE(function->signature_committed);
     EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::imported);
+    ASSERT_TRUE(function->pdb_signature_type_index);
     EXPECT_EQ(function->calling_convention, "__cdecl");
     EXPECT_EQ(function->return_type, "__int64");
     ASSERT_EQ(function->parameters.size(), 2U);

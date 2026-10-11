@@ -715,6 +715,101 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     EXPECT_EQ(projected->size, 4U);
 }
 
+/// Prevents flattened PDB union alternatives from invalidating prototypes that merely point at the containing type.
+TEST(DecompilerServiceTypeProvider, KeepsOverlappingPdbAggregateOpaqueForNativeLayout) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor context_type;
+    context_type.id = "type.test.context";
+    context_type.name = "_CONTEXT";
+    context_type.kind = core::DataTypeKind::structure;
+    context_type.size = 32U;
+    context_type.alignment = 8U;
+    context_type.source_archive = "PDB Universal";
+    context_type.fields = {{"context.legacy", "Legacy", "type.uint8", 0U, 16U},
+                           {"context.vector", "Vector", "type.uint8", 0U, 16U},
+                           {"context.tail", "Tail", "type.uint8", 16U, 8U}};
+    types->by_id.emplace(context_type.id, context_type);
+
+    QueryTypeProvider provider{types};
+    const auto projected = provider.type_named(context_type.id);
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->name, "_CONTEXT");
+    EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::structure);
+    EXPECT_EQ(projected->size, 32U);
+    EXPECT_TRUE(projected->explicit_layout);
+    EXPECT_TRUE(projected->fields.empty());
+    EXPECT_TRUE(projected->bitfields.empty());
+}
+
+/// Retains declared CodeView field offsets and aggregate size for a PDB structure with reduced tail alignment.
+TEST(DecompilerServiceTypeProvider, PreservesPdbStructureOffsetsAndDeclaredSize) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor record;
+    record.id = "type.test.pdb_tail_record";
+    record.name = "PdbTailRecord";
+    record.kind = core::DataTypeKind::structure;
+    record.size = 12U;
+    record.alignment = 4U;
+    record.source_archive = "PDB Universal";
+    record.fields = {{"type.test.pdb_tail_record.field.wide", "wide_value", "type.int8", 0U, 8U},
+                     {"type.test.pdb_tail_record.field.tail", "tail_value", "type.int4", 8U, 4U}};
+    types->by_id.emplace(record.id, record);
+
+    QueryTypeProvider provider{types};
+    const auto projected = provider.type_named(record.id);
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->size, 12U);
+    EXPECT_EQ(projected->alignment, 4U);
+    EXPECT_TRUE(projected->explicit_layout);
+    ASSERT_EQ(projected->fields.size(), 2U);
+    EXPECT_EQ(projected->fields[1].offset, 8U);
+}
+
+/// Preserves fixed Windows API argument and return contracts for IAT calls without project function snapshots.
+TEST(DecompilerServicePrototypeProvider, BuildsFixedWindowsApiPrototypesForImportedCalls) {
+    const auto load_string = imported_windows_api_prototype("LoadStringW");
+    ASSERT_TRUE(load_string);
+    EXPECT_EQ(load_string->return_type, "type.int4");
+    ASSERT_EQ(load_string->parameters.size(), 4U);
+    EXPECT_EQ(load_string->parameters[3].name, "cchBufferMax");
+    EXPECT_EQ(load_string->parameters[3].type_name, "type.int4");
+
+    const auto get_filetime = imported_windows_api_prototype("GetSystemTimeAsFileTime");
+    ASSERT_TRUE(get_filetime);
+    EXPECT_EQ(get_filetime->return_type, "type.void");
+    ASSERT_EQ(get_filetime->parameters.size(), 1U);
+    EXPECT_EQ(get_filetime->parameters.front().name, "lpSystemTimeAsFileTime");
+
+    const auto local_alloc = imported_windows_api_prototype("LocalAlloc");
+    ASSERT_TRUE(local_alloc);
+    EXPECT_EQ(local_alloc->return_type, "type.pdb.primitive.void_pointer");
+    ASSERT_EQ(local_alloc->parameters.size(), 2U);
+    EXPECT_EQ(local_alloc->parameters[1].name, "uBytes");
+    EXPECT_EQ(local_alloc->parameters[1].type_name, "type.uint8");
+
+    const auto virtual_unwind = imported_windows_api_prototype("RtlVirtualUnwind");
+    ASSERT_TRUE(virtual_unwind);
+    ASSERT_EQ(virtual_unwind->parameters.size(), 8U);
+    EXPECT_EQ(virtual_unwind->parameters[7].name, "ContextPointers");
+
+    const auto write_file = imported_windows_api_prototype("WriteFile");
+    ASSERT_TRUE(write_file);
+    ASSERT_EQ(write_file->parameters.size(), 5U);
+    EXPECT_EQ(write_file->parameters[4].name, "lpOverlapped");
+    EXPECT_EQ(imported_windows_api_prototype("CloseHandle")->parameters.size(), 1U);
+    const auto multi_byte = imported_windows_api_prototype("MultiByteToWideChar");
+    ASSERT_TRUE(multi_byte);
+    ASSERT_EQ(multi_byte->parameters.size(), 6U);
+    EXPECT_EQ(multi_byte->parameters[5].name, "cchWideChar");
+    const auto wide_byte = imported_windows_api_prototype("WideCharToMultiByte");
+    ASSERT_TRUE(wide_byte);
+    ASSERT_EQ(wide_byte->parameters.size(), 8U);
+    EXPECT_EQ(wide_byte->parameters[7].name, "lpUsedDefaultChar");
+    EXPECT_FALSE(imported_windows_api_prototype("UnknownImport"));
+}
+
 /// Keeps import recovery restricted to an unconditional indirect jump through an exact imported IAT slot.
 TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTailJumps) {
     const core::AddressSpaceId code_space{"ram"};
@@ -743,6 +838,14 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
     EXPECT_EQ(targets.front().imported_symbol.address->offset, iat_slot);
     EXPECT_EQ(targets.front().imported_symbol.name, "FlsGetValue");
 
+    // Real project listings store the full assembly operands in mnemonic, so only the first token identifies JMP.
+    auto formatted_jump = jump;
+    formatted_jump.mnemonic = "JMP qword ptr [0x14000C0D8]";
+    formatted_jump.flow.kind = core::FlowKind::indirect_branch;
+    const auto formatted_targets = identify_imported_tail_calls(std::array{formatted_jump}, imports, code_space);
+    ASSERT_EQ(formatted_targets.size(), 1U);
+    EXPECT_EQ(formatted_targets.front().imported_symbol.name, "FlsGetValue");
+
     auto non_import = import;
     non_import.source = core::SymbolSource::analysis;
     EXPECT_TRUE(identify_imported_tail_calls(instructions, std::array{non_import}, code_space).empty());
@@ -762,6 +865,53 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
     auto other_space_jump = jump;
     other_space_jump.pcode.front().inputs.front().space = core::AddressSpaceId{"other"};
     EXPECT_TRUE(identify_imported_tail_calls(std::array{other_space_jump}, imports, code_space).empty());
+}
+
+/// Identifies imported BRANCHIND calls inside larger functions without borrowing their enclosing function signature.
+TEST(DecompilerServicePrototypeProvider, IdentifiesImportedBranchCallsInMultiInstructionBodies) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t call_site = 0x140004F25U;
+    constexpr std::uint64_t iat_slot = 0x14000C130U;
+
+    core::Instruction jump;
+    jump.key.address = core::Address{code_space, call_site};
+    jump.mnemonic = "JMP qword ptr [0x14000C130]";
+    jump.flow.kind = core::FlowKind::indirect_branch;
+    const std::array<const core::Instruction*, 1> instructions{&jump};
+
+    core::DecodedInstruction decoded_jump;
+    decoded_jump.address = call_site;
+    decoded_jump.mnemonic = jump.mnemonic;
+    decoded_jump.flow.kind = core::FlowKind::indirect_branch;
+    decoded_jump.pcode.push_back(core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt,
+                                               {core::StorageLocation{code_space, iat_slot, 8U}}});
+
+    core::Symbol import;
+    import.address = core::Address{code_space, iat_slot};
+    import.name = "MultiByteToWideChar";
+    import.kind = core::SymbolKind::external;
+    import.source = core::SymbolSource::import;
+    const std::array<core::Symbol, 1> imports{import};
+
+    // Persisted listings may not retain p-code, so exercise the same explicit decode callback used by the provider.
+    const auto decode = [&](const core::Instruction& instruction) -> const core::DecodedInstruction* {
+        EXPECT_EQ(instruction.key.address.offset, call_site);
+        return &decoded_jump;
+    };
+    const auto targets = identify_imported_branch_calls(instructions, imports, code_space, decode);
+    ASSERT_EQ(targets.size(), 1U);
+    EXPECT_EQ(targets.front().call_address, call_site);
+    EXPECT_EQ(targets.front().imported_symbol.name, "MultiByteToWideChar");
+
+    auto computed_target = decoded_jump;
+    computed_target.pcode.front().inputs.front().space = core::AddressSpaceId{"unique"};
+    const auto decode_computed_target = [&](const core::Instruction&) { return &computed_target; };
+    EXPECT_TRUE(identify_imported_branch_calls(instructions, imports, code_space, decode_computed_target).empty());
+
+    auto conditional_jump = decoded_jump;
+    conditional_jump.flow.kind = core::FlowKind::conditional_branch;
+    const auto decode_conditional_jump = [&](const core::Instruction&) { return &conditional_jump; };
+    EXPECT_TRUE(identify_imported_branch_calls(instructions, imports, code_space, decode_conditional_jump).empty());
 }
 
 /// Names a CALLIND only when its pointer is copied from an exact imported slot and honors its persisted no-return edge.

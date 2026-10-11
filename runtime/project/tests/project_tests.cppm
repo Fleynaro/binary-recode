@@ -1354,12 +1354,13 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
     imported.return_type = "void *";
     imported.no_return = false;
     imported.parameters = {recode::analyzer::FunctionParameter{"index", "unsigned long", "RCX", 0, 4U, false},
-                           recode::analyzer::FunctionParameter{"value", "void*", "RDX", 0, 8U, false}};
+                           recode::analyzer::FunctionParameter{"value", "void*", "RDX", 0, 8U, false},
+                           recode::analyzer::FunctionParameter{"name", "const wchar_t* const", "R8", 0, 8U, false}};
 
     const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
         imported, known_types, 8U, "windows-x64");
     ASSERT_TRUE(converted);
-    ASSERT_EQ(converted->signature.parameters.size(), 2U);
+    ASSERT_EQ(converted->signature.parameters.size(), 3U);
     EXPECT_EQ(converted->signature.source, "pdb");
     EXPECT_EQ(converted->signature.calling_convention.name, "__cdecl");
     EXPECT_EQ(converted->signature.calling_convention.compiler_spec_id, "windows-x64");
@@ -1367,11 +1368,18 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
     EXPECT_EQ(converted->signature.parameters[0].type.value(), "type.uint4");
     EXPECT_EQ(converted->signature.parameters[1].name, "value");
     const auto pointer = std::ranges::find_if(converted->synthesized_types, [](const auto& item) {
-        return item.second.kind == core::DataTypeKind::pointer;
+        return item.second.kind == core::DataTypeKind::pointer && item.second.element_type == "type.void";
     });
     ASSERT_NE(pointer, converted->synthesized_types.end());
     EXPECT_EQ(pointer->second.element_type, "type.void");
     EXPECT_EQ(pointer->second.size, 8U);
+    const auto qualified_pointer_id = converted->signature.parameters[2].type.value();
+    const auto qualified_pointer = converted->synthesized_types.find(qualified_pointer_id);
+    ASSERT_NE(qualified_pointer, converted->synthesized_types.end());
+    EXPECT_EQ(qualified_pointer->second.kind, core::DataTypeKind::pointer);
+    const auto qualified_pointee = converted->synthesized_types.find(qualified_pointer->second.element_type);
+    ASSERT_NE(qualified_pointee, converted->synthesized_types.end());
+    EXPECT_EQ(qualified_pointee->second.name, "wchar_t");
 
     // Member PDB signatures arrive with an explicit receiver row for display, while the canonical flag tells ABI
     // consumers that this first row is the implicit C++ object pointer.
@@ -1399,6 +1407,67 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
     imported.parameters.pop_back();
     EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
         imported, known_types, 8U, "windows-x64"));
+}
+
+/// Verifies imported PDB signatures resolve primitive pointers and function-pointer returns from CodeView TPI indexes.
+TEST(ProjectRuntimeTest, ImportedPdbSignatureUsesExactTypeIndicesForPointerAndCallbackTypes) {
+    recode::analyzer::Function imported;
+    imported.signature_committed = true;
+    imported.signature_source = recode::analyzer::SymbolSource::imported;
+    imported.calling_convention = "__cdecl";
+    imported.return_type = "unknown";
+    imported.pdb_signature_type_index = 0x1400U;
+    imported.parameters = {recode::analyzer::FunctionParameter{"destination", "type_0x671", "RCX", 0, 8U, true},
+                           recode::analyzer::FunctionParameter{"source", "type_0x623", "RDX", 0, 8U, true}};
+
+    recode::analyzer::PdbTypeRecord procedure;
+    procedure.type_index = 0x1400U;
+    procedure.kind = "procedure";
+    procedure.return_type_index = 0x1402U;
+    procedure.parameter_type_indices = {0x0671U, 0x0623U};
+    recode::analyzer::PdbTypeRecord function_pointer;
+    function_pointer.type_index = 0x1402U;
+    function_pointer.kind = "pointer";
+    function_pointer.element_type_index = 0x1403U;
+    recode::analyzer::PdbTypeRecord callback_procedure;
+    callback_procedure.type_index = 0x1403U;
+    callback_procedure.kind = "procedure";
+    callback_procedure.return_type_index = 0x0074U;
+    callback_procedure.parameter_type_indices = {0x0023U};
+    const std::array<recode::analyzer::PdbTypeRecord, 3> records{procedure, function_pointer,
+                                                                 callback_procedure};
+    constexpr std::array<std::uint32_t, 1> signature_indexes{0x1400U};
+    const std::map<std::string, core::DataTypeDescriptor> known_types;
+    const auto imported_types = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, known_types, 8U, signature_indexes);
+
+    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature_by_type_index(
+        imported, records, imported_types.type_ids_by_index, "windows-x64");
+    ASSERT_TRUE(converted);
+    ASSERT_EQ(converted->signature.parameters.size(), 2U);
+    EXPECT_EQ(converted->signature.calling_convention.compiler_spec_id, "windows-x64");
+    EXPECT_EQ(converted->signature.parameters[0].name, "destination");
+    EXPECT_EQ(converted->signature.parameters[1].name, "source");
+
+    const auto returned_pointer = imported_types.descriptors.find(converted->signature.return_type.value());
+    ASSERT_NE(returned_pointer, imported_types.descriptors.end());
+    EXPECT_EQ(returned_pointer->second.kind, core::DataTypeKind::pointer);
+    const auto callback_type = imported_types.descriptors.find(returned_pointer->second.element_type);
+    ASSERT_NE(callback_type, imported_types.descriptors.end());
+    EXPECT_EQ(callback_type->second.kind, core::DataTypeKind::function_definition);
+    ASSERT_TRUE(callback_type->second.function_signature);
+    EXPECT_EQ(callback_type->second.function_signature->return_type, "type.int4");
+    ASSERT_EQ(callback_type->second.function_signature->parameters.size(), 1U);
+    EXPECT_EQ(callback_type->second.function_signature->parameters.front().type_id, "type.uint8");
+
+    const auto wide_pointer_id = imported_types.type_ids_by_index.find(0x0671U);
+    ASSERT_NE(wide_pointer_id, imported_types.type_ids_by_index.end());
+    const auto wide_pointer = imported_types.descriptors.find(wide_pointer_id->second);
+    ASSERT_NE(wide_pointer, imported_types.descriptors.end());
+    EXPECT_EQ(wide_pointer->second.kind, core::DataTypeKind::pointer);
+    const auto wide_character = imported_types.descriptors.find(wide_pointer->second.element_type);
+    ASSERT_NE(wide_character, imported_types.descriptors.end());
+    EXPECT_EQ(wide_character->second.name, "wchar_t");
 }
 
 /// Verifies CodeView primitive encodings preserve Windows widths while mapping to the project's established aliases.

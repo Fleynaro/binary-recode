@@ -1617,11 +1617,13 @@ public:
     /// @param committed Whether the signature is committed rather than speculative.
     /// @param source Provenance whose priority is compared with the stored signature.
     /// @param complete_parameter_id Whether this same mutation also completes recovered parameter analysis.
+    /// @param pdb_signature_type_index Exact CodeView LF_PROCEDURE/LF_MFUNCTION index when the source is PDB.
     /// @return True when signature facts or completion state change; all mutations emit at most one function event.
     [[nodiscard]] bool set_function_signature(Address entry, std::string calling_convention, std::string return_type,
                                               std::vector<FunctionParameter> parameters, bool variadic,
                                               bool committed = true, SymbolSource source = SymbolSource::analysis,
-                                              bool complete_parameter_id = false) {
+                                              bool complete_parameter_id = false,
+                                              std::optional<std::uint32_t> pdb_signature_type_index = std::nullopt) {
         MutationScope mutation{*this, "function_signature"};
         auto function = functions_.find(entry);
         if (function == functions_.end()) {
@@ -1634,7 +1636,8 @@ public:
         const bool signature_changed =
             function->second.calling_convention != calling_convention || function->second.return_type != return_type ||
             function->second.parameters != parameters || function->second.variadic != variadic ||
-            function->second.signature_committed != committed || function->second.signature_source != source;
+            function->second.signature_committed != committed || function->second.signature_source != source ||
+            function->second.pdb_signature_type_index != pdb_signature_type_index;
         const bool completion_changed = complete_parameter_id && !function->second.parameter_id_complete;
         const bool attempt_changed = complete_parameter_id && !function->second.parameter_id_attempted;
         if (!signature_changed && !completion_changed && !attempt_changed) {
@@ -1651,6 +1654,7 @@ public:
             function->second.variadic = variadic;
             function->second.signature_committed = committed;
             function->second.signature_source = source;
+            function->second.pdb_signature_type_index = pdb_signature_type_index;
         }
         if (complete_parameter_id) {
             // Commit the recovered signature and its completion fact atomically to avoid event-driven re-analysis.

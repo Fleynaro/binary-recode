@@ -4322,6 +4322,74 @@ TEST(DecompilerDatatests, PortedCallReturnOverrideWithChildBody) {
     expect_excludes(result.c_source, "goto");
 }
 
+/// Preserves a terminal tail-call result when callreturn has no in-function fallthrough instruction to convert.
+TEST(DecompilerDatatests, PortedCallReturnOverrideSynthesizesTerminalReturn) {
+    const std::uint64_t entry = 0x485100;
+    const std::uint64_t child = entry + 0x10;
+    const std::vector<Instruction> instructions{
+        Instruction{
+            entry,
+            1,
+            "branch",
+            "branch",
+            {{std::to_underlying(sleigh_runtime::PcodeOpcode::branch), std::nullopt, {Storage{"ram", child, 8}}}}},
+        Instruction{
+            child,
+            1,
+            "return",
+            "return",
+            {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt,
+              {Storage{"const", 42, 4}}}}},
+    };
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    const PrototypeDescription prototype = make_prototype("__cdecl", "int32", Storage{"register", 0, 4}, {});
+    ProviderContext metadata =
+        make_metadata({{entry, "callreturn_terminal_root", ""}, {child, "callreturn_terminal_target", ""}},
+                      {integer_type("int32", 4, true)}, {{entry, prototype}, {child, prototype}});
+    metadata.flow =
+        std::make_shared<FlowTableProvider>(std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, flow}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"callreturn_terminal_target", child, child + 1}});
+    const DecompilationResult result =
+        decompile_scripted(entry, 1, instructions, "callreturn_terminal_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "callreturn_terminal_target()");
+    expect_contains(result.c_source, "return");
+    expect_excludes(result.c_source, "goto");
+}
+
+/// Uses CodeView's declared member offsets and size when the record is smaller than host-native tail padding.
+TEST(DecompilerDatatests, ProviderExplicitStructureLayoutPreservesPdbSizeAndOffsets) {
+    const std::uint64_t entry = 0x485200;
+    const std::vector<std::uint8_t> bytes{
+        0x8b, 0x41, 0x08, // Read the 32-bit tail field at its PDB-provided offset.
+        0xc3,             // Return that field.
+    };
+    TypeDescription packed_record;
+    packed_record.name = "PdbTailRecord";
+    packed_record.size = 12U;
+    packed_record.alignment = 4U;
+    packed_record.kind = TypeKind::structure;
+    packed_record.explicit_layout = true;
+    packed_record.fields = {TypeFieldDescription{"wide_value", "int64", 0U},
+                            TypeFieldDescription{"tail_value", "int32", 8U}};
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4},
+                       {PrototypeParameterDescription{"record", "PdbTailRecord *", Storage{"register", 8, 8}}});
+    const auto metadata = make_metadata(
+        {{entry, "pdb_tail_record_access", ""}},
+        {integer_type("int32", 4U, true), integer_type("int64", 8U, true), packed_record,
+         pointer_type("PdbTailRecord *", "PdbTailRecord")},
+        {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded(entry, bytes, bytes.size(), "pdb_tail_record_access", metadata);
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "pdb_tail_record_access", "record->tail_value");
+    expect_function_body_excludes(result, "pdb_tail_record_access", "WARNING");
+}
+
 /// Starts disjoint flow at the declared entry when an auxiliary reachable block sorts at a lower address.
 TEST(DecompilerDatatests, StartsDisjointFlowAtDeclaredEntry) {
     const std::uint64_t target = 0x486000;

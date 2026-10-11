@@ -254,6 +254,8 @@ struct TypeDescription {
     std::uint32_t alignment = 0;
     /// Uses exact field and bit ranges instead of native declaration-order packing.
     bool explicit_bitfield_layout = false;
+    /// Preserves provider field byte offsets and declared size instead of applying host-native struct padding.
+    bool explicit_layout = false;
 };
 
 /// Supplies primitive, typedef, array, and structure declarations.

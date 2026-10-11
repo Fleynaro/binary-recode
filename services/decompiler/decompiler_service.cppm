@@ -549,6 +549,17 @@ struct ImportedTailCallEvidence final {
     std::size_t matching_import_slot_count{};
 };
 
+/// Determines whether a persisted assembly spelling names an unconditional x86 jump instruction.
+/// @param mnemonic Listing mnemonic or full disassembly text captured for one instruction.
+/// @return True for an omitted mnemonic or a spelling whose first token is `JMP`.
+[[nodiscard]] bool is_unconditional_jump_mnemonic(std::string_view mnemonic) {
+    if (mnemonic.empty())
+        return true;
+    const auto separator = mnemonic.find_first_of(" \t");
+    const auto token = mnemonic.substr(0U, separator);
+    return token == "JMP" || token == "jmp";
+}
+
 /// Finds one exact direct target from listing flow or a decoded direct CALL/BRANCH operation.
 /// @param instruction Project instruction restricted to the selected candidate body.
 /// @param code_space Address space whose offsets identify local function entries.
@@ -778,14 +789,12 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
         const bool has_indirect_call = std::ranges::any_of(instruction.pcode, [](const core::PcodeOp& operation) {
             return operation.opcode == core::PcodeOpcode::call_ind;
         });
-        const bool named_non_jump = !instruction.mnemonic.empty() && instruction.mnemonic != "JMP" &&
-                                    instruction.mnemonic != "jmp";
         // P-code is authoritative when persisted listing metadata omits its mnemonic or flow kind. Explicit calls,
         // conditional transfers, and other named instructions still cannot be reinterpreted as a tail jump.
         if (instruction.flow.kind == core::FlowKind::conditional_branch ||
             instruction.flow.kind == core::FlowKind::conditional_call || instruction.flow.kind == core::FlowKind::call ||
             instruction.flow.kind == core::FlowKind::indirect_call || instruction.flow.kind == core::FlowKind::return_op ||
-            has_conditional_branch || has_indirect_call || named_non_jump)
+            has_conditional_branch || has_indirect_call || !is_unconditional_jump_mnemonic(instruction.mnemonic))
             continue;
         for (const auto& operation : instruction.pcode) {
             if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty())
@@ -803,6 +812,67 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
             if (!observed_call_sites.emplace(instruction.address, branch_target.offset).second)
                 continue;
             result.push_back(ImportedTailCallTarget{instruction.address, imported_symbol->second, false});
+        }
+    }
+    return result;
+}
+
+/// Finds named imports reached by unconditional BRANCHIND operations inside multi-instruction functions.
+/// @param instructions Root-body instruction snapshots that identify possible unconditional jump sites.
+/// @param symbols Project symbols captured from the same revision-pinned query.
+/// @param code_space Address space containing both the root body and PE import slots.
+/// @param decode_instruction Callback that decodes p-code for one persisted instruction when its snapshot omits it.
+/// @return One exact imported target per branch site, excluding computed pointers and ordinary CALLIND operations.
+template <typename DecodeInstruction>
+[[nodiscard]] std::vector<ImportedTailCallTarget>
+identify_imported_branch_calls(std::span<const core::Instruction* const> instructions,
+                               std::span<const core::Symbol> symbols,
+                               const core::AddressSpaceId& code_space, DecodeInstruction&& decode_instruction) {
+    std::map<std::uint64_t, core::Symbol> imported_symbols_by_slot;
+    for (const auto& symbol : symbols) {
+        if (symbol.kind != core::SymbolKind::external || symbol.source != core::SymbolSource::import ||
+            !symbol.address || symbol.address->space != code_space || symbol.name.empty())
+            continue;
+        imported_symbols_by_slot.try_emplace(symbol.address->offset, symbol);
+    }
+
+    std::vector<ImportedTailCallTarget> result;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> observed_call_sites;
+    for (const core::Instruction* instruction : instructions) {
+        if (instruction == nullptr || instruction->flow.kind == core::FlowKind::conditional_branch ||
+            instruction->flow.kind == core::FlowKind::conditional_call || instruction->flow.kind == core::FlowKind::call ||
+            instruction->flow.kind == core::FlowKind::indirect_call || instruction->flow.kind == core::FlowKind::return_op ||
+            !is_unconditional_jump_mnemonic(instruction->mnemonic))
+            continue;
+
+        // Durable instruction rows can omit low p-code, so inspect the same decode used by native decompilation
+        // before deciding whether the jump reaches a fixed import slot.
+        const auto* decoded = std::invoke(decode_instruction, *instruction);
+        if (decoded == nullptr || decoded->flow.kind == core::FlowKind::conditional_branch ||
+            decoded->flow.kind == core::FlowKind::conditional_call || decoded->flow.kind == core::FlowKind::call ||
+            decoded->flow.kind == core::FlowKind::indirect_call || decoded->flow.kind == core::FlowKind::return_op ||
+            !is_unconditional_jump_mnemonic(decoded->mnemonic))
+            continue;
+        const bool has_conditional_branch = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::cbranch;
+        });
+        const bool has_indirect_call = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::call_ind;
+        });
+        if (has_conditional_branch || has_indirect_call)
+            continue;
+
+        for (const auto& operation : decoded->pcode) {
+            if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty())
+                continue;
+            const auto& branch_target = operation.inputs.front();
+            if (branch_target.space != code_space)
+                continue;
+            const auto imported_symbol = imported_symbols_by_slot.find(branch_target.offset);
+            if (imported_symbol == imported_symbols_by_slot.end() ||
+                !observed_call_sites.emplace(instruction->key.address.offset, branch_target.offset).second)
+                continue;
+            result.push_back(ImportedTailCallTarget{decoded->address, imported_symbol->second, false});
         }
     }
     return result;
@@ -1077,6 +1147,15 @@ public:
             targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_);
         }
 
+        // Multi-instruction CRT wrappers can end one control-flow arm in a BRANCHIND to a Windows API import.
+        // Their own PDB signature must not replace that target's API prototype, so keep these sites separate from
+        // one-instruction wrappers whose exact function signature defines the forwarded tail-call ABI.
+        if (scoped_instructions.size() > 1U) {
+            branch_calls_ = identify_imported_branch_calls(
+                std::span<const core::Instruction* const>{scoped_instructions}, project_symbols, address_space_,
+                [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); });
+        }
+
         // A regular CALLIND can be named without borrowing an ABI: exact CALLIND <- COPY(IAT slot) evidence
         // identifies the export, while a persisted callreturn reference independently supplies no-return status.
         for (const auto* instruction : scoped_instructions) {
@@ -1110,6 +1189,11 @@ public:
         });
         if (call != indirect_calls_.end())
             return function_symbol(*call);
+        const auto branch_call = std::ranges::find_if(branch_calls_, [&](const ImportedTailCallTarget& candidate) {
+            return candidate.imported_symbol.address && candidate.imported_symbol.address->offset == address;
+        });
+        if (branch_call != branch_calls_.end())
+            return function_symbol(*branch_call);
         const auto direct_callee =
             std::lower_bound(direct_callee_symbols_.begin(), direct_callee_symbols_.end(), address,
                              [](const auto& candidate, std::uint64_t requested_address) {
@@ -1142,6 +1226,12 @@ public:
             result.push_back(function_symbol(target));
         }
         for (const auto& target : indirect_calls_) {
+            if (!target.imported_symbol.address ||
+                !seen_slots.insert(target.imported_symbol.address->offset).second)
+                continue;
+            result.push_back(function_symbol(target));
+        }
+        for (const auto& target : branch_calls_) {
             if (!target.imported_symbol.address ||
                 !seen_slots.insert(target.imported_symbol.address->offset).second)
                 continue;
@@ -1198,6 +1288,32 @@ public:
         return indirect_calls_;
     }
 
+    /// Returns root-scoped BRANCHIND edges that target exact imported IAT slots in multi-instruction bodies.
+    /// @return Immutable import mappings whose prototype comes from the imported API rather than the root function.
+    [[nodiscard]] const std::vector<ImportedTailCallTarget>& branch_calls() const noexcept {
+        return branch_calls_;
+    }
+
+    /// Returns an imported branch-call edge for one exact IAT slot.
+    /// @param address Native data-space offset of the requested import slot.
+    /// @return Stable project import evidence, or null when no root branch targets this slot.
+    [[nodiscard]] const ImportedTailCallTarget* branch_call_at(std::uint64_t address) const noexcept {
+        const auto found = std::ranges::find_if(branch_calls_, [&](const ImportedTailCallTarget& target) {
+            return target.imported_symbol.address && target.imported_symbol.address->offset == address;
+        });
+        return found == branch_calls_.end() ? nullptr : std::addressof(*found);
+    }
+
+    /// Returns the exact imported CALLIND edge whose target is the requested IAT slot.
+    /// @param address Native data-space offset queried by the prototype provider.
+    /// @return Stable imported call evidence, or null when this request did not call that slot.
+    [[nodiscard]] const ImportedTailCallTarget* indirect_call_at(std::uint64_t address) const noexcept {
+        const auto found = std::ranges::find_if(indirect_calls_, [&](const ImportedTailCallTarget& target) {
+            return target.imported_symbol.address && target.imported_symbol.address->offset == address;
+        });
+        return found == indirect_calls_.end() ? nullptr : std::addressof(*found);
+    }
+
     /// Checks whether an imported slot has a verified non-returning CALLIND edge in this root.
     /// @param address Native data-space offset of the queried IAT slot.
     /// @return True when a matching imported call has explicit no-return or terminal function evidence.
@@ -1245,6 +1361,8 @@ private:
     std::vector<ImportedTailCallTarget> targets_;
     /// Root-bounded CALLIND targets whose import identity and no-return evidence were resolved independently.
     std::vector<ImportedTailCallTarget> indirect_calls_;
+    /// Internal imported BRANCHIND transfers whose call ABI must come from the API, not the root function.
+    std::vector<ImportedTailCallTarget> branch_calls_;
     /// Named project functions reached through direct calls, even when their bodies are excluded from native flow.
     std::vector<recode::decompiler::SymbolDescription> direct_callee_symbols_;
     /// Selected named project globals retained so native C output can use PDB, analysis, and user names.
@@ -1369,16 +1487,52 @@ private:
         result.element_type = source.element_type;
         result.element_count = source.element_count;
         result.declaration = source.declaration;
-        std::uint32_t ordinary_field_count = 0;
-        for (const auto& field : source.fields) {
-            if (field.bit_size != 0) {
-                result.explicit_bitfield_layout = true;
-                result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
-                                            field.offset, field.bit_offset, field.length});
-                continue;
+        // CodeView records carry authoritative member offsets and sizeof values, including packed layouts that do
+        // not match this host compiler's natural tail padding.
+        result.explicit_layout = source.source_archive == "PDB Universal" &&
+                                 source.kind == core::DataTypeKind::structure;
+        // PDB flattening can expose anonymous-union alternatives as overlapping structure members; native TypeStruct
+        // cannot represent that shape without inventing a false field identity for the shared storage.
+        bool has_unrepresentable_overlay = false;
+        if (source.kind == core::DataTypeKind::structure) {
+            for (std::size_t left = 0; left < source.fields.size() && !has_unrepresentable_overlay; ++left) {
+                const auto& left_field = source.fields[left];
+                const std::uint64_t left_end = static_cast<std::uint64_t>(left_field.offset) + left_field.length;
+                for (std::size_t right = left + 1U; right < source.fields.size(); ++right) {
+                    const auto& right_field = source.fields[right];
+                    const std::uint64_t right_end = static_cast<std::uint64_t>(right_field.offset) + right_field.length;
+                    if (left_field.offset >= right_end || right_field.offset >= left_end)
+                        continue;
+                    const bool shared_bitfield_storage = left_field.bit_size != 0U && right_field.bit_size != 0U &&
+                                                         left_field.offset == right_field.offset &&
+                                                         left_field.length == right_field.length &&
+                                                         left_field.type_id == right_field.type_id;
+                    const std::uint64_t left_bit_end =
+                        static_cast<std::uint64_t>(left_field.bit_offset) + left_field.bit_size;
+                    const std::uint64_t right_bit_end =
+                        static_cast<std::uint64_t>(right_field.bit_offset) + right_field.bit_size;
+                    const bool disjoint_bits = shared_bitfield_storage &&
+                                               (left_bit_end <= right_field.bit_offset ||
+                                                right_bit_end <= left_field.bit_offset);
+                    if (!disjoint_bits) {
+                        has_unrepresentable_overlay = true;
+                        break;
+                    }
+                }
             }
-            result.fields.push_back({field.name, field.type_id, field.offset});
-            ++ordinary_field_count;
+        }
+        std::uint32_t ordinary_field_count = 0;
+        if (!has_unrepresentable_overlay) {
+            for (const auto& field : source.fields) {
+                if (field.bit_size != 0) {
+                    result.explicit_bitfield_layout = true;
+                    result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
+                                                field.offset, field.bit_offset, field.length});
+                    continue;
+                }
+                result.fields.push_back({field.name, field.type_id, field.offset});
+                ++ordinary_field_count;
+            }
         }
         for (const auto& value : source.enum_values)
             result.enum_values.push_back({value.name, value.value});
@@ -1463,6 +1617,57 @@ make_guard_dispatch_fixup_only_prototype(bool enabled, bool exact_target) {
     return prototype;
 }
 
+/// Supplies fixed Windows x64 prototypes for imported APIs whose argument lists are required by confirmed reports.
+/// @param imported_name Exact case-sensitive PE import name captured from the indirect call target.
+/// @return Complete ABI prototype for a supported API, or no value when this provider has no verified contract.
+[[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
+imported_windows_api_prototype(std::string_view imported_name) {
+    using Parameter = std::pair<std::string_view, std::string_view>;
+    const auto make = [](std::string_view return_type,
+                         std::initializer_list<Parameter> parameters) -> recode::decompiler::PrototypeDescription {
+        recode::decompiler::PrototypeDescription prototype;
+        prototype.return_type = return_type;
+        prototype.parameters.reserve(parameters.size());
+        for (const auto& [name, type] : parameters)
+            prototype.parameters.push_back({std::string{name}, std::string{type}});
+        return prototype;
+    };
+    constexpr std::string_view void_type{"type.void"};
+    constexpr std::string_view int32_type{"type.int4"};
+    constexpr std::string_view dword_type{"type.uint4"};
+    constexpr std::string_view pointer_type{"type.pdb.primitive.void_pointer"};
+    constexpr std::string_view size_type{"type.uint8"};
+
+    if (imported_name == "LoadStringW")
+        return make("type.int4", {{"hInstance", pointer_type}, {"uID", dword_type},
+                                   {"lpBuffer", pointer_type}, {"cchBufferMax", int32_type}});
+    if (imported_name == "GetSystemTimeAsFileTime")
+        return make(void_type, {{"lpSystemTimeAsFileTime", pointer_type}});
+    if (imported_name == "LocalAlloc")
+        return make(pointer_type, {{"uFlags", dword_type}, {"uBytes", size_type}});
+    if (imported_name == "RtlVirtualUnwind")
+        return make(void_type, {{"HandlerType", dword_type}, {"ImageBase", size_type}, {"ControlPc", size_type},
+                                {"FunctionEntry", pointer_type}, {"ContextRecord", pointer_type},
+                                {"HandlerData", pointer_type}, {"EstablisherFrame", pointer_type},
+                                {"ContextPointers", pointer_type}});
+    if (imported_name == "WriteFile")
+        return make(int32_type, {{"hFile", pointer_type}, {"lpBuffer", pointer_type},
+                                {"nNumberOfBytesToWrite", dword_type}, {"lpNumberOfBytesWritten", pointer_type},
+                                {"lpOverlapped", pointer_type}});
+    if (imported_name == "CloseHandle")
+        return make(int32_type, {{"hObject", pointer_type}});
+    if (imported_name == "MultiByteToWideChar")
+        return make(int32_type, {{"CodePage", dword_type}, {"dwFlags", dword_type},
+                                {"lpMultiByteStr", pointer_type}, {"cbMultiByte", int32_type},
+                                {"lpWideCharStr", pointer_type}, {"cchWideChar", int32_type}});
+    if (imported_name == "WideCharToMultiByte")
+        return make(int32_type, {{"CodePage", dword_type}, {"dwFlags", dword_type},
+                                {"lpWideCharStr", pointer_type}, {"cchWideChar", int32_type},
+                                {"lpMultiByteStr", pointer_type}, {"cbMultiByte", int32_type},
+                                {"lpDefaultChar", pointer_type}, {"lpUsedDefaultChar", pointer_type}});
+    return std::nullopt;
+}
+
 /// Exposes projected function signatures as address-keyed native prototypes.
 class QueryPrototypeProvider final : public recode::decompiler::PrototypeProvider {
 public:
@@ -1492,6 +1697,8 @@ public:
     prototype_at(std::uint64_t address) const override {
         const bool is_root = root_.key.entry.space == address_space_ && root_.key.entry.offset == address;
         const bool is_imported_tail_target = imported_tail_calls_ && imported_tail_calls_->target_at(address);
+        const auto* imported_call = imported_tail_calls_ ? imported_tail_calls_->indirect_call_at(address) : nullptr;
+        const auto* imported_branch_call = imported_tail_calls_ ? imported_tail_calls_->branch_call_at(address) : nullptr;
         const bool is_non_returning_import = imported_tail_calls_ && imported_tail_calls_->is_non_returning_import(address);
         // The explicit root snapshot is already revision-bound and remains usable even for standalone callers
         // without a project-wide query service. An import reached only by this root's unconditional tail jump has
@@ -1505,7 +1712,11 @@ public:
             guard_dispatch_fixup_enabled_ &&
             ((found && found->name == "_guard_dispatch_icall") ||
              (imported_tail_calls_ && imported_tail_calls_->is_guard_dispatch_target(address)));
-        if (!found && !is_non_returning_import && !is_guard_dispatch_target) {
+        const core::Symbol* imported_symbol = imported_call ? std::addressof(imported_call->imported_symbol)
+                                      : imported_branch_call ? std::addressof(imported_branch_call->imported_symbol)
+                                                             : nullptr;
+        const auto imported_api = imported_symbol ? imported_windows_api_prototype(imported_symbol->name) : std::nullopt;
+        if (!found && !is_non_returning_import && !is_guard_dispatch_target && !imported_api) {
             record_prototype_query(address, std::nullopt);
             return std::nullopt;
         }
@@ -1522,6 +1733,12 @@ public:
         // The snapshot name may be a default label; the exact function symbol preserves the compiler-spec identity.
         if (is_guard_dispatch_target)
             result.call_fixup = "guard_dispatch_icall";
+        if ((!found || !found->signature) && imported_api) {
+            // Unknown IAT calls otherwise have no fixed parameter list, which makes native output drop operands
+            // even when the executable's Windows API contract is unambiguous.
+            record_prototype_query(address, *imported_api);
+            return imported_api;
+        }
         // A non-returning analyzer fact remains useful without a full signature.
         if (!found || !found->signature) {
             if (is_guard_dispatch_target) {
@@ -2132,6 +2349,14 @@ public:
             for (const auto& target : imported_tail_calls_->indirect_calls())
                 description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
                     target.call_address, target.imported_symbol.address->offset});
+            // An exact BRANCHIND to an IAT slot is a terminal API transfer for that control-flow arm; restoring its
+            // symbol and API ABI lets the printer retain every live argument and the returned value.
+            for (const auto& target : imported_tail_calls_->branch_calls()) {
+                description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
+                    target.call_address, target.imported_symbol.address->offset});
+                description.flow_overrides.push_back(
+                    recode::decompiler::FlowOverrideDescription{target.call_address, "callreturn"});
+            }
         }
         return description.flow_overrides.empty() && description.indirect_call_targets.empty()
                    ? std::nullopt
@@ -2656,7 +2881,10 @@ public:
             span.attribute("recode.decompiler.imported_tail_targets",
                            static_cast<std::int64_t>(imported_tail_calls->targets().size()));
             span.attribute("recode.decompiler.imported_indirect_call_target_count",
-                           static_cast<std::int64_t>(imported_tail_calls->indirect_calls().size()));
+                           static_cast<std::int64_t>(imported_tail_calls->indirect_calls().size() +
+                                                     imported_tail_calls->branch_calls().size()));
+            span.attribute("recode.decompiler.imported_indirect_branch_call_target_count",
+                           static_cast<std::int64_t>(imported_tail_calls->branch_calls().size()));
             // Report aggregate counts so imported call addresses do not become high-cardinality span attributes.
             const auto imported_no_return_call_count = std::ranges::count_if(
                 imported_tail_calls->indirect_calls(), [](const ImportedTailCallTarget& target) {

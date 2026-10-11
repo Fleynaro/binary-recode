@@ -2859,7 +2859,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
-/// Verifies that a PDB-backed IAT wrapper report resolves the import name and forwards its ABI arguments and result.
+/// Verifies PDB-backed reports preserve imported IAT and CRT wrapper argument and return contracts.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedTailWrapperCalls) {
     // The report scenario selects the expanded PDB fixture; this guard leaves shared tests with a clean event store.
     const auto close_shared_project = [this](void*) noexcept {
@@ -2909,12 +2909,12 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         << wrapper_instruction.stringify();
 
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> expectations{{
-        {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl __acrt_FlsGetValue(uint8 param_1)"},
+        {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl __acrt_FlsGetValue(uint4 param_1)"},
         {"0x140003CA0", "FlsSetValue(param_1,param_2)",
-         "int4 __cdecl __acrt_FlsSetValue(uint8 param_1, void_t* param_2)"},
+         "int4 __cdecl __acrt_FlsSetValue(uint4 param_1, void_t* param_2)"},
         {"0x140003CA8", "InitializeCriticalSectionEx(param_1,param_2,param_3)",
-         "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint8 param_2, "
-         "uint8 param_3)"},
+         "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint4 param_2, "
+         "uint4 param_3)"},
     }};
     JsonValue::Array function_ids;
     for (const auto& expectation : expectations)
@@ -2988,8 +2988,91 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     ASSERT_EQ(watson.at("generatedFunctionCount").integer(), 1) << watson.stringify();
     ASSERT_EQ(watson.at("reports").array().size(), 1U);
     const auto& watson_markdown = watson.at("reports").array().front().at("markdown").string();
-    EXPECT_NE(watson_markdown.find("(*DAT_14000c080)(xVar3,0xc0000417)"), std::string::npos) << watson_markdown;
-    EXPECT_EQ(watson_markdown.find("TerminateProcess("), std::string::npos) << watson_markdown;
+    EXPECT_NE(watson_markdown.find("TerminateProcess(xVar3,0xc0000417)"), std::string::npos) << watson_markdown;
+    EXPECT_EQ(watson_markdown.find("DAT_14000c080"), std::string::npos) << watson_markdown;
+
+    // These internal CRT procedures have PDB prototypes even though the default analyzer profile leaves them
+    // untyped. Their stack arguments and live return values must survive the PDB-to-project-to-report pipeline.
+    constexpr std::array<std::tuple<std::string_view, std::size_t, bool>, 9> crt_signatures{{
+        {"0x140002828", 5U, false},
+        {"0x140004ED4", 6U, true},
+        {"0x1400053A0", 1U, true},
+        {"0x140005A98", 8U, true},
+        {"0x1400069E8", 4U, true},
+        {"0x140007618", 12U, false},
+        {"0x140007F20", 8U, true},
+        {"0x140008158", 8U, true},
+        {"0x1400094E0", 5U, true},
+    }};
+    JsonValue::Array crt_function_ids;
+    for (const auto& [address, expected_parameter_count, expected_non_void_return] : crt_signatures) {
+        static_cast<void>(expected_parameter_count);
+        static_cast<void>(expected_non_void_return);
+        crt_function_ids.emplace_back(function_id_at_entry(address));
+    }
+    const auto crt_reports = service().handle(
+        "function/reports/generate", object({{"functionIds", JsonValue{std::move(crt_function_ids)}}}));
+    ASSERT_EQ(crt_reports.at("generatedFunctionCount").integer(),
+              static_cast<std::int64_t>(crt_signatures.size()))
+        << crt_reports.stringify();
+    // The C printer wraps long calls across lines; compare the rendered operand sequence independently of formatting.
+    const auto compact_source = [](std::string_view source) {
+        std::string compact;
+        compact.reserve(source.size());
+        for (const unsigned char character : source) {
+            if (!std::isspace(character))
+                compact.push_back(static_cast<char>(character));
+        }
+        return compact;
+    };
+    for (const auto& [address, expected_parameter_count, expected_non_void_return] : crt_signatures) {
+        const auto function_id = function_id_at_entry(address);
+        const auto metadata = service().handle("function/get", object({{"functionId", function_id}}));
+        EXPECT_EQ(metadata.at("parameterCount").integer(),
+                  static_cast<std::int64_t>(expected_parameter_count))
+            << address << "\n" << metadata.stringify();
+        if (expected_non_void_return)
+            EXPECT_NE(metadata.at("returnType").string(), "void_t") << address << "\n" << metadata.stringify();
+        else
+            EXPECT_EQ(metadata.at("returnType").string(), "void_t") << address << "\n" << metadata.stringify();
+
+        const auto report = std::ranges::find_if(crt_reports.at("reports").array(), [&](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == address;
+        });
+        ASSERT_NE(report, crt_reports.at("reports").array().end()) << address;
+        const auto& markdown = report->at("markdown").string();
+        EXPECT_NE(markdown.find("- **Signature:** `"), std::string::npos) << address << "\n" << markdown;
+        if (expected_non_void_return) {
+            const auto code_start = markdown.find("## Decompiled C");
+            ASSERT_NE(code_start, std::string::npos) << address << "\n" << markdown;
+            EXPECT_NE(markdown.find("return", code_start), std::string::npos) << address << "\n" << markdown;
+        }
+        if (address == "0x140004ED4") {
+            const auto compact = compact_source(markdown);
+            EXPECT_NE(compact.find("MultiByteToWideChar(param_1,param_2,param_3,param_4,param_5,param_6)"),
+                      std::string::npos)
+                << markdown;
+            EXPECT_EQ(compact.find("DAT_14000c130"), std::string::npos) << markdown;
+        }
+        if (address == "0x140005A98") {
+            const auto compact = compact_source(markdown);
+            EXPECT_NE(compact.find("WideCharToMultiByte(param_1,param_2,param_3,param_4,param_5,param_6,param_7,lpUsedDefaultChar)"),
+                      std::string::npos)
+                << markdown;
+            EXPECT_EQ(compact.find("DAT_14000c140"), std::string::npos) << markdown;
+        }
+    }
+
+    // The wrapper's five inputs are forwarded into its internal helper, including the two stack-passed values.
+    const auto invalid_parameter_report = std::ranges::find_if(
+        crt_reports.at("reports").array(), [](const JsonValue& candidate) {
+            return candidate.at("entryAddress").string() == "0x140002828";
+        });
+    ASSERT_NE(invalid_parameter_report, crt_reports.at("reports").array().end());
+    const auto& invalid_parameter_markdown = invalid_parameter_report->at("markdown").string();
+    EXPECT_NE(invalid_parameter_markdown.find("_invalid_parameter_internal(param_1,param_2,param_3,param_4,param_5"),
+              std::string::npos)
+        << invalid_parameter_markdown;
 }
 
 /// Verifies PDB-backed C++ methods retain namespace paths while function declarations use their short basenames.
@@ -3146,8 +3229,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     });
     ASSERT_NE(watson, reports.at("reports").array().end());
     const auto& watson_markdown = watson->at("markdown").string();
-    EXPECT_NE(watson_markdown.find("(*DAT_14000c080)(xVar3,0xc0000417)"), std::string::npos) << watson_markdown;
-    EXPECT_EQ(watson_markdown.find("TerminateProcess("), std::string::npos) << watson_markdown;
+    EXPECT_NE(watson_markdown.find("TerminateProcess(xVar3,0xc0000417)"), std::string::npos) << watson_markdown;
+    EXPECT_EQ(watson_markdown.find("DAT_14000c080"), std::string::npos) << watson_markdown;
 
     // The PE fixture stores qsort's cold body and cookie epilogue as chained unwind rows; the native report must
     // preserve them as one function, retain its separate branch-reachable regions, and avoid fragment functions.
@@ -3325,13 +3408,13 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     // Select the three IAT jump wrappers so reports verify the PDB ABI and the imported call's name and arguments.
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view, std::string_view>, 3>
         import_stub_expectations{{
-            {"0x140003C8C", "__acrt_FlsGetValue", "void_t* __cdecl __acrt_FlsGetValue(uint8 param_1)",
+            {"0x140003C8C", "__acrt_FlsGetValue", "void_t* __cdecl __acrt_FlsGetValue(uint4 param_1)",
              "FlsGetValue(param_1)"},
-            {"0x140003CA0", "__acrt_FlsSetValue", "int4 __cdecl __acrt_FlsSetValue(uint8 param_1, void_t* param_2)",
+            {"0x140003CA0", "__acrt_FlsSetValue", "int4 __cdecl __acrt_FlsSetValue(uint4 param_1, void_t* param_2)",
              "FlsSetValue(param_1,param_2)"},
             {"0x140003CA8", "__acrt_InitializeCriticalSectionEx",
-             "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint8 param_2, "
-             "uint8 param_3)", "InitializeCriticalSectionEx(param_1,param_2,param_3)"},
+             "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint4 param_2, "
+             "uint4 param_3)", "InitializeCriticalSectionEx(param_1,param_2,param_3)"},
     }};
     JsonValue::Array import_stub_function_ids;
     for (const auto& [address, expected_name, expected_signature, expected_call] : import_stub_expectations) {

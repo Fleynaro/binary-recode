@@ -473,40 +473,110 @@ struct TypeNode {
     }
 }
 
-/// Resolves the primitive CodeView type indices emitted by MSVC.
+/// Resolves the direct and pointer-encoded primitive CodeView type indices emitted by MSVC.
+/// @param index Compact CodeView type index with the simple kind in its low byte and pointer mode in bits 8–10.
+/// @return Source spelling for a supported simple type, or empty for an indexed TPI node, unknown kind, or mode.
 [[nodiscard]] std::string primitive_type_name(std::uint32_t index) {
-    switch (index) {
-        case 0x0003:
-            return "void";
-        case 0x0603:
-            // CodeView T_64PFVOID is an encoded primitive pointer, not a TPI record to resolve recursively.
-            return "void *";
-        case 0x0010:
-        case 0x0070:
-            return "char";
-        case 0x0030:
-            return "bool";
-        case 0x0072:
-            return "short";
-        case 0x0073:
-            return "unsigned short";
-        case 0x0074:
-            return "int";
-        case 0x0075:
-            return "unsigned int";
-        case 0x0012:
-        case 0x0013:
-            return "__int64";
-        case 0x0022:
-        case 0x0023:
-            return "unsigned __int64";
-        case 0x0040:
-            return "float";
-        case 0x0041:
-            return "double";
+    constexpr std::uint32_t simple_kind_mask = 0x00FFU;
+    constexpr std::uint32_t simple_mode_mask = 0x0700U;
+    if (index >= 0x1000U)
+        return {};
+    const auto kind = index & simple_kind_mask;
+    const auto mode = index & simple_mode_mask;
+    std::string name;
+    switch (kind) {
+        case 0x0003U:
+            name = "void";
+            break;
+        case 0x0007U:
+            name = "unknown";
+            break;
+        case 0x0008U:
+            name = "HRESULT";
+            break;
+        case 0x0010U:
+            name = "signed char";
+            break;
+        case 0x0020U:
+            name = "unsigned char";
+            break;
+        case 0x0068U:
+            name = "__int8";
+            break;
+        case 0x0069U:
+            name = "unsigned __int8";
+            break;
+        case 0x0070U:
+            name = "char";
+            break;
+        case 0x0071U:
+            name = "wchar_t";
+            break;
+        case 0x007AU:
+            name = "char16_t";
+            break;
+        case 0x007BU:
+            name = "char32_t";
+            break;
+        case 0x007CU:
+            name = "char8_t";
+            break;
+        case 0x0011U:
+            name = "short";
+            break;
+        case 0x0021U:
+            name = "unsigned short";
+            break;
+        case 0x0072U:
+            name = "short";
+            break;
+        case 0x0073U:
+            name = "unsigned short";
+            break;
+        case 0x0012U:
+            name = "long";
+            break;
+        case 0x0022U:
+            name = "unsigned long";
+            break;
+        case 0x0074U:
+            name = "int";
+            break;
+        case 0x0075U:
+            name = "unsigned int";
+            break;
+        case 0x0013U:
+            name = "__int64";
+            break;
+        case 0x0023U:
+            name = "unsigned __int64";
+            break;
+        case 0x0076U:
+            name = "__int64";
+            break;
+        case 0x0077U:
+            name = "unsigned __int64";
+            break;
+        case 0x0030U:
+            name = "bool";
+            break;
+        case 0x0040U:
+            name = "float";
+            break;
+        case 0x0041U:
+            name = "double";
+            break;
         default:
             return {};
     }
+
+    if (mode == 0U)
+        return name;
+    if (mode != 0x0100U && mode != 0x0200U && mode != 0x0300U && mode != 0x0400U && mode != 0x0500U &&
+        mode != 0x0600U && mode != 0x0700U)
+        return {};
+    // LLVM's TypeIndex stores the simple primitive kind and its pointer mode in separate bit fields.
+    return name == "void" ? "void *" : name + "*";
 }
 
 /// Provides safe cursor access to a type-node payload.
@@ -1926,7 +1996,8 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
                 parameters.push_back(std::move(parameter));
             }
             if (context.set_function_signature(*address, std::string{calling_convention}, std::string{return_type},
-                                               std::move(parameters), variadic, true, SymbolSource::imported))
+                                               std::move(parameters), variadic, true, SymbolSource::imported, false,
+                                               symbol.type_index))
                 ++summary.function_signatures_applied;
         };
 
