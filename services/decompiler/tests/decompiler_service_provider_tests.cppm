@@ -480,8 +480,9 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     const std::array symbols{pdb_global, user_global, generated_default, non_primary, secondary_fallback,
                              secondary_default, named_export, function_symbol, foreign_space};
     const std::array data_objects{data_object, secondary_data_object};
+    const std::array<core::DataTypeDescriptor, 0> data_types{};
 
-    const auto descriptions = project_data_symbol_descriptions(symbols, data_objects, ram);
+    const auto descriptions = project_data_symbol_descriptions(symbols, data_types, data_objects, ram);
 
     ASSERT_EQ(descriptions.size(), 3U);
     EXPECT_EQ(descriptions.front().address, global_address.offset);

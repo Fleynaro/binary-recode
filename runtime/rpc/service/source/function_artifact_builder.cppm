@@ -21,6 +21,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::span<const core::DataTypeDescriptor> data_types;
     /// The data objects associated with this generated function artifact build context.
     std::span<const core::DataObject> data_objects;
+    /// Address-backed project symbols whose canonical data types may cover interior global references.
+    std::span<const core::Symbol> symbols;
     /// Name overrides applied to variables in generated function sources.
     const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
     /// User-selected global names indexed by stable symbol identity.
@@ -95,8 +97,15 @@ public:
             if (!varnode.high_variable_name.empty() && (varnode.space == "ram" || varnode.space == "register" ||
                                                         varnode.space == "stack" || varnode.space == "unique")) {
                 const bool global = varnode.space == "ram";
+                const auto* data_symbol = global ? typed_global_symbol_for(
+                                                        context.symbols, context.data_types,
+                                                        varnode.space, varnode.offset)
+                                                  : nullptr;
+                const auto global_offset = data_symbol && data_symbol->address
+                                               ? data_symbol->address->offset
+                                               : varnode.offset;
                 symbol_id =
-                    global ? global_symbol_id(varnode.space, varnode.offset)
+                    global ? global_symbol_id(varnode.space, global_offset)
                            : function.key.entity.value() +
                                  (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
                                  std::to_string(varnode.create_index);
@@ -104,6 +113,8 @@ public:
                     if (const auto rename = context.global_renames.find(*symbol_id);
                         rename != context.global_renames.end())
                         symbol_name = rename->second.second;
+                    else if (data_symbol != nullptr)
+                        symbol_name = data_symbol->name;
                 } else {
                     // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
                     for (const auto& [renamed_id, rename] : context.variable_renames)
@@ -121,6 +132,8 @@ public:
                         data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
                     if (data_object != data_objects.end())
                         type_id = data_object->type.value();
+                    else if (data_symbol != nullptr && data_symbol->data_type)
+                        type_id = data_symbol->data_type->value();
                     if (const auto type = context.global_type_overrides.find(*symbol_id);
                         type != context.global_type_overrides.end())
                         type_id = type->second;
@@ -313,19 +326,31 @@ public:
             if (varnode == result->varnode_provenance.end() || varnode->space != "ram" ||
                 varnode->high_variable_name.empty())
                 continue;
-            const auto id = global_symbol_id(varnode->space, varnode->offset);
+            const auto* data_symbol = typed_global_symbol_for(
+                context.symbols, context.data_types, varnode->space, varnode->offset);
+            const auto global_offset = data_symbol && data_symbol->address
+                                           ? data_symbol->address->offset
+                                           : varnode->offset;
+            const auto id = global_symbol_id(varnode->space, global_offset);
             const auto rename = context.global_renames.find(id);
-            const auto name =
-                rename == context.global_renames.end() ? varnode->high_variable_name : rename->second.second;
+            const auto name = rename != context.global_renames.end()
+                                  ? rename->second.second
+                                  : data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name;
             std::string type_id;
             const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
-            // Only an object's first byte has its declared object type; interior addresses need width fallback.
+            // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
             const auto data_object = std::ranges::find_if(
                 data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
             if (data_object != data_objects.end())
                 type_id = data_object->type.value();
-            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, varnode->offset,
-                                                          varnode->size});
+            else if (data_symbol != nullptr && data_symbol->data_type)
+                type_id = data_symbol->data_type->value();
+            const auto* declared_type = type_descriptor(context.data_types, type_id);
+            const auto global_size = declared_type != nullptr && declared_type->size != 0U
+                                         ? declared_type->size
+                                         : varnode->size;
+            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, global_offset,
+                                                          global_size});
         }
         for (auto& [unused, global] : globals) {
             static_cast<void>(unused);
@@ -968,19 +993,28 @@ public:
                 }
             }
             const bool parameter = parameter_ordinal.has_value();
-            const auto symbol_id = global ? global_symbol_id(varnode->space, varnode->offset)
+            const auto* data_symbol = global ? typed_global_symbol_for(
+                                                   context.symbols, context.data_types,
+                                                   varnode->space, varnode->offset)
+                                             : nullptr;
+            const auto global_offset = data_symbol && data_symbol->address
+                                           ? data_symbol->address->offset
+                                           : varnode->offset;
+            const auto symbol_id = global ? global_symbol_id(varnode->space, global_offset)
                                           : function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
                                                 std::to_string(parameter ? *parameter_ordinal : varnode->create_index);
             const auto global_rename = global ? context.global_renames.find(symbol_id) : context.global_renames.end();
             const auto variable_rename =
                 global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
             const auto symbol_name =
-                global ? (global_rename == context.global_renames.end() ? varnode->high_variable_name
-                                                                        : global_rename->second.second)
+                global ? (global_rename == context.global_renames.end()
+                              ? (data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name)
+                              : global_rename->second.second)
                        : (variable_rename == context.variable_renames.end() ? varnode->high_variable_name
                                                                             : variable_rename->second.second);
             if (global)
-                context.global_symbol_names.try_emplace(symbol_id, varnode->high_variable_name);
+                context.global_symbol_names.try_emplace(
+                    symbol_id, data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name);
             else
                 context.parameter_symbol_names[symbol_id] = symbol_name;
             const auto range = node_ranges.find(node.id);
@@ -999,6 +1033,55 @@ public:
     }
 
 private:
+    /// Finds the canonical descriptor referenced by a type identity.
+    /// @param data_types Immutable descriptors pinned to the source-generation project revision.
+    /// @param type_id Canonical identity carried by a symbol or typed data object.
+    /// @return Descriptor storage owned by `data_types`, or null when the identity is unavailable.
+    [[nodiscard]] static const core::DataTypeDescriptor* type_descriptor(
+        std::span<const core::DataTypeDescriptor> data_types, std::string_view type_id) {
+        if (type_id.empty())
+            return nullptr;
+        const auto type = std::ranges::find_if(data_types, [&](const auto& candidate) {
+            return candidate.id == type_id;
+        });
+        return type == data_types.end() ? nullptr : &*type;
+    }
+
+    /// Resolves an interior global reference to the most specific imported data object that contains it.
+    /// @param symbols Project symbols captured from the same revision as the type descriptors.
+    /// @param data_types Canonical descriptors used to bound each typed symbol's storage.
+    /// @param space Address-space name containing the reference.
+    /// @param offset Address offset referenced by native p-code.
+    /// @return A typed project data symbol containing the reference, with deterministic alias selection.
+    [[nodiscard]] static const core::Symbol* typed_global_symbol_for(
+        std::span<const core::Symbol> symbols, std::span<const core::DataTypeDescriptor> data_types,
+        std::string_view space, std::uint64_t offset) {
+        const core::Symbol* selected{};
+        std::uint32_t selected_size = std::numeric_limits<std::uint32_t>::max();
+        for (const auto& symbol : symbols) {
+            if (symbol.kind != core::SymbolKind::data || !symbol.address || !symbol.data_type ||
+                symbol.address->space.name() != space || offset < symbol.address->offset)
+                continue;
+            const auto* type = type_descriptor(data_types, symbol.data_type->value());
+            if (type == nullptr || type->size == 0U || offset - symbol.address->offset >= type->size)
+                continue;
+            const bool more_specific = selected == nullptr || type->size < selected_size;
+            const bool stronger_alias = selected != nullptr && type->size == selected_size &&
+                                        std::tie(symbol.primary, symbol.source_priority) >
+                                            std::tie(selected->primary, selected->source_priority);
+            const bool stable_tie_break = selected != nullptr && type->size == selected_size &&
+                                          std::tie(symbol.primary, symbol.source_priority) ==
+                                              std::tie(selected->primary, selected->source_priority) &&
+                                          std::tie(symbol.name, symbol.id) <
+                                              std::tie(selected->name, selected->id);
+            if (more_specific || stronger_alias || stable_tie_break) {
+                selected = &symbol;
+                selected_size = type->size;
+            }
+        }
+        return selected;
+    }
+
     /// Returns the stable JSON identity for one native SSA Varnode snapshot.
     /// @param create_index Index assigned to the generated source object.
     [[nodiscard]] static std::string high_pcode_value_id(std::uint32_t create_index) {

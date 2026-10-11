@@ -1643,6 +1643,33 @@ TEST(DecompilerDatatests, PortedDataSymbolMetadata) {
     expect_contains(result.c_source, "readonly_value");
 }
 
+/// Keeps a named global usable when its provider type width conflicts with the declared storage extent.
+TEST(DecompilerDatatests, NamedGlobalSurvivesInconsistentProviderTypeWidth) {
+    constexpr std::uint64_t entry = 0x40e850U;
+    constexpr std::uint64_t data_address = entry + 0x20U;
+    std::vector<std::uint8_t> bytes{
+        0x8b, 0x05, 0x1a, 0x00, 0x00, 0x00, // mov eax, [rip + 0x1a]
+        0xc3,                               // return the loaded global value
+    };
+    bytes.resize(0x24U, 0U);
+    SymbolDescription data_symbol;
+    data_symbol.address = data_address;
+    data_symbol.name = "provider_global";
+    data_symbol.kind = SymbolKind::data;
+    data_symbol.size = 4U;
+    data_symbol.type_name = "ProviderInt64";
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4}, {});
+    const auto metadata = make_metadata({{entry, "typed_global_root", ""}, data_symbol},
+                                        {integer_type("int32", 4, true), integer_type("ProviderInt64", 8, true)},
+                                        {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded(entry, bytes, 7U, "typed_global_root", metadata);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "provider_global");
+    expect_excludes(result.c_source, "DAT_40e870");
+}
+
 /// Infers an untyped global's accessed width from decoded LOAD/STORE p-code and preserves its project-owned name.
 TEST(DecompilerDatatests, NamedUntypedGlobalKeepsItsProviderName) {
     constexpr std::uint64_t entry = 0x40e900U;

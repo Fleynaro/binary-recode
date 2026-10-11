@@ -499,6 +499,7 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     ASSERT_NE(global, context.pdb_symbols().end());
     EXPECT_FALSE(global->function);
     EXPECT_EQ(global->address, 0x140003000ULL);
+    EXPECT_NE(global->type_index, 0U);
     ASSERT_FALSE(context.bookmarks().empty());
     EXPECT_NE(context.bookmarks().back().comment.find("PDB Loaded: 4d1a0d5b"), std::string::npos);
 }

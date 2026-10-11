@@ -974,11 +974,13 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
 
 /// Converts named project data symbols into native global symbols without assigning unsupported type identities.
 /// @param symbols Revision-pinned project symbols to consider for C output.
+/// @param data_types Canonical type descriptors used to supply declared global type and extent.
 /// @param data_objects Typed data extents that can supply a bounded storage size when one starts at a named symbol.
 /// @param address_space Address space used by the native decompiler for this image's global storage.
 /// @return One deterministic native data symbol per address, preferring the strongest primary project name.
 [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> project_data_symbol_descriptions(
-    std::span<const core::Symbol> symbols, std::span<const core::DataObject> data_objects,
+    std::span<const core::Symbol> symbols, std::span<const core::DataTypeDescriptor> data_types,
+    std::span<const core::DataObject> data_objects,
     const core::AddressSpaceId& address_space) {
     std::map<std::uint64_t, std::tuple<bool, std::int32_t, recode::decompiler::SymbolDescription>> selected;
     for (const auto& symbol : symbols) {
@@ -995,15 +997,25 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
         description.namespace_name = symbol.namespace_name;
         description.kind = recode::decompiler::SymbolKind::data;
         description.space = symbol.address->space.name();
-        // Project symbol events can omit a type; reuse only an exact data extent and let native analysis infer its ABI.
+        // A typed PDB symbol carries its whole declared extent, allowing the native symbol table to map array slots.
+        if (symbol.data_type) {
+            description.type_name = symbol.data_type->value();
+            const auto type = std::ranges::find_if(data_types, [&](const core::DataTypeDescriptor& candidate) {
+                return candidate.id == symbol.data_type->value();
+            });
+            if (type != data_types.end())
+                description.size = type->size;
+        }
+        // Legacy project symbol events may omit type identity; reuse only an exact data object in that case.
         const auto data_object = std::ranges::find_if(data_objects, [&](const core::DataObject& candidate) {
             return candidate.range.start == *symbol.address && candidate.range.end.space == address_space &&
                    candidate.range.end.offset >= candidate.range.start.offset;
         });
-        if (data_object != data_objects.end()) {
+        if (data_object != data_objects.end() && description.type_name.empty()) {
             const std::uint64_t extent = data_object->range.end.offset - data_object->range.start.offset;
             if (extent < std::numeric_limits<std::uint32_t>::max())
                 description.size = static_cast<std::uint32_t>(extent + 1U);
+            description.type_name = data_object->type.value();
         }
 
         // Prefer the project's primary label, then its source priority; lexical fallback keeps equal aliases deterministic.
@@ -1059,9 +1071,11 @@ public:
         exception_stage = "imported_cfg_symbol_selection";
         guard_dispatch_function_entries_ = guard_dispatch_function_entries(project_symbols, address_space_);
         exception_stage = "imported_data_object_query";
+        const auto project_data_types = query->data_types();
         const auto project_data_objects = query->data_objects();
         exception_stage = "imported_global_symbol_projection";
-        named_data_symbols_ = project_data_symbol_descriptions(project_symbols, project_data_objects, address_space_);
+        named_data_symbols_ = project_data_symbol_descriptions(
+            project_symbols, project_data_types, project_data_objects, address_space_);
         // Keep this owned snapshot alive while the pointer view feeds direct-callee and import analysis below.
         // The project query returns instructions by value, so keeping its temporary inside the body query block
         // would leave every pointer dangling before either recovery pass inspects it.

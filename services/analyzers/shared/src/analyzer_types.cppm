@@ -358,6 +358,8 @@ struct PdbSymbolRecord {
     bool external{};
     /// Explicit CodeView non-returning procedure attribute; false when the provider does not expose it.
     bool no_return{};
+    /// CodeView TPI identity for the data declaration or procedure signature when it is available.
+    std::uint32_t type_index{};
 };
 
 /// Describes one CodeView member or base-class edge in a PDB type graph.

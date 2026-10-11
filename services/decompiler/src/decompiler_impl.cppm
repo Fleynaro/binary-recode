@@ -3761,6 +3761,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::uint64_t data_symbol_aliased_count{};
     std::uint64_t data_symbol_collision_renamed_count{};
     std::uint64_t data_symbol_rejected_count{};
+    std::uint64_t data_symbol_type_fallback_count{};
     std::uint64_t function_symbol_installed_count{};
     std::uint64_t function_symbol_reused_count{};
     std::uint64_t function_symbol_synthesized_external_count{};
@@ -3859,21 +3860,30 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         if (data_space == nullptr) {
             throw std::runtime_error("Provider data symbol references an unknown space: " + symbol.space);
         }
-        ghidra::Datatype* type = nullptr;
-        if (!symbol.type_name.empty()) {
-            type = detail::resolve_provider_type(state_->context, state_->architecture->types, symbol.type_name,
-                                                 state_->type_cache, state_->description.pointer_size,
-                                                 &state_->type_declarations);
-        } else {
+        const auto unknown_storage_type = [&]() {
             if (symbol.size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max())) {
                 throw std::invalid_argument("Provider data symbol has an invalid size: " + symbol.name);
             }
             const ghidra::int4 size = static_cast<ghidra::int4>(symbol.size == 0 ? 1 : symbol.size);
-            type = state_->architecture->types->getBase(size, ghidra::TYPE_UNKNOWN);
+            return state_->architecture->types->getBase(size, ghidra::TYPE_UNKNOWN);
+        };
+        ghidra::Datatype* type = nullptr;
+        if (symbol.type_name.empty()) {
+            type = unknown_storage_type();
+        } else {
+            type = detail::resolve_provider_type(state_->context, state_->architecture->types, symbol.type_name,
+                                                 state_->type_cache, state_->description.pointer_size,
+                                                 &state_->type_declarations);
+            if (type == nullptr || type->getSize() <= 0 ||
+                (symbol.size != 0 && type->getSize() != static_cast<ghidra::int4>(symbol.size))) {
+                // One inconsistent PDB layout must not force every function to listing fallback; preserve its
+                // declared storage extent and name when its native type is absent or contradicts that extent.
+                type = unknown_storage_type();
+                ++data_symbol_type_fallback_count;
+            }
         }
-        if (type == nullptr || type->getSize() <= 0 ||
-            (symbol.size != 0 && type->getSize() != static_cast<ghidra::int4>(symbol.size))) {
-            throw std::invalid_argument("Provider data symbol size does not match its type: " + symbol.name);
+        if (type == nullptr || type->getSize() <= 0) {
+            throw std::invalid_argument("Provider data symbol has no representable storage type: " + symbol.name);
         }
         if (symbol.address > data_space->getHighest() ||
             static_cast<std::uint64_t>(type->getSize()) - 1U > data_space->getHighest() - symbol.address) {
@@ -4085,6 +4095,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                             static_cast<std::int64_t>(data_symbol_collision_renamed_count));
     metadata_span.attribute("recode.decompiler.metadata.data_symbol_rejected_count",
                             static_cast<std::int64_t>(data_symbol_rejected_count));
+    metadata_span.attribute("recode.decompiler.metadata.data_symbol_type_fallback_count",
+                            static_cast<std::int64_t>(data_symbol_type_fallback_count));
     metadata_span.attribute("recode.decompiler.metadata.native_function_count",
                             static_cast<std::int64_t>(native_functions.size()));
     metadata_span.attribute("recode.decompiler.metadata.function_symbol_installed_count",
@@ -4119,7 +4131,15 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                             static_cast<std::int64_t>(applied_flow_overrides.force_goto_count));
     metadata_span.attribute("recode.decompiler.metadata.type_accept_count",
                             static_cast<std::int64_t>(state_->type_cache.size()));
-    metadata_span.result("installed");
+    metadata_span.result(data_symbol_type_fallback_count == 0U ? "installed" : "installed_with_type_fallbacks");
+    if (data_symbol_type_fallback_count != 0U) {
+        telemetry::log(telemetry::Severity::warning, "decompiler",
+                       "Provider data symbols kept their names with unknown storage types",
+                       std::array{telemetry::Field{"recode.function.address",
+                                                    static_cast<std::int64_t>(function.entry)},
+                                  telemetry::Field{"recode.decompiler.metadata.data_symbol_type_fallback_count",
+                                                   static_cast<std::int64_t>(data_symbol_type_fallback_count)}});
+    }
     if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
         telemetry::log(
             telemetry::Severity::trace, "decompiler", "Provider symbols, prototypes, and flow metadata installed",

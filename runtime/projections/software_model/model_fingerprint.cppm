@@ -432,7 +432,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
     return true;
 }
 
-/// Serializes all visible fields of a symbol row so a rename or source-priority change stales a collection read.
+/// Serializes all visible fields of a symbol row so a rename, type, or source-priority change stales a collection read.
 /// @param output Canonical row bytes being built.
 /// @param symbol Symbol returned by the pinned project query.
 /// @return True when every field fits the individual row budget.
@@ -444,6 +444,8 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
         !field(output, "symbol.primary", symbol.primary ? "1" : "0") ||
         !number_field(output, "symbol.source", std::to_underlying(symbol.source)) ||
         !field(output, "symbol.source_priority", std::to_string(symbol.source_priority)) ||
+        !field(output, "symbol.data_type.present", symbol.data_type ? "1" : "0") ||
+        (symbol.data_type && !field(output, "symbol.data_type", symbol.data_type->value())) ||
         !field(output, "symbol.address.present", symbol.address ? "1" : "0"))
         return false;
     if (symbol.address && !address_fields(output, "symbol.address", *symbol.address))

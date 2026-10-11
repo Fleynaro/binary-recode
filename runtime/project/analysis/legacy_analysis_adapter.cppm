@@ -210,7 +210,7 @@ struct LegacyImportedPdbTypes final {
     std::map<std::string, core::DataTypeDescriptor> descriptors;
     /// Generated per-type headers and ordered IDs for declarations that can be emitted as C++.
     std::vector<core::DataTypeFileBinding> file_bindings;
-    /// Canonical type IDs for raw TPI indexes used by imported procedure return and parameter declarations.
+    /// Canonical type IDs for raw TPI indexes referenced by imported function and data symbols.
     std::map<std::uint32_t, std::string> type_ids_by_index;
     /// Number of type graph nodes that could not be represented without guessing.
     std::size_t skipped_type_count{};
@@ -499,9 +499,18 @@ public:
             pdb_signature_type_indices.erase(
                 std::unique(pdb_signature_type_indices.begin(), pdb_signature_type_indices.end()),
                 pdb_signature_type_indices.end());
+            std::vector<std::uint32_t> pdb_data_symbol_type_indices;
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols())
+                if (!pdb_symbol.function && pdb_symbol.type_index != 0U)
+                    pdb_data_symbol_type_indices.push_back(pdb_symbol.type_index);
+            std::ranges::sort(pdb_data_symbol_type_indices);
+            pdb_data_symbol_type_indices.erase(
+                std::unique(pdb_data_symbol_type_indices.begin(), pdb_data_symbol_type_indices.end()),
+                pdb_data_symbol_type_indices.end());
             auto pdb_type_graph = import_pdb_type_graph(
                 legacy_context.pdb_types(), signature_types,
-                snapshot.architecture ? snapshot.architecture->pointer_size : 0U, pdb_signature_type_indices);
+                snapshot.architecture ? snapshot.architecture->pointer_size : 0U, pdb_signature_type_indices,
+                pdb_data_symbol_type_indices);
             span.attribute("recode.analysis.pdb_type_graph_node_count",
                            static_cast<std::int64_t>(legacy_context.pdb_types().size()));
             span.attribute("recode.analysis.pdb_imported_type_count",
@@ -671,6 +680,9 @@ public:
                 symbol.primary = true;
                 symbol.source = core::SymbolSource::pdb;
                 symbol.source_priority = 3;
+                if (const auto type = pdb_type_graph.type_ids_by_index.find(pdb_symbol.type_index);
+                    type != pdb_type_graph.type_ids_by_index.end())
+                    symbol.data_type = core::DataTypeId{type->second};
                 promoted_mutations.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
             }
             for (const auto& [address, record] : legacy_context.instructions()) {
@@ -1056,12 +1068,14 @@ public:
     /// @param known_types Current project descriptors used to reuse canonical primitive identities.
     /// @param pointer_size Target architecture pointer width in bytes; zero leaves pointer nodes unsupported.
     /// @param signature_type_indices Procedure indexes whose return and parameter type graph must be materialized.
+    /// @param data_symbol_type_indices PDB data symbol indexes whose declared object graphs must be materialized.
     /// @return Imported descriptors and a generated header binding for source-compatible declarations.
     [[nodiscard]] static LegacyImportedPdbTypes
     import_pdb_type_graph(std::span<const legacy::PdbTypeRecord> records,
                           const std::map<std::string, core::DataTypeDescriptor>& known_types,
                           std::uint32_t pointer_size,
-                          std::span<const std::uint32_t> signature_type_indices = {}) {
+                          std::span<const std::uint32_t> signature_type_indices = {},
+                          std::span<const std::uint32_t> data_symbol_type_indices = {}) {
         constexpr std::string_view pdb_header_id{"type-file.pdb-universal"};
         LegacyImportedPdbTypes result;
 
@@ -1621,6 +1635,9 @@ public:
             for (const auto parameter_type_index : procedure->second->parameter_type_indices)
                 remember_signature_type(parameter_type_index);
         }
+        for (const auto data_type_index : data_symbol_type_indices)
+            if (const auto type_id = ensure_type(data_type_index))
+                result.type_ids_by_index.insert_or_assign(data_type_index, *type_id);
         std::map<std::string, core::DataTypeFileBinding> file_bindings;
         for (const auto& [type_id, type] : result.descriptors) {
             static_cast<void>(type_id);

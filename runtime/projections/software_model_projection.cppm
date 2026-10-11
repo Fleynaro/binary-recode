@@ -2080,7 +2080,7 @@ private:
                                                          "Semantic authority event requests an unsupported cut"));
             semantic_authorities_[{*resource, *parsed_kind}] = core::contracts::SemanticAuthority::hypothesis;
         } else if (event.event_type == "SymbolStateChanged") {
-            if (event.schema_version != 1U && event.schema_version != core::events::symbol_event_schema_version)
+            if (event.schema_version != 1U && event.schema_version != 2U && event.schema_version != core::events::symbol_event_schema_version)
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event schema is unsupported"));
             auto id = require("id");
@@ -2097,7 +2097,7 @@ private:
                 if (!offset)
                     return std::unexpected(offset.error());
                 std::string address_space{"ram"};
-                if (event.schema_version == core::events::symbol_event_schema_version) {
+                if (event.schema_version >= 2U) {
                     const auto serialized_space = require("address_space");
                     if (!serialized_space || serialized_space->empty())
                         return std::unexpected(core::Error::make(
@@ -2141,6 +2141,14 @@ private:
                 symbol.source = *source;
                 if (!serialized_supersedes->empty())
                     symbol.supersedes_symbol_id = core::EntityId{*serialized_supersedes};
+            }
+            // Only v3 symbol events carry type identity; older durable rows replay as untyped symbols.
+            if (event.schema_version >= 3U) {
+                const auto serialized_data_type = require("data_type");
+                if (!serialized_data_type)
+                    return std::unexpected(serialized_data_type.error());
+                if (!serialized_data_type->empty())
+                    symbol.data_type = core::DataTypeId{*serialized_data_type};
             }
             symbols_[symbol.id] = std::move(symbol);
         }

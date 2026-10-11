@@ -52,6 +52,7 @@ namespace runtime_project = recode::runtime::project;
     const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
     std::span<const core::DataTypeDescriptor> data_types = {}) {
     const std::vector<core::DataObject> data_objects;
+    const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
     const std::map<std::string, std::pair<std::string, std::string>> global_renames;
     const std::map<std::string, std::pair<std::string, std::string>> function_renames;
@@ -81,6 +82,7 @@ namespace runtime_project = recode::runtime::project;
     const source::GeneratedFunctionArtifactBuildContext build_context{
         .data_types = data_types,
         .data_objects = data_objects,
+        .symbols = symbols,
         .variable_renames = variable_renames,
         .global_renames = global_renames,
         .function_renames = function_renames,

@@ -1949,7 +1949,7 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
         summary.pdb_records_added += context.add_pdb_symbol(
             PdbSymbolRecord{*address, symbol.name, function_symbol_path.namespace_name, type, symbol.size,
-                            symbol.function, false, symbol.no_return});
+                            symbol.function, false, symbol.no_return, symbol.type_index});
         const bool imported_symbol_added = context.add_symbol(
             SymbolRecord{*address, {}, function_symbol_path.name, function_symbol_path.namespace_name, type, false,
                          true, SymbolSource::imported});

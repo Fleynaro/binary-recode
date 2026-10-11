@@ -1470,6 +1470,37 @@ TEST(ProjectRuntimeTest, ImportedPdbSignatureUsesExactTypeIndicesForPointerAndCa
     EXPECT_EQ(wide_character->second.name, "wchar_t");
 }
 
+/// Verifies an anonymous global array root imports its pointer element graph even when no function signature uses it.
+TEST(ProjectRuntimeTest, ImportedPdbGlobalArrayMaterializesItsAnonymousElementTypes) {
+    recode::analyzer::PdbTypeRecord pointer;
+    pointer.type_index = 0x1700U;
+    pointer.kind = "pointer";
+    pointer.element_type_index = 0x0003U;
+    pointer.size = 8U;
+    recode::analyzer::PdbTypeRecord array;
+    array.type_index = 0x1716U;
+    array.kind = "array";
+    array.element_type_index = pointer.type_index;
+    array.size = 256U;
+    const std::array records{pointer, array};
+    const std::array<std::uint32_t, 1> data_symbol_type_indices{array.type_index};
+    const std::map<std::string, core::DataTypeDescriptor> known_types;
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, known_types, 8U, std::span<const std::uint32_t>{}, data_symbol_type_indices);
+
+    const auto array_id = imported.type_ids_by_index.find(array.type_index);
+    ASSERT_NE(array_id, imported.type_ids_by_index.end());
+    const auto imported_array = imported.descriptors.find(array_id->second);
+    ASSERT_NE(imported_array, imported.descriptors.end());
+    EXPECT_EQ(imported_array->second.kind, core::DataTypeKind::array);
+    EXPECT_EQ(imported_array->second.size, 256U);
+    EXPECT_EQ(imported_array->second.element_count, 32U);
+    const auto imported_pointer = imported.descriptors.find(imported_array->second.element_type);
+    ASSERT_NE(imported_pointer, imported.descriptors.end());
+    EXPECT_EQ(imported_pointer->second.kind, core::DataTypeKind::pointer);
+    EXPECT_EQ(imported_pointer->second.element_type, "type.void");
+}
+
 /// Verifies CodeView primitive encodings preserve Windows widths while mapping to the project's established aliases.
 TEST(ProjectRuntimeTest, ImportedPdbTypeGraphMapsWindowsLongAndQuadWidthsCorrectly) {
     const auto make_primitive = [](std::string id, std::string name, core::DataTypeKind kind,

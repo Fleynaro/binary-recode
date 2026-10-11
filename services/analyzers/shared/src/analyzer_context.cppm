@@ -1554,21 +1554,29 @@ public:
         return true;
     }
 
-    /// Stores one PDB symbol and preserves an explicit no-return attribute when providers repeat the same record.
-    /// @param symbol Imported PDB record with a mapped address and any supported procedure attributes.
-    /// @return True when a record is inserted or an existing record gains its first no-return attribute.
+    /// Stores one PDB symbol and merges supported metadata when providers repeat the same record.
+    /// @param symbol Imported PDB record with a mapped address, type identity, and procedure attributes.
+    /// @return True when a record is inserted or gains a previously missing type index or no-return attribute.
     [[nodiscard]] bool add_pdb_symbol(PdbSymbolRecord symbol) {
         MutationScope mutation{*this, "pdb_symbol"};
         const auto duplicate = std::find_if(pdb_symbols_.begin(), pdb_symbols_.end(), [&](const auto& existing) {
             return existing.address == symbol.address && existing.name == symbol.name;
         });
         if (duplicate != pdb_symbols_.end()) {
-            // A second provider can carry richer procedure flags for the same symbol; retain positive metadata without
-            // allowing a names-only provider to erase it, and publish the upgrade so dependent analyzers can react.
+            // Universal and DIA providers can discover one address independently; keep whichever source contributes
+            // the richer signature/data type while never replacing already accepted positive metadata.
+            bool enriched{};
             if (!duplicate->no_return && symbol.no_return) {
                 duplicate->no_return = true;
+                enriched = true;
+            }
+            if (duplicate->type_index == 0U && symbol.type_index != 0U) {
+                duplicate->type_index = symbol.type_index;
+                enriched = true;
+            }
+            if (enriched) {
                 emit(EventKind::pdb_symbol_added, duplicate->address);
-                mutation.finish("no_return_upgraded");
+                mutation.finish("metadata_upgraded");
                 return true;
             }
             mutation.finish("duplicate_noop");
