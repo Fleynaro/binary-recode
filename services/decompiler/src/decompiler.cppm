@@ -643,6 +643,69 @@ struct FunctionDescription {
     std::vector<std::uint64_t> instruction_starts;
 };
 
+/// Holds the inspectable High P-Code snapshot and a session-bound handle to its native IR graph.
+///
+/// The native graph remains owned by the `Decompiler` that produced this cache. The value can be retained and
+/// passed back to that same decompiler to refresh C output after a layout-compatible prototype type edit, but it
+/// cannot be serialized or moved to another decompiler session.
+class HighPcodeCache final {
+public:
+    /// Prevents copying an opaque capability whose address is tied to its retained native graph.
+    /// @param source Cache capability whose registered native graph must not be aliased by a second object.
+    HighPcodeCache(const HighPcodeCache& source) = delete;
+
+    /// Prevents assignment from replacing the graph identity carried by this capability.
+    /// @param source Cache capability whose graph identity must not replace this object's identity.
+    /// @return This object by reference; assignment is prohibited to preserve session registration.
+    HighPcodeCache& operator=(const HighPcodeCache& source) = delete;
+
+    /// Prevents moving a capability away from the identity registered by its owner session.
+    /// @param source Cache capability whose registered graph identity must remain at its original address.
+    HighPcodeCache(HighPcodeCache&& source) = delete;
+
+    /// Prevents move assignment from changing the graph identity carried by this capability.
+    /// @param source Cache capability whose identity must not be transferred into this object.
+    /// @return This object by reference; move assignment is prohibited to preserve session registration.
+    HighPcodeCache& operator=(HighPcodeCache&& source) = delete;
+
+    /// Returns the High P-Code text captured with the reusable native graph.
+    /// @return Read-only diagnostic text for the cached High P-Code stage; the view remains valid while this cache lives.
+    [[nodiscard]] std::string_view high_pcode() const noexcept {
+        return high_pcode_;
+    }
+
+private:
+    friend class Decompiler;
+
+    /// Associates one completed native function graph with the decompiler session that owns it.
+    /// @param owner Architecture-session identity; a weak reference lets handles expire with their decompiler.
+    /// @param cache_id Monotonic identifier for the graph inside its owning session.
+    /// @param function Function identity and bounds whose analyzed graph is retained.
+    /// @param high_pcode Readable High P-Code snapshot emitted by the full analysis.
+    HighPcodeCache(std::weak_ptr<const std::uint8_t> owner, std::uint64_t cache_id,
+                   const FunctionDescription& function, std::string high_pcode)
+        : owner_(std::move(owner)), cache_id_(cache_id), function_entry_(function.entry), function_end_(function.end),
+          function_name_(function.name), body_ranges_(function.body_ranges),
+          instruction_starts_(function.instruction_starts), high_pcode_(std::move(high_pcode)) {}
+
+    /// Non-owning identity of the architecture state that contains the native Funcdata graph.
+    std::weak_ptr<const std::uint8_t> owner_;
+    /// Identifier used to retrieve the matching graph from the owner session.
+    std::uint64_t cache_id_{};
+    /// Entry point that owns the cached native graph.
+    std::uint64_t function_entry_{};
+    /// Exclusive end address used to produce the cached native graph.
+    std::uint64_t function_end_{};
+    /// Source function name used to produce the cached native graph.
+    std::string function_name_;
+    /// Non-contiguous body ranges whose flow constraints shaped the cached graph.
+    std::vector<FunctionCodeRange> body_ranges_;
+    /// Exact instruction starts whose evidence shaped the cached graph.
+    std::vector<std::uint64_t> instruction_starts_;
+    /// Human-readable snapshot retained for inspection and cache diagnostics.
+    std::string high_pcode_;
+};
+
 /// Captures one native Varnode identity used by high-level Clang markup.
 ///
 /// The `create_index` is the same identity emitted as the original Ghidra
@@ -797,6 +860,9 @@ struct DecompilationResult {
     std::vector<RecoveredJumpTableDescription> recovered_jump_tables;
     std::string raw_pcode;
     std::string high_pcode;
+    /// Session-bound handle for refreshing source output from the completed native High P-Code graph.
+    /// This is present only when the root function had a provider-supplied prototype.
+    std::shared_ptr<const HighPcodeCache> high_pcode_cache;
     std::string data_flow;
     std::string control_flow;
     std::string ast;
@@ -953,6 +1019,22 @@ public:
 
     /// Runs bounded raw flow, native action analysis, and C output generation.
     [[nodiscard]] DecompilationResult decompile(const FunctionDescription& function) const;
+
+    /// Re-renders C from a completed High P-Code graph after a same-ABI provider-prototype type update.
+    ///
+    /// The cache must come from an earlier successful `decompile` call on this same object. The new prototype must
+    /// preserve the calling convention, storage, parameter names, and other ABI-affecting fields; changed types must
+    /// keep their original width and use explicit storage so this path can safely skip flow and action analysis.
+    /// The cached native prototype is updated in place and this call mutates the owning decompiler's printer state.
+    /// @param function Same function identity, bounds, and flow constraints used to produce `cache`.
+    /// @param cache Session-bound High P-Code and native graph handle returned by an earlier full decompilation.
+    /// @param prototype Updated provider prototype whose type changes are restricted to the existing ABI layout.
+    /// @return Newly rendered C source using the cached native IR and updated prototype types.
+    /// @throws std::invalid_argument if the cache is foreign, expired, mismatched, or the prototype changes ABI layout.
+    /// @throws std::runtime_error if native type application or C rendering fails.
+    [[nodiscard]] std::string redecompile_from_high_pcode(const FunctionDescription& function,
+                                                          const HighPcodeCache& cache,
+                                                          const PrototypeDescription& prototype) const;
 
 private:
     class State;

@@ -29,6 +29,8 @@ which is applied by [`decompiler_impl.cppm`](decompiler_impl.cppm) before native
 The x86 long-double and forced integer-format coverage is implemented in
 [`../tests/decompiler_datatests.cppm`](../tests/decompiler_datatests.cppm).
 
+`DecompilationResult::high_pcode_cache` holds a session-bound handle to the native `Funcdata` graph produced by a full analysis. `Decompiler::redecompile_from_high_pcode` validates that the function body and ABI layout are unchanged, applies same-width source type updates from a new provider prototype, and runs only the C printer. It skips provider decoding, native flow, and the action pipeline; the cache is not serializable and cannot be used by another `Decompiler` instance. The integration regression is `DecompilerFrontend.RedecompilesFromCachedHighPcodeAfterParameterTypeChange` in [`../tests/decompiler_integration_tests.cppm`](../tests/decompiler_integration_tests.cppm).
+
 `TypeDescription` also supports exact provider structure bit-field ranges through
 `TypeBitFieldDescription::byte_offset`, `bit_offset`, and `storage_length`. Runtime project types set
 `explicit_bitfield_layout`; standalone decompiler providers can continue using declaration-order group packing.

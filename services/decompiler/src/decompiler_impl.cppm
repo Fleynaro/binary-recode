@@ -3118,16 +3118,27 @@ static ProviderFlowOverrideCounts apply_flow_description(ghidra::Architecture* a
 
 } // namespace detail
 
-/// Owns the provider and native architecture for a decompilation session.
+/// Owns providers, native architecture state, and reusable High-Pcode graph handles for a decompilation session.
 class Decompiler::State {
 public:
+    /// Associates one completed High P-Code cache token with its owning native function graph and source prototype.
+    struct CachedHighPcode final {
+        /// Native function object retained by the owning Architecture.
+        ghidra::Funcdata* function_data{};
+        /// Provider prototype whose source-level types can be updated without changing its ABI layout.
+        std::optional<PrototypeDescription> provider_prototype;
+        /// Weak token identity avoids a second owner-side copy of potentially large High-Pcode text.
+        std::weak_ptr<const HighPcodeCache> cache_token;
+    };
+
     /// Constructs one standalone native architecture.
     State(ArchitectureDescription description, ProviderContext context)
         : description(std::move(description)), context(std::move(context)), provider(this->context.pcode),
           memory(this->context.memory),
           architecture(std::make_unique<detail::ProviderArchitecture>(this->description, this->provider, this->memory,
                                                                       this->context.injections,
-                                                                      this->context.analysis_options)) {}
+                                                                      this->context.analysis_options)),
+          high_pcode_cache_owner(std::make_shared<const std::uint8_t>(0)) {}
 
     ArchitectureDescription description;
     ProviderContext context;
@@ -3136,6 +3147,12 @@ public:
     std::map<std::string, ghidra::Datatype*> type_cache;
     std::vector<std::string> type_declarations;
     std::unique_ptr<detail::ProviderArchitecture> architecture;
+    /// Shared session identity kept alive while the Architecture owns every cached Funcdata graph.
+    std::shared_ptr<const std::uint8_t> high_pcode_cache_owner;
+    /// Next session-local token; zero is reserved to detect counter exhaustion.
+    std::uint64_t next_high_pcode_cache_id{1};
+    /// Native High-Pcode graphs available for source-only re-decompilation.
+    std::map<std::uint64_t, CachedHighPcode> high_pcode_cache_entries;
 };
 
 /// Owns the stateful Sleigh decoder and its conversion context.
@@ -3329,6 +3346,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         decompile_span.fail("Function body range is invalid");
         throw std::invalid_argument("FunctionDescription requires an end address greater than entry");
     }
+    /// Identifies expired cache records and old graphs before this full pass mutates the Funcdata state.
+    /// @param cache_entry Session cache record paired with its weak token and native function graph.
+    /// @return True when the record cannot safely identify the next graph state for this function entry.
+    const auto cache_entry_is_stale = [&](const auto& cache_entry) {
+        const std::shared_ptr<const HighPcodeCache> token = cache_entry.second.cache_token.lock();
+        return !token || token->function_entry_ == function.entry;
+    };
+    std::erase_if(state_->high_pcode_cache_entries, cache_entry_is_stale);
     decompile_span.attribute("recode.function.body_bytes", static_cast<std::int64_t>(function.end - function.entry));
     if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
         telemetry::log(
@@ -3971,12 +3996,16 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::size_t applied_prototype_count{};
     std::size_t applied_flow_count{};
     detail::ProviderFlowOverrideCounts applied_flow_overrides;
+    std::optional<PrototypeDescription> root_provider_prototype;
     for (const auto& [address, symbol] : native_functions) {
         ghidra::Funcdata* native_data = symbol->getFunction();
         std::string native_name = symbol->getName();
         if (state_->context.prototypes) {
             const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(address);
             if (prototype) {
+                // Cache refresh is rooted in the analyzed function's own ABI; callee prototypes cannot define its token.
+                if (address == function.entry)
+                    root_provider_prototype = *prototype;
                 detail::apply_provider_prototype(state_->architecture.get(), native_data, native_name, *prototype,
                                                  state_->context, state_->description.pointer_size, state_->type_cache,
                                                  &state_->type_declarations);
@@ -4065,6 +4094,19 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     ghidra::FunctionSymbol* symbol = native_functions.at(function.entry);
     ghidra::Funcdata* data = symbol->getFunction();
     const std::string function_name = symbol->getName();
+    /// Retains only a successfully analyzed root graph; the opaque token prevents reuse outside this Architecture.
+    const auto attach_high_pcode_cache = [&] {
+        if (result.high_pcode.empty() || !root_provider_prototype)
+            return;
+        if (state_->next_high_pcode_cache_id == 0U)
+            throw std::overflow_error("High P-Code cache token space is exhausted");
+        const std::uint64_t cache_id = state_->next_high_pcode_cache_id++;
+        auto cache_token = std::shared_ptr<const HighPcodeCache>(
+            new HighPcodeCache{state_->high_pcode_cache_owner, cache_id, function, result.high_pcode});
+        state_->high_pcode_cache_entries.insert_or_assign(
+            cache_id, State::CachedHighPcode{data, root_provider_prototype, cache_token});
+        result.high_pcode_cache = std::move(cache_token);
+    };
     const auto follow_body = [&](ghidra::Funcdata& body_data, const FunctionDescription& body) {
         if (body.body_ranges.empty()) {
             body_data.followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
@@ -4693,6 +4735,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     }
     reconcile_output_warnings();
     if (!function.capture_provenance) {
+        attach_high_pcode_cache();
         decompile_span.result(decompilation_outcome());
         return result;
     }
@@ -4794,6 +4837,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                                 "Clang markup capture failed with an unknown exception", fields);
         throw;
     }
+    attach_high_pcode_cache();
     decompile_span.result(decompilation_outcome());
     return result;
     } catch (const ghidra::DecoderError& error) {
@@ -4813,6 +4857,199 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         throw;
     } catch (...) {
         record_native_failure("native.unknown_exception", "unknown", "Native decompilation threw an unknown error");
+        throw;
+    }
+}
+
+/// Reuses the retained native High-Pcode graph and renders C with a type-only prototype update.
+/// @param function Function identity and body constraints that must match the cached graph.
+/// @param cache Session-bound High-Pcode snapshot and native graph handle from a successful full decompilation.
+/// @param prototype Updated prototype; ABI layout and widths are checked before the native FuncProto is changed.
+/// @return C source rendered from the cached graph without decoding instructions or rerunning native actions.
+/// @throws std::invalid_argument when the cache does not match this session/function or when prototype layout changes.
+/// @throws std::runtime_error when native type application or C rendering fails.
+std::string Decompiler::redecompile_from_high_pcode(const FunctionDescription& function, const HighPcodeCache& cache,
+                                                    const PrototypeDescription& prototype) const {
+    telemetry::Span reuse_span{"decompiler.high_pcode.reuse", telemetry::current_operation_id(),
+                               telemetry::SpanKind::internal, "decompiler"};
+    reuse_span.attribute("recode.function.name", function.name.substr(0, 256));
+    reuse_span.attribute("recode.function.address_hex", detail::hex_offset(function.entry));
+    reuse_span.attribute("recode.decompiler.ir.input_stage", "high_pcode");
+    reuse_span.attribute("recode.decompiler.high_pcode.reused", true);
+    reuse_span.attribute("recode.decompiler.high_pcode.cache_hit", true);
+    reuse_span.attribute("recode.decompiler.provider_decode_skipped", true);
+
+    /// Emits one bounded required diagnostic when validation, type installation, or cached rendering fails.
+    /// @param message Sanitized failure detail supplied by the caught error or the cache validator.
+    /// @param category Stable failure class that identifies the source of the error.
+    const auto record_failure = [&](std::string_view message, std::string_view category) {
+        reuse_span.attribute("recode.decompiler.failure_stage", "high_pcode_reuse_or_c_render");
+        reuse_span.attribute("recode.error.category", category);
+        reuse_span.fail("Cached High-Pcode re-decompilation failed");
+        const std::array fields{
+            telemetry::Field{"recode.diagnostic.code", std::string{"high_pcode_redecompilation_failed"}},
+            telemetry::Field{"recode.diagnostic.message", std::string{message.substr(0, 1024)}},
+            telemetry::Field{"recode.diagnostic.scope", std::string{"high_pcode_reuse"}},
+            telemetry::Field{"recode.diagnostic.origin", std::string{"decompiler.high_pcode.reuse"}},
+            telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
+            telemetry::Field{"recode.function.name", function.name.substr(0, 256)},
+            telemetry::Field{"recode.function.address_hex", detail::hex_offset(function.entry)},
+        };
+        reuse_span.event("decompiler.diagnostic.high_pcode_reuse", fields);
+        telemetry::log_required(telemetry::Severity::error, "decompiler", message.substr(0, 1024), fields);
+    };
+
+    try {
+        if (!state_ || function.end <= function.entry)
+            throw std::invalid_argument("High-Pcode re-decompilation requires a live decompiler and valid function range");
+
+        // The native graph belongs to one Architecture and exact function body; reject stale or cross-session handles.
+        const std::shared_ptr<const std::uint8_t> cache_owner = cache.owner_.lock();
+        if (!cache_owner || cache_owner != state_->high_pcode_cache_owner)
+            throw std::invalid_argument("High-Pcode cache belongs to a different or expired decompiler session");
+        const auto cached = state_->high_pcode_cache_entries.find(cache.cache_id_);
+        if (cached == state_->high_pcode_cache_entries.end())
+            throw std::invalid_argument("High-Pcode cache is no longer available in this decompiler session");
+        const State::CachedHighPcode& cached_graph = cached->second;
+        // The map keeps a weak token so dropping the caller's result releases its large text snapshot immediately.
+        const std::shared_ptr<const HighPcodeCache> registered_token = cached_graph.cache_token.lock();
+        if (!registered_token || registered_token.get() != &cache)
+            throw std::invalid_argument("High-Pcode cache token has expired or does not identify the retained graph");
+        if (function.entry != cache.function_entry_ || function.end != cache.function_end_ ||
+            function.name != cache.function_name_ || function.body_ranges.size() != cache.body_ranges_.size() ||
+            function.instruction_starts != cache.instruction_starts_) {
+            throw std::invalid_argument("High-Pcode cache does not match the requested function or body constraints");
+        }
+        for (std::size_t index = 0; index < function.body_ranges.size(); ++index) {
+            if (function.body_ranges[index].start != cache.body_ranges_[index].start ||
+                function.body_ranges[index].end_exclusive != cache.body_ranges_[index].end_exclusive) {
+                throw std::invalid_argument("High-Pcode cache body ranges do not match the requested function");
+            }
+        }
+        // Only root functions with an original provider prototype can safely accept the supported type-only update.
+        if (cached_graph.function_data == nullptr || cached_graph.provider_prototype == std::nullopt ||
+            cache.high_pcode_.empty())
+            throw std::invalid_argument("High-Pcode cache requires a provider-supplied root prototype");
+
+        // Only the source-level types may vary. These comparisons keep a cached graph from being paired with a new ABI.
+        /// Compares address-space and extent facts that determine one logical ABI storage location.
+        /// @param left First provider storage location.
+        /// @param right Second provider storage location.
+        /// @return True when both locations identify the same named space, byte offset, and width.
+        const auto same_storage = [](const Storage& left, const Storage& right) {
+            return left.space.name() == right.space.name() && left.offset == right.offset && left.size == right.size;
+        };
+        /// Compares optional ABI locations while treating two absent locations as equivalent.
+        /// @param left First optional storage location.
+        /// @param right Second optional storage location.
+        /// @return True when both options have the same presence and, when present, the same location.
+        const auto same_optional_storage = [&](const std::optional<Storage>& left, const std::optional<Storage>& right) {
+            return left.has_value() == right.has_value() && (!left || same_storage(*left, *right));
+        };
+        /// Compares ordered split-storage pieces without normalizing away ABI significance.
+        /// @param left First ordered storage sequence.
+        /// @param right Second ordered storage sequence.
+        /// @return True when each corresponding space, offset, and width is identical.
+        const auto same_storage_sequence = [&](const std::vector<Storage>& left, const std::vector<Storage>& right) {
+            return left.size() == right.size() &&
+                   std::equal(left.begin(), left.end(), right.begin(), same_storage);
+        };
+        const auto& original_prototype = *cached_graph.provider_prototype;
+        const bool prototype_layout_matches =
+            prototype.calling_convention == original_prototype.calling_convention &&
+            same_optional_storage(prototype.return_storage, original_prototype.return_storage) &&
+            same_storage_sequence(prototype.return_storage_pieces, original_prototype.return_storage_pieces) &&
+            same_optional_storage(prototype.hidden_return_storage, original_prototype.hidden_return_storage) &&
+            prototype.no_return == original_prototype.no_return &&
+            prototype.inline_function == original_prototype.inline_function &&
+            prototype.variadic == original_prototype.variadic && prototype.call_fixup == original_prototype.call_fixup &&
+            prototype.parameters.size() == original_prototype.parameters.size();
+        if (!prototype_layout_matches)
+            throw std::invalid_argument("High-Pcode re-decompilation supports only prototype type changes with stable ABI layout");
+        for (std::size_t index = 0; index < prototype.parameters.size(); ++index) {
+            const PrototypeParameterDescription& updated = prototype.parameters[index];
+            const PrototypeParameterDescription& original = original_prototype.parameters[index];
+            if (updated.name != original.name || !same_optional_storage(updated.storage, original.storage) ||
+                !same_storage_sequence(updated.storage_pieces, original.storage_pieces) ||
+                updated.indirect_storage != original.indirect_storage) {
+                throw std::invalid_argument("High-Pcode re-decompilation cannot change parameter names or storage");
+            }
+        }
+
+        // Equal byte widths are required because this path intentionally skips parameter measurement and flow analysis.
+        /// Resolves one provider spelling to its native byte width for same-ABI cache validation.
+        /// @param type_name Provider type identifier used by the original or updated prototype.
+        /// @return Resolved native type width in bytes.
+        /// @throws std::invalid_argument when the provider cannot resolve the named type.
+        // The native type resolver owns string keys, so materialize each view only at this provider boundary.
+        const auto native_type_size = [&](std::string_view type_name) {
+            ghidra::Datatype* type = detail::resolve_provider_type(
+                state_->context, state_->architecture->types, std::string{type_name}, state_->type_cache,
+                state_->description.pointer_size, &state_->type_declarations);
+            if (type == nullptr || type->getSize() < 0)
+                throw std::invalid_argument("High-Pcode re-decompilation could not resolve a prototype type");
+            return type->getSize();
+        };
+        if (native_type_size(prototype.return_type) != native_type_size(original_prototype.return_type))
+            throw std::invalid_argument("High-Pcode re-decompilation cannot change the return type width");
+        if (prototype.return_type != original_prototype.return_type && !prototype.return_storage &&
+            prototype.return_storage_pieces.empty()) {
+            throw std::invalid_argument("A changed return type requires explicit unchanged return storage");
+        }
+        for (std::size_t index = 0; index < prototype.parameters.size(); ++index) {
+            const PrototypeParameterDescription& updated = prototype.parameters[index];
+            const PrototypeParameterDescription& original = original_prototype.parameters[index];
+            if (native_type_size(updated.type_name) != native_type_size(original.type_name))
+                throw std::invalid_argument("High-Pcode re-decompilation cannot change a parameter type width");
+            if (updated.type_name != original.type_name && !updated.storage && updated.storage_pieces.empty()) {
+                throw std::invalid_argument("A changed parameter type requires explicit unchanged parameter storage");
+            }
+        }
+
+        detail::apply_provider_prototype(state_->architecture.get(), cached_graph.function_data, function.name,
+                                         prototype, state_->context, state_->description.pointer_size,
+                                         state_->type_cache, &state_->type_declarations);
+        std::ostringstream c_output;
+        // Emit provider declarations before the cached function so new typedefs and composites remain self-contained.
+        for (auto declaration = state_->type_declarations.rbegin(); declaration != state_->type_declarations.rend();
+             ++declaration) {
+            c_output << *declaration;
+            if (declaration->empty() || declaration->back() != '\n')
+                c_output << '\n';
+        }
+        state_->architecture->print->setOutputStream(&c_output);
+        state_->architecture->print->setMarkup(false);
+        state_->architecture->print->setFlat(false);
+        state_->architecture->print->docFunction(cached_graph.function_data);
+        std::string c_source = c_output.str();
+        const detail::CRenderQuality quality = detail::count_c_render_quality(c_source);
+        reuse_span.attribute("recode.decompiler.high_pcode_bytes", static_cast<std::int64_t>(cache.high_pcode_.size()));
+        reuse_span.attribute("recode.decompiler.prototype_parameter_count",
+                             static_cast<std::int64_t>(prototype.parameters.size()));
+        reuse_span.attribute("recode.decompiler.output_bytes", static_cast<std::int64_t>(c_source.size()));
+        reuse_span.attribute("recode.decompiler.output_statement_count",
+                             static_cast<std::int64_t>(quality.statement_count));
+        reuse_span.result("ok");
+        if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+            telemetry::log(
+                telemetry::Severity::trace, "decompiler", "C source re-rendered from cached High P-Code",
+                std::array{telemetry::Field{"recode.function.name", function.name.substr(0, 256)},
+                           telemetry::Field{"recode.function.address_hex", detail::hex_offset(function.entry)},
+                           telemetry::Field{"recode.decompiler.high_pcode_bytes",
+                                            static_cast<std::int64_t>(cache.high_pcode_.size())},
+                           telemetry::Field{"recode.decompiler.provider_decode_skipped", true},
+                           telemetry::Field{"recode.decompiler.output_bytes",
+                                            static_cast<std::int64_t>(c_source.size())}});
+        }
+        return c_source;
+    } catch (const ghidra::LowlevelError& error) {
+        record_failure(error.explain, "native_lowlevel_error");
+        throw std::runtime_error("High-Pcode C rendering failed: " + error.explain);
+    } catch (const std::exception& error) {
+        record_failure(error.what(), "standard_exception");
+        throw;
+    } catch (...) {
+        record_failure("Cached High-Pcode re-decompilation threw an unknown error", "unknown_exception");
         throw;
     }
 }

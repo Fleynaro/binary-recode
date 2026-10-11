@@ -2162,6 +2162,78 @@ TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
     }
 }
 
+/// Verifies a full analysis can seed a session-local High-Pcode cache for a type-only C re-render.
+/// The explicit parameter and return storage keep the ABI fixed while changing the parameter from signed to unsigned;
+/// the decode counter proves the second call uses the prior native graph instead of returning to provider P-Code.
+TEST(DecompilerFrontend, RedecompilesFromCachedHighPcodeAfterParameterTypeChange) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x5200;
+    AdvancedLowPcodeProgram program{entry};
+    advanced_return(program, advanced_reg(0x10, 4));
+    const std::vector<Instruction> instructions = program.finish();
+    const auto decoded_record_count = std::make_shared<std::size_t>(0);
+
+    ProviderContext providers = advanced_metadata(
+        entry, "int32", Storage{"registers", 0, 4}, advanced_parameters({{"value", "int32", 0x10, 4}}),
+        {integer_type("int32", 4, true), integer_type("uint32", 4, false)});
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>(instructions.size(), 0));
+    /// Supplies the original scripted instruction and increments a counter that distinguishes reuse from a full pass.
+    /// @param address Code address requested by the native flow walker.
+    /// @return The recorded instruction or a provider error when the address is outside this test function.
+    /// Each invocation increments the shared provider-read counter used by the cache-hit assertions below.
+    providers.pcode = std::make_shared<CallbackPcodeProvider>(
+        [instructions, decoded_record_count](std::uint64_t address)
+            -> std::expected<Instruction, ProviderError> {
+            ++*decoded_record_count;
+            const auto found = std::ranges::find(instructions, address, &Instruction::address);
+            // Keep a missing provider address visible as a test failure instead of returning a fabricated instruction.
+            if (found == instructions.end())
+                return std::unexpected(ProviderError{"CachedHighPcodeTest has no instruction at the requested address"});
+            return *found;
+        });
+    Decompiler decompiler(advanced_low_pcode_architecture(), std::move(providers));
+    const FunctionDescription function{"cached_typed_identity", entry, entry + instructions.size()};
+
+    const DecompilationResult full_result = decompiler.decompile(function);
+
+    ASSERT_NE(full_result.high_pcode_cache, nullptr);
+    ASSERT_FALSE(full_result.high_pcode.empty());
+    EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
+    const std::size_t provider_reads_after_full_analysis = *decoded_record_count;
+    EXPECT_GT(provider_reads_after_full_analysis, 0U);
+    EXPECT_NE(full_result.c_source.find("int32"), std::string::npos);
+
+    const PrototypeDescription updated_prototype = make_prototype(
+        "generic_lowpcode_cc", "int32", Storage{"registers", 0, 4},
+        advanced_parameters({{"value", "uint32", 0x10, 4}}));
+    const std::string redecompiled_c =
+        decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
+
+    EXPECT_EQ(*decoded_record_count, provider_reads_after_full_analysis);
+    EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
+    EXPECT_NE(full_result.c_source, redecompiled_c);
+    EXPECT_NE(redecompiled_c.find("uint32"), std::string::npos);
+    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name), 1);
+    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.native_action_pipeline",
+                                 &telemetry::CapturedSpanRecord::name), 1);
+    const auto reuse_span =
+        std::ranges::find(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(reuse_span, spans.spans().end());
+    EXPECT_EQ(reuse_span->outcome, "ok");
+    /// Verifies the reuse span records the fast path and skipped provider decoding.
+    /// @param field Captured span attribute inspected for the provider-decode flag.
+    EXPECT_TRUE(std::ranges::any_of(reuse_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.decompiler.provider_decode_skipped" &&
+               std::get_if<bool>(&field.value) != nullptr && std::get<bool>(field.value);
+    }));
+    /// Verifies the cache-hit classification remains a bounded, queryable telemetry attribute.
+    /// @param field Captured span attribute inspected for the cache-hit flag.
+    EXPECT_TRUE(std::ranges::any_of(reuse_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.decompiler.high_pcode.cache_hit" &&
+               std::get_if<bool>(&field.value) != nullptr && std::get<bool>(field.value);
+    }));
+}
+
 /// Verifies that malformed provider ranges fail before native analysis starts.
 TEST(DecompilerFrontend, RejectsInstructionOutsideFunctionRange) {
     try {
