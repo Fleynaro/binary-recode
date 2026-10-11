@@ -34,6 +34,7 @@ import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.trace_recording;
+import recode.runtime.rpc.analyzer_test_fixture;
 import recode.service.debugger.win_ttd.recorder;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extractor;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
@@ -588,6 +589,12 @@ public:
         debug_sessions_.set_event_publisher(std::move(publisher));
     }
 
+    /// Routes analysis snapshots to the JSON-RPC owner without coupling project services to a transport.
+    /// @param publisher Callback that writes one progress notification through the active RPC server.
+    void set_analysis_progress_publisher(std::function<void(JsonValue)> publisher) {
+        analysis_progress_publisher_ = std::move(publisher);
+    }
+
     /// Stops all core debugger threads while the RPC notification transport is still alive.
     void shutdown_debugger() noexcept {
         debug_sessions_.shutdown();
@@ -796,7 +803,7 @@ public:
         if (method == "source/setComment")
             return source_mutation(params, "comment");
         if (method == "source/refreshEntity")
-            return source_mutation(params, "refresh");
+            return refresh_source_entity(params);
         if (method == "types/get")
             return type_rpc_service().types_get();
         if (method == "type/get")
@@ -3149,16 +3156,19 @@ private:
                              std::ios::binary | std::ios::trunc);
         if (!output)
             throw RpcError{-32001, "Unable to write .recode/project.json"};
-        output << object({
-                             {"id", project_state_.descriptor.id},
-                             {"name", project_state_.descriptor.name},
-                             {"rootPath", project_state_.descriptor.rootPath},
-                             {"binaryPath", project_state_.descriptor.binaryPath},
-                             {"architecture", project_state_.descriptor.architecture},
-                             {"compiler", project_state_.descriptor.compiler},
-                             {"analysisComplete", project_state_.analyzed},
-                         })
-                      .stringify();
+        JsonValue::Object descriptor_fields{
+            {"id", project_state_.descriptor.id},
+            {"name", project_state_.descriptor.name},
+            {"rootPath", project_state_.descriptor.rootPath},
+            {"binaryPath", project_state_.descriptor.binaryPath},
+            {"architecture", project_state_.descriptor.architecture},
+            {"compiler", project_state_.descriptor.compiler},
+            {"analysisComplete", project_state_.analyzed},
+        };
+        // Persist the validated opt-in so a later folder activation recreates the same fixture profile.
+        if (!project_state_.descriptor.fixtureProfile.empty())
+            descriptor_fields.emplace("fixtureProfile", project_state_.descriptor.fixtureProfile);
+        output << JsonValue{std::move(descriptor_fields)}.stringify();
     }
 
     /// Removes backend-owned generated files and records cleanup failures for the closing RPC.
@@ -3253,9 +3263,11 @@ private:
         span.result("closed");
     }
 
-    /// Opens and loads a descriptor through the native runtime facade.
-    /// @param descriptor Analyzer descriptor used to decide whether its implementation is triggered.
-    /// @param state_lock Owned backend-state lock that protects this lifecycle transition.
+    /// Validates one project descriptor, opens its binary, and initializes ordinary or explicitly selected fixture types.
+    /// @param descriptor Untrusted JSON descriptor from project/create or workspace/initialize.
+    /// @param state_lock Backend-state lock that protects the active-project transition and worker drain.
+    /// @throws RpcError when a required field, optional fixture profile, binary, native open, load, or seed write fails.
+    /// @post The descriptor and loaded image agree, and only an explicit profile may seed analyzer fixture types.
     void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock) {
         Descriptor next;
         next.id = required_string(descriptor, "id");
@@ -3268,6 +3280,12 @@ private:
             if (!complete->is_boolean())
                 throw RpcError{-32602, "analysisComplete must be boolean"};
             next.analysisComplete = complete->boolean();
+        }
+        // Reject unknown profiles instead of silently interpreting a typo as a request for ordinary-project behavior.
+        if (const auto* fixture = descriptor.find("fixtureProfile"); fixture != nullptr) {
+            if (!fixture->is_string() || fixture->string() != "test-analyzers-integration")
+                throw RpcError{-32602, "fixtureProfile must be 'test-analyzers-integration' when provided."};
+            next.fixtureProfile = fixture->string();
         }
         if (!std::filesystem::is_regular_file(next.binaryPath))
             throw RpcError{-32001, "Binary does not exist: " + next.binaryPath};
@@ -3292,6 +3310,10 @@ private:
         config.load_options.strict = true;
         config.load_options.parse_directories = true;
         config.promote_legacy_analysis = true;
+        // Fresh user projects wait for Analyze; persisted ready projects and explicit test fixtures keep their
+        // established load-triggered delta behavior for runtime integration coverage.
+        config.automatic_analysis_enabled = project_state_.descriptor.analysisComplete ||
+                                            !project_state_.descriptor.fixtureProfile.empty();
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
@@ -3305,43 +3327,72 @@ private:
         query_state_.preferred_image_base = loaded->preferred_image_base;
         project_state_.analyzed = false;
         ensure_builtin_type_projection();
+        if (!project_state_.descriptor.fixtureProfile.empty()) {
+            // Only the validated descriptor opt-in enables fixture data; executable names never select test behavior.
+            telemetry::Span fixture_span{"rpc.project.fixture_seed", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "project"};
+            fixture_span.attribute("recode.project.fixture_profile", project_state_.descriptor.fixtureProfile);
+            const auto seeded = test_fixture::seed_analyzer_integration_fixture(*project_state_.facade);
+            if (!seeded) {
+                fixture_span.attribute("rpc.error.code", std::int64_t{-32001});
+                fixture_span.attribute("recode.error.category", "fixture_seed_failed");
+                fixture_span.fail("Explicit project fixture initialization failed");
+                telemetry::log(telemetry::Severity::error, "project", "Project fixture initialization failed",
+                               std::array{telemetry::Field{"recode.project.fixture_profile",
+                                                           project_state_.descriptor.fixtureProfile},
+                                          telemetry::Field{"rpc.error.code", std::int64_t{-32001}},
+                                          telemetry::Field{"recode.error.category",
+                                                           std::string{"fixture_seed_failed"}}});
+                throw RpcError{-32001, seeded.error()};
+            }
+            fixture_span.result("seeded");
+            telemetry::log(telemetry::Severity::info, "project", "Explicit project fixture initialized",
+                           std::array{telemetry::Field{"recode.project.fixture_profile",
+                                                       project_state_.descriptor.fixtureProfile}});
+        }
         refresh_model();
         write_descriptor();
         if (project_state_.descriptor.analysisComplete)
             run_native_analysis();
     }
 
-    /// Seeds demo and analyzer-fixture types for empty projects, including the packet-control bitfield example, and
-    /// migrates missing native primitive aliases in existing projects. All types and file bindings are persisted as
-    /// ordinary projection events.
+    /// Seeds only native primitive aliases for ordinary projects and migrates their generated header membership.
+    /// Fixture-owned Player and analyzer-integration types are applied only through the explicit fixture profile.
+    /// @throws RpcError when a primitive descriptor or its generated-header binding cannot be persisted.
+    /// @post Existing primitive edits and header order are preserved; no fixture-only type is introduced here.
     void ensure_builtin_type_projection() {
+        // Workspace initialization can reach this helper before a native project has opened.
         if (!project_state_.facade)
             return;
         const auto existing_types = project_state_.facade->query()->data_types();
-        const bool seed_default_types = existing_types.empty();
-        const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
-                                  std::string file_id) {
+        std::vector<core::DataTypeDescriptor> primitives;
+        /// Constructs one primitive descriptor under the canonical primitives header.
+        /// @param id Stable identity used by project events and type mutations.
+        /// @param name C++ spelling rendered in generated declarations.
+        /// @param kind Primitive classification, including unknown-width and void aliases.
+        /// @param size Storage width in bytes; zero is reserved for the void alias.
+        /// @return A detached descriptor with canonical alignment and file ownership.
+        const auto make_primitive = [](std::string id, std::string name, core::DataTypeKind kind,
+                                       std::uint32_t size) {
             core::DataTypeDescriptor type;
             type.id = std::move(id);
             type.name = std::move(name);
             type.kind = kind;
             type.size = size;
             type.alignment = size == 0 ? 1 : std::min<std::uint32_t>(size, 8);
-            type.file_id = std::move(file_id);
+            type.file_id = "type-file.primitives";
             return type;
         };
-        /// Creates one ordinary field descriptor with stable identity and source-layout metadata.
-        const auto make_field = [](std::string id, std::string name, std::string type_id, std::uint32_t offset,
-                                   std::uint32_t length, std::uint32_t ordinal, std::string comment) {
-            return core::DataTypeField{std::move(id), std::move(name),   std::move(type_id), offset, length, 0, 0,
-                                       ordinal,       std::move(comment)};
-        };
-        std::vector<core::DataTypeDescriptor> types;
-        /// Adds a native integer alias with its signedness retained by generated headers.
+        /// Appends a fixed-width integer alias and derives its signedness from the semantic kind.
+        /// @param id Stable identity used by project events and type mutations.
+        /// @param name C++ spelling rendered in generated declarations.
+        /// @param kind Signed or unsigned integer classification.
+        /// @param size Storage width in bytes.
+        /// @return Nothing; adds the completed alias to the local primitive batch.
         const auto add_integer = [&](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size) {
-            auto type = make_type(std::move(id), std::move(name), kind, size, "type-file.primitives");
+            auto type = make_primitive(std::move(id), std::move(name), kind, size);
             type.signed_value = kind == core::DataTypeKind::signed_integer;
-            types.push_back(std::move(type));
+            primitives.push_back(std::move(type));
         };
         add_integer("type.int1", "int1", core::DataTypeKind::signed_integer, 1);
         add_integer("type.uint1", "uint1", core::DataTypeKind::unsigned_integer, 1);
@@ -3351,222 +3402,52 @@ private:
         add_integer("type.uint4", "uint4", core::DataTypeKind::unsigned_integer, 4);
         add_integer("type.int8", "int8", core::DataTypeKind::signed_integer, 8);
         add_integer("type.uint8", "uint8", core::DataTypeKind::unsigned_integer, 8);
-        types.push_back(
-            make_type("type.uint32", "uint32_t", core::DataTypeKind::unsigned_integer, 4, "type-file.primitives"));
-        types.push_back(
-            make_type("type.uint64", "uint64_t", core::DataTypeKind::unsigned_integer, 8, "type-file.primitives"));
-        /// Adds width-preserving placeholders for native decompiler parameters whose signedness is unknown.
-        const auto add_unknown_width_type = [&](std::string_view name, std::uint32_t size) {
-            types.push_back(make_type("type." + std::string{name}, std::string{name}, core::DataTypeKind::unknown, size,
-                                      "type-file.primitives"));
+        primitives.push_back(make_primitive("type.uint32", "uint32_t", core::DataTypeKind::unsigned_integer, 4));
+        primitives.push_back(make_primitive("type.uint64", "uint64_t", core::DataTypeKind::unsigned_integer, 8));
+        /// Adds a width-preserving placeholder for native values whose signedness is unknown.
+        /// @param name Canonical decompiler alias spelling, such as `undefined4`.
+        /// @param size Storage width in bytes retained by generated declarations.
+        /// @return Nothing; adds an unknown-kind alias to the local primitive batch.
+        const auto add_unknown_width = [&](std::string_view name, std::uint32_t size) {
+            primitives.push_back(make_primitive("type." + std::string{name}, std::string{name},
+                                                 core::DataTypeKind::unknown, size));
         };
-        add_unknown_width_type("undefined", 1);
-        add_unknown_width_type("undefined1", 1);
-        add_unknown_width_type("undefined2", 2);
-        add_unknown_width_type("undefined4", 4);
-        add_unknown_width_type("undefined8", 8);
-        types.push_back(make_type("type.void", "void_t", core::DataTypeKind::void_type, 0, "type-file.primitives"));
-        auto player_kind =
-            make_type("type.player_kind", "PlayerKind", core::DataTypeKind::enumeration, 4, "type-file.player");
-        player_kind.enum_values = {{"type.player_kind.enum.local", "Local", 0, 0, "Local player"},
-                                   {"type.player_kind.enum.remote", "Remote", 1, 1, "Remote player"}};
-        types.push_back(std::move(player_kind));
-        auto player = make_type("type.player", "Player", core::DataTypeKind::structure, 16, "type-file.player");
-        player.fields = {{"type.player.field.id", "id", "type.uint32", 0, 4, 0, 0, 0, "Stable player ID"},
-                         {"type.player.field.kind", "kind", "type.player_kind", 4, 4, 0, 0, 1, "Player category"},
-                         {"type.player.field.health", "health", "type.uint64", 8, 8, 0, 0, 2, "Health points"}};
-        types.push_back(std::move(player));
-        auto player_id =
-            make_type("type.player_id", "PlayerId", core::DataTypeKind::typedef_type, 4, "type-file.player");
-        player_id.element_type = "type.uint32";
-        types.push_back(std::move(player_id));
-        auto callback = make_type("type.player_callback", "PlayerCallback", core::DataTypeKind::function_definition, 8,
-                                  "type-file.player");
-        callback.function_signature = core::DataTypeFunctionSignature{
-            "type.void", {{"type.player_callback.parameter.player", "player", "type.player_id", 0, "", ""}},
-            "cdecl",     false,
-            false,       false,
-            false,       ""};
-        types.push_back(std::move(callback));
-        /// Creates the fixture header's owner before its structures are appended below.
-        const std::string integration_file_id = "type-file.test_analyzers_integration";
-        /// Adds a complete fixture structure while preserving the MSVC x64 allocation size and alignment.
-        const auto add_integration_structure = [&](std::string id, std::string name, std::uint32_t size,
-                                                   std::uint32_t alignment, std::vector<core::DataTypeField> fields,
-                                                   std::string comment) {
-            auto type =
-                make_type(std::move(id), std::move(name), core::DataTypeKind::structure, size, integration_file_id);
-            type.alignment = alignment;
-            type.fields = std::move(fields);
-            type.comment = std::move(comment);
-            types.push_back(std::move(type));
-        };
-        /// Adds a named pointer descriptor so fixture pointer parameters can be selected in the prototype editor.
-        const auto add_integration_pointer = [&](std::string id, std::string name, std::string target_type_id) {
-            auto type = make_type(std::move(id), std::move(name), core::DataTypeKind::pointer, 8, integration_file_id);
-            type.element_type = std::move(target_type_id);
-            types.push_back(std::move(type));
-        };
+        add_unknown_width("undefined", 1);
+        add_unknown_width("undefined1", 1);
+        add_unknown_width("undefined2", 2);
+        add_unknown_width("undefined4", 4);
+        add_unknown_width("undefined8", 8);
+        primitives.push_back(make_primitive("type.void", "void_t", core::DataTypeKind::void_type, 0));
 
-        // These data-only views flatten the fixture's C++ inheritance while preserving the exact field offsets.
-        // Function bodies and virtual methods remain binary behavior rather than members in the generated headers.
-        add_integration_structure(
-            "type.integration.engine_config", "EngineConfig", 32, 8,
-            {make_field("type.integration.engine_config.world_id", "world_id", "type.uint4", 0, 4, 0,
-                        "Stable world identifier"),
-             make_field("type.integration.engine_config.display_name", "display_name", "type.integration.char_pointer",
-                        8, 8, 1, "Pointer to the display name bytes"),
-             make_field("type.integration.engine_config.difficulty_levels", "difficulty_levels",
-                        "type.integration.int_pointer", 16, 8, 2, "Pointer to signed difficulty values"),
-             make_field("type.integration.engine_config.difficulty_count", "difficulty_count", "type.uint4", 24, 4, 3,
-                        "Number of difficulty values")},
-            "MSVC x64 layout of the analyzer integration fixture's EngineConfig.");
-        add_integration_structure("type.integration.calculator", "Calculator", 1, 1, {},
-                                  "Empty instance layout of demangle_fixture::Calculator; its methods add no storage.");
-        add_integration_structure(
-            "type.integration.entity", "Entity", 24, 8,
-            {make_field("type.integration.entity.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
-                        "Pointer to the virtual method table"),
-             make_field("type.integration.entity.id", "id", "type.int4", 8, 4, 1, "Stable entity identifier"),
-             make_field("type.integration.entity.name", "name", "type.integration.char_pointer", 16, 8, 2,
-                        "Pointer to the entity name bytes")},
-            "MSVC x64 layout of engine::Entity, including its virtual method table pointer.");
-        add_integration_structure(
-            "type.integration.vehicle", "Vehicle", 32, 8,
-            {make_field("type.integration.vehicle.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
-                        "Inherited pointer to the virtual method table"),
-             make_field("type.integration.vehicle.id", "id", "type.int4", 8, 4, 1, "Inherited entity identifier"),
-             make_field("type.integration.vehicle.name", "name", "type.integration.char_pointer", 16, 8, 2,
-                        "Inherited pointer to the entity name bytes"),
-             make_field("type.integration.vehicle.fuel", "fuel", "type.int4", 24, 4, 3, "Remaining fuel")},
-            "Flattened MSVC x64 layout of engine::Vehicle with engine::Entity fields at their inherited offsets.");
-        add_integration_structure(
-            "type.integration.ped", "Ped", 32, 8,
-            {make_field("type.integration.ped.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
-                        "Inherited pointer to the virtual method table"),
-             make_field("type.integration.ped.id", "id", "type.int4", 8, 4, 1, "Inherited entity identifier"),
-             make_field("type.integration.ped.name", "name", "type.integration.char_pointer", 16, 8, 2,
-                        "Inherited pointer to the entity name bytes"),
-             make_field("type.integration.ped.health", "health", "type.int4", 24, 4, 3, "Current health")},
-            "Flattened MSVC x64 layout of engine::Ped with engine::Entity fields at their inherited offsets.");
-        add_integration_structure(
-            "type.integration.player", "EnginePlayer", 32, 8,
-            {make_field("type.integration.player.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
-                        "Inherited pointer to the virtual method table"),
-             make_field("type.integration.player.id", "id", "type.int4", 8, 4, 1, "Inherited entity identifier"),
-             make_field("type.integration.player.name", "name", "type.integration.char_pointer", 16, 8, 2,
-                        "Inherited pointer to the entity name bytes"),
-             make_field("type.integration.player.health", "health", "type.int4", 24, 4, 3, "Inherited health"),
-             make_field("type.integration.player.selected_weapon", "selected_weapon", "type.uint4", 28, 4, 4,
-                        "Selected weapon handle")},
-            "Flattened MSVC x64 layout of engine::Player; EnginePlayer avoids colliding with the sample Player type.");
-        add_integration_structure(
-            "type.integration.asset", "Asset", 16, 8,
-            {make_field("type.integration.asset.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
-                        "Pointer to the virtual method table"),
-             make_field("type.integration.asset.id", "id", "type.uint4", 8, 4, 1, "Resource identifier")},
-            "MSVC x64 layout of engine::Asset, including its virtual method table pointer.");
-        add_integration_structure(
-            "type.integration.texture_asset", "TextureAsset", 24, 8,
-            {make_field("type.integration.texture_asset.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
-                        "Inherited pointer to the virtual method table"),
-             make_field("type.integration.texture_asset.id", "id", "type.uint4", 8, 4, 1,
-                        "Inherited resource identifier"),
-             make_field("type.integration.texture_asset.width", "width", "type.uint4", 16, 4, 2,
-                        "Texture width in pixels"),
-             make_field("type.integration.texture_asset.height", "height", "type.uint4", 20, 4, 3,
-                        "Texture height in pixels")},
-            "Flattened MSVC x64 layout of engine::TextureAsset with engine::Asset fields at their inherited offsets.");
-        add_integration_structure(
-            "type.integration.script_asset", "ScriptAsset", 24, 8,
-            {make_field("type.integration.script_asset.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
-                        "Inherited pointer to the virtual method table"),
-             make_field("type.integration.script_asset.id", "id", "type.uint4", 8, 4, 1,
-                        "Inherited resource identifier"),
-             make_field("type.integration.script_asset.bytes", "bytes", "type.uint4", 16, 4, 2, "Script byte count")},
-            "Flattened MSVC x64 layout of engine::ScriptAsset with engine::Asset fields at their inherited offsets.");
-
-        /// Mirrors the compiled integration fixture so a fresh real-ready project can exercise bitfield assignment.
-        auto packet_control_flags = make_type("type.packet_control_flags", "PacketControlFlags",
-                                              core::DataTypeKind::structure, 4, integration_file_id);
-        packet_control_flags.fields = {
-            {"type.packet_control_flags.field.enabled", "enabled", "type.uint4", 0, 4, 0, 1, 0, "Control enabled"},
-            {"type.packet_control_flags.field.mode", "mode", "type.uint4", 0, 4, 1, 3, 1, "Packet mode"},
-            {"type.packet_control_flags.field.retry_count", "retry_count", "type.uint4", 0, 4, 4, 4, 2, "Retry count"},
-            {"type.packet_control_flags.field.payload_class", "payload_class", "type.uint4", 0, 4, 8, 8, 3,
-             "Payload class"},
-        };
-        types.push_back(std::move(packet_control_flags));
-
-        add_integration_pointer("type.integration.char_pointer", "CharPointer", "type.int1");
-        add_integration_pointer("type.integration.int_pointer", "IntPointer", "type.int4");
-        add_integration_pointer("type.integration.vtable_pointer", "VTablePointer", "type.void");
-        add_integration_pointer("type.integration.entity_pointer", "EntityPointer", "type.integration.entity");
-        add_integration_pointer("type.integration.vehicle_pointer", "VehiclePointer", "type.integration.vehicle");
-        add_integration_pointer("type.integration.ped_pointer", "PedPointer", "type.integration.ped");
-        add_integration_pointer("type.integration.player_pointer", "EnginePlayerPointer", "type.integration.player");
-        add_integration_pointer("type.integration.asset_pointer", "AssetPointer", "type.integration.asset");
-        add_integration_pointer("type.integration.texture_asset_pointer", "TextureAssetPointer",
-                                "type.integration.texture_asset");
-        add_integration_pointer("type.integration.script_asset_pointer", "ScriptAssetPointer",
-                                "type.integration.script_asset");
-        for (const auto& type : types) {
-            if (!seed_default_types && type.file_id != "type-file.primitives")
-                continue;
+        for (const auto& type : primitives) {
+            // Preserve project-owned primitive edits and only migrate IDs that are absent from the stored project.
             if (std::ranges::any_of(existing_types, [&](const auto& existing) { return existing.id == type.id; }))
                 continue;
             const auto result = project_state_.facade->upsert_data_type(type);
+            // A partial migration would leave generated declarations inconsistent with project metadata.
             if (!result)
-                throw RpcError{-32001, "Unable to seed native data type: " + result.error().message};
+                throw RpcError{-32001, "Unable to seed native primitive type: " + result.error().message};
         }
-        if (!seed_default_types) {
-            auto type_files = project_state_.facade->query()->data_type_files();
-            auto primitive_file =
-                std::ranges::find_if(type_files, [](const auto& file) { return file.id == "type-file.primitives"; });
-            const bool create_binding = primitive_file == type_files.end();
-            core::DataTypeFileBinding binding =
-                create_binding ? core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {}, true}
-                               : *primitive_file;
-            const auto migrated_types = project_state_.facade->query()->data_types();
-            // Keep persisted header membership/order and append only newly seeded primitive aliases.
-            for (const auto& type : migrated_types) {
-                if (type.file_id == binding.id &&
-                    std::ranges::find(binding.type_ids, type.id) == binding.type_ids.end())
-                    binding.type_ids.push_back(type.id);
-            }
-            if (create_binding || binding.type_ids != primitive_file->type_ids) {
-                const auto result = project_state_.facade->upsert_data_type_file(binding);
-                if (!result)
-                    throw RpcError{-32001, "Unable to migrate primitive type file: " + result.error().message};
-            }
-            return;
+
+        auto type_files = project_state_.facade->query()->data_type_files();
+        auto primitive_file =
+            std::ranges::find_if(type_files, [](const auto& file) { return file.id == "type-file.primitives"; });
+        const bool create_binding = primitive_file == type_files.end();
+        core::DataTypeFileBinding binding =
+            create_binding ? core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {}, true}
+                           : *primitive_file;
+        const auto migrated_types = project_state_.facade->query()->data_types();
+        // Existing files keep their order; newly initialized primitive aliases are appended once.
+        for (const auto& type : migrated_types) {
+            if (type.file_id == binding.id &&
+                std::ranges::find(binding.type_ids, type.id) == binding.type_ids.end())
+                binding.type_ids.push_back(type.id);
         }
-        const auto primitives = project_state_.facade->upsert_data_type_file(core::DataTypeFileBinding{
-            "type-file.primitives",
-            "types/primitives.h",
-            {"type.int1", "type.uint1", "type.int2", "type.uint2", "type.int4", "type.uint4", "type.int8", "type.uint8",
-             "type.uint32", "type.uint64", "type.undefined", "type.undefined1", "type.undefined2", "type.undefined4",
-             "type.undefined8", "type.void"},
-            true});
-        if (!primitives)
-            throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
-        const auto player_file = project_state_.facade->upsert_data_type_file(
-            core::DataTypeFileBinding{"type-file.player",
-                                      "types/player.h",
-                                      {"type.player_kind", "type.player", "type.player_id", "type.player_callback"},
-                                      true});
-        if (!player_file)
-            throw RpcError{-32001, "Unable to seed player type file: " + player_file.error().message};
-        std::vector<std::string> integration_type_ids;
-        for (const auto& type : types)
-            if (type.file_id == "type-file.test_analyzers_integration")
-                integration_type_ids.push_back(type.id);
-        const auto integration_file = project_state_.facade->upsert_data_type_file(
-            core::DataTypeFileBinding{"type-file.test_analyzers_integration", "types/test_analyzers_integration.h",
-                                      std::move(integration_type_ids), true});
-        if (!integration_file)
-            throw RpcError{-32001,
-                           "Unable to seed analyzer integration type file: " + integration_file.error().message};
+        if (create_binding || binding.type_ids != primitive_file->type_ids) {
+            const auto result = project_state_.facade->upsert_data_type_file(std::move(binding));
+            if (!result)
+                throw RpcError{-32001, "Unable to initialize native primitive type file: " + result.error().message};
+        }
     }
 
     /// Builds the narrow lifecycle adapter used by project and workspace endpoints.
@@ -3624,17 +3505,24 @@ private:
         run_native_analysis_impl(std::nullopt, true);
     }
 
-    /// Runs the user-selected native analyzer profile and commits its projection.
+    /// Runs the user-selected native analyzer profile after any load-triggered delta releases the single-run slot.
     /// @param options Options that configure how this operation runs.
-    void run_native_analysis(legacy::AnalysisOptions options) {
-        run_native_analysis_impl(std::move(options), false);
+    /// @param progress_handler Observer for selected-profile analyzer and project-publication milestones.
+    /// @throws RpcError when the automatic delta does not release the run slot within 30 seconds or the selected
+    /// analyzer profile fails.
+    void run_native_analysis(legacy::AnalysisOptions options,
+                             legacy::AnalysisProgressHandler progress_handler = {}) {
+        // Project open schedules a native-only delta before the user's explicit analyzer selection can arrive.
+        run_native_analysis_impl(std::move(options), true, std::move(progress_handler));
     }
 
-    /// Waits for a queued automatic delta only during reopen, and retries one stale revision without changing the profile.
+    /// Waits for a queued automatic delta when requested, and retries one stale revision without changing the profile.
     /// @param options Options that configure how this operation runs.
-    /// @param wait_for_automatic_delta Whether an initial reopen should wait for load-triggered native analysis to end.
+    /// @param wait_for_automatic_delta Whether a load-triggered native delta may finish before this selected profile.
+    /// @param progress_handler Observer forwarded to a manual selected-profile analysis run.
     /// @throws RpcError when analysis fails, or when an automatic delta does not release the run slot within 30 seconds.
-    void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options, bool wait_for_automatic_delta) {
+    void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options, bool wait_for_automatic_delta,
+                                  legacy::AnalysisProgressHandler progress_handler = {}) {
         if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         telemetry::Span span{"rpc.backend.native_analysis", telemetry::current_operation_id(),
@@ -3645,7 +3533,8 @@ private:
         bool automatic_delta_wait_logged{};
         for (;;) {
             ++attempt_count;
-            auto analyzed = options ? project_state_.facade->analyze(*options) : project_state_.facade->analyze();
+            auto analyzed = options ? project_state_.facade->analyze(*options, progress_handler)
+                                    : project_state_.facade->analyze();
             if (analyzed)
                 break;
 
@@ -3683,12 +3572,28 @@ private:
         write_descriptor();
     }
 
-    /// Executes selected native analyzers and returns their lifecycle events.
+    /// Executes selected native analyzers, then schedules function-source publication for the accepted result.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return Completed analysis lifecycle events after function-source publication has been queued.
+    /// @throws RpcError when analyzer selection, native analysis, or initial source publication fails.
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
         return AnalysisRpcService::start(
             params, static_cast<bool>(project_state_.facade), listing_state_.listing_version,
-            [this](legacy::AnalysisOptions options) { run_native_analysis(std::move(options)); });
+            [this](legacy::AnalysisOptions options, legacy::AnalysisProgressHandler progress_handler) {
+                run_native_analysis(std::move(options), progress_handler);
+                if (progress_handler)
+                    progress_handler(legacy::AnalysisProgressSnapshot{
+                        .phase = legacy::AnalysisProgressPhase::finalizing,
+                        .stage = "publishing_generated_source",
+                        .message = "Scheduling generated function source for the completed analysis",
+                    });
+                // Analysis acceptance unlocks lifted function files; opening a project alone must leave them deferred.
+                static_cast<void>(source_tree(true));
+            },
+            [this](JsonValue progress) {
+                if (analysis_progress_publisher_)
+                    analysis_progress_publisher_(std::move(progress));
+            });
     }
     /// Finds a function by its stable projected ID.
     /// @param id Stable identity of the item to look up or change.
@@ -4609,13 +4514,21 @@ private:
                            {"files", JsonValue::Array{}}});
         }
 
+        // Source generation follows accepted analysis; opening a binary alone must leave lifted function files absent.
+        const bool function_generation_allowed = project_state_.analyzed;
+        span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
+        const auto functions_to_publish = function_generation_allowed
+                                               ? std::span<const core::FunctionSnapshot>{query_state_.functions}
+                                               : std::span<const core::FunctionSnapshot>{};
+
         const auto query = project_state_.facade->query();
         const auto types = query->data_types();
         const auto current_source_version = source_version();
         const auto project_id = project_state_.descriptor.id;
         const auto generated_root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
-        const bool manifest_current = source::GeneratedSourceRepository::has_current_function_manifest(
-            generated_root, current_source_version, query_state_.functions);
+        const bool manifest_current =
+            function_generation_allowed && source::GeneratedSourceRepository::has_current_function_manifest(
+                                              generated_root, current_source_version, query_state_.functions);
         if (source_state_.generation_project_id != project_id) {
             source_state_.materialized_function_ids.clear();
             if (source_state_.generation_worker_running) {
@@ -4674,11 +4587,13 @@ private:
         pending_functions.reserve(query_state_.functions.size());
         pending_keys.reserve(query_state_.functions.size());
         for (const auto& function : query_state_.functions) {
-            if (manifest_current || source_state_.materialized_function_ids.contains(function.key.entity.value())) {
+            if (function_generation_allowed &&
+                (manifest_current || source_state_.materialized_function_ids.contains(function.key.entity.value()))) {
                 ++materialized_function_file_count;
                 continue;
             }
-            if (source_state_.repository.contains_artifact(source_artifact_cache_key(function))) {
+            if (function_generation_allowed &&
+                source_state_.repository.contains_artifact(source_artifact_cache_key(function))) {
                 ++cached_function_artifact_count;
                 continue;
             }
@@ -4686,8 +4601,8 @@ private:
             pending_keys.push_back(function.key);
         }
 
-        if (background_generation && !source_state_.generation_pending && !source_state_.generation_complete &&
-            pending_keys.empty()) {
+        if (function_generation_allowed && background_generation && !source_state_.generation_pending &&
+            !source_state_.generation_complete && pending_keys.empty()) {
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
             source_state_.generation_completed_functions = query_state_.functions.size();
@@ -4695,8 +4610,8 @@ private:
         }
         const bool generation_revision_matches =
             source_state_.generation_complete && source_state_.generation_source_version == current_source_version;
-        if (background_generation && !manifest_current && !source_state_.generation_worker_running &&
-            !generation_revision_matches && !pending_keys.empty()) {
+        if (function_generation_allowed && background_generation && !manifest_current &&
+            !source_state_.generation_worker_running && !generation_revision_matches && !pending_keys.empty()) {
             if (source_generation_worker_.joinable() &&
                 source_generation_worker_.get_id() != std::this_thread::get_id())
                 source_generation_worker_.join();
@@ -4725,20 +4640,26 @@ private:
             }
         }
 
-        const bool defer_function_materialization = source_state_.generation_pending ||
+        const bool defer_function_materialization = !function_generation_allowed || source_state_.generation_pending ||
                                                     (background_generation && !source_state_.generation_complete) ||
                                                     !source_state_.generation_errors.empty();
-        const bool synchronous_generation = !defer_function_materialization && !manifest_current;
+        const bool synchronous_generation = function_generation_allowed && !defer_function_materialization &&
+                                            !manifest_current;
         const auto generation_state =
-            source_state_.generation_pending
+            !function_generation_allowed ? std::string{"idle"}
+            : source_state_.generation_pending
                 ? source_state_.generation_worker_running ? std::string{"running"} : std::string{"queued"}
             : !source_state_.generation_errors.empty()                                        ? std::string{"partial"}
             : source_state_.generation_complete || manifest_current || synchronous_generation ? std::string{"complete"}
                                                                                               : std::string{"idle"};
         const source::SourceTreeGenerationStatus generation{
             generation_state,
-            synchronous_generation ? query_state_.functions.size() : source_state_.generation_completed_functions,
-            synchronous_generation ? query_state_.functions.size() : source_state_.generation_total_functions,
+            !function_generation_allowed ? 0U
+            : synchronous_generation     ? query_state_.functions.size()
+                                          : source_state_.generation_completed_functions,
+            !function_generation_allowed ? 0U
+            : synchronous_generation     ? query_state_.functions.size()
+                                          : source_state_.generation_total_functions,
             source_state_.generation_errors};
         // These bounded counts make cache misses visible without attaching function IDs or source contents to telemetry.
         span.attribute("recode.source.tree.function_count",
@@ -4747,21 +4668,23 @@ private:
         span.attribute("recode.source.tree.reusable_function_count",
                        static_cast<std::int64_t>(query_state_.functions.size() - pending_keys.size()));
         span.attribute("recode.source.tree.generation_mode",
-                       source_state_.generation_pending ? "background"
+                       !function_generation_allowed      ? "deferred_until_analysis"
+                       : source_state_.generation_pending ? "background"
                        : synchronous_generation         ? "synchronous"
                                                         : "cached");
         const source::SourceTreeContext context{
             .project_root = std::filesystem::path(project_state_.descriptor.rootPath),
             .source_version = current_source_version,
             .type_files = std::span<const source::SourceTreeTypeFile>{type_files},
-            .functions = std::span<const core::FunctionSnapshot>{query_state_.functions},
+            .functions = functions_to_publish,
             .function_materialization_pending = defer_function_materialization,
-            .function_files_are_current = manifest_current,
+            .function_files_are_current = function_generation_allowed && manifest_current,
             .cached_function_artifact_count = cached_function_artifact_count,
             .materialized_function_file_count = materialized_function_file_count,
             .generation_candidate_count = pending_keys.size(),
-            .allow_single_missing_artifact_repair =
-                background_generation && source_state_.generation_complete && source_state_.generation_errors.empty(),
+            .allow_single_missing_artifact_repair = function_generation_allowed && background_generation &&
+                                                    source_state_.generation_complete &&
+                                                    source_state_.generation_errors.empty(),
             .function_generation = generation,
             .render_type_file =
                 [this](const auto& bound_types, std::string_view relative_path) {
@@ -4792,12 +4715,14 @@ private:
                 return generated_function_artifact(function);
             },
             .function_artifact_available =
-                [this](const auto& function) {
-                    return source_state_.repository.contains_artifact(source_artifact_cache_key(function));
+                [this, function_generation_allowed](const auto& function) {
+                    return function_generation_allowed &&
+                           source_state_.repository.contains_artifact(source_artifact_cache_key(function));
                 },
             .function_files_materialized =
-                [this](const auto& function) {
-                    return source_state_.materialized_function_ids.contains(function.key.entity.value());
+                [this, function_generation_allowed](const auto& function) {
+                    return function_generation_allowed &&
+                           source_state_.materialized_function_ids.contains(function.key.entity.value());
                 },
             .render_function_header =
                 [this](const auto& function, const auto& artifact) {
@@ -4810,17 +4735,18 @@ private:
                     return generated_global_file(symbols);
                 }};
         const auto tree = source::GeneratedSourceTreeService::publish(context);
-        if (manifest_current) {
+        if (function_generation_allowed && manifest_current) {
             for (const auto& function : query_state_.functions)
                 source_state_.materialized_function_ids.insert(function.key.entity.value());
-        } else {
+        } else if (function_generation_allowed) {
             // The publisher writes every cached artifact it reports as materialized, including artifacts queried before
             // startup generation; record that fact so later projection refreshes cannot lose file inventory state.
             for (const auto& function : query_state_.functions)
                 if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
                     source_state_.materialized_function_ids.insert(function.key.entity.value());
         }
-        if (!defer_function_materialization && !manifest_current && source_state_.generation_errors.empty()) {
+        if (function_generation_allowed && !defer_function_materialization && !manifest_current &&
+            source_state_.generation_errors.empty()) {
             source_state_.generation_pending = false;
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
@@ -5912,6 +5838,65 @@ private:
         }
     }
 
+    /// Materializes only the requested analyzed function so a listing click does not wait for the full source tree.
+    /// @param params JSON-RPC request containing the stable function `entityId`.
+    /// @return Mutation-shaped paths for the generated function implementation and declaration header.
+    /// @throws RpcError when the project is unanalyzed, the function is unknown, or either file cannot be written.
+    [[nodiscard]] JsonValue refresh_source_entity(const JsonValue& params) {
+        const auto entity_id = required_string(params, "entityId");
+        const auto function = std::ranges::find(
+            query_state_.functions, entity_id,
+            [](const core::FunctionSnapshot& candidate) { return candidate.key.entity.value(); });
+        if (function == query_state_.functions.end())
+            return source_mutation(params, "refresh");
+        if (!project_state_.facade || !project_state_.analyzed)
+            throw RpcError{-32001, "Analyze the project before generating function source."};
+
+        telemetry::Span span{"source.function.materialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.materialization.scope", "single_function");
+        try {
+            // A targeted editor request uses the interactive decompiler path and publishes this function immediately;
+            // the project-wide source worker may continue filling the rest of the tree at background priority.
+            const auto& artifact = generated_function_artifact(*function);
+            const auto generated_root = std::filesystem::path{project_state_.descriptor.rootPath} / "recode";
+            const auto source_relative =
+                source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp");
+            const auto header_relative =
+                source::GeneratedSourceRepository::function_source_relative_path(*function, ".h");
+            const auto source_path = generated_root / source_relative;
+            const auto header_path = generated_root / header_relative;
+            std::error_code source_error;
+            source::GeneratedSourceRepository::write_generated(source_path, artifact.source, source_error);
+            if (source_error)
+                throw RpcError{-32001, "Unable to materialize generated function source: " + source_error.message()};
+            std::error_code header_error;
+            source::GeneratedSourceRepository::write_generated(
+                header_path, generated_function_header(*function, artifact.source, artifact.signature), header_error);
+            if (header_error)
+                throw RpcError{-32001, "Unable to materialize generated function header: " + header_error.message()};
+
+            source_state_.materialized_function_ids.insert(entity_id);
+            span.attribute("recode.source.materialization.file_count", std::int64_t{2});
+            span.result("materialized");
+            telemetry::log(telemetry::Severity::info, "source",
+                           "Generated source for one selected function is ready",
+                           std::array{telemetry::Field{"recode.source.materialization.scope",
+                                                       std::string{"single_function"}},
+                                      telemetry::Field{"recode.source.materialization.file_count",
+                                                       std::int64_t{2}}});
+            return object({{"entityId", entity_id},
+                           {"changedFiles", JsonValue::Array{source_relative.generic_string(),
+                                                             header_relative.generic_string()}},
+                           {"removedFiles", JsonValue::Array{}},
+                           {"invalidatedFiles", JsonValue::Array{}},
+                           {"sourceVersion", static_cast<std::int64_t>(source_version())}});
+        } catch (const std::exception&) {
+            span.fail("Selected function source could not be materialized");
+            throw;
+        }
+    }
+
     /// Builds a lock-scoped context and delegates generated-source edits to the mutation coordinator.
     /// @param params JSON-RPC parameter object supplied by the caller.
     /// @param operation P-code operation or JSON operation value to inspect.
@@ -6075,6 +6060,8 @@ private:
         std::string architecture;
         /// Compiler specification used to interpret calling conventions and storage.
         std::string compiler;
+        /// Explicit opt-in fixture profile; empty for ordinary user projects.
+        std::string fixtureProfile;
         /// Whether initial analysis has completed for the current project revision.
         bool analysisComplete{};
     };
@@ -6187,6 +6174,8 @@ private:
     std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases_;
     /// Service that owns ordered TTD trace replay for generated function snapshot tests.
     std::shared_ptr<core::contracts::ITraceTestSnapshotService> trace_test_snapshots_;
+    /// Transport callback for best-effort analysis lifecycle updates.
+    std::function<void(JsonValue)> analysis_progress_publisher_;
     /// Current project lifecycle and facade state.
     ProjectLifecycleState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.

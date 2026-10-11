@@ -759,6 +759,7 @@ protected:
                                                                                {"binaryPath", fixture_path_.string()},
                                                                                {"architecture", "x86-64"},
                                                                                {"compiler", "windows-msvc"},
+                                                                               {"fixtureProfile", "test-analyzers-integration"},
                                                                                {"analysisComplete", false}})}}));
             if (response.at("state").string() != "open")
                 setup_error_ = "project/create did not return an open project";
@@ -868,6 +869,7 @@ protected:
                                                                                {"binaryPath", fixture_path_.string()},
                                                                                {"architecture", "x86-64"},
                                                                                {"compiler", "windows-msvc"},
+                                                                               {"fixtureProfile", "test-analyzers-integration"},
                                                                                {"analysisComplete", false}})}})));
             analyzed_ = false;
             analysis_error_.clear();
@@ -905,6 +907,28 @@ protected:
                 std::this_thread::sleep_for(std::chrono::milliseconds{25});
             }
         }
+    }
+
+    /// Waits for the asynchronous source worker before tests read paths returned in its pending manifest.
+    /// @return A refreshed generated-source tree whose function artifacts have been materialized.
+    /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
+    [[nodiscard]] static JsonValue wait_for_generated_source_tree() {
+        const auto initial_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+        // A completed or unanalyzed project has no queued worker to wait for, so preserve its current manifest.
+        if (!initial_tree.at("generationPending").boolean())
+            return initial_tree;
+
+        auto status = service().handle("source/tree/status", object({}));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        // Poll only this asynchronous boundary; source-tree queries are intentionally nonblocking.
+        while ((status.at("state").string() == "queued" || status.at("state").string() == "running") &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            status = service().handle("source/tree/status", object({}));
+        }
+        if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
+            throw std::runtime_error("Generated source worker did not complete successfully: " + status.stringify());
+        return service().handle("source/tree", object({{"backgroundGeneration", true}}));
     }
 
     /// Runs the shared native-facts profile once without coupling general RPC queries to DIA COM registration.
@@ -1220,7 +1244,9 @@ protected:
     inline static std::uint32_t reopen_count_{};
 };
 
-/// Verifies native field evidence, guarded phi-origin rows, cross-DFG convergence, and explicit union layouts through RPC.
+/// Verifies streamed analysis progress alongside native field evidence and the resulting hypothesis RPC contracts.
+/// The test loads the no-PDB fixture, subscribes at the BackendService publisher boundary, and confirms live scheduler
+/// snapshots are sequenced from preparation through finalization before checking the projected analysis artifacts.
 TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFieldAndSupportsUserNomination) {
     const std::filesystem::path fixture{RECODE_RUNTIME_RPC_HYPOTHESIS_FIXTURE_PATH};
     ASSERT_TRUE(std::filesystem::is_regular_file(fixture)) << "The no-PDB hypothesis F01 fixture was not built";
@@ -1248,8 +1274,30 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
         analyzer_ids.emplace_back(analyzer.at("id").string());
     }
     ASSERT_FALSE(analyzer_ids.empty());
+    std::vector<JsonValue> progress_updates;
+    field_service.set_analysis_progress_publisher([&](JsonValue progress) {
+        progress_updates.push_back(std::move(progress));
+    });
     const auto analysis = field_service.handle("analysis/start", object({{"analyzerIds", JsonValue{analyzer_ids}}}));
     EXPECT_EQ(analysis.at("status").string(), "completed");
+    ASSERT_GE(progress_updates.size(), 4U);
+    EXPECT_EQ(progress_updates.front().at("phase").string(), "preparing");
+    EXPECT_EQ(progress_updates.back().at("phase").string(), "finalizing");
+    EXPECT_GT(progress_updates.back().at("elapsedMicroseconds").integer(), 0);
+    for (std::size_t index = 0U; index < progress_updates.size(); ++index) {
+        EXPECT_EQ(progress_updates[index].at("sequence").integer(), static_cast<std::int64_t>(index + 1U));
+    }
+    EXPECT_TRUE(std::ranges::any_of(progress_updates, [](const JsonValue& update) {
+        return update.at("phase").string() == "running" && !update.at("analyzers").array().empty() &&
+               update.at("totalAnalyzerCount").integer() > 0;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(progress_updates, [](const JsonValue& update) {
+        return std::ranges::any_of(update.at("analyzers").array(), [](const JsonValue& analyzer) {
+            return analyzer.at("elapsedMicroseconds").integer() > 0 &&
+                   analyzer.at("inputEventCount").integer() > 0 &&
+                   analyzer.at("inputAddressCount").integer() > 0 && analyzer.at("entityDelta").is_object();
+        });
+    }));
 
     const auto workspace = field_service.handle("workspace/load", object({}));
     std::optional<std::string> field_function_id;
@@ -2520,6 +2568,61 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
 /// Verifies the pre-project readiness snapshot and lifecycle errors without loading a second fixture.
 namespace {
 
+/// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
+/// The type-file list and source manifest assertions protect ordinary onboarding from test headers and function files.
+TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFixtureTypesOrFunctions) {
+    const auto project_root =
+        std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-ordinary-project-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService ordinary_service;
+    const auto created = ordinary_service.handle(
+        "project/create", object({{"project", object({{"id", "rpc-ordinary-project"},
+                                                      {"name", "Ordinary user project"},
+                                                      {"rootPath", project_root.string()},
+                                                      {"binaryPath", fixture_path_.string()},
+                                                      {"architecture", "x86-64"},
+                                                      {"compiler", "windows-msvc"},
+                                                      {"analysisComplete", false}})}}));
+    ASSERT_EQ(created.at("state").string(), "open");
+
+    const auto type_files = ordinary_service.handle("type/file/list", object({}));
+    ASSERT_EQ(type_files.array().size(), 1U) << type_files.stringify();
+    EXPECT_EQ(type_files.array().front().at("relativePath").string(), "types/primitives.h");
+
+    const auto generated = ordinary_service.handle("source/tree", object({}));
+    for (const auto& file : generated.at("files").array()) {
+        const auto& relative_path = file.at("relativePath").string();
+        EXPECT_NE(relative_path, "types/player.h") << generated.stringify();
+        EXPECT_NE(relative_path, "types/test_analyzers_integration.h") << generated.stringify();
+        EXPECT_NE(file.at("kind").string(), "function-source") << generated.stringify();
+    }
+}
+
+/// Supplies an unknown fixture profile to a temporary project and verifies validation rejects it before opening state.
+/// The invalid-parameter assertion prevents typoed profile values from silently selecting fixture behavior.
+TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile) {
+    const auto project_root =
+        std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-invalid-fixture-profile-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService invalid_service;
+    expect_rpc_error(
+        [&] {
+            return invalid_service.handle(
+                "project/create", object({{"project", object({{"id", "rpc-invalid-fixture-profile"},
+                                                              {"name", "Invalid fixture profile"},
+                                                              {"rootPath", project_root.string()},
+                                                              {"binaryPath", fixture_path_.string()},
+                                                              {"architecture", "x86-64"},
+                                                              {"compiler", "windows-msvc"},
+                                                              {"fixtureProfile", "unknown-fixture"}})}}));
+        },
+        -32602, "fixtureProfile");
+}
+
 TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
     BackendService empty_service;
     const auto ready = empty_service.handle("workspace/load", object({}));
@@ -2595,12 +2698,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
                      "search must contain");
 }
 
-/// Verifies project status, workspace initialization, generated source, and persisted descriptor metadata.
+/// Verifies generated functions are deferred until analysis completes and materialized afterward.
+/// Workspace initialization and direct source-tree reads must keep the function directory empty before analysis, while
+/// accepted analysis must start deferred publication without delaying its RPC response on decompilation.
 TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization) {
     const auto status = service().handle("project/status", object({}));
     ASSERT_EQ(status.at("state").string(), "open");
-    EXPECT_TRUE(status.at("analysisStatus").string() == "not-analyzed" ||
-                status.at("analysisStatus").string() == "ready");
+    ASSERT_EQ(status.at("analysisStatus").string(), "not-analyzed");
     EXPECT_EQ(status.at("project").at("id").string(), "rpc-real-project");
     EXPECT_TRUE(std::filesystem::path(status.at("project").at("rootPath").string()).is_absolute());
     EXPECT_TRUE(std::filesystem::path(status.at("project").at("binaryPath").string()).is_absolute());
@@ -2608,11 +2712,28 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     const auto initialization_started = std::chrono::steady_clock::now();
     const auto initialized = service().handle("workspace/initialize", object({}));
     EXPECT_LT(std::chrono::steady_clock::now() - initialization_started, std::chrono::seconds{2})
-        << "Workspace initialization must return while generated functions continue in the background";
+        << "Workspace initialization must return without starting pre-analysis function generation";
     EXPECT_EQ(initialized.at("rootRelativePath").string(), "recode");
-    EXPECT_TRUE(initialized.at("generation").at("state").string() == "running" ||
-                initialized.at("generation").at("state").string() == "complete");
+    EXPECT_FALSE(initialized.at("generationPending").boolean());
+    EXPECT_EQ(initialized.at("generation").at("state").string(), "idle");
     EXPECT_GT(initialized.at("files").array().size(), 0U);
+    const auto generated_functions_root = project_root_ / "recode" / "functions";
+    ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root));
+    EXPECT_TRUE(std::filesystem::is_empty(generated_functions_root))
+        << "Project open must not create source files below recode/functions";
+    EXPECT_TRUE(std::ranges::none_of(initialized.at("files").array(), [](const auto& file) {
+        const auto kind = file.at("kind").string();
+        return kind == "function-source" || kind == "function-header";
+    }));
+
+    // A direct synchronous source-tree query shares the same analysis gate and cannot bypass deferred generation.
+    const auto explicitly_queried_tree = service().handle("source/tree", object({}));
+    EXPECT_TRUE(std::filesystem::is_empty(generated_functions_root));
+    EXPECT_TRUE(std::ranges::none_of(explicitly_queried_tree.at("files").array(), [](const auto& file) {
+        const auto kind = file.at("kind").string();
+        return kind == "function-source" || kind == "function-header";
+    }));
+
     EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / ".recode" / "project.json"));
     const auto generated_file =
         std::filesystem::path(initialized.at("files").array().front().at("absolutePath").string());
@@ -2621,6 +2742,25 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
                                std::filesystem::perms::others_write;
     EXPECT_EQ(std::filesystem::status(generated_file).permissions() & writable_bits, std::filesystem::perms::none);
     EXPECT_TRUE(service().handle("type/file/list", object({})).array().size() >= 2U);
+
+    const auto analysis = service().handle(
+        "analysis/start", object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed");
+    ASSERT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
+    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{45};
+    auto generation = service().handle("source/tree/status", object({}));
+    while ((generation.at("state").string() == "queued" || generation.at("state").string() == "running") &&
+           std::chrono::steady_clock::now() < generation_deadline) {
+        // Function decompilation runs on its worker so analysis/start does not wait for every generated file.
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        generation = service().handle("source/tree/status", object({}));
+    }
+    ASSERT_EQ(generation.at("state").string(), "complete") << generation.stringify();
+    const auto analyzed_tree = service().handle("source/tree", object({}));
+    EXPECT_FALSE(std::filesystem::is_empty(generated_functions_root));
+    EXPECT_TRUE(std::ranges::any_of(analyzed_tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "function-source";
+    }));
 
     const auto snapshot = service().handle("workspace/load", object({}));
     EXPECT_EQ(snapshot.at("backendVersion").string(), "recode-cpp23/1.0");
@@ -2684,8 +2824,15 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
         object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
                 {"settings", object({{"ascii-strings", object({{"minimumLength", std::int64_t{8}}})}})}}));
     ASSERT_EQ(selected_analysis.at("status").string(), "completed");
-    ASSERT_EQ(selected_analysis.at("events").array().size(), 3U);
-    EXPECT_EQ(selected_analysis.at("events").array().front().at("analyzerId").string(), "ascii-strings");
+    ASSERT_FALSE(selected_analysis.at("events").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
+        return event.at("analyzerId").string() == "ASCII Strings" &&
+               event.at("phase").string() == "completed";
+    }));
+    EXPECT_TRUE(std::ranges::all_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
+        const auto phase = event.at("phase").string();
+        return phase == "completed" || phase == "skipped" || phase == "disabled" || phase == "failed";
+    }));
     EXPECT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
 
     // Do not let this intentionally partial analyzer profile contaminate the shared full-analysis fixture.
@@ -2707,6 +2854,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                                                                          {"binaryPath", fixture_path_.string()},
                                                                          {"architecture", "x86-64"},
                                                                          {"compiler", "windows-msvc"},
+                                                                         {"fixtureProfile", "test-analyzers-integration"},
                                                                          {"analysisComplete", true}})}}));
     ASSERT_EQ(created.at("state").string(), "open");
     const auto status = pdb_service.handle("project/status", object({}));
@@ -5338,6 +5486,26 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto generated_functions_root = std::filesystem::path(initial_tree.at("rootPath").string()) / "functions";
     ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root))
         << "source/tree must create recode/functions before background decompilation starts";
+
+    // A user opening one listing function must receive its two files without waiting for the project-wide source pass.
+    const auto pending_function_source = std::ranges::find_if(initial_tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "function-source";
+    });
+    ASSERT_NE(pending_function_source, initial_tree.at("files").array().end());
+    const auto selected_function_id = pending_function_source->at("entityId").string();
+    const auto selected_function_source_path = pending_function_source->at("absolutePath").string();
+    const auto selected_function_refresh_started = std::chrono::steady_clock::now();
+    const auto selected_function_refresh =
+        service().handle("source/refreshEntity", object({{"entityId", selected_function_id}}));
+    EXPECT_LT(std::chrono::steady_clock::now() - selected_function_refresh_started, std::chrono::seconds{10})
+        << "One selected function must not wait for every generated source artifact";
+    EXPECT_EQ(selected_function_refresh.at("entityId").string(), selected_function_id);
+    EXPECT_EQ(selected_function_refresh.at("changedFiles").array().size(), 2U);
+    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
+    const auto selected_function_map =
+        service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
+    EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());
+
     const auto concurrent_request_started = std::chrono::steady_clock::now();
     EXPECT_NO_THROW(static_cast<void>(service().handle("workspace/load", object({}))));
     EXPECT_LT(std::chrono::steady_clock::now() - concurrent_request_started, std::chrono::seconds{2})
@@ -5494,7 +5662,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
 TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOperationStatementOwners) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140001260");
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_generated_source_tree();
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -5610,7 +5778,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     const auto original = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_NE(original.find("prototype"), nullptr);
     const auto original_prototype = original.at("prototype");
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_generated_source_tree();
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -5783,7 +5951,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto target_entry = fixture_function_entry("mutual_alpha");
     const auto function_id = function_id_for_pdb_name("mutual_beta");
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_generated_source_tree();
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -5829,7 +5997,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
 TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultConventionToken) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_export("snapshot_eight_argument_caller");
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_generated_source_tree();
     const auto& files = source_tree.at("files").array();
     const auto source_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
@@ -7971,7 +8139,7 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     ASSERT_NE(function, workspace.at("functions").array().end())
         << "The compiled PE is missing its packet-control bitfield mutator";
     const auto function_id = function->at("id").string();
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_generated_source_tree();
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -8046,6 +8214,17 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
 TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssignable) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
 
+    /// Reads the durable marker to ensure the test-only opt-in survives later folder activation.
+    /// @return Complete marker text for the currently open fixture project.
+    const auto read_project_marker = [] {
+        std::ifstream marker(project_root_ / ".recode" / "project.json", std::ios::binary);
+        if (!marker)
+            throw std::runtime_error("Unable to read the explicit analyzer fixture project marker");
+        return std::string{std::istreambuf_iterator<char>(marker), std::istreambuf_iterator<char>()};
+    };
+    EXPECT_NE(read_project_marker().find("\"fixtureProfile\":\"test-analyzers-integration\""),
+              std::string::npos);
+
     const auto type_files = service().handle("type/file/list", object({}));
     const auto integration_file = std::ranges::find_if(type_files.array(), [](const auto& candidate) {
         return candidate.at("relativePath").string() == "types/test_analyzers_integration.h";
@@ -8084,7 +8263,7 @@ TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssig
     EXPECT_EQ(entity_pointer.at("kind").string(), "pointer");
     EXPECT_EQ(entity_pointer.at("targetTypeId").string(), "type.integration.entity");
 
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_generated_source_tree();
     const auto source_root = std::filesystem::path(source_tree.at("rootPath").string());
     /// Reads one generated header and returns its complete text so both moved and retained files can be checked.
     const auto read_generated_header = [](const std::filesystem::path& path) {

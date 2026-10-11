@@ -8505,6 +8505,67 @@ TEST(ProjectRuntimeTest, AbiCallEndpointHypothesesRequireExactGraphsAndReplayWit
     std::filesystem::remove_all(directory, filesystem_error);
 }
 
+/// Verifies a fresh onboarding session remains idle while loading and materializing its selected binary.
+/// The observer counts durable analysis-run markers so the assertion covers the background scheduler rather than
+/// only the synchronous load return value; a bounded wait makes any accidental auto-analysis visible.
+TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProfileCompletes) {
+    const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"onboarding-deferred-analysis-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-onboarding-deferred-analysis-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0U, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+    config.automatic_analysis_enabled = false;
+
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 64U});
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    std::mutex observed_mutex;
+    std::condition_variable observed_condition;
+    std::size_t analysis_run_event_count{};
+    const auto observer = bus->subscribe(config.id, [&](const core::events::EventEnvelope& event) {
+        if (event.event_type != "AnalysisRunStateChanged")
+            return;
+        {
+            std::scoped_lock lock(observed_mutex);
+            ++analysis_run_event_count;
+        }
+        observed_condition.notify_all();
+    });
+    auto opened = recode::runtime::project::ProjectSession::open(config, workers, bus);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    const auto loaded = session->load_primary_binary();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    ASSERT_GT(loaded->decoded_instructions, 0U);
+    {
+        std::unique_lock lock(observed_mutex);
+        EXPECT_FALSE(observed_condition.wait_for(lock, std::chrono::milliseconds{300},
+                                                 [&] { return analysis_run_event_count != 0U; }))
+            << "Project creation and binary loading must not start analysis before the user selects Analyze";
+        EXPECT_EQ(analysis_run_event_count, 0U);
+    }
+
+    bus->unsubscribe(observer);
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
 /// Verifies committed deltas schedule matching native work, ignore unrelated events, and stop at quiescence.
 /// The external observer counts durable analysis-run markers because the session deliberately keeps its scheduler
 /// mailbox private; a condition variable makes both the positive and negative checks bounded without polling.

@@ -132,6 +132,7 @@ public:
     /// @param include_legacy_profile Whether to run the compatibility profile after native scheduling.
     /// @param stale_profile_retry_attempt Number of full-profile restarts already used for stale compatibility inputs.
     /// @param operation_control Optional session-owned cancellation state shared with project close.
+    /// @param progress_handler Best-effort observer for analyzer and project-publication milestones.
     /// @return Completed run/revision information or the first lifecycle, scheduler, adapter, or commit diagnostic.
     template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit, typename Publish>
     [[nodiscard]] static core::Result<AnalysisSummary>
@@ -146,8 +147,31 @@ public:
         Commit&& commit, Publish&& publish,
         std::optional<core::events::EventBatch> trigger_batch = std::nullopt, bool include_legacy_profile = true,
         std::size_t stale_profile_retry_attempt = 0U,
-        std::shared_ptr<core::contracts::OperationControl> operation_control = {}) {
+        std::shared_ptr<core::contracts::OperationControl> operation_control = {},
+        legacy::AnalysisProgressHandler progress_handler = {}) {
         span.attribute("recode.program.id", config.id.value());
+        bool progress_observer_available = static_cast<bool>(progress_handler);
+        const auto report_progress = [&](legacy::AnalysisProgressSnapshot progress) {
+            if (!progress_observer_available)
+                return;
+            try {
+                progress_handler(progress);
+            } catch (const std::exception&) {
+                // Progress delivery is observational and must not change a validated project's commit outcome.
+                progress_observer_available = false;
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Analysis progress observer failed; continuing without further updates",
+                               std::array{telemetry::Field{"recode.analysis.progress_observer_status",
+                                                          std::string{"disabled_after_exception"}}});
+            } catch (...) {
+                // Disable observers with unknown failures instead of repeating an unsafe delivery attempt.
+                progress_observer_available = false;
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Analysis progress observer failed; continuing without further updates",
+                               std::array{telemetry::Field{"recode.analysis.progress_observer_status",
+                                                          std::string{"disabled_after_unknown_exception"}}});
+            }
+        };
         span.attribute("recode.project.revision", static_cast<std::int64_t>(state.revision.value));
         span.attribute("recode.analysis.primary_artifact.id", config.primary_artifact.id.value());
         span.attribute("recode.analysis.primary_artifact.digest",
@@ -632,7 +656,7 @@ public:
             // trigger work and legacy inputs are rebuilt against the same latest project snapshot.
             return run(config, state, next_operation, log, scheduler, architecture, projection, image, decoder,
                        selected_options, operation_id, span, unlock_commit_lane, relock_commit_lane, commit, publish,
-                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation);
+                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation, report_progress);
         };
         if (include_legacy_profile) {
             // Compatibility analyzers have no general typed reads yet, so only full/manual runs invoke them and retain
@@ -643,7 +667,7 @@ public:
                                                              legacy_span, *hypothesis_view,
                                                              hypothesis_body_authority, snapshot,
                                                              expected_primary_sha256, expected_primary_byte_size,
-                                                             expected_sla_fingerprint);
+                                                             expected_sla_fingerprint, report_progress);
             } catch (const std::exception& error) {
                 legacy_analysis = std::unexpected(core::Error::make(
                     core::DiagnosticCode::unknown, "Compatibility analyzer adapter raised an exception",
@@ -696,6 +720,11 @@ public:
             log_failure("legacy_analysis_adapter", legacy_analysis.error());
             return std::unexpected(legacy_analysis.error());
         }
+        report_progress(legacy::AnalysisProgressSnapshot{
+            .phase = legacy::AnalysisProgressPhase::finalizing,
+            .stage = "validating_analysis_results",
+            .message = "Validating analyzer results against the current project revision",
+        });
         const auto& legacy_input_read_set = legacy_analysis->input_read_set;
         // Compatibility analysis runs without the project lane; validate its typed external inputs against both a
         // fresh query and the immutable providers before merging any promoted result into the commit batch.
@@ -765,6 +794,11 @@ public:
         span.attribute("recode.analysis.combined_command_count",
                        static_cast<std::int64_t>(report->commands.size() + legacy_output.promoted_mutations.size()));
         if (!report->commands.empty() || !legacy_output.promoted_mutations.empty() || !hypothesis_events.empty()) {
+            report_progress(legacy::AnalysisProgressSnapshot{
+                .phase = legacy::AnalysisProgressPhase::finalizing,
+                .stage = "publishing_analysis_results",
+                .message = "Publishing validated analyzer results to the project",
+            });
             std::vector<core::events::EventDraft> mutations;
             mutations.reserve(report->commands.size() + legacy_output.promoted_mutations.size());
             for (const auto& command : report->commands)
@@ -821,6 +855,11 @@ public:
                                       telemetry::Field{"recode.analysis.executed_analyzer_count",
                                                        static_cast<std::int64_t>(report->executed_analyzers.size())}});
         }
+        report_progress(legacy::AnalysisProgressSnapshot{
+            .phase = legacy::AnalysisProgressPhase::finalizing,
+            .stage = "committing_analysis_completion",
+            .message = "Saving the completed analysis revision",
+        });
         const auto finished = core::events::analysis_run_state_changed(config.id, run_id, "completed", correlation);
         const auto completion_commit_started = std::chrono::steady_clock::now();
         if (const auto committed = commit(std::span{&finished, 1}, state.revision); !committed) {

@@ -530,4 +530,119 @@ struct AnalysisResult {
     std::vector<std::string> executed_analyzers;
 };
 
+/// Identifies the coarse native lifecycle stage represented by a progress snapshot.
+enum class AnalysisProgressPhase : std::uint8_t {
+    /// Inputs are being loaded or validated before analyzer dispatch.
+    preparing,
+    /// The event-driven analyzer scheduler is dispatching work.
+    running,
+    /// Analyzer dispatch ended and the adapter is collecting or publishing its results.
+    finalizing,
+    /// The enclosing analysis operation ended with a validation, analyzer, or publication error.
+    failed
+};
+
+/// Describes the latest known state of one registered analyzer implementation.
+enum class AnalyzerProgressState : std::uint8_t {
+    /// The enabled analyzer has not yet received a scheduler event.
+    pending,
+    /// The analyzer is currently processing one scheduled event batch.
+    running,
+    /// At least one scheduled invocation completed without an error.
+    completed,
+    /// The pipeline ended before this enabled analyzer received an event.
+    skipped,
+    /// The user's effective options disable this analyzer.
+    disabled,
+    /// An invocation of this analyzer failed.
+    failed
+};
+
+/// Reports net cardinality changes across independent analysis artifact collections.
+/// Positive values mean records were added; negative values mean records were removed. Updates to an existing record
+/// that leave its collection size unchanged are intentionally not represented.
+struct AnalyzerProgressEntityDelta {
+    /// Net number of decoded instruction records added or removed.
+    std::int64_t instructions{};
+    /// Net number of discovered function records added or removed.
+    std::int64_t functions{};
+    /// Net number of reference records added or removed.
+    std::int64_t references{};
+    /// Net number of data records added or removed.
+    std::int64_t data_items{};
+    /// Net number of symbol records added or removed.
+    std::int64_t symbols{};
+    /// Net number of stack-variable facts added or removed.
+    std::int64_t stack_variables{};
+    /// Net number of constant facts added or removed.
+    std::int64_t constants{};
+    /// Net number of bookmark records added or removed.
+    std::int64_t bookmarks{};
+    /// Net number of address-table records added or removed.
+    std::int64_t address_tables{};
+    /// Net number of embedded-media records added or removed.
+    std::int64_t embedded_media{};
+    /// Net number of imported PDB symbol records added or removed.
+    std::int64_t pdb_symbols{};
+    /// Net number of imported PDB type records added or removed.
+    std::int64_t pdb_types{};
+    /// Net number of data-archive records added or removed.
+    std::int64_t data_archives{};
+    /// Net number of external-entry records added or removed.
+    std::int64_t external_entries{};
+    /// Net number of recovered string records added or removed.
+    std::int64_t strings{};
+    /// Net number of function-start candidate records added or removed.
+    std::int64_t function_start_candidates{};
+    /// Net number of function-candidate proposal records added or removed.
+    std::int64_t function_candidate_proposals{};
+};
+
+/// Records one registered analyzer's user-visible progress without claiming internal work percentages.
+struct AnalyzerProgressEntry {
+    /// Stable native descriptor name used to correlate row updates within the analysis run.
+    std::string id;
+    /// Human-readable analyzer descriptor name shown in the progress ledger.
+    std::string name;
+    /// Latest lifecycle state of the analyzer row.
+    AnalyzerProgressState state{AnalyzerProgressState::pending};
+    /// Number of event batches dispatched to this analyzer so far.
+    std::size_t invocation_count{};
+    /// Sum of time spent in analyze/removed and analysis-ended callbacks, excluding scheduler/output accounting.
+    std::uint64_t elapsed_microseconds{};
+    /// Number of coalesced event records delivered across all invocations; one record can cover multiple addresses.
+    std::uint64_t input_event_count{};
+    /// Sum of distinct input addresses per invocation; repeated addresses in later runs are counted again.
+    std::uint64_t input_address_count{};
+    /// Number of raw state-change event records emitted across all invocations.
+    std::uint64_t emitted_event_count{};
+    /// Net artifact collection cardinality changes observed around this analyzer's callbacks.
+    AnalyzerProgressEntityDelta entity_delta;
+    /// Optional bounded explanation for a skipped or failed stage.
+    std::string detail;
+};
+
+/// Carries one full, small scheduler snapshot from native analysis toward the RPC progress notification.
+struct AnalysisProgressSnapshot {
+    /// Coarse pipeline phase that frames the active stage message.
+    AnalysisProgressPhase phase{AnalysisProgressPhase::preparing};
+    /// Stable machine-readable identifier for the current coarse stage.
+    std::string stage;
+    /// Short user-facing description of the current work.
+    std::string message;
+    /// One row for each analyzer registered in the native legacy profile.
+    std::vector<AnalyzerProgressEntry> analyzers;
+    /// Stable analyzer ID for the currently running row, when dispatch is active.
+    std::optional<std::string> active_analyzer_id;
+    /// Stable analyzer ID whose most recent invocation completed successfully.
+    std::optional<std::string> last_completed_analyzer_id;
+    /// Number of distinct enabled analyzers that completed at least one invocation.
+    std::size_t completed_analyzer_count{};
+    /// Number of distinct analyzers enabled by the effective profile.
+    std::size_t total_analyzer_count{};
+};
+
+/// Receives best-effort analysis snapshots; observers must not control native analysis correctness.
+using AnalysisProgressHandler = std::function<void(const AnalysisProgressSnapshot&)>;
+
 } // namespace recode::analyzer

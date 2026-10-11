@@ -36,6 +36,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     debugger_sessions.cppm
     high_pcode_simplifier.cppm
     trace_recording.cppm
+    analyzer_test_fixture.cppm
     backend_service.cppm
 )
 

@@ -5676,14 +5676,24 @@ public:
         return analyze_impl(std::move(options));
     }
 
+    /// Runs the selected analyzer profile while forwarding best-effort progress to its RPC owner.
+    /// @param options Effective native analyzer settings selected by the caller.
+    /// @param progress_handler Callback for bounded analyzer and project-publication snapshots.
+    [[nodiscard]] core::Result<AnalysisSummary>
+    analyze(legacy::AnalysisOptions options, legacy::AnalysisProgressHandler progress_handler) {
+        return analyze_impl(std::move(options), std::nullopt, true, std::move(progress_handler));
+    }
+
     /// Runs the project analysis lifecycle and commits the selected analyzer results.
     /// @param selected_options Optional compatibility-profile settings selected by the caller.
     /// @param trigger_batch Optional new-event batch for native-only incremental scheduling.
     /// @param include_legacy_profile Whether this run also executes compatibility analyzers.
+    /// @param progress_handler Best-effort observer for manual RPC analysis progress.
     [[nodiscard]] core::Result<AnalysisSummary>
     analyze_impl(std::optional<legacy::AnalysisOptions> selected_options,
                  std::optional<core::events::EventBatch> trigger_batch = std::nullopt,
-                 bool include_legacy_profile = true) {
+                 bool include_legacy_profile = true,
+                 legacy::AnalysisProgressHandler progress_handler = {}) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.analysis", operation_id, telemetry::SpanKind::internal, "analysis"};
@@ -5704,6 +5714,10 @@ public:
                                                  "Open the project again before starting analysis.");
             span.fail(error, "project_closing");
             return std::unexpected(error);
+        }
+        {
+            const std::scoped_lock trigger_lock(automatic_analysis_mutex_);
+            span.attribute("recode.analysis.automatic_scheduler.enabled", automatic_analysis_enabled_);
         }
         // The coordinator borrows this callback so every analysis mutation uses the session commit lane.
         const auto commit_callback = [this, &lock](std::span<const core::events::EventDraft> drafts,
@@ -5737,7 +5751,8 @@ public:
             result = project_analysis::AnalysisCoordinator::run(
                 config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
                 std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
-                commit_callback, publish_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation);
+                commit_callback, publish_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
+                std::move(progress_handler));
         } catch (const std::exception& error) {
             if (!lock.owns_lock())
                 lock.lock();
@@ -5758,6 +5773,25 @@ public:
         // A failed attempt is retryable once the coordinator has returned and this caller again owns the session lane.
         if (!result && state_.status == ProjectStatus::analyzing)
             state_.status = ProjectStatus::ready;
+        bool automatic_analysis_activated{};
+        bool automatic_analysis_enabled_after_run{};
+        if (include_legacy_profile && result) {
+            // Do not schedule load deltas while the user's first full profile is still publishing its own changes.
+            std::scoped_lock trigger_lock(automatic_analysis_mutex_);
+            if (!automatic_analysis_stopping_ && !automatic_analysis_enabled_) {
+                automatic_analysis_enabled_ = true;
+                automatic_analysis_activated = true;
+            }
+            automatic_analysis_enabled_after_run = automatic_analysis_enabled_;
+        } else {
+            const std::scoped_lock trigger_lock(automatic_analysis_mutex_);
+            automatic_analysis_enabled_after_run = automatic_analysis_enabled_;
+        }
+        span.attribute("recode.analysis.automatic_scheduler.enabled_after_run", automatic_analysis_enabled_after_run);
+        if (automatic_analysis_activated)
+            telemetry::log(telemetry::Severity::info, "analysis",
+                           "Automatic native delta analysis enabled after explicit analysis completed",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()}});
         // A manual pass may have overlapped a queued delta and caused that worker to defer its retained trigger batch.
         if (include_legacy_profile)
             schedule_pending_automatic_analysis();
@@ -6356,15 +6390,22 @@ private:
           projection_store_(std::move(projection_store)), projection_(std::move(projection)),
           coordinator_(log_, projection_, projection_store_, bus_),
           analyzer_registry_(std::make_shared<recode::runtime::analysis::AnalyzerRegistry>()),
-          scheduler_(analyzer_registry_, workers_) {}
+          scheduler_(analyzer_registry_, workers_) {
+        automatic_analysis_enabled_ = config_.automatic_analysis_enabled;
+    }
 
     /// Builds the stable event trigger index and subscribes only after recovery and migration have completed.
     /// @return Success after the project-scoped subscription is installed, or the registry validation error.
     [[nodiscard]] core::Result<void> subscribe_to_automatic_analysis() {
+        telemetry::Span span{"project.analysis.trigger_subscription", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
         const auto ordered = analyzer_registry_->ordered();
         // A broken prerequisite graph must keep the session from opening with silent or partial automatic coverage.
-        if (!ordered)
+        if (!ordered) {
+            span.fail("Automatic analysis trigger registry is invalid");
             return std::unexpected(ordered.error());
+        }
         for (const auto& analyzer : *ordered)
             automatic_analysis_trigger_index_.add(analyzer.descriptor);
 
@@ -6375,6 +6416,8 @@ private:
                 if (const auto session = weak_session.lock())
                     session->accept_automatic_analysis_event(event);
             });
+        span.attribute("recode.analysis.automatic_scheduler.enabled", automatic_analysis_enabled_);
+        span.result(automatic_analysis_enabled_ ? "enabled" : "deferred_until_explicit_analysis");
         return {};
     }
 
@@ -6385,7 +6428,7 @@ private:
         {
             std::scoped_lock lock(automatic_analysis_mutex_);
             // Unsubscribe cannot retract callbacks already copied for delivery, so close wins at the mailbox boundary.
-            if (automatic_analysis_stopping_)
+            if (automatic_analysis_stopping_ || !automatic_analysis_enabled_)
                 return;
 
             // Project commits are serialized, so the global sequence is a compact at-least-once delivery cursor.
@@ -7540,6 +7583,8 @@ private:
     bool automatic_analysis_full_refresh_required_{};
     /// Indicates that a worker currently owns or is queued to drain the trigger mailbox.
     bool automatic_analysis_worker_scheduled_{};
+    /// Keeps a fresh onboarding project idle until its first explicit full analysis profile.
+    bool automatic_analysis_enabled_{true};
     /// Prevents new scheduling after close even when EventBus already copied a callback for delivery.
     bool automatic_analysis_stopping_{};
     /// Append-only event log that persists committed project changes.
