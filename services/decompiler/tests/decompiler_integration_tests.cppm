@@ -2309,6 +2309,9 @@ TEST(DecompilerFrontend, RedecompilesFromCachedHighPcodeAfterParameterTypeChange
         advanced_parameters({{"item", "CacheWidget *", 0x10, 8}, {"iterations", "uint32", 0x18, 4}}));
     const std::string redecompiled_c =
         decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
+    // A second cached render checks that the first render leaves the shared High-Pcode input reusable.
+    const std::string second_recompiled_c =
+        decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
 
     EXPECT_EQ(*decoded_record_count, provider_reads_after_full_analysis);
     EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
@@ -2387,12 +2390,16 @@ uint32 generic_lowpcode_cc cached_widget_update(CacheWidget * item,uint32 iterat
 )golden";
     EXPECT_EQ(full_result.c_source, expected_full_c);
     EXPECT_EQ(redecompiled_c, expected_recompiled_c);
+    EXPECT_EQ(second_recompiled_c, expected_recompiled_c);
     EXPECT_EQ(decoded_addresses->size(), provider_reads_after_full_analysis);
     EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name),
               raw_flow_span_count_after_full_analysis);
     EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.native_action_pipeline",
                                  &telemetry::CapturedSpanRecord::name),
               action_span_count_after_full_analysis);
+    // Exactly two successful cache renders demonstrate that the same cache was accepted twice.
+    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name),
+              2U);
     const auto reuse_span =
         std::ranges::find(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(reuse_span, spans.spans().end());
