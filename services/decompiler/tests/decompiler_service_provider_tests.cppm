@@ -723,6 +723,96 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesImportedIndirectCallsAndNoRet
     EXPECT_FALSE(identify_imported_indirect_call(register_indirect_call, imports, code_space));
 }
 
+/// Uses exact function-entry evidence when flow kind is missing while rejecting indirect and unresolved targets.
+TEST(DecompilerServiceSymbolProvider, NamesDirectCalleesWithoutAcceptingIndirectOrUnresolvedTargets) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t named_target = 0x140001290U;
+    constexpr std::uint64_t unnamed_target = 0x1400012A0U;
+    constexpr std::uint64_t unrelated_space_target = 0x1400012B0U;
+
+    core::FunctionSnapshot named_function;
+    named_function.key.entry = core::Address{code_space, named_target};
+    named_function.name = "invoke_callback";
+    named_function.namespace_name = "engine";
+    core::FunctionSnapshot unnamed_function;
+    unnamed_function.key.entry = core::Address{code_space, unnamed_target};
+
+    std::array<core::Instruction, 5> instructions{};
+    instructions[0].flow.kind = core::FlowKind::none;
+    instructions[0].flow.target = named_function.key.entry;
+    instructions[1].flow.kind = core::FlowKind::conditional_call;
+    instructions[1].flow.target = named_function.key.entry;
+    instructions[2].flow.kind = core::FlowKind::indirect_call;
+    instructions[2].flow.target = named_function.key.entry;
+    instructions[3].flow.kind = core::FlowKind::call;
+    instructions[3].flow.target = core::Address{core::AddressSpaceId{"other"}, unrelated_space_target};
+    instructions[4].flow.kind = core::FlowKind::call;
+    instructions[4].flow.target = unnamed_function.key.entry;
+    std::array<const core::Instruction*, 5> instruction_pointers{};
+    for (std::size_t index = 0; index < instructions.size(); ++index)
+        instruction_pointers[index] = std::addressof(instructions[index]);
+
+    std::size_t lookup_count{};
+    const auto symbols = direct_callee_symbol_descriptions(
+        std::span<const core::Instruction* const>{instruction_pointers}, code_space,
+        [&](core::Address target) -> std::optional<core::FunctionSnapshot> {
+            ++lookup_count;
+            if (target.offset == named_target)
+                return named_function;
+            if (target.offset == unnamed_target)
+                return unnamed_function;
+            return std::nullopt;
+        },
+        [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; });
+
+    EXPECT_EQ(lookup_count, 3U);
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().address, named_target);
+    EXPECT_EQ(symbols.front().name, "invoke_callback");
+    EXPECT_EQ(symbols.front().namespace_name, "engine");
+    EXPECT_EQ(symbols.front().space, "ram");
+    EXPECT_EQ(symbols.front().kind, recode::decompiler::SymbolKind::function);
+}
+
+/// Recovers a direct call symbol from Sleigh P-code when the persisted listing flow omitted its target.
+TEST(DecompilerServiceSymbolProvider, NamesDirectCalleesFromDecodedCallPcodeWhenListingTargetIsMissing) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t instruction_address = 0x140001C98U;
+    constexpr std::uint64_t named_target = 0x140001290U;
+
+    core::FunctionSnapshot named_function;
+    named_function.key.entry = core::Address{code_space, named_target};
+    named_function.name = "invoke_callback";
+
+    core::Instruction call_instruction;
+    call_instruction.key.address = core::Address{code_space, instruction_address};
+    call_instruction.mnemonic = "CALL";
+    call_instruction.flow.kind = core::FlowKind::none;
+    std::array<const core::Instruction*, 1> instruction_pointers{std::addressof(call_instruction)};
+
+    core::DecodedInstruction decoded_call;
+    decoded_call.address = instruction_address;
+    decoded_call.mnemonic = "CALL";
+    decoded_call.pcode.push_back(core::PcodeOp{
+        core::PcodeOpcode::call, std::nullopt, {core::StorageLocation{"const", named_target, 8U}}});
+
+    std::size_t decoded_instruction_count{};
+    const auto symbols = direct_callee_symbol_descriptions(
+        std::span<const core::Instruction* const>{instruction_pointers}, code_space,
+        [&](core::Address target) -> std::optional<core::FunctionSnapshot> {
+            return target == named_function.key.entry ? std::optional{named_function} : std::nullopt;
+        },
+        [&](const core::Instruction& instruction) -> const core::DecodedInstruction* {
+            ++decoded_instruction_count;
+            return instruction.key.address.offset == instruction_address ? std::addressof(decoded_call) : nullptr;
+        });
+
+    EXPECT_EQ(decoded_instruction_count, 1U);
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().address, named_target);
+    EXPECT_EQ(symbols.front().name, "invoke_callback");
+}
+
 /// Allows CALL_RETURN only when every exact computed-jump edge names a compatible returning function outside the root.
 TEST(DecompilerServiceFlowProvider, RequiresCompleteCompatibleIndirectTailTargets) {
     const core::AddressSpaceId code_space{"ram"};

@@ -549,6 +549,105 @@ struct ImportedTailCallEvidence final {
     std::size_t matching_import_slot_count{};
 };
 
+/// Finds one exact direct target from listing flow or a decoded direct CALL operation.
+/// @param instruction Project instruction restricted to the selected candidate body.
+/// @param code_space Address space whose offsets identify local function entries.
+/// @param decoded Decoder result used only when listing flow omitted the direct target.
+/// @return The direct project-space target when its representation is exact; otherwise no target.
+[[nodiscard]] std::optional<core::Address> direct_transfer_target(const core::Instruction& instruction,
+                                                                  const core::AddressSpaceId& code_space,
+                                                                  const core::DecodedInstruction* decoded) {
+    // Prefer persisted listing flow because it is already resolved in the project's code space.
+    if (instruction.flow.target && instruction.flow.kind != core::FlowKind::indirect_branch &&
+        instruction.flow.kind != core::FlowKind::indirect_call) {
+        core::Address target = *instruction.flow.target;
+        // A few older snapshots preserve a direct target as a constant-space address.
+        if (target.space == "const")
+            target.space = code_space;
+        if (target.space == code_space)
+            return target;
+    }
+
+    // A computed transfer must not acquire a symbol merely because its p-code input looks numeric.
+    if (decoded == nullptr || instruction.flow.kind == core::FlowKind::indirect_branch ||
+        instruction.flow.kind == core::FlowKind::indirect_call)
+        return std::nullopt;
+    const bool direct_call = instruction.flow.kind == core::FlowKind::call ||
+                             instruction.flow.kind == core::FlowKind::conditional_call ||
+                             (instruction.mnemonic.size() >= 4U &&
+                              (instruction.mnemonic.substr(0U, 4U) == "CALL" ||
+                               instruction.mnemonic.substr(0U, 4U) == "call"));
+    // Avoid decoding ordinary instructions when a malformed or absent listing flow has no direct-call evidence.
+    if (!direct_call)
+        return std::nullopt;
+
+    // Persisted listing flow can lack a target even when Sleigh retains a constant CALL input.
+    // CALLIND is deliberately excluded because its first input is a computed runtime value.
+    for (const core::PcodeOp& operation : decoded->pcode) {
+        if (operation.opcode != core::PcodeOpcode::call || operation.inputs.empty())
+            continue;
+        const core::StorageLocation& target_input = operation.inputs.front();
+        // Only constant-space offsets and already-resolved code offsets identify a unique local entry.
+        if (target_input.space != "const" && target_input.space != code_space)
+            continue;
+        return core::Address{code_space, target_input.offset};
+    }
+    return std::nullopt;
+}
+
+/// Builds symbol entries for exact direct transfers while leaving child-body discovery to FunctionProvider.
+/// @tparam FunctionResolver Callable that resolves one exact call target to its project function snapshot.
+/// @tparam DecodedResolver Callable that returns a cached decode only for instructions that need a target fallback.
+/// @param root_instructions Instructions already restricted to the selected function's candidate body.
+/// @param code_space Address space whose call targets can name local project functions.
+/// @param resolve_function Lookup that returns the function owning an exact call target, if present.
+/// @param resolve_decoded Lookup that decodes a root instruction only when listing flow omitted its exact target.
+/// @return One entry-address-ordered function symbol for each distinct named direct callee or tail target.
+template <typename FunctionResolver, typename DecodedResolver>
+[[nodiscard]] std::vector<recode::decompiler::SymbolDescription> direct_callee_symbol_descriptions(
+    std::span<const core::Instruction* const> root_instructions, const core::AddressSpaceId& code_space,
+    FunctionResolver&& resolve_function, DecodedResolver&& resolve_decoded) {
+    std::map<std::uint64_t, recode::decompiler::SymbolDescription> symbols_by_entry;
+    for (const core::Instruction* instruction : root_instructions) {
+        if (instruction == nullptr || instruction->flow.kind == core::FlowKind::indirect_branch ||
+            instruction->flow.kind == core::FlowKind::indirect_call) {
+            continue;
+        }
+
+        const core::DecodedInstruction* decoded = nullptr;
+        auto target = direct_transfer_target(*instruction, code_space, decoded);
+        const bool direct_call_candidate = instruction->flow.kind == core::FlowKind::call ||
+                                           instruction->flow.kind == core::FlowKind::conditional_call ||
+                                           (instruction->mnemonic.size() >= 4U &&
+                                            (instruction->mnemonic.substr(0U, 4U) == "CALL" ||
+                                             instruction->mnemonic.substr(0U, 4U) == "call"));
+        if (!target && direct_call_candidate)
+            target = direct_transfer_target(*instruction, code_space, std::invoke(resolve_decoded, *instruction));
+        if (!target)
+            continue;
+
+        // Exact function-entry lookup excludes direct branches into the middle of a function body.
+        const std::optional<core::FunctionSnapshot> function = std::invoke(resolve_function, *target);
+        if (!function || function->key.entry != *target || function->name.empty())
+            continue;
+        symbols_by_entry.insert_or_assign(
+            target->offset,
+            recode::decompiler::SymbolDescription{.address = target->offset,
+                                                  .name = function->name,
+                                                  .namespace_name = function->namespace_name,
+                                                  .kind = recode::decompiler::SymbolKind::function,
+                                                  .space = target->space.name()});
+    }
+
+    std::vector<recode::decompiler::SymbolDescription> result;
+    result.reserve(symbols_by_entry.size());
+    for (auto& [unused, symbol] : symbols_by_entry) {
+        static_cast<void>(unused);
+        result.push_back(std::move(symbol));
+    }
+    return result;
+}
+
 /// Finds data-space slots whose values feed an unconditional indirect branch.
 /// @param instructions Root-body instructions captured from the immutable project query.
 /// @param code_space Address space shared by code and statically addressed PE data slots.
@@ -788,10 +887,10 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
     return result;
 }
 
-/// Exposes named project data plus exact imported tail jumps and indirect calls proven by a root function.
+/// Exposes named project data, direct callees, and exact imported transfers proven by a root function.
 class QueryImportedTailCallProvider final : public recode::decompiler::SymbolProvider {
 public:
-    /// Captures named data symbols and resolves root indirect transfers against the same immutable project query.
+    /// Captures named data and direct callees, then resolves root indirect transfers against one pinned query.
     /// @param query Project view that owns the root's instructions and PE import symbols.
     /// @param pcode Provider that supplies persisted p-code or decodes missing evidence from the root instruction.
     /// @param address_space Code/data address space used by this native x86-64 image.
@@ -806,16 +905,23 @@ public:
         const auto project_symbols = query->symbols();
         const auto project_data_objects = query->data_objects();
         named_data_symbols_ = project_data_symbol_descriptions(project_symbols, project_data_objects, address_space_);
-        if (!pcode || root.body.empty())
-            return;
         std::vector<const core::Instruction*> scoped_instructions;
-        const auto body_instructions = query->instructions_in(root.body);
-        for (const auto& instruction : body_instructions) {
-            if ((!root.instruction_starts.empty() &&
-                 std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
-                     root.instruction_starts.end()))
-                continue;
-            scoped_instructions.push_back(std::addressof(instruction));
+        if (!root.body.empty()) {
+            const auto body_instructions = query->instructions_in(root.body);
+            for (const auto& instruction : body_instructions) {
+                if (!root.instruction_starts.empty() &&
+                    std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
+                        root.instruction_starts.end())
+                    continue;
+                scoped_instructions.push_back(std::addressof(instruction));
+            }
+        }
+        if (!pcode || scoped_instructions.empty()) {
+            direct_callee_symbols_ = direct_callee_symbol_descriptions(
+                std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
+                [&](core::Address target) { return query->function_at(std::move(target)); },
+                [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; });
+            return;
         }
         std::map<std::uint64_t, std::optional<core::DecodedInstruction>> decoded_instruction_cache;
         const auto decoded_instruction_at = [&](const core::Instruction& instruction)
@@ -833,6 +939,10 @@ public:
             }
             return cached->second ? std::addressof(*cached->second) : nullptr;
         };
+        direct_callee_symbols_ = direct_callee_symbol_descriptions(
+            std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
+            [&](core::Address target) { return query->function_at(std::move(target)); },
+            [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); });
         evidence_.root_instruction_count = scoped_instructions.size();
         const std::optional<std::uint64_t> terminal_instruction =
             scoped_instructions.empty()
@@ -875,9 +985,9 @@ public:
         }
     }
 
-    /// Returns a provider-owned function identity at a previously verified IAT slot.
+    /// Returns a provider-owned identity at a direct callee or verified import slot.
     /// @param address Native data-space offset queried by the function loader.
-    /// @return A named project data symbol or verified imported function, or no symbol for unrelated addresses.
+    /// @return A named function or data symbol, or no symbol for unrelated addresses.
     [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
     symbol_at(std::uint64_t address) const override {
         const auto target = target_at(address);
@@ -888,6 +998,13 @@ public:
         });
         if (call != indirect_calls_.end())
             return function_symbol(*call);
+        const auto direct_callee =
+            std::lower_bound(direct_callee_symbols_.begin(), direct_callee_symbols_.end(), address,
+                             [](const auto& candidate, std::uint64_t requested_address) {
+                                 return candidate.address < requested_address;
+                             });
+        if (direct_callee != direct_callee_symbols_.end() && direct_callee->address == address)
+            return *direct_callee;
         const auto data_symbol = std::lower_bound(named_data_symbols_.begin(), named_data_symbols_.end(), address,
                                                   [](const auto& candidate, std::uint64_t requested_address) {
                                                       return candidate.address < requested_address;
@@ -897,11 +1014,15 @@ public:
                    : std::optional{*data_symbol};
     }
 
-    /// Returns named primary project data and one function symbol per verified import slot.
-    /// @return Address-ordered native symbols with only project-owned data names and root-proven imports.
+    /// Returns names for project data, direct callees, and verified import targets.
+    /// @return Address-ordered native symbols captured from the pinned project query and root call edges.
     [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> symbols() const override {
         std::vector<recode::decompiler::SymbolDescription> result = named_data_symbols_;
         std::set<std::uint64_t> seen_slots;
+        for (const auto& direct_callee : direct_callee_symbols_) {
+            seen_slots.insert(direct_callee.address);
+            result.push_back(direct_callee);
+        }
         for (const auto& target : targets_) {
             if (!target.imported_symbol.address ||
                 !seen_slots.insert(target.imported_symbol.address->offset).second)
@@ -918,6 +1039,12 @@ public:
             return std::tie(left.address, left.kind, left.name) < std::tie(right.address, right.kind, right.name);
         });
         return result;
+    }
+
+    /// Returns how many distinct named direct callees were captured from the root body.
+    /// @return Count of local function symbols independent of child-body acceptance.
+    [[nodiscard]] std::size_t direct_callee_symbol_count() const noexcept {
+        return direct_callee_symbols_.size();
     }
 
     /// Returns the bounded number of named project globals supplied to this native decompilation.
@@ -995,6 +1122,8 @@ private:
     std::vector<ImportedTailCallTarget> targets_;
     /// Root-bounded CALLIND targets whose import identity and no-return evidence were resolved independently.
     std::vector<ImportedTailCallTarget> indirect_calls_;
+    /// Named project functions reached through direct calls, even when their bodies are excluded from native flow.
+    std::vector<recode::decompiler::SymbolDescription> direct_callee_symbols_;
     /// Selected named project globals retained so native C output can use PDB, analysis, and user names.
     std::vector<recode::decompiler::SymbolDescription> named_data_symbols_;
     /// Aggregate evidence retained to make failed import matches diagnosable without logging binary contents.
@@ -2271,6 +2400,8 @@ public:
                 provider_project, legacy_pcode, address_space, request.function);
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
+            span.attribute("recode.decompiler.direct_callee_symbol_count",
+                           static_cast<std::int64_t>(imported_tail_calls->direct_callee_symbol_count()));
             span.attribute("recode.decompiler.imported_tail_targets",
                            static_cast<std::int64_t>(imported_tail_calls->targets().size()));
             span.attribute("recode.decompiler.imported_indirect_call_target_count",
