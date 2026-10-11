@@ -1,3 +1,5 @@
+// Module purpose: This module verifies architecture-provider construction and real decoder behavior for the local SLA
+// inventory. Its ARM32 end-to-end case also guards native stage-span coverage on a non-x86 instruction stream.
 module;
 
 #include <gtest/gtest.h>
@@ -5,10 +7,13 @@ module;
 export module decompiler_architecture_tests;
 
 import decompiler;
+import recode.runtime.telemetry;
 import sleigh_runtime;
 import std;
 
 namespace recode::decompiler::architecture_tests {
+
+namespace telemetry = recode::runtime::telemetry;
 
 /// Describes one processor smoke case backed by a specification stored in this project.
 struct ArchitectureCase {
@@ -321,6 +326,48 @@ TEST(ArchitectureProviders, DecodesLocalSlas) {
             ADD_FAILURE() << test_case.name << " raised a non-standard exception";
         }
     }
+}
+
+/// Decompiles a bounded ARM32 return function and checks that native stage spans include measurable p-code work.
+TEST(ArchitectureProviders, DecompilesArm32AndCapturesNativeStageSpans) {
+    constexpr std::uint64_t entry = 0x2000;
+    // ARM little-endian encodings for `mov r0, #42` followed by `bx lr`.
+    const std::vector<std::uint8_t> code{0x2a, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1};
+    auto memory = std::make_shared<SparseMemory>(entry, code);
+    ArchitectureProviderContext context = arm32_context();
+    auto provider = std::make_shared<SleighPcodeProvider>("ARM8_le.sla", memory, context.processor_context);
+    ProviderContext providers;
+    providers.pcode = std::move(provider);
+    providers.memory = memory;
+    Decompiler decompiler(std::move(context.architecture), std::move(providers));
+    telemetry::SpanCaptureScope spans;
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"arm32_return_42", entry, entry + code.size()});
+
+    ASSERT_EQ(result.raw_instructions.size(), 2U);
+    EXPECT_FALSE(result.c_source.empty());
+    EXPECT_TRUE(result.c_source.find("42") != std::string::npos ||
+                result.c_source.find("0x2a") != std::string::npos);
+
+    // Resolve emitted stages by stable names so this test checks coverage rather than wall-clock thresholds.
+    const auto find_span = [&](std::string_view name) -> const telemetry::CapturedSpanRecord* {
+        const auto found = std::ranges::find(spans.spans(), name, &telemetry::CapturedSpanRecord::name);
+        return found == spans.spans().end() ? nullptr : &*found;
+    };
+    const auto* raw_flow = find_span("decompiler.flow.raw_pcode");
+    const auto* c_render = find_span("decompiler.c_render");
+    ASSERT_NE(raw_flow, nullptr);
+    ASSERT_NE(c_render, nullptr);
+    const auto processor_family = std::ranges::find(raw_flow->attributes, "recode.decompiler.processor_family",
+                                                    &telemetry::Field::key);
+    ASSERT_NE(processor_family, raw_flow->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&processor_family->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&processor_family->value), "arm");
+    const auto operation_count = std::ranges::find(raw_flow->attributes, "recode.decompiler.flow.raw_operation_count",
+                                                   &telemetry::Field::key);
+    ASSERT_NE(operation_count, raw_flow->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&operation_count->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&operation_count->value), 0);
 }
 
 } // namespace recode::decompiler::architecture_tests

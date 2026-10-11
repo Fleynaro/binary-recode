@@ -6,26 +6,54 @@ stream, TPI records, DBI module streams, and CodeView procedure, data, public,
 and COFF-group records. It does not shell out to `llvm-pdbutil`, DIA, or a fake
 function-name list.
 
-The analyzer currently applies only function and global variable names to the
-shared model with `imported` source priority. The `functionRvas` analysis
+The reader resolves the CodeView `T_64PFVOID` primitive index (`0x0603`) to a
+64-bit `void *` spelling. Other encoded primitive pointer widths remain
+unsupported in the signature-to-project conversion until their storage width
+can be represented independently from the target architecture.
+
+The analyzer applies function and global variable names with `imported` source
+priority and also imports the explicit CodeView `CV_PROCFLAGS.IsNoReturn` bit
+from procedure records. For ordinary procedures, it applies supported
+`LF_PROCEDURE` return types, argument types, calling conventions, and variadic
+state with `imported` signature priority. For `LF_MFUNCTION` methods, it adds
+the hidden receiver from the CodeView `this` pointer type before explicit
+arguments and uses `__thiscall`; for constructors it follows Ghidra by using
+that receiver pointer as the result type even when CodeView stores raw `void`.
+CodeView does not carry parameter names or recovered machine storage in these
+records, so the analyzer names the receiver `this`, supplies stable `param_N`
+names for explicit arguments, and leaves storage to ABI recovery. Unsupported,
+incomplete, or receiver-adjusted member signatures are skipped instead of
+replacing existing facts.
+The `functionRvas` analysis
 setting can restrict procedure creation to exact PE-relative entry addresses;
 an empty setting retains the complete import behavior, and data symbols remain
 available in either mode. Before applying any PDB records, it requires an exact
 RSDS GUID/age or NB10 signature/age match against a valid CodeView reference in
 the loaded PE. Missing, unsupported, or mismatched identity evidence fails the
-analyzer without applying names or bookmarks. This lets focused analysis and integration tests
-avoid disassembling every static-library procedure in a large PDB. The raw
-reader also exposes bounded `LF_PROCEDURE` and `LF_MFUNCTION` return, parameter,
-and calling-convention evidence to same-image TTD snapshot ABI recovery. That
-consumer adds the hidden Windows x64 receiver only for member records and
-validates concrete positional storage for ordinary functions and methods. The
-analyzer still does not apply PDB types, function signatures, parameters, or
-storage descriptions to the shared project model.
+analyzer without applying names, procedure attributes, or bookmarks. This lets
+focused analysis and integration tests avoid disassembling every static-library
+procedure in a large PDB. The raw reader also exposes bounded `LF_PROCEDURE`
+and `LF_MFUNCTION` return, parameter, and calling-convention evidence to
+same-image TTD snapshot ABI recovery. That consumer validates concrete
+positional storage for ordinary functions and methods. For an exact root or
+resolved direct method call it uses the identity-matched PDB class extent for
+the explicit receiver; virtual candidates retain a minimal receiver extent so
+a derived runtime object is not rejected by its static base-class size. The
+analyzer does not publish the general TPI aggregate graph or inferred global
+storage to the shared project model. During project promotion, the legacy adapter carries
+supported ordinary and member signatures into the canonical function snapshot,
+including the `this_call` semantic bit, and creates stable pointer descriptors
+for pointer arguments; unavailable pointee layouts remain opaque. The DIA-backed
+analyzer does not expose the CodeView procedure flag and therefore contributes
+no-return=false metadata; procedure ABI facts come from the raw CodeView
+provider.
 
 ## Navigation
 
 - [`src/pdb_universal.cppm`](src/pdb_universal.cppm) contains the declaration and implementation.
 - [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm) contains hardcoded parser and applicator tests.
+- [`../../../runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) converts imported PDB prototypes into canonical project signatures.
+- [`../../../runtime/project/tests/project_tests.cppm`](../../../runtime/project/tests/project_tests.cppm) unit-tests canonical type conversion and unsupported-type handling.
 - [`../../../runtime/rpc/backend_service.cppm`](../../../runtime/rpc/backend_service.cppm) consumes identity-matched PDB procedure and member signatures when analyzed function records are absent.
 - [`../../../runtime/rpc/tests/backend_service_snapshot_tests.cppm`](../../../runtime/rpc/tests/backend_service_snapshot_tests.cppm) verifies PDB-only callback and virtual member targets retain checked explicit arguments and receiver values.
 - [`tests/data/`](tests/data/) contains the PE/PDB fixture, source, and checked-in behavior report.

@@ -438,6 +438,7 @@ PcodeOp* Merge::allocateCopyTrim(Varnode* inVn, const Address& addr, PcodeOp* tr
     data.opSetOutput(copyOp, outVn);
     data.opSetInput(copyOp, inVn, 0);
     copyTrims.push_back(copyOp);
+    ++statistics_.split_count;
     return copyOp;
 }
 
@@ -957,7 +958,7 @@ void Merge::mergeMultiEntry(void) {
                 s << " -- Some instance varnodes not found.";
             if (conflictCount > 0)
                 s << " -- Some merges are forbidden";
-            data.warningHeader(s.str());
+            data.warningHeader(s.str(), "merge.overlap_reconciliation_failed", "symbol_merge");
         }
     }
 }
@@ -1572,11 +1573,23 @@ void Merge::registerProtoPartialRoot(Varnode* vn) {
 bool Merge::merge(HighVariable* high1, HighVariable* high2, bool isspeculative) {
     if (high1 == high2)
         return true; // Already merged
-    if (testCache.intersection(high1, high2))
+    ++statistics_.attempt_count;
+    if (testCache.intersection(high1, high2)) {
+        // Keep forced and speculative conflicts separate because callers recover from them differently.
+        if (isspeculative)
+            ++statistics_.speculative_intersection_rejection_count;
+        else
+            ++statistics_.required_intersection_rejection_count;
         return false;
+    }
 
     high1->merge(high2, &testCache, isspeculative); // Do the actual merge
     high1->updateCover();                           // Update cover now so that updateHigh won't purge cached tests
+    ++statistics_.success_count;
+    if (isspeculative)
+        ++statistics_.speculative_success_count;
+    else
+        ++statistics_.required_success_count;
 
     return true;
 }

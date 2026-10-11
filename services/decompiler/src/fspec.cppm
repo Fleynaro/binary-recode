@@ -4467,7 +4467,8 @@ void FuncCallSpecs::resolveSpacebaseRelative(Funcdata& data, Varnode* phvn) {
     Varnode* refvn = phvn->getDef()->getIn(0);
     AddrSpace* spacebase = refvn->getSpace();
     if (spacebase->getType() != IPTR_SPACEBASE) {
-        data.warningHeader("This function may have set the stack pointer");
+        data.warningHeader("This function may have set the stack pointer", "prototype.stack_pointer_changed",
+                           "prototype_recovery");
     }
     stackoffset = refvn->getOffset();
 

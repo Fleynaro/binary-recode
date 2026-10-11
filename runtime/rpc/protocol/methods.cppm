@@ -35,6 +35,7 @@ struct MethodMetadata final {
         MethodMetadata{"function/get"},
         MethodMetadata{"function/prototype/search"},
         MethodMetadata{"function/prototype/set", true, true},
+        MethodMetadata{"function/reports/generate"},
         MethodMetadata{"function/resolveAddress"},
         MethodMetadata{"highPcode/get"},
         MethodMetadata{"hypothesis/aggregate/build", true},

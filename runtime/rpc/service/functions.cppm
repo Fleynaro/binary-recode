@@ -292,6 +292,8 @@ struct FunctionRpcContext final {
     std::function<JsonValue(const core::FunctionSnapshot&)> function_metadata;
     /// Callback that converts an instruction into its RPC data-transfer object.
     std::function<JsonValue(const core::Instruction&)> instruction_dto;
+    /// Callback that returns the instruction's low P-Code, decoding it on demand when its snapshot omitted it.
+    std::function<std::vector<core::PcodeOp>(const core::Instruction&)> low_pcode_operations;
     /// Callback that parses a client address spelling into the core address type.
     std::function<core::Address(std::string_view)> parse_address;
     /// Callback that formats a core address for RPC output.
@@ -503,6 +505,132 @@ public:
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_get(const JsonValue& params) const {
         return context_.function_metadata(context_.find_function(required_string(params, "functionId")));
+    }
+
+    /// Generates Ghidra-oracle-style Markdown reports for selected local functions in entry-address order.
+    /// @param params Optional `functionIds` and `limit` selectors; omitting `functionIds` selects every local function.
+    /// @return Report Markdown and per-function instruction counters, plus selection totals and ordering metadata.
+    /// @throws RpcError when the project is unavailable or a selector is malformed or names an external function.
+    [[nodiscard]] JsonValue function_reports_generate(const JsonValue& params) const {
+        telemetry::Span span{"function.reports.generate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "analysis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+
+            std::optional<std::size_t> limit;
+            if (const auto* requested_limit = params.find("limit"); requested_limit != nullptr) {
+                if (!requested_limit->is_number() || requested_limit->integer() <= 0)
+                    throw RpcError{-32602, "limit must be a positive integer"};
+                limit = static_cast<std::size_t>(requested_limit->integer());
+                span.attribute("recode.function_report.limit", static_cast<std::int64_t>(*limit));
+            }
+
+            std::set<std::string> requested_ids;
+            if (const auto* requested = params.find("functionIds"); requested != nullptr) {
+                if (!requested->is_array() || requested->array().empty())
+                    throw RpcError{-32602, "functionIds must be a non-empty array when provided"};
+                for (const auto& value : requested->array()) {
+                    if (!value.is_string() || value.string().empty())
+                        throw RpcError{-32602, "functionIds must contain non-empty strings"};
+                    if (!requested_ids.insert(value.string()).second)
+                        throw RpcError{-32602, "functionIds must not contain duplicates"};
+                    if (context_.find_function(value.string()).external)
+                        throw RpcError{-32602, "External functions do not have local function reports"};
+                }
+            }
+
+            std::vector<const core::FunctionSnapshot*> selected;
+            selected.reserve(requested_ids.empty() ? context_.functions.size() : requested_ids.size());
+            for (const auto& function : context_.functions)
+                if (!function.external &&
+                    (requested_ids.empty() || requested_ids.contains(function.key.entity.value())))
+                    selected.push_back(std::addressof(function));
+            // The oracle orders by entry address regardless of how a caller arranged an explicit ID list.
+            std::ranges::sort(selected, [](const auto* left, const auto* right) {
+                if (left->key.entry != right->key.entry)
+                    return left->key.entry < right->key.entry;
+                return left->key.entity < right->key.entity;
+            });
+            if (!requested_ids.empty() && selected.size() != requested_ids.size())
+                throw RpcError{-32602, "functionIds must identify local functions in the active project"};
+            if (limit && selected.size() > *limit)
+                selected.resize(*limit);
+
+            const auto query = context_.facade->query();
+            if (!query)
+                throw RpcError{-32001, "The active project query is unavailable"};
+            const auto memory_regions = query->memory_regions();
+            const auto call_relationships = build_function_call_relationships();
+            std::set<std::string> exported_function_ids;
+            for (const auto* function : selected)
+                exported_function_ids.insert(function->key.entity.value());
+
+            JsonValue::Array reports;
+            reports.reserve(selected.size());
+            std::size_t original_instruction_total{};
+            std::size_t pcode_operation_total{};
+            std::size_t markdown_byte_total{};
+            const FunctionCallRelationships no_call_relationships;
+            for (const auto* function : selected) {
+                const auto relationships = call_relationships.find(function->key.entity.value());
+                const auto rendered = render_function_report(
+                    *function, memory_regions,
+                    relationships == call_relationships.end() ? no_call_relationships : relationships->second,
+                    exported_function_ids);
+                original_instruction_total += rendered.original_instruction_count;
+                pcode_operation_total += rendered.pcode_operation_count;
+                markdown_byte_total += rendered.markdown.size();
+                reports.push_back(object({{"functionId", function->key.entity.value()},
+                                          {"name", rendered.name},
+                                          {"entryAddress", context_.address_string(function->key.entry)},
+                                          {"originalInstructionCount",
+                                           static_cast<std::int64_t>(rendered.original_instruction_count)},
+                                          {"pcodeOperationCount",
+                                           static_cast<std::int64_t>(rendered.pcode_operation_count)},
+                                          {"markdown", rendered.markdown}}));
+            }
+
+            span.attribute("recode.function_report.total_local_function_count",
+                           static_cast<std::int64_t>(std::ranges::count_if(
+                               context_.functions, [](const auto& function) { return !function.external; })));
+            span.attribute("recode.function_report.generated_function_count", static_cast<std::int64_t>(reports.size()));
+            span.attribute("recode.function_report.original_instruction_count",
+                           static_cast<std::int64_t>(original_instruction_total));
+            span.attribute("recode.function_report.pcode_operation_count",
+                           static_cast<std::int64_t>(pcode_operation_total));
+            span.attribute("recode.function_report.markdown_bytes", static_cast<std::int64_t>(markdown_byte_total));
+            span.result("completed");
+            telemetry::log(
+                telemetry::Severity::debug, "analysis", "Generated function comparison reports",
+                std::array{telemetry::Field{"recode.function_report.generated_function_count",
+                                             static_cast<std::int64_t>(reports.size())},
+                           telemetry::Field{"recode.function_report.original_instruction_count",
+                                            static_cast<std::int64_t>(original_instruction_total)},
+                           telemetry::Field{"recode.function_report.pcode_operation_count",
+                                            static_cast<std::int64_t>(pcode_operation_total)},
+                           telemetry::Field{"recode.function_report.markdown_bytes",
+                                            static_cast<std::int64_t>(markdown_byte_total)},
+                           telemetry::Field{"recode.result", std::string{"completed"}}});
+
+            return object({{"imageId", context_.image_id},
+                           {"totalLocalFunctionCount", static_cast<std::int64_t>(std::ranges::count_if(
+                                context_.functions, [](const auto& function) { return !function.external; }))},
+                           {"generatedFunctionCount", static_cast<std::int64_t>(reports.size())},
+                           {"limit", limit ? JsonValue{static_cast<std::int64_t>(*limit)} : JsonValue{}},
+                           {"functionOrder", "entryAddressAscending"},
+                           {"reports", JsonValue{std::move(reports)}}});
+        } catch (const RpcError& error) {
+            span.attribute("rpc.error.code", error.code());
+            span.fail(error.what());
+            throw;
+        } catch (const std::exception& error) {
+            span.exception("std.exception", error.what());
+            throw;
+        } catch (...) {
+            span.exception("unknown", "Function report generation failed with a non-standard exception");
+            throw;
+        }
     }
 
     /// Lists every body interpretation and body-owned name at one function entry.
@@ -3248,7 +3376,9 @@ public:
             core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
         auto committed = context_.facade->execute(request);
-        constexpr std::size_t maximum_revision_conflict_retries = 3U;
+        // A completing native delta wave can publish several small revisions after this RPC reads the current
+        // prototype. The explicit user prototype is safe to replay, so allow a bounded one-second settling window.
+        constexpr std::size_t maximum_revision_conflict_retries = 40U;
         std::size_t revision_conflict_retries{};
         while (!committed && revision_conflict_retries < maximum_revision_conflict_retries &&
                committed.error().message.find("Project revision changed before commit") != std::string::npos) {
@@ -3530,6 +3660,492 @@ public:
     }
 
 private:
+    /// Holds the rendered document and bounded semantic counts returned beside its Markdown.
+    struct RenderedFunctionReport final {
+        /// Display name used in the report heading and RPC result.
+        std::string name;
+        /// Complete Ghidra-oracle-style Markdown document for one function.
+        std::string markdown;
+        /// Number of owned machine instructions included in the low-P-Code section.
+        std::size_t original_instruction_count{};
+        /// Number of low-P-Code operations successfully rendered for the function.
+        std::size_t pcode_operation_count{};
+    };
+
+    /// Stores the address-ordered local functions reached by or targeting one function.
+    struct FunctionCallRelationships final {
+        /// Unique local callee functions resolved from direct call-flow targets.
+        std::vector<const core::FunctionSnapshot*> callees;
+        /// Unique local caller functions whose direct call targets resolve to this function.
+        std::vector<const core::FunctionSnapshot*> callers;
+    };
+
+    /// Builds deterministic local call relationships from decoded direct-call instructions.
+    /// @return Relationships indexed by stable function entity ID; unresolved and indirect targets are omitted.
+    [[nodiscard]] std::map<std::string, FunctionCallRelationships> build_function_call_relationships() const {
+        std::map<core::Address, const core::FunctionSnapshot*> functions_by_entry;
+        std::map<core::Address, const core::FunctionSnapshot*> functions_by_instruction;
+        std::map<std::string, const core::FunctionSnapshot*> functions_by_id;
+        std::map<std::string, std::set<std::string>> callees_by_function;
+        std::map<std::string, std::set<std::string>> callers_by_function;
+        std::vector<const core::FunctionSnapshot*> body_fallback_functions;
+
+        for (const auto& function : context_.functions) {
+            if (function.external)
+                continue;
+            const auto* function_pointer = std::addressof(function);
+            const auto& function_id = function.key.entity.value();
+            functions_by_entry.emplace(function.key.entry, function_pointer);
+            functions_by_id.emplace(function_id, function_pointer);
+            callees_by_function.try_emplace(function_id);
+            callers_by_function.try_emplace(function_id);
+            if (function.instruction_starts.empty()) {
+                // Old snapshots can lack instruction ownership indexes, so retain body-range lookup as a fallback.
+                body_fallback_functions.push_back(function_pointer);
+                continue;
+            }
+            for (const auto offset : function.instruction_starts)
+                functions_by_instruction.try_emplace(core::Address{function.key.entry.space, offset}, function_pointer);
+        }
+
+        for (const auto& instruction : context_.instructions) {
+            const auto kind = instruction.flow.kind;
+            if ((kind != core::FlowKind::call && kind != core::FlowKind::conditional_call) ||
+                !instruction.flow.target)
+                continue;
+
+            const core::FunctionSnapshot* caller{};
+            if (const auto owner = functions_by_instruction.find(instruction.key.address);
+                owner != functions_by_instruction.end()) {
+                caller = owner->second;
+            } else {
+                for (const auto* fallback : body_fallback_functions) {
+                    if (fallback->key.entry.space == instruction.key.address.space &&
+                        fallback->body.contains(instruction.key.address)) {
+                        caller = fallback;
+                        break;
+                    }
+                }
+            }
+            if (caller == nullptr)
+                continue;
+
+            const auto callee = functions_by_entry.find(*instruction.flow.target);
+            // Imported or unresolved targets have no local address-named function report to link from this export.
+            if (callee == functions_by_entry.end())
+                continue;
+
+            const auto& caller_id = caller->key.entity.value();
+            const auto& callee_id = callee->second->key.entity.value();
+            callees_by_function[caller_id].insert(callee_id);
+            callers_by_function[callee_id].insert(caller_id);
+        }
+
+        std::map<std::string, FunctionCallRelationships> relationships;
+        for (const auto& [function_id, function] : functions_by_id) {
+            auto& function_relationships = relationships[function_id];
+            for (const auto& callee_id : callees_by_function.at(function_id))
+                function_relationships.callees.push_back(functions_by_id.at(callee_id));
+            for (const auto& caller_id : callers_by_function.at(function_id))
+                function_relationships.callers.push_back(functions_by_id.at(caller_id));
+            const auto by_entry = [](const auto* left, const auto* right) {
+                if (left->key.entry != right->key.entry)
+                    return left->key.entry < right->key.entry;
+                return left->key.entity < right->key.entity;
+            };
+            std::ranges::sort(function_relationships.callees, by_entry);
+            std::ranges::sort(function_relationships.callers, by_entry);
+        }
+        return relationships;
+    }
+
+    /// Escapes table metadata using the same pipe and line-break rules as the PyGhidra report.
+    /// @param value Arbitrary metadata value that will appear in a Markdown table cell.
+    /// @return Text with table separators escaped and line breaks represented as `<br>`.
+    [[nodiscard]] static std::string report_markdown_cell(std::string_view value) {
+        std::string rendered;
+        rendered.reserve(value.size());
+        for (const auto character : value) {
+            if (character == '|')
+                rendered += "\\|";
+            else if (character == '\r')
+                continue;
+            else if (character == '\n')
+                rendered += "<br>";
+            else
+                rendered.push_back(character);
+        }
+        return rendered;
+    }
+
+    /// Wraps one report value in a code span whose delimiter cannot be closed by that value.
+    /// @param value Text displayed as inline code in the Markdown report.
+    /// @return A valid inline-code span with a delimiter longer than any run in the value.
+    [[nodiscard]] static std::string report_inline_code(std::string_view value) {
+        std::size_t longest_backtick_run{};
+        std::size_t current_backtick_run{};
+        for (const auto character : value) {
+            if (character == '`') {
+                ++current_backtick_run;
+                longest_backtick_run = std::max(longest_backtick_run, current_backtick_run);
+            } else {
+                current_backtick_run = 0U;
+            }
+        }
+        const std::string delimiter(std::max<std::size_t>(longest_backtick_run + 1U, 1U), '`');
+        const bool needs_padding = !value.empty() &&
+                                   (value.front() == '`' || value.back() == '`' || value.front() == ' ' ||
+                                    value.back() == ' ');
+        return delimiter + (needs_padding ? " " : "") + std::string{value} + (needs_padding ? " " : "") + delimiter;
+    }
+
+    /// Builds a fenced code block that remains valid when decompiler output contains backticks.
+    /// @param content Decompiled source or low-P-Code text placed inside the fence.
+    /// @param language Optional Markdown code-language hint such as `c` or `text`.
+    /// @return Complete fenced block with trailing content whitespace normalized.
+    [[nodiscard]] static std::string report_code_fence(std::string_view content, std::string_view language = {}) {
+        std::size_t longest_backtick_run{};
+        std::size_t current_backtick_run{};
+        for (const auto character : content) {
+            if (character == '`') {
+                ++current_backtick_run;
+                longest_backtick_run = std::max(longest_backtick_run, current_backtick_run);
+            } else {
+                current_backtick_run = 0U;
+            }
+        }
+        const std::string delimiter(std::max<std::size_t>(longest_backtick_run + 1U, 3U), '`');
+        const auto end = content.find_last_not_of(" \t\r\n");
+        const auto trimmed = end == std::string_view::npos ? std::string_view{} : content.substr(0U, end + 1U);
+        std::string normalized;
+        normalized.reserve(trimmed.size());
+        std::size_t line_start{};
+        while (line_start < trimmed.size()) {
+            const auto newline = trimmed.find('\n', line_start);
+            const auto line_end = newline == std::string_view::npos ? trimmed.size() : newline;
+            const auto content_end = trimmed.substr(line_start, line_end - line_start).find_last_not_of(" \t\r");
+            if (content_end != std::string_view::npos)
+                normalized.append(trimmed.substr(line_start, content_end + 1U));
+            if (newline != std::string_view::npos) {
+                // Markdown code blocks should not retain decompiler padding as trailing-space syntax.
+                normalized.push_back('\n');
+                line_start = newline + 1U;
+            } else {
+                line_start = trimmed.size();
+            }
+        }
+        return delimiter + std::string{language} + "\n" + normalized + "\n" + delimiter;
+    }
+
+    /// Formats one p-code storage location with the symbol spelling used by the oracle report.
+    /// @param location Register, constant, unique, or address-space value carried by the operation.
+    /// @return Ghidra-style varnode text with explicit byte width where applicable.
+    [[nodiscard]] std::string report_pcode_varnode(const core::StorageLocation& location) const {
+        const auto& space = location.space.name();
+        if (space == "const")
+            return std::format("0x{:X}:{}", location.offset, location.size);
+        if (space == "register") {
+            if (context_.facade) {
+                const auto name = context_.facade->register_name(space, location.offset, location.size);
+                if (!name.empty())
+                    return name;
+            }
+            return std::format("register[0x{:X}]:{}", location.offset, location.size);
+        }
+        if (space == "unique")
+            return std::format("unique_{:X}:{}", location.offset, location.size);
+        return std::format("{}[0x{:X}]:{}", space, location.offset, location.size);
+    }
+
+    /// Renders one low-P-Code operation in the same function-call notation as Ghidra's PcodeOp mnemonic.
+    /// @param operation Canonical p-code operation whose output and ordered inputs are preserved.
+    /// @return Assignment-like mnemonic text with every input varnode shown in order.
+    [[nodiscard]] std::string report_pcode_operation(const core::PcodeOp& operation) const {
+        std::string expression{core::pcode_opcode_name(operation.opcode)};
+        expression.push_back('(');
+        const bool memory_access = operation.memory_space &&
+                                   (operation.opcode == core::PcodeOpcode::load ||
+                                    operation.opcode == core::PcodeOpcode::store);
+        for (std::size_t index = 0; index < operation.inputs.size(); ++index) {
+            if (index != 0U)
+                expression += ", ";
+            if (memory_access && index == 0U) {
+                // The persisted selector offset is provider-specific; its canonical address-space name is stable.
+                expression += operation.memory_space->name();
+            } else {
+                expression += report_pcode_varnode(operation.inputs[index]);
+            }
+        }
+        expression.push_back(')');
+        if (operation.output)
+            return report_pcode_varnode(*operation.output) + " = " + expression;
+        return expression;
+    }
+
+    /// Restores the mnemonic prefix when the persisted assembly field contains operands only.
+    /// @param instruction Decoded instruction carrying a mnemonic and its native assembly spelling.
+    /// @return One full display line matching Ghidra's instruction string convention.
+    [[nodiscard]] static std::string report_instruction_assembly(const core::Instruction& instruction) {
+        const auto first = instruction.assembly.find_first_not_of(" \t\r\n");
+        const auto operand_text = first == std::string::npos
+                                      ? std::string_view{}
+                                      : std::string_view{instruction.assembly}.substr(first);
+        if (operand_text.empty())
+            return instruction.mnemonic;
+        if (instruction.mnemonic.empty())
+            return std::string{operand_text};
+
+        const auto begins_with_mnemonic = operand_text.size() >= instruction.mnemonic.size() &&
+                                          std::ranges::equal(
+                                              instruction.mnemonic,
+                                              operand_text.substr(0U, instruction.mnemonic.size()),
+                                              [](char expected, char actual) {
+                                                  return std::toupper(static_cast<unsigned char>(expected)) ==
+                                                         std::toupper(static_cast<unsigned char>(actual));
+                                              });
+        return begins_with_mnemonic ? std::string{operand_text}
+                                   : instruction.mnemonic + " " + std::string{operand_text};
+    }
+
+    /// Appends stable Markdown links for the unique direct callees and callers of one function.
+    /// @param lines Report lines receiving the call-relationship section.
+    /// @param relationships Address-ordered local caller and callee snapshots for the current function.
+    /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
+    void append_call_relationships(std::vector<std::string>& lines, const FunctionCallRelationships& relationships,
+                                  const std::set<std::string>& exported_function_ids) const {
+        lines.insert(lines.end(), {"", "## Call relationships", "", "<details>",
+                                   "<summary>Show called and calling functions</summary>", "",
+                                   "### Functions called", ""});
+        const auto append_group = [&](const std::vector<const core::FunctionSnapshot*>& related_functions) {
+            if (related_functions.empty()) {
+                lines.emplace_back("- None");
+                lines.emplace_back("");
+                return;
+            }
+            for (const auto* related : related_functions) {
+                const auto filename = std::format("FUN_{:X}.md", related->key.entry.offset);
+                const auto name = related->name.empty()
+                                      ? std::format("FUN_{:X}", related->key.entry.offset)
+                                      : related->name;
+                const auto export_note = exported_function_ids.contains(related->key.entity.value())
+                                             ? std::string{}
+                                             : std::string{" *(report not included in this sample)*"};
+                lines.push_back("- [" + filename + "](" + filename + ") — " + report_inline_code(name) + " at " +
+                                report_inline_code(context_.address_string(related->key.entry)) + export_note);
+            }
+            lines.emplace_back("");
+        };
+        append_group(relationships.callees);
+        lines.insert(lines.end(), {"### Calling functions", ""});
+        append_group(relationships.callers);
+        lines.emplace_back("</details>");
+        lines.emplace_back("");
+    }
+
+    /// Assembles one per-function report from canonical snapshots, decoded low P-Code, and generated C source.
+    /// @param function Local function snapshot selected from the active project.
+    /// @param memory_regions Current image regions used to identify the blocks intersecting the body.
+    /// @param call_relationships Unique local callers and callees detected for the selected function.
+    /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
+    /// @return Markdown and instruction counters used by the batch response and telemetry.
+    [[nodiscard]] RenderedFunctionReport render_function_report(
+        const core::FunctionSnapshot& function, const std::vector<core::MemoryRegion>& memory_regions,
+        const FunctionCallRelationships& call_relationships,
+        const std::set<std::string>& exported_function_ids) const {
+        RenderedFunctionReport rendered;
+        rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
+        const auto entry = context_.address_string(function.key.entry);
+        const auto metadata = context_.function_metadata(function);
+        const auto* signature_value = metadata.find("signature");
+        std::string signature = signature_value != nullptr && signature_value->is_string()
+                                    ? signature_value->string()
+                                    : rendered.name;
+        const auto calling_convention = function.signature ? function.signature->calling_convention.name : std::string{};
+        if (!calling_convention.empty() && calling_convention != "unknown") {
+            const auto function_name_offset = signature.find(rendered.name);
+            // The native declaration omits ABI tokens; add a known one only when the signature has a clear name slot.
+            if (function_name_offset != std::string::npos)
+                signature.insert(function_name_offset, calling_convention + " ");
+        }
+        const auto namespace_name = function.namespace_name.empty() ? std::string{"Global"} : function.namespace_name;
+
+        std::uint64_t body_address_count{};
+        std::vector<std::string> body_ranges;
+        body_ranges.reserve(function.body.ranges().size());
+        for (const auto& range : function.body.ranges()) {
+            body_ranges.push_back(context_.address_string(range.start) + "-" + context_.address_string(range.end));
+            const auto difference = range.end.offset - range.start.offset;
+            const auto range_count = difference == std::numeric_limits<std::uint64_t>::max()
+                                         ? difference
+                                         : difference + 1U;
+            if (range_count > std::numeric_limits<std::uint64_t>::max() - body_address_count)
+                body_address_count = std::numeric_limits<std::uint64_t>::max();
+            else
+                body_address_count += range_count;
+        }
+        std::string body_ranges_text;
+        for (const auto& range : body_ranges) {
+            if (!body_ranges_text.empty())
+                body_ranges_text += ", ";
+            body_ranges_text += range;
+        }
+        if (body_ranges_text.empty())
+            body_ranges_text = "<empty body>";
+
+        std::vector<const core::MemoryRegion*> intersecting_regions;
+        for (const auto& region : memory_regions) {
+            const bool intersects = std::ranges::any_of(function.body.ranges(), [&](const auto& range) {
+                return region.range.start.space == range.start.space &&
+                       region.range.start.offset <= range.end.offset && range.start.offset <= region.range.end.offset;
+            });
+            if (intersects)
+                intersecting_regions.push_back(std::addressof(region));
+        }
+        std::ranges::sort(intersecting_regions, [](const auto* left, const auto* right) {
+            if (left->name != right->name)
+                return left->name < right->name;
+            if (left->range.start != right->range.start)
+                return left->range.start < right->range.start;
+            return left->id < right->id;
+        });
+
+        std::vector<const core::Instruction*> owned_instructions;
+        std::set<std::uint64_t> instruction_starts(function.instruction_starts.begin(),
+                                                   function.instruction_starts.end());
+        for (const auto& instruction : context_.instructions) {
+            if (instruction.key.address.space != function.key.entry.space || !function.body.contains(instruction.key.address))
+                continue;
+            // Older snapshots may omit instruction starts, so the canonical body ranges remain the fallback owner.
+            if (!instruction_starts.empty() && !instruction_starts.contains(instruction.key.address.offset))
+                continue;
+            owned_instructions.push_back(std::addressof(instruction));
+        }
+        std::ranges::sort(owned_instructions, {}, [](const auto* instruction) { return instruction->key.address; });
+        owned_instructions.erase(
+            std::unique(owned_instructions.begin(), owned_instructions.end(), [](const auto* left, const auto* right) {
+                return left->key.address == right->key.address;
+            }),
+            owned_instructions.end());
+
+        std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;
+        low_pcode_rows.reserve(owned_instructions.size());
+        for (const auto* instruction : owned_instructions) {
+            std::vector<std::string> operations_text;
+            try {
+                const auto operations = context_.low_pcode_operations
+                                            ? context_.low_pcode_operations(*instruction)
+                                            : instruction->pcode.operations;
+                if (operations.empty()) {
+                    operations_text.emplace_back("<instruction has no p-code operations>");
+                } else {
+                    rendered.pcode_operation_count += operations.size();
+                    operations_text.reserve(operations.size());
+                    for (const auto& operation : operations)
+                        operations_text.push_back(report_pcode_operation(operation));
+                }
+            } catch (const std::exception& error) {
+                // A single missing low-P-Code decode remains visible without suppressing the rest of the function.
+                operations_text.push_back("<p-code extraction failed: " + std::string{error.what()} + ">");
+            } catch (...) {
+                operations_text.emplace_back("<p-code extraction failed: unknown error>");
+            }
+            low_pcode_rows.emplace_back(instruction, std::move(operations_text));
+        }
+        rendered.original_instruction_count = low_pcode_rows.size();
+
+        std::vector<std::string> lines{
+            "# Function " + report_inline_code(rendered.name) + " at " + report_inline_code(entry),
+            "",
+            "## Function information",
+            "",
+            "- **Entry address:** " + report_inline_code(entry),
+            "- **Name:** " + report_inline_code(report_markdown_cell(rendered.name)),
+            "- **Namespace:** " + report_inline_code(report_markdown_cell(namespace_name)),
+            "- **Signature:** " + report_inline_code(report_markdown_cell(signature)),
+            "- **Body ranges:** " + report_inline_code(body_ranges_text),
+            "- **Body address count:** " + report_inline_code(std::to_string(body_address_count)),
+            "- **Function kind:** " + report_inline_code(function.thunk_target ? "thunk" : "ordinary"),
+            "- **Thunk:** " + report_inline_code(function.thunk_target ? "true" : "false"),
+            "- **No return:** " + report_inline_code(function.no_return ||
+                                                               (function.signature && function.signature->no_return)
+                                                           ? "true"
+                                                           : "false"),
+            "- **Calling convention:** " +
+                report_inline_code(function.signature && !function.signature->calling_convention.name.empty()
+                                       ? function.signature->calling_convention.name
+                                       : "unknown"),
+            "",
+            "### Memory blocks",
+            "",
+            "| Block | Range | Permissions | State |",
+            "| --- | --- | --- | --- |",
+        };
+        if (intersecting_regions.empty()) {
+            lines.emplace_back("| `<unmapped>` | | | |");
+        } else {
+            for (const auto* region : intersecting_regions) {
+                std::string permissions;
+                permissions += region->permissions.readable ? 'R' : '-';
+                permissions += region->permissions.writable ? 'W' : '-';
+                permissions += region->permissions.executable ? 'X' : '-';
+                const auto range = context_.address_string(region->range.start) + "-" +
+                                   context_.address_string(region->range.end);
+                // MemoryStateChanged v1 omits the loader's initialized bit; decoded bytes prove this body is mapped.
+                const bool has_decoded_bytes = std::ranges::any_of(owned_instructions, [&](const auto* instruction) {
+                    return region->range.contains(instruction->key.address) && !instruction->bytes.empty();
+                });
+                const auto block_state = region->initialized || has_decoded_bytes ? "initialized" : "uninitialized";
+                lines.push_back("| " + report_inline_code(report_markdown_cell(region->name)) + " | " +
+                                report_inline_code(range) + " | " + report_inline_code(permissions) + " | " +
+                                report_inline_code(block_state) + " |");
+            }
+        }
+
+        append_call_relationships(lines, call_relationships, exported_function_ids);
+        lines.insert(lines.end(), {"## Low p-code", "",
+                                   "- **Original instructions:** " +
+                                       report_inline_code(std::to_string(rendered.original_instruction_count)),
+                                   "- **P-code instructions (operations):** " +
+                                       report_inline_code(std::to_string(rendered.pcode_operation_count)),
+                                   "", "<details>", "<summary>Expand low p-code</summary>", ""});
+        for (const auto& [instruction, operations] : low_pcode_rows) {
+            const auto assembly = report_instruction_assembly(*instruction);
+            lines.push_back("### " + report_inline_code(context_.address_string(instruction->key.address)) + " " +
+                            report_inline_code(assembly));
+            lines.emplace_back("");
+            std::string operation_text;
+            for (const auto& operation : operations) {
+                if (!operation_text.empty())
+                    operation_text.push_back('\n');
+                operation_text += operation;
+            }
+            lines.push_back(report_code_fence(operation_text, "text"));
+            lines.emplace_back("");
+        }
+        lines.insert(lines.end(), {"</details>", "", "## Decompiled C", ""});
+        std::string decompiled_source;
+        try {
+            if (!context_.generated_source)
+                throw std::runtime_error("generated source callback is unavailable");
+            bool cache_hit{};
+            decompiled_source = context_.generated_source(function, cache_hit);
+        } catch (const std::exception& error) {
+            // Preserve useful address and P-Code evidence when source generation fails for one function.
+            decompiled_source = "<decompilation failed: " + std::string{error.what()} + ">";
+        } catch (...) {
+            decompiled_source = "<decompilation failed: unknown error>";
+        }
+        lines.push_back(report_code_fence(decompiled_source, "c"));
+        lines.emplace_back("");
+
+        for (std::size_t index = 0; index < lines.size(); ++index) {
+            if (index != 0U)
+                rendered.markdown.push_back('\n');
+            rendered.markdown += lines[index];
+        }
+        return rendered;
+    }
+
     /// Extracts native parameter identifiers from one decompiler declaration for prototype-to-body overlays.
     /// @param source Decompiled function text whose declaration and body remain owned by the facade.
     /// @param function_name Canonical function name used to locate the declaration before its parameter list.

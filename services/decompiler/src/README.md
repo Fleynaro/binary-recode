@@ -37,12 +37,22 @@ The native materializer validates integer storage, range bounds, and overlap bef
 
 Provider `TypeKind::unknown` descriptions materialize as native `TYPE_UNKNOWN` base types, preserving width-only names such as `undefined8` instead of treating them as signed integers. The editable-prototype regression is in [`../tests/metadata_provider_tests.cppm`](../tests/metadata_provider_tests.cppm).
 
+`AnalysisOptions` maps provider-owned flow and C-printer settings through the native option dispatcher. It can cap function instruction traversal, opt into recoverable truncation when the limit is reached, and suppress C casts; the last option deliberately exercises the printer's visible warning-comment contract. Default values preserve the native engine's existing behavior.
+
 When `decompiler=TRACE` is enabled, successful p-code rule rewrites are stored as
 ordered JSONL events in bounded per-ActionPool log bundles instead of one log
 record per rewrite. Each event preserves the action/rule names, before/after
 opcode, p-code address, change count, and apply count; partial bundles identify
 their sequence and whether the pass stopped early. The ordinary INFO default
 does not emit these rule details.
+
+Output diagnostics use a separate required path: every warning inserted through `Funcdata::warning` or `warningHeader` becomes a WARN log and a typed `decompiler.diagnostic` span event with the output comment body, stable code, origin, scope, and function/address. Every live native warning call-site supplies its code and origin explicitly; flow, jump-table, type, prototype, variable-map, symbol-map, merge, and restart warnings therefore remain separately queryable. C rendering reconciles captured warning comments against the final source and emits required WARN/ERROR records for uncaptured warnings, rendered error comments, and warning-count mismatches. The mandatory path is independent of configured severity filters. Optional native action/rule warning toggles use `action.applied_warning` or `rule.applied_warning` and retain the readable identity as a bounded span/log attribute. Native exceptions and provider-contract failures have stable error categories and failure stages; nested error capture prevents a second service-boundary ERROR for an already-recorded native failure.
+
+ActionGroup spans include a capped profile of up to 16 leaf actions. Each profile item records its readable action name, child order, duration, application-count delta, transformation-change count, retained P-code operation count, and Varnode count before and after the pass; merge attempts, successes, COPY splits, and intersection rejections are aggregated at the same boundary. Aggregate ActionPool spans retain up to 16 successfully applied rule identities and application counts, total changed-rule count, and explicit identity truncation, along with test/application counts, ratio and amplification summaries, trace bundle counts, and optional snapshot duration/size/truncation. These are stage-level aggregates; the implementation does not create an event per normal rule attempt or IR item.
+
+`decompiler.variable_mapping` reports stack range/hint sizes, mapped and unmapped bytes, parameter/local/fake-input entries, aliases, recommendations, and overlap results. `decompiler.type_recovery.summary` reports readable metatype and width buckets, locked and inferred concrete types, unknown fallbacks, casts, and pointer arithmetic. `decompiler.jump_table.assisted_model` records bounded user-op sizing decisions; `decompiler.jump_table.assisted_emulation` records index width, case/address counts, default-target presence, and typed failure categories. `decompiler.jump_table.assisted_recovery` records the returned mode and resulting table size; the enclosing `decompiler.jump_table_recovery` span retains the final branch-level outcome. Pre-structuring flow CFG counts are distinguished from the transformed High CFG captured after native actions. Global metadata attributes distinguish provider data/function installation, reuse, aliases, synthesized external function shells, name collisions, and rejected mappings.
+
+The result materializer separates raw instruction, markup-node, SSA provenance, transformed High CFG, instruction provenance, and debugger mapping copies into child spans. It reports copy counts, phi inputs, operation/markup links, CFG edge categories, and semantic/data-flow/coverage source mapping counts. Decompiler stage and function metrics use bounded result, processor-family, and input-size dimensions; `RECODE_DECOMPILER_SLOW_STAGE_MS` can enable required slow-stage WARN records, while `RECODE_DECOMPILER_RESTART_AMPLIFICATION_WARN` enables required WARN records for excessive repeated action work. The in-memory telemetry capture checks warning parity and stage-span complexity fields in [`../tests/decompiler_integration_tests.cppm`](../tests/decompiler_integration_tests.cppm).
 
 Set `FunctionDescription::capture_provenance` to request the additional
 viewer-oriented artifacts. `DecompilationResult` then exposes the native Clang XML markup, stable
@@ -67,11 +77,17 @@ breakpoint candidate.
 
 `FunctionDescription` can also carry explicit half-open `body_ranges` and ordered
 `instruction_starts`. The native adapter decodes only those captured instruction
-addresses, rejects instruction bytes that cross an interval, and recovers flow
-separately inside each interval. Empty fields preserve the legacy contiguous
-range behavior. This keeps a candidate body with gaps from borrowing bytes that
-belong to another function candidate; the provider-boundary regression is in
+addresses, rejects instruction bytes that cross an interval, and follows all
+intervals in one native flow pass. Explicit branches may cross between owned
+intervals, while sequential flow stops at each interval boundary and the gap is
+never decoded. Empty fields preserve the legacy contiguous range behavior. This
+keeps a candidate body with gaps from borrowing bytes that belong to another
+function candidate; the provider-boundary regression is in
 [`../tests/provider_contract_tests.cppm`](../tests/provider_contract_tests.cppm).
+
+Native flow also exposes recovered jump-table branch addresses and destinations as structured artifacts in
+`DecompilationResult`. Analyzer callers use those destinations to materialize missing case instructions and repair
+the exact owner body; the fallback text and instruction-shape scan remains only for flows without a recovered table.
 
 When provenance capture is enabled, [`decompiler_impl.cppm`](decompiler_impl.cppm) snapshots the transformed native
 High CFG used by SSA: function-local block IDs, entry addresses, paired outgoing/incoming edge slots, and native loop,

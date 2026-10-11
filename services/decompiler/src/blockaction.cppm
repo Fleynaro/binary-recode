@@ -1,6 +1,12 @@
+// Module purpose: This module applies control-flow transformations to the native basic-block graph, including switch
+// defaults, loop recovery, structured collapse, and final goto labeling. The action boundary records aggregate graph
+// shape and failure stage so expensive or incomplete structuring remains visible without per-edge telemetry.
 module recode.decompiler;
 import std;
 import recode.decompiler.block_switch;
+import recode.runtime.telemetry;
+
+namespace telemetry = recode::runtime::telemetry;
 // Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/blockaction.cc.
 // The implementation is preserved from the original native decompiler source.
 /* ###
@@ -2177,18 +2183,61 @@ int4 ActionPreferComplement::apply(Funcdata& data) {
     return 0;
 }
 
+/// Collapses the native CFG into nested source structures and records one bounded outcome for the transformation.
+/// @param data Function whose basic blocks are converted to the printable control-flow graph.
+/// @return Native action change count, or an exception if structural recovery cannot complete.
 int4 ActionBlockStructure::apply(Funcdata& data) {
+    telemetry::Span structure_span{"decompiler.control_flow.structure", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "decompiler"};
+    structure_span.attribute("recode.function.name", data.getDisplayName().substr(0, 256));
+    const Address function_address = data.getAddress();
+    std::ostringstream function_address_text;
+    if (function_address.isInvalid() || function_address.getSpace() == nullptr)
+        function_address_text << "invalid";
+    else
+        function_address_text << function_address.getSpace()->getName() << ":0x" << std::hex
+                              << function_address.getOffset();
+    structure_span.attribute("recode.function.address", function_address_text.str());
+    const BlockGraph& basic_graph = data.getBasicBlocks();
+    std::uint64_t input_edge_count{};
+    for (int4 index = 0; index < basic_graph.getSize(); ++index)
+        input_edge_count += static_cast<std::uint64_t>(basic_graph.getBlock(index)->sizeOut());
+    structure_span.attribute("recode.decompiler.structure.input_block_count",
+                             static_cast<std::int64_t>(basic_graph.getSize()));
+    structure_span.attribute("recode.decompiler.structure.input_edge_count",
+                             static_cast<std::int64_t>(input_edge_count));
     BlockGraph& graph(data.getStructure());
 
-    // Check if already structured
-    if (graph.getSize() != 0)
+    // An already-created structure is a normal restart state, not a failed or skipped function.
+    if (graph.getSize() != 0) {
+        structure_span.attribute("recode.decompiler.structure.existing_block_count",
+                                 static_cast<std::int64_t>(graph.getSize()));
+        structure_span.result("complete_already");
         return 0;
-    data.installSwitchDefaults();
-    graph.buildCopy(data.getBasicBlocks());
+    }
+    try {
+        data.installSwitchDefaults();
+        graph.buildCopy(data.getBasicBlocks());
 
-    CollapseStructure collapse(graph);
-    collapse.collapseAll();
-    count += collapse.getChangeCount();
+        CollapseStructure collapse(graph);
+        collapse.collapseAll();
+        count += collapse.getChangeCount();
+        structure_span.attribute("recode.decompiler.structure.output_block_count",
+                                 static_cast<std::int64_t>(graph.getSize()));
+        structure_span.attribute("recode.decompiler.structure.change_count",
+                                 static_cast<std::int64_t>(collapse.getChangeCount()));
+        structure_span.result("complete");
+    } catch (const LowlevelError&) {
+        structure_span.attribute("recode.decompiler.failure_stage", "control_flow_structuring");
+        structure_span.attribute("recode.decompiler.structure.fallback_graph_emitted", false);
+        structure_span.fail("Native control-flow structuring failed before C rendering could start");
+        throw;
+    } catch (...) {
+        structure_span.attribute("recode.decompiler.failure_stage", "control_flow_structuring");
+        structure_span.attribute("recode.decompiler.structure.fallback_graph_emitted", false);
+        structure_span.fail("Native control-flow structuring failed before C rendering could start");
+        throw;
+    }
 
     return 0;
 }

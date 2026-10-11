@@ -5,6 +5,7 @@ module;
 export module analyzer_global_integration_tests;
 
 import analyzer_test_support;
+import analyzer_non_returning_functions;
 import std;
 
 namespace recode::analyzer::tests {
@@ -77,6 +78,18 @@ void configure_complete_pipeline(AnalysisContext& context) {
     options.pdb_path.clear();
     options.pdb_universal = false;
     options.pdb_msdia = false;
+}
+
+/// Loads the PDB-backed executable used by the complete function-report integration test.
+/// @return A fresh AMD64 analysis context for the checked-in analyzer integration image.
+[[nodiscard]] AnalysisContext load_report_fixture() {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(path);
+    if (!image) {
+        throw std::runtime_error(image.error().message);
+    }
+    return AnalysisContext(std::move(*image), "x86-64.sla");
 }
 
 /// Returns the native spelling used in stable reference fingerprints.
@@ -428,6 +441,100 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_EQ(fingerprint(context), before_repeat);
     EXPECT_TRUE(has_unique_references(context));
     EXPECT_FALSE(has_overlapping_functions(context));
+}
+
+/// Verifies PDB application preserves returning CRT and member-function contracts, including hidden receivers and
+/// constructor results, while creating the three imported jump wrappers as ordinary local functions.
+TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrapperContracts) {
+    auto context = load_report_fixture();
+    configure_complete_pipeline(context);
+    auto pdb_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                    "test_analyzers_integration.pdb";
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    context.options().pdb_path = pdb_path;
+    context.options().pdb_universal = true;
+
+    AutoAnalysisManager manager(context);
+    manager.register_builtin_analyzers();
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << std::accumulate(
+        result.errors.begin(), result.errors.end(), std::string{},
+        [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
+    EXPECT_TRUE(result.errors.empty());
+
+    constexpr std::array<std::tuple<Address, std::string_view, std::size_t>, 3> import_stubs{{
+        {0x140003C8CULL, "__acrt_FlsGetValue", 1U},
+        {0x140003CA0ULL, "__acrt_FlsSetValue", 2U},
+        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx", 3U},
+    }};
+    for (const auto& [entry, expected_name, parameter_count] : import_stubs) {
+        const auto* function = context.function_at(entry);
+        ASSERT_NE(function, nullptr) << expected_name;
+        EXPECT_EQ(function->name, expected_name);
+        EXPECT_FALSE(function->thunk) << expected_name;
+        EXPECT_EQ(function->instruction_starts.size(), 1U) << expected_name;
+        EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{entry, entry + 6U}})) << expected_name;
+        EXPECT_EQ(function->parameters.size(), parameter_count) << expected_name;
+        EXPECT_FALSE(function->return_type.empty()) << expected_name;
+        EXPECT_EQ(function->calling_convention, "__cdecl") << expected_name;
+        EXPECT_EQ(function->signature_source, SymbolSource::imported) << expected_name;
+    }
+
+    // LF_MFUNCTION stores the receiver outside LF_ARGLIST; the imported signature must restore it before explicit
+    // parameters so downstream x64 rendering and decompilation model the same positional ABI as Ghidra.
+    const auto* add = context.function_at(0x140001070ULL);
+    ASSERT_NE(add, nullptr);
+    EXPECT_EQ(add->return_type, "int");
+    EXPECT_EQ(add->calling_convention, "__thiscall");
+    ASSERT_EQ(add->parameters.size(), 3U);
+    EXPECT_EQ(add->parameters[0].name, "this");
+    EXPECT_NE(add->parameters[0].type.find("Calculator"), std::string::npos);
+    EXPECT_NE(add->parameters[0].type.find('*'), std::string::npos);
+    EXPECT_EQ(add->parameters[1].type, "int");
+    EXPECT_EQ(add->parameters[2].type, "int");
+    EXPECT_EQ(add->signature_source, SymbolSource::imported);
+
+    // CodeView stores a constructor's raw return as void, but its constructor flag requires Ghidra's receiver-pointer
+    // result type to preserve the callable constructor contract in the native function signature.
+    const auto* asset_constructor = context.function_at(0x140001E90ULL);
+    ASSERT_NE(asset_constructor, nullptr);
+    EXPECT_EQ(asset_constructor->return_type, "engine::Asset *");
+    EXPECT_EQ(asset_constructor->calling_convention, "__thiscall");
+    ASSERT_EQ(asset_constructor->parameters.size(), 2U);
+    EXPECT_EQ(asset_constructor->parameters[0].name, "this");
+    EXPECT_EQ(asset_constructor->parameters[0].type, "engine::Asset *");
+    EXPECT_EQ(asset_constructor->parameters[1].type, "unsigned int");
+
+    const auto* entity_kind = context.function_at(0x140002090ULL);
+    ASSERT_NE(entity_kind, nullptr);
+    EXPECT_EQ(entity_kind->return_type, "char *");
+    EXPECT_EQ(entity_kind->calling_convention, "__thiscall");
+    ASSERT_EQ(entity_kind->parameters.size(), 1U);
+    EXPECT_EQ(entity_kind->parameters[0].name, "this");
+    EXPECT_EQ(entity_kind->parameters[0].type, "engine::Entity *");
+
+    constexpr Address getptd_entry = 0x1400070E8ULL;
+    ASSERT_NE(context.function_at(getptd_entry), nullptr);
+    const auto& getptd = *context.function_at(getptd_entry);
+
+    // The CRT implementation returns on the non-null result of __vcrt_getptd_noexit and calls abort only on the
+    // alternate null branch. Its callers also reach no-return terminate calls before padding traps; those traps must
+    // not be attributed to the earlier getptd call.
+    const auto return_instruction = context.instructions().find(0x1400070FAULL);
+    ASSERT_NE(return_instruction, context.instructions().end());
+    EXPECT_EQ(return_instruction->second.instruction.flow.kind, sleigh_runtime::FlowKind::return_op);
+    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, getptd));
+    EXPECT_FALSE(getptd.no_return);
+
+    // The paired PDB marks these six runtime functions as non-returning in their CodeView procedure records; their
+    // imported flags must survive the later PDB phase without changing the separate returning __vcrt_getptd path.
+    constexpr std::array<Address, 6> pdb_no_return_entries{
+        0x140001890ULL, 0x14000299CULL, 0x14000327CULL, 0x140006138ULL, 0x140008CA8ULL, 0x140008D50ULL};
+    for (const Address entry : pdb_no_return_entries) {
+        const auto* function = context.function_at(entry);
+        ASSERT_NE(function, nullptr) << std::format("0x{:X}", entry);
+        EXPECT_TRUE(function->no_return) << std::format("0x{:X} {}", entry, function->name);
+    }
 }
 
 } // namespace

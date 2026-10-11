@@ -1,8 +1,3 @@
-module recode.decompiler;
-import std;
-
-// Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.cc.
-// The implementation is preserved from the original native decompiler source.
 /* ###
  * IP: GHIDRA
  *
@@ -18,6 +13,18 @@ import std;
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
+// Module purpose: This module models native indirect branches as jump tables, recovering normalized switch inputs,
+// candidate addresses, labels, and default targets. Its assisted-model spans expose bounded sizing and address
+// emulation outcomes while the caller's branch span records the final recovery mode and output case count.
+module recode.decompiler;
+import std;
+import recode.runtime.telemetry;
+
+namespace telemetry = recode::runtime::telemetry;
+
+// Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.cc.
+// The implementation is preserved from the original native decompiler source.
 
 namespace ghidra {
 
@@ -1462,9 +1469,11 @@ void JumpBasic::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<
         } else
             switchval = JumpValues::NO_LABEL; // If can't reverse, hopefully this is the default or exit
         if (needswarning == 1)
-            fd->warning("This code block may not be properly labeled as switch case", addresstable[label.size()]);
+            fd->warning("This code block may not be properly labeled as switch case", addresstable[label.size()],
+                        "jump_table.case_target_may_be_mislabeled", "jump_table");
         else if (needswarning == 2)
-            fd->warning("Calculation of case label failed", addresstable[label.size()]);
+            fd->warning("Calculation of case label failed", addresstable[label.size()],
+                        "jump_table.case_label_calculation_failed", "jump_table");
         label.push_back(switchval);
 
         // Take into account the fact that the address table may have
@@ -1475,7 +1484,7 @@ void JumpBasic::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<
     }
 
     while (label.size() < addresstable.size()) {
-        fd->warning("Bad switch case", addresstable[label.size()]);
+        fd->warning("Bad switch case", addresstable[label.size()], "jump_table.bad_case", "jump_table");
         label.push_back(JumpValues::NO_LABEL);
     }
 }
@@ -1913,7 +1922,7 @@ void JumpBasicOverride::buildLabels(Funcdata* fd, vector<Address>& addresstable,
     }
 
     while (label.size() < addresstable.size()) {
-        fd->warning("Bad switch case", addresstable[label.size()]); // This should never happen
+        fd->warning("Bad switch case", addresstable[label.size()], "jump_table.bad_case", "jump_table"); // This should never happen
         label.push_back(JumpValues::NO_LABEL);
     }
 }
@@ -1992,83 +2001,173 @@ void JumpBasicOverride::decode(Decoder& decoder) {
         throw LowlevelError("Empty jumptable override");
 }
 
+/// Attempts to identify a jump-assist pseudo-op and calculate its bounded number of case indices.
+/// @param fd Function data that owns the architecture and user-op injection scripts used for sizing.
+/// @param indop The indirect branch whose destination expression may contain a jump-assist operation.
+/// @param previous A prior model whose table size must match when present; null means no size comparison is needed.
+/// @param maxtablesize The architecture-provided maximum number of entries accepted for one table.
+/// @return True when the assisted model is valid, otherwise false for a non-matching or out-of-range candidate.
+/// @throws LowlevelError when the configured size script has an invalid signature or fails during evaluation.
 bool JumpAssisted::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize) {
+    telemetry::Span model_span{"decompiler.jump_table.assisted_model", telemetry::current_operation_id(),
+                               telemetry::SpanKind::internal, "decompiler"};
+    std::ostringstream branch_address;
+    branch_address << indop->getAddr();
+    model_span.attribute("recode.function.name", fd->getDisplayName().substr(0, 256));
+    model_span.attribute("recode.decompiler.jump_table.branch_address", branch_address.str());
+    model_span.attribute("recode.decompiler.jump_table.branch_input_count",
+                         static_cast<std::int64_t>(indop->numInput()));
+    model_span.attribute("recode.decompiler.jump_table.maximum_table_size", static_cast<std::int64_t>(maxtablesize));
+    assistOp = nullptr;
+    userop = nullptr;
+    switchvn = nullptr;
+    sizeIndices = 0;
+    // Categorize every normal early exit so a rejected assisted candidate is distinguishable from a script failure.
+    const auto finish_model = [&](bool accepted, std::string_view outcome) {
+        model_span.attribute("recode.decompiler.jump_table.assisted.model_outcome", outcome);
+        model_span.attribute("recode.decompiler.jump_table.assisted.index_width_bytes",
+                             static_cast<std::int64_t>(switchvn == nullptr ? 0 : switchvn->getSize()));
+        model_span.attribute("recode.decompiler.jump_table.assisted.table_size_result",
+                             static_cast<std::int64_t>(sizeIndices) + 1);
+        model_span.attribute("recode.decompiler.jump_table.assisted.case_count_result",
+                             static_cast<std::int64_t>(sizeIndices));
+        model_span.result(accepted ? "model_recovered" : "model_rejected");
+        return accepted;
+    };
     // Look for the special "jumpassist" pseudo-op
     Varnode* addrVn = indop->getIn(0);
     if (!addrVn->isWritten())
-        return false;
+        return finish_model(false, "destination_not_written");
     assistOp = addrVn->getDef();
     if (assistOp == (PcodeOp*)0)
-        return false;
+        return finish_model(false, "destination_definition_missing");
     if (assistOp->code() != CPUI_CALLOTHER)
-        return false;
+        return finish_model(false, "destination_is_not_userop");
     if (assistOp->numInput() < 3)
-        return false;
+        return finish_model(false, "userop_has_too_few_inputs");
     int4 index = assistOp->getIn(0)->getOffset();
     UserPcodeOp* tmpOp = fd->getArch()->userops.getOp(index);
     if (tmpOp->getType() != UserPcodeOp::jumpassist)
-        return false;
+        return finish_model(false, "userop_is_not_jump_assist");
     userop = (JumpAssistOp*)tmpOp;
+    model_span.attribute("recode.decompiler.jump_table.assisted.user_op_name", userop->getName().substr(0, 128));
 
     switchvn = assistOp->getIn(1); // The switch variable
+    model_span.attribute("recode.decompiler.jump_table.assisted.index_width_bytes",
+                         static_cast<std::int64_t>(switchvn->getSize()));
     for (int4 i = 2; i < assistOp->numInput(); ++i)
         if (!assistOp->getIn(i)->isConstant())
-            return false;            // All remaining params must be constant
-    if (userop->getCalcSize() == -1) // If no size script, first param after switch var is size
-        sizeIndices = assistOp->getIn(2)->getOffset();
-    else {
-        ExecutablePcode* pcodeScript =
-            (ExecutablePcode*)fd->getArch()->pcodeinjectlib->getPayload(userop->getCalcSize());
-        vector<uintb> inputs;
-        int4 numInputs = assistOp->numInput() - 1; // How many remaining varnodes after useropid
-        if (pcodeScript->sizeInput() != numInputs)
-            throw LowlevelError(userop->getName() + ": <size_pcode> has wrong number of parameters");
-        for (int4 i = 0; i < numInputs; ++i)
-            inputs.push_back(assistOp->getIn(i + 1)->getOffset());
-        sizeIndices = pcodeScript->evaluate(inputs);
+            return finish_model(false, "nonconstant_assist_parameter"); // All remaining params must be constant.
+    // Keep script failures attached to the sizing stage before the caller converts LowlevelError into a branch warning.
+    try {
+        if (userop->getCalcSize() == -1) { // Without a script, the first parameter after the switch var is the size.
+            sizeIndices = assistOp->getIn(2)->getOffset();
+        }
+        else {
+            ExecutablePcode* pcodeScript =
+                (ExecutablePcode*)fd->getArch()->pcodeinjectlib->getPayload(userop->getCalcSize());
+            vector<uintb> inputs;
+            int4 numInputs = assistOp->numInput() - 1; // How many remaining varnodes after useropid.
+            if (pcodeScript->sizeInput() != numInputs)
+                throw LowlevelError(userop->getName() + ": <size_pcode> has wrong number of parameters");
+            for (int4 i = 0; i < numInputs; ++i)
+                inputs.push_back(assistOp->getIn(i + 1)->getOffset());
+            sizeIndices = pcodeScript->evaluate(inputs);
+        }
+    } catch (const LowlevelError&) {
+        model_span.attribute("recode.decompiler.jump_table.assisted.failure_category", "size_script_error");
+        model_span.fail("jump_assisted_size_calculation_failed");
+        throw;
+    } catch (...) {
+        model_span.attribute("recode.decompiler.jump_table.assisted.failure_category", "unknown_size_script_error");
+        model_span.fail("jump_assisted_size_calculation_failed");
+        throw;
     }
     if (previous != (const JumpModel*)0 &&
-        previous->getTableSize() - 1 != sizeIndices) // table size has 1 added to it for the default case
-        return false;                                // Not matching the size we saw previously
+        previous->getTableSize() - 1 != sizeIndices) { // The default case adds one to the table size.
+        return finish_model(false, "size_differs_from_previous_model");
+    }
     if (sizeIndices > maxtablesize)
-        return false;
+        return finish_model(false, "size_exceeds_architecture_limit");
 
-    return true;
+    return finish_model(true, "model_ready_for_address_emulation");
 }
 
+/// Executes the jump-assist address script for each recovered case index and computes the default destination.
+/// @param fd Function data that owns the p-code injection library and architecture alignment rules.
+/// @param indop The indirect branch whose code space contains the emitted target addresses.
+/// @param addresstable Output vector populated with case targets followed by the default target.
+/// @param loadpoints Optional output table for memory-load provenance; assisted models do not currently populate it.
+/// @param loadcounts Optional per-case load counts; assisted models do not currently populate them.
+/// @return Nothing; successful completion leaves one target per case plus one default target in addresstable.
+/// @throws LowlevelError when the configured index or default-address script is absent or invalid.
 void JumpAssisted::buildAddresses(Funcdata* fd, PcodeOp* indop, vector<Address>& addresstable,
                                   vector<LoadTable>* loadpoints, vector<int4>* loadcounts) const {
-    if (userop->getIndex2Addr() == -1)
-        throw LowlevelError("Final index2addr calculation outside of jumpassist");
-    ExecutablePcode* pcodeScript = (ExecutablePcode*)fd->getArch()->pcodeinjectlib->getPayload(userop->getIndex2Addr());
-    addresstable.clear();
+    telemetry::Span emulation_span{"decompiler.jump_table.assisted_emulation", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "decompiler"};
+    std::ostringstream branch_address;
+    branch_address << indop->getAddr();
+    emulation_span.attribute("recode.function.name", fd->getDisplayName().substr(0, 256));
+    emulation_span.attribute("recode.decompiler.jump_table.branch_address", branch_address.str());
+    emulation_span.attribute("recode.decompiler.jump_table.assisted.user_op_name",
+                             userop == nullptr ? "unknown" : userop->getName().substr(0, 128));
+    emulation_span.attribute("recode.decompiler.jump_table.assisted.index_width_bytes",
+                             static_cast<std::int64_t>(switchvn == nullptr ? 0 : switchvn->getSize()));
+    emulation_span.attribute("recode.decompiler.jump_table.assisted.table_size_result",
+                             static_cast<std::int64_t>(sizeIndices) + 1);
+    emulation_span.attribute("recode.decompiler.jump_table.assisted.load_provenance_requested",
+                             loadpoints != nullptr || loadcounts != nullptr);
+    // Address scripts can fail after model sizing succeeded, so preserve a separate stage and failure category.
+    try {
+        if (userop->getIndex2Addr() == -1)
+            throw LowlevelError("Final index2addr calculation outside of jumpassist");
+        ExecutablePcode* pcodeScript =
+            (ExecutablePcode*)fd->getArch()->pcodeinjectlib->getPayload(userop->getIndex2Addr());
+        addresstable.clear();
 
-    AddrSpace* spc = indop->getAddr().getSpace();
-    vector<uintb> inputs;
-    int4 numInputs = assistOp->numInput() - 1; // How many remaining varnodes after useropid
-    if (pcodeScript->sizeInput() != numInputs)
-        throw LowlevelError(userop->getName() + ": <addr_pcode> has wrong number of parameters");
-    for (int4 i = 0; i < numInputs; ++i)
-        inputs.push_back(assistOp->getIn(i + 1)->getOffset());
+        AddrSpace* spc = indop->getAddr().getSpace();
+        vector<uintb> inputs;
+        int4 numInputs = assistOp->numInput() - 1; // How many remaining varnodes after useropid.
+        if (pcodeScript->sizeInput() != numInputs)
+            throw LowlevelError(userop->getName() + ": <addr_pcode> has wrong number of parameters");
+        for (int4 i = 0; i < numInputs; ++i)
+            inputs.push_back(assistOp->getIn(i + 1)->getOffset());
 
-    uintb mask = ~((uintb)0);
-    int4 bit = fd->getArch()->funcptr_align;
-    if (bit != 0) {
-        mask = (mask >> bit) << bit;
+        uintb mask = ~((uintb)0);
+        int4 bit = fd->getArch()->funcptr_align;
+        if (bit != 0) {
+            mask = (mask >> bit) << bit;
+        }
+        for (int4 index = 0; index < sizeIndices; ++index) {
+            inputs[0] = index;
+            uintb output = pcodeScript->evaluate(inputs);
+            output &= mask;
+            addresstable.push_back(Address(spc, output));
+        }
+        ExecutablePcode* defaultScript =
+            (ExecutablePcode*)fd->getArch()->pcodeinjectlib->getPayload(userop->getDefaultAddr());
+        if (defaultScript->sizeInput() != numInputs)
+            throw LowlevelError(userop->getName() + ": <default_pcode> has wrong number of parameters");
+        inputs[0] = 0;
+        uintb defaultAddress = defaultScript->evaluate(inputs);
+        addresstable.push_back(Address(spc, defaultAddress)); // Add default location to end of addresstable.
+        emulation_span.attribute("recode.decompiler.jump_table.assisted.case_count",
+                                 static_cast<std::int64_t>(sizeIndices));
+        emulation_span.attribute("recode.decompiler.jump_table.assisted.recovered_address_count",
+                                 static_cast<std::int64_t>(addresstable.size()));
+        emulation_span.attribute("recode.decompiler.jump_table.assisted.default_target_present",
+                                 !addresstable.empty());
+        emulation_span.result("addresses_emulated");
+    } catch (const LowlevelError&) {
+        emulation_span.attribute("recode.decompiler.jump_table.assisted.failure_category", "address_script_error");
+        emulation_span.fail("jump_assisted_address_emulation_failed");
+        throw;
+    } catch (...) {
+        emulation_span.attribute("recode.decompiler.jump_table.assisted.failure_category",
+                                 "unknown_address_emulation_error");
+        emulation_span.fail("jump_assisted_address_emulation_failed");
+        throw;
     }
-    for (int4 index = 0; index < sizeIndices; ++index) {
-        inputs[0] = index;
-        uintb output = pcodeScript->evaluate(inputs);
-        output &= mask;
-        addresstable.push_back(Address(spc, output));
-    }
-    ExecutablePcode* defaultScript =
-        (ExecutablePcode*)fd->getArch()->pcodeinjectlib->getPayload(userop->getDefaultAddr());
-    if (defaultScript->sizeInput() != numInputs)
-        throw LowlevelError(userop->getName() + ": <default_pcode> has wrong number of parameters");
-    inputs[0] = 0;
-    uintb defaultAddress = defaultScript->evaluate(inputs);
-    addresstable.push_back(Address(spc, defaultAddress)); // Add default location to end of addresstable
 }
 
 void JumpAssisted::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<uintb>& label,
@@ -2221,7 +2320,8 @@ void JumpTable::sanityCheck(Funcdata* fd, vector<int4>* loadcounts) {
         throw LowlevelError(err.str());
     }
     if (sz != addresstable.size()) // If address table was resized
-        fd->warning("Sanity check requires truncation of jumptable", opaddress);
+        fd->warning("Sanity check requires truncation of jumptable", opaddress, "jump_table.table_truncated",
+                    "jump_table");
 }
 
 /// Given a specific basic-block, figure out which edge out of the switch block
@@ -2521,11 +2621,13 @@ void JumpTable::recoverMultistage(Funcdata* fd) {
     } catch (JumptableThunkError& err) {
         restoreSavedModel();
         addresstable = oldaddresstable;
-        fd->warning("Second-stage recovery error", indirect->getAddr());
+        fd->warning("Second-stage recovery error", indirect->getAddr(), "jump_table.second_stage_recovery_error",
+                    "jump_table");
     } catch (LowlevelError& err) {
         restoreSavedModel();
         addresstable = oldaddresstable;
-        fd->warning("Second-stage recovery error", indirect->getAddr());
+        fd->warning("Second-stage recovery error", indirect->getAddr(), "jump_table.second_stage_recovery_error",
+                    "jump_table");
     }
     partialTable = false;
     clearSavedModel(); // Keep the new model if it was created successfully
@@ -2546,7 +2648,7 @@ void JumpTable::matchModel(Funcdata* fd) {
             saveModel();
         else {
             clearSavedModel();
-            fd->warning("Switch is manually overridden", opaddress);
+            fd->warning("Switch is manually overridden", opaddress, "jump_table.manual_override", "jump_table");
         }
     }
     recoverModel(fd, origmodel); // Create a current instance of the model (matching the previous model)
@@ -2557,7 +2659,8 @@ void JumpTable::matchModel(Funcdata* fd) {
             fd->setRestartPending(true);
             return;
         }
-        fd->warning("Could not find normalized switch variable to match jumptable", opaddress);
+        fd->warning("Could not find normalized switch variable to match jumptable", opaddress,
+                    "jump_table.normalized_variable_missing", "jump_table");
     }
 }
 

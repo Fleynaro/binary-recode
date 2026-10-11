@@ -12,6 +12,9 @@ import :dataflow;
 import :prototypes;
 import :analysis;
 import :runtime;
+import recode.runtime.telemetry;
+
+namespace telemetry = recode::runtime::telemetry;
 
 export namespace ghidra {
 // Converted declaration source: ruleaction_interface.cppm
@@ -3735,8 +3738,23 @@ public:
             return (Action*)0;
         return new ActionHeritage(getGroup());
     }
+    /// Builds SSA links and records how many varnodes and heritage passes the action touched.
+    /// @param data Function whose free reads and writes are linked into SSA form.
+    /// @return Zero because heritage updates analysis state without reporting a rewrite count.
     virtual int4 apply(Funcdata& data) {
+        telemetry::Span heritage_span{"decompiler.heritage", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "decompiler"};
+        const int4 varnodes_before = data.numVarnodes();
+        const int4 passes_before = data.getHeritagePass();
+        heritage_span.attribute("recode.function.name", data.getDisplayName().substr(0, 256));
+        heritage_span.attribute("recode.decompiler.heritage.varnode_count_before",
+                                 static_cast<std::int64_t>(varnodes_before));
         data.opHeritage();
+        heritage_span.attribute("recode.decompiler.heritage.varnode_count_after",
+                                 static_cast<std::int64_t>(data.numVarnodes()));
+        heritage_span.attribute("recode.decompiler.heritage.pass_count",
+                                 static_cast<std::int64_t>(data.getHeritagePass() - passes_before));
+        heritage_span.result("complete");
         return 0;
     }
 };
@@ -10293,7 +10311,7 @@ int4 RuleSwitchSingle::applyOp(PcodeOp* op, Funcdata& data) {
         if (allcasesmatch) {
             s << " : " << dec << jt->numEntries() << " cases all go to same destination";
         }
-        data.warningHeader(s.str());
+        data.warningHeader(s.str(), "jump_table.single_destination_switch", "jump_table");
     }
 
     // Convert the BRANCHIND to just a branch
@@ -11220,7 +11238,7 @@ bool AddTreeState::apply(void) {
         ostringstream s;
         s << "Problems distributing in pointer arithmetic at ";
         baseOp->getAddr().printRaw(s);
-        data.warningHeader(s.str());
+        data.warningHeader(s.str(), "type.pointer_arithmetic_distribution_failed", "type_recovery");
         return true;
     }
     buildTree();
@@ -11270,7 +11288,7 @@ void AddTreeState::buildTree(void) {
 
     if (newop == (PcodeOp*)0) {
         // This should never happen
-        data.warning("ptrarith problems", baseOp->getAddr());
+        data.warning("ptrarith problems", baseOp->getAddr(), "type.pointer_arithmetic_rewrite_failed", "type_recovery");
         return;
     }
     data.opSetOutput(newop, baseOp->getOut());
@@ -27381,7 +27399,7 @@ void ActionStackPtrFlow::analyzeExtraPop(Funcdata& data, AddrSpace* stackspace, 
     } catch (LowlevelError& err) {
         ostringstream s;
         s << "Stack frame is not setup normally: " << err.explain;
-        data.warningHeader(s.str());
+        data.warningHeader(s.str(), "stack.stack_pointer_flow_failed", "stack_analysis");
         return;
     }
     if (solver.getNumVariables() == 0)
@@ -27396,7 +27414,8 @@ void ActionStackPtrFlow::analyzeExtraPop(Funcdata& data, AddrSpace* stackspace, 
         int4 soln = solver.getSolution(i);
         if (soln == 65535) {
             if (!warningprinted) {
-                data.warningHeader("Unable to track spacebase fully for " + stackspace->getName());
+                data.warningHeader("Unable to track spacebase fully for " + stackspace->getName(),
+                                   "stack.spacebase_untracked", "stack_analysis");
                 warningprinted = true;
             }
             continue;
@@ -29493,7 +29512,8 @@ int4 ActionMappedLocalSync::apply(Funcdata& data) {
         count += 1;
 
     if (l1->hasOverlapProbems())
-        data.warningHeader("Could not reconcile some variable overlaps");
+        data.warningHeader("Could not reconcile some variable overlaps", "symbol.local_overlap_unresolved",
+                           "symbol_map");
 
     return 0;
 }
@@ -29541,7 +29561,7 @@ void ActionSetCasts::checkPointerIssues(PcodeOp* op, Varnode* vn, Funcdata& data
     if ((ptrtype->getMetatype() != TYPE_PTR) || (((TypePointer*)ptrtype)->getPtrTo()->getSize() != valsize)) {
         string name = op->getOpcode()->getName();
         name[0] = std::toupper(name[0]);
-        data.warning(name + " size is inaccurate", op->getAddr());
+        data.warning(name + " size is inaccurate", op->getAddr(), "type.pointer_size_mismatch", "type_recovery");
     }
     if (ptrtype->getMetatype() == TYPE_PTR) {
         AddrSpace* spc = ((TypePointer*)ptrtype)->getSpace();
@@ -29553,7 +29573,7 @@ void ActionSetCasts::checkPointerIssues(PcodeOp* op, Varnode* vn, Funcdata& data
                 ostringstream s;
                 s << name << " refers to '" << opSpc->getName() << "' but pointer attribute is '";
                 s << spc->getName() << '\'';
-                data.warning(s.str(), op->getAddr());
+                data.warning(s.str(), op->getAddr(), "type.pointer_address_space_mismatch", "type_recovery");
             }
         }
     }
@@ -30703,7 +30723,8 @@ int4 ActionDoNothing::apply(Funcdata& data)
             if ((bb->sizeOut() == 1) && (bb->getOut(0) == bb)) { // Infinite loop
                 if (!bb->isDonothingLoop()) {
                     bb->setDonothingLoop();
-                    data.warning("Do nothing block with infinite loop", bb->getStart());
+                    data.warning("Do nothing block with infinite loop", bb->getStart(), "flow.do_nothing_infinite_loop",
+                                 "control_flow");
                 }
             } else if (bb->unblockedMulti(0)) {
                 if (data.isNormalizationOn() || bb->hasNoImmediateCopy(0)) {
@@ -30756,7 +30777,8 @@ int4 ActionLateDoNothing::apply(Funcdata& data) {
             if ((bb->sizeOut() == 1) && (bb->getOut(0) == bb)) { // Infinite loop
                 if (!bb->isDonothingLoop()) {
                     bb->setDonothingLoop();
-                    data.warning("Do nothing block with infinite loop", bb->getStart());
+                    data.warning("Do nothing block with infinite loop", bb->getStart(), "flow.do_nothing_infinite_loop",
+                                 "control_flow");
                 }
             } else if (bb->unblockedMulti(0))
                 removeList.push_back(bb);
@@ -32292,14 +32314,16 @@ int4 ActionPrototypeWarnings::apply(Funcdata& data) {
     vector<string> overridemessages;
     data.getOverride().generateOverrideMessages(overridemessages, data.getArch());
     for (int4 i = 0; i < overridemessages.size(); ++i)
-        data.warningHeader(overridemessages[i]);
+        data.warningHeader(overridemessages[i], "override.warning", "override");
 
     FuncProto& ourproto(data.getFuncProto());
     if (ourproto.hasInputErrors()) {
-        data.warningHeader("Cannot assign parameter locations for this function: Prototype may be inaccurate");
+        data.warningHeader("Cannot assign parameter locations for this function: Prototype may be inaccurate",
+                           "prototype.parameter_locations_invalid", "prototype_recovery");
     }
     if (ourproto.hasOutputErrors()) {
-        data.warningHeader("Cannot assign location of return value for this function: Return value may be inaccurate");
+        data.warningHeader("Cannot assign location of return value for this function: Return value may be inaccurate",
+                           "prototype.return_location_invalid", "prototype_recovery");
     }
     if (ourproto.isModelUnknown()) {
         ostringstream s;
@@ -32308,7 +32332,7 @@ int4 ActionPrototypeWarnings::apply(Funcdata& data) {
             s << ": " << ourproto.getModelName();
         if (!ourproto.hasCustomStorage() && (ourproto.isInputLocked() || ourproto.isOutputLocked()))
             s << " -- yet parameter storage is locked";
-        data.warningHeader(s.str());
+        data.warningHeader(s.str(), "prototype.calling_convention_unknown", "prototype_recovery");
     }
     int4 numcalls = data.numCalls();
     for (int4 i = 0; i < numcalls; ++i) {
@@ -32322,7 +32346,8 @@ int4 ActionPrototypeWarnings::apply(Funcdata& data) {
             else
                 s << "<indirect>";
             s << ": Prototype may be inaccurate";
-            data.warning(s.str(), fc->getEntryAddress());
+            data.warning(s.str(), fc->getEntryAddress(), "call.prototype_parameter_locations_invalid",
+                         "prototype_recovery");
         }
         if (fc->hasOutputErrors()) {
             ostringstream s;
@@ -32332,7 +32357,8 @@ int4 ActionPrototypeWarnings::apply(Funcdata& data) {
             else
                 s << "<indirect>";
             s << ": Return value may be inaccurate";
-            data.warning(s.str(), fc->getEntryAddress());
+            data.warning(s.str(), fc->getEntryAddress(), "call.prototype_return_location_invalid",
+                         "prototype_recovery");
         }
     }
     return 0;
@@ -32795,7 +32821,8 @@ int4 ActionInferTypes::apply(Funcdata& data) {
 #endif
     if (localcount >= 7) { // This constant arrived at empirically
         if (localcount == 7) {
-            data.warningHeader("Type propagation algorithm not settling");
+            data.warningHeader("Type propagation algorithm not settling", "type.propagation_unsettled",
+                               "type_recovery");
             data.setTypeRecoveryExceeded();
             localcount += 1;
         }

@@ -123,7 +123,8 @@ TEST(PdbUniversal, RejectsMalformedAndUnsupportedCodeViewIdentity) {
     EXPECT_FALSE(recode::pdb::universal::validate_pe_code_view_identity(parsed->identity, std::span{&invalid, 1U}));
 }
 
-/// Verifies that LF_MFUNCTION records retain class receiver identity and explicit arguments for snapshot ABI recovery.
+/// Verifies that LF_MFUNCTION records retain the hidden receiver, explicit arguments, and constructor flags needed by
+/// both snapshot ABI recovery and imported project prototypes.
 TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     const auto parsed =
         recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
@@ -135,11 +136,14 @@ TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     const auto update = parsed->member_function_signature(update_symbol->type_index);
     ASSERT_TRUE(update);
     EXPECT_NE(update->class_type.find("Player"), std::string::npos);
+    EXPECT_NE(update->this_type.find("Player"), std::string::npos);
+    EXPECT_NE(update->this_type.find('*'), std::string::npos);
     EXPECT_EQ(update->return_type, "int");
     ASSERT_EQ(update->parameter_types.size(), 1U);
     EXPECT_EQ(update->parameter_types.front(), "int");
     EXPECT_EQ(update->calling_convention, "__cdecl");
     EXPECT_FALSE(update->variadic);
+    EXPECT_FALSE(update->constructor);
     EXPECT_FALSE(update->has_this_adjustment);
 
     const auto kind_symbol = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
@@ -149,7 +153,21 @@ TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     const auto kind = parsed->member_function_signature(kind_symbol->type_index);
     ASSERT_TRUE(kind);
     EXPECT_NE(kind->return_type.find('*'), std::string::npos);
+    EXPECT_NE(kind->this_type.find("Player"), std::string::npos);
     EXPECT_TRUE(kind->parameter_types.empty());
+
+    const auto constructor_symbol = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "engine::Asset::Asset";
+    });
+    ASSERT_NE(constructor_symbol, parsed->symbols.end());
+    const auto constructor = parsed->member_function_signature(constructor_symbol->type_index);
+    ASSERT_TRUE(constructor);
+    EXPECT_TRUE(constructor->constructor);
+    EXPECT_EQ(constructor->return_type, "void");
+    EXPECT_NE(constructor->this_type.find("Asset"), std::string::npos);
+    EXPECT_NE(constructor->this_type.find('*'), std::string::npos);
+    ASSERT_EQ(constructor->parameter_types.size(), 1U);
+    EXPECT_EQ(constructor->parameter_types.front(), "unsigned int");
 }
 
 /// Verifies ordinary exported callbacks keep explicit LF_PROCEDURE ABI data for indirect-call target recovery.
@@ -173,6 +191,69 @@ TEST(PdbUniversal, ParsesX64ProcedureAbiEvidence) {
     }
 }
 
+/// Verifies imported CRT jump-wrapper records retain the explicit ABI types needed to publish callable prototypes.
+TEST(PdbUniversal, ParsesImportedCrtWrapperProcedureAbi) {
+    const auto parsed =
+        recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+
+    /// Keeps each imported wrapper's complete expected CodeView spelling aligned with its symbol name.
+    struct ExpectedWrapperSignature {
+        /// PDB procedure name selected from the function-symbol stream.
+        std::string_view name;
+        /// Return-type spelling reconstructed from the CodeView type graph.
+        std::string_view return_type;
+        /// Ordered explicit parameter spellings; unused trailing slots stay empty.
+        std::array<std::string_view, 3> parameter_types;
+        /// Number of leading parameter spellings that belong to this function.
+        std::size_t parameter_count;
+    };
+    constexpr std::array<ExpectedWrapperSignature, 3> wrappers{{
+        {"__acrt_FlsGetValue", "void *", {"unsigned __int64", {}, {}}, 1U},
+        {"__acrt_FlsSetValue", "int", {"unsigned __int64", "void *", {}}, 2U},
+        {"__acrt_InitializeCriticalSectionEx", "int",
+         {"_RTL_CRITICAL_SECTION *", "unsigned __int64", "unsigned __int64"}, 3U},
+    }};
+    for (const auto& expected : wrappers) {
+        const auto symbol = std::ranges::find_if(parsed->symbols, [&](const auto& candidate) {
+            return candidate.function && candidate.name == expected.name;
+        });
+        ASSERT_NE(symbol, parsed->symbols.end()) << expected.name;
+        const auto signature = parsed->procedure_abi_signature(symbol->type_index);
+        ASSERT_TRUE(signature) << expected.name;
+        EXPECT_EQ(signature->return_type, expected.return_type) << expected.name;
+        ASSERT_EQ(signature->parameter_types.size(), expected.parameter_count) << expected.name;
+        for (std::size_t index = 0; index < expected.parameter_count; ++index)
+            EXPECT_EQ(signature->parameter_types[index], expected.parameter_types[index]) << expected.name;
+        EXPECT_EQ(signature->calling_convention, "__cdecl") << expected.name;
+        EXPECT_FALSE(signature->variadic) << expected.name;
+    }
+}
+
+/// Verifies CodeView procedure flags retain explicit non-returning metadata for the six oracle-disputed runtime entries.
+TEST(PdbUniversal, ParsesNoReturnProcedureFlags) {
+    const auto parsed =
+        recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+
+    // LLVM's CodeView ProcSymFlags defines IsNoReturn as CV_PROCFLAGS bit 3; these fixture records set that bit.
+    constexpr std::array<std::string_view, 6> no_return_names{
+        "shutdown_engine", "_invoke_watson", "_exit", "__std_terminate", "_CxxThrowException", "__report_gsfailure"};
+    for (const std::string_view name : no_return_names) {
+        const auto symbol = std::ranges::find_if(parsed->symbols, [name](const auto& candidate) {
+            return candidate.function && candidate.name == name;
+        });
+        ASSERT_NE(symbol, parsed->symbols.end()) << name;
+        EXPECT_TRUE(symbol->no_return) << name;
+    }
+
+    const auto returning_callback = std::ranges::find_if(parsed->symbols, [](const auto& candidate) {
+        return candidate.function && candidate.name == "callback_add";
+    });
+    ASSERT_NE(returning_callback, parsed->symbols.end());
+    EXPECT_FALSE(returning_callback->no_return);
+}
+
 /// Verifies that malformed input fails with a diagnostic instead of being treated as a name-only PDB.
 TEST(PdbUniversal, RejectsNonPdbInput) {
     const auto parsed = recode::pdb::universal::PdbReader::parse(
@@ -181,7 +262,7 @@ TEST(PdbUniversal, RejectsNonPdbInput) {
     EXPECT_NE(parsed.error().message.find("not a Microsoft PDB"), std::string::npos);
 }
 
-/// Verifies that PDB application imports function and global names while leaving signatures and types untouched.
+/// Verifies that PDB application imports names and ordinary procedure ABI facts without importing aggregate layouts.
 TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     auto context = recode::analyzer::tests::load_fixture("pdb_universal");
     context.options().pdb_universal = true;
@@ -193,7 +274,15 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "pdb_universal_compute");
-    EXPECT_TRUE(function->parameters.empty());
+    ASSERT_TRUE(function->signature_committed);
+    EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::imported);
+    EXPECT_EQ(function->calling_convention, "__cdecl");
+    EXPECT_EQ(function->return_type, "__int64");
+    ASSERT_EQ(function->parameters.size(), 2U);
+    EXPECT_EQ(function->parameters[0].name, "param_1");
+    EXPECT_EQ(function->parameters[0].type, "PdbUniversalRecord *");
+    EXPECT_EQ(function->parameters[1].name, "param_2");
+    EXPECT_EQ(function->parameters[1].type, "PdbUniversalMode");
     EXPECT_TRUE(context.pdb_types().empty());
     const auto global = std::ranges::find_if(context.pdb_symbols(),
                                              [](const auto& symbol) { return symbol.name == "pdb_universal_global"; });

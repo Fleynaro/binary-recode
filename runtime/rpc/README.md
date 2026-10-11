@@ -145,7 +145,9 @@ reconstruction remains part of event/history storage.
   snapshot cases use checked-in per-executable TTD fixtures through the production
   dispatcher, including unknown-type object fields proven by the p-code ABI
   boundary. They require the Microsoft Replay API on Windows; they do not drive
-  the VS Code UI or extension host.
+  the VS Code UI or extension host. PDB-backed member roots and resolved direct
+  calls carry a bounded receiver extent from the matching PDB; dynamic virtual
+  candidates keep a minimal synthetic receiver bound to support derived objects.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes
   and removes one per-instance discovery record. The listener binds to
@@ -258,6 +260,14 @@ reconstruction remains part of event/history storage.
   placeholders (`undefined`, `undefined1`, `undefined2`, `undefined4`, and `undefined8`) are
   projected as editable unknown types so signature recovery can retain the
   decompiler's parameter list until a user assigns more specific types.
+- `function/reports/generate` renders native Markdown snapshots for selected
+  functions or all local project functions. It sorts by entry address, applies
+  an optional limit after sorting, and returns function metadata, low P-code,
+  collapsible caller/callee relationships with address-named report links, and
+  decompiled C alongside the report text. Native relationships include resolved
+  local direct calls; unresolved indirect calls are omitted. The RPC integration
+  test writes a report for every local function and a run summary under
+  [`tests/reports/native-function-report-generation`](tests/reports/native-function-report-generation).
 - The `recode-backend` target is composed by the parent runtime CMake file and
   starts both transports: stdin/stdout remains the extension's framed RPC
   channel, and HTTP remains available to local agents for the process lifetime.

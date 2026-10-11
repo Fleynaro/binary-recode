@@ -1,3 +1,6 @@
+// Module purpose: Verifies scalar operand references preserve mapping, offcut, duplicate, and analyzer-event contracts.
+// Fixture-backed cases exercise the production analyzer pipeline while synthetic records isolate edge conditions
+// that are difficult to produce from ordinary non-overlapping disassembly.
 module;
 
 #include <gtest/gtest.h>
@@ -81,6 +84,46 @@ TEST(AnalyzerPipelineTest, PreservesExistingOperandReference) {
     manager.register_analyzer(std::make_unique<ScalarOperandReferencesAnalyzer>());
     const auto result = manager.analyze(std::array<Address, 1>{source});
     ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(std::none_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.kind == ReferenceKind::scalar;
+    }));
+}
+
+/// Verifies a scalar target remains rejected when a synthetic overlapping code unit covers its exact instruction start.
+TEST(AnalyzerPipelineTest, RejectsTargetCoveredByEarlierOverlappingInstruction) {
+    auto context = load_fixture("scalar_operand_references");
+    context.options() = {};
+    context.options().scalar_operand_references = true;
+    constexpr Address target = 0x140003000ULL;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    ASSERT_TRUE(context.image().find_memory_region(target));
+
+    // define_instruction is also used by adapters and tests; unlike ordinary disassembly it can represent overlapping
+    // code units, so offcut acceleration must retain the old search's any-containing-record result.
+    sleigh_runtime::Instruction overlapping;
+    overlapping.address = target - 2U;
+    overlapping.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(overlapping)));
+    sleigh_runtime::Instruction exact_target;
+    exact_target.address = target;
+    exact_target.length = 1U;
+    ASSERT_TRUE(context.define_instruction(std::move(exact_target)));
+
+    const Address source = executable->start + 0x300U;
+    sleigh_runtime::Instruction source_instruction;
+    source_instruction.address = source;
+    source_instruction.length = 1U;
+    source_instruction.operands.push_back(
+        sleigh_runtime::Operand{"0x140003000", sleigh_runtime::OperandKind::immediate, target});
+    ASSERT_TRUE(context.define_instruction(std::move(source_instruction)));
+
+    ScalarOperandReferencesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
     EXPECT_TRUE(std::none_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
         return reference.source == source && reference.kind == ReferenceKind::scalar;
     }));

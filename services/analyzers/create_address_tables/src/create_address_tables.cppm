@@ -105,6 +105,123 @@ struct SecondaryIndex {
     return data.type == "undefined" || data.type.starts_with("undefined");
 }
 
+/// Describes one inclusive listing range while retaining the data categories needed by table validation.
+struct ListingRange {
+    /// First address owned by the instruction or data unit.
+    Address start{};
+    /// Last address owned by the instruction or data unit.
+    Address end{};
+    /// Whether a data unit is an undefined placeholder that table analysis may replace.
+    bool undefined_data{};
+    /// Whether a data unit is a pointer that can be shared with an address-table entry.
+    bool pointer_data{};
+};
+
+/// Uses sorted listing ranges and prefix maximum ends to test containment without rescanning the full listing.
+struct ListingRangeIndex {
+    /// Listing ranges ordered by their first address.
+    std::vector<ListingRange> ranges;
+    /// Greatest inclusive end among ranges up to each corresponding position.
+    std::vector<Address> prefix_maximum_end;
+
+    /// Builds the prefix bounds used to stop backwards overlap queries early.
+    void finalize() {
+        prefix_maximum_end.clear();
+        prefix_maximum_end.reserve(ranges.size());
+        Address maximum_end = 0U;
+        for (std::size_t index = 0; index < ranges.size(); ++index) {
+            maximum_end = index == 0U ? ranges[index].end : std::max(maximum_end, ranges[index].end);
+            prefix_maximum_end.push_back(maximum_end);
+        }
+    }
+
+    /// Tests whether any range containing an address satisfies a caller-provided category rule.
+    /// @param address Candidate address to locate in the indexed ranges.
+    /// @param predicate Category test applied only to ranges that contain the address.
+    /// @return True if a containing range satisfies the predicate; false otherwise.
+    template <typename Predicate>
+    [[nodiscard]] bool contains_if(Address address, Predicate&& predicate) const {
+        auto position = std::upper_bound(ranges.begin(), ranges.end(), address,
+                                         [](Address value, const ListingRange& range) { return value < range.start; });
+        while (position != ranges.begin()) {
+            --position;
+            const auto index = static_cast<std::size_t>(position - ranges.begin());
+            // Once the prefix maximum ends before the address, no earlier interval can contain it.
+            if (prefix_maximum_end[index] < address) {
+                break;
+            }
+            if (position->start <= address && address <= position->end && predicate(*position)) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+/// Holds a snapshot of code and data ranges for the analyzer's repeated listing-conflict checks.
+struct ListingConflictIndex {
+    /// Existing instruction code units, including synthetic overlapping units from adapters and tests.
+    ListingRangeIndex instructions;
+    /// Existing data units with their undefined and pointer classifications.
+    ListingRangeIndex data;
+
+    /// Rebuilds the snapshot after table materialization or destination disassembly changes the listing.
+    /// @param context Current analysis state whose listing maps supply the indexed ranges.
+    void rebuild(const AnalysisContext& context) {
+        instructions.ranges.clear();
+        instructions.ranges.reserve(context.instructions().size());
+        for (const auto& [start, record] : context.instructions()) {
+            const auto length = static_cast<Address>(record.instruction.length);
+            // Malformed ranges cannot represent listing ownership and must not wrap around the address space.
+            if (length == 0U || length - 1U > std::numeric_limits<Address>::max() - start) {
+                continue;
+            }
+            instructions.ranges.push_back(ListingRange{start, start + length - 1U, false, false});
+        }
+        instructions.finalize();
+
+        data.ranges.clear();
+        data.ranges.reserve(context.data().size());
+        for (const auto& [start, object] : context.data()) {
+            const auto length = static_cast<Address>(object.size);
+            // AnalysisContext normally validates data bounds; retain an overflow guard for imported snapshots.
+            if (length == 0U || length - 1U > std::numeric_limits<Address>::max() - start) {
+                continue;
+            }
+            data.ranges.push_back(
+                ListingRange{start, start + length - 1U, is_undefined_data(object), object.type == "pointer"});
+        }
+        data.finalize();
+    }
+
+    /// Reports whether a candidate overlaps code or data that the address-table rules cannot reuse.
+    /// @param address Candidate pointer-cell or table-start address.
+    /// @param allow_data_pointer Whether existing pointer units are permitted as table cells.
+    /// @return True when an instruction or disallowed defined data covers the address.
+    [[nodiscard]] bool conflicts_with_listing(Address address, bool allow_data_pointer) const {
+        if (instructions.contains_if(address, [](const ListingRange&) { return true; })) {
+            return true;
+        }
+        return data.contains_if(address, [&](const ListingRange& range) {
+            return !range.undefined_data && (!allow_data_pointer || !range.pointer_data);
+        });
+    }
+
+    /// Reports whether any existing instruction code unit contains an address.
+    /// @param address Destination address to check against existing instruction bytes.
+    /// @return True when an instruction range covers the address.
+    [[nodiscard]] bool contains_instruction(Address address) const {
+        return instructions.contains_if(address, [](const ListingRange&) { return true; });
+    }
+
+    /// Reports whether any existing data unit contains an address, including undefined placeholders.
+    /// @param address Destination address to check against existing data bytes.
+    /// @return True when a data range covers the address.
+    [[nodiscard]] bool contains_data(Address address) const {
+        return data.contains_if(address, [](const ListingRange&) { return true; });
+    }
+};
+
 /// Reads one little-endian PE pointer from a mapped address.
 [[nodiscard]] std::optional<std::uint64_t> read_pointer(const AnalysisContext& context, Address address,
                                                         std::uint32_t size) {
@@ -117,24 +234,6 @@ struct SecondaryIndex {
         value |= static_cast<std::uint64_t>((*bytes)[index]) << (index * 8U);
     }
     return value;
-}
-
-/// Reports whether an address is inside an existing instruction or non-pointer, defined data object.
-[[nodiscard]] bool conflicts_with_listing(const AnalysisContext& context, Address address, bool allow_data_pointer) {
-    for (const auto& [start, record] : context.instructions()) {
-        if (address >= start && address < start + record.instruction.length) {
-            return true;
-        }
-    }
-    for (const auto& [start, data] : context.data()) {
-        if (address < start || address >= start + data.size) {
-            continue;
-        }
-        if ((!allow_data_pointer || data.type != "pointer") && !is_undefined_data(data)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /// Reports whether an address is already owned by a validated table or its retained byte index.
@@ -159,23 +258,18 @@ struct SecondaryIndex {
 /// Applies Ghidra's executable-listing and one-instruction pseudo-disassembly checks to a table destination.
 /// @param context Analysis state containing mapped executable bytes and existing code/data units.
 /// @param target Absolute destination decoded from a table pointer.
+/// @param listing Indexed listing ranges that preserve the current code/data overlap checks.
 /// @return True when the destination is an instruction start or can be decoded as code without hitting defined data.
-[[nodiscard]] bool is_valid_code_target(const AnalysisContext& context, Address target) {
+[[nodiscard]] bool is_valid_code_target(const AnalysisContext& context, Address target,
+                                        const ListingConflictIndex& listing) {
     if (!context.image().is_executable(target)) {
         return false;
     }
     if (context.instructions().contains(target)) {
         return true;
     }
-    for (const auto& [start, record] : context.instructions()) {
-        if (start < target && target - start < record.instruction.length) {
-            return false;
-        }
-    }
-    for (const auto& [start, data] : context.data()) {
-        if (start <= target && target - start < data.size) {
-            return false;
-        }
+    if (listing.contains_instruction(target) || listing.contains_data(target)) {
+        return false;
     }
     // Ghidra's PseudoDisassembler validates destinations before it schedules real disassembly.
     return context.decode(target).has_value();
@@ -238,6 +332,7 @@ struct SecondaryIndex {
 /// @param options Candidate distance, pointer-alignment, and offcut policy.
 /// @param relocation_backed Whether the image has relocation entries requiring per-cell validation.
 /// @param references Indexed incoming references used for candidate and target validation.
+/// @param listing Indexed instruction and data ranges used to reject conflicting candidate cells.
 /// @param cancellation Token used to stop long candidate scans promptly.
 /// @param counters Optional aggregate counters updated for each inspected pointer cell.
 /// @return Absolute mapped targets accepted before the first invalid or referenced interior cell.
@@ -245,6 +340,7 @@ struct SecondaryIndex {
                                               const pe::MemoryRegion& region, std::uint32_t pointer_size,
                                               const AnalysisOptions& options, bool relocation_backed,
                                               const IncomingReferenceIndex& references,
+                                              const ListingConflictIndex& listing,
                                               CancellationToken& cancellation, TableScanCounters* counters = nullptr) {
     std::vector<Address> targets;
     Address cursor = start;
@@ -262,7 +358,7 @@ struct SecondaryIndex {
         if (offset > region.size || pointer_size > region.size - offset) {
             break;
         }
-        if (conflicts_with_listing(context, cursor, true)) {
+        if (listing.conflicts_with_listing(cursor, true)) {
             if (counters != nullptr) ++counters->listing_conflicts;
             break;
         }
@@ -589,6 +685,8 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
         }
     };
     refresh_reference_index();
+    ListingConflictIndex listing_conflicts;
+    listing_conflicts.rebuild(context);
     // Ghidra's ByteAnalyzer receives an AddressSet and scans only that set. Scheduler events retain discrete seeds;
     // only a memory-block start represents the full block in this native event model.
     std::set<std::pair<Address, Address>> scan_ranges;
@@ -658,7 +756,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                     ++unaligned_cells;
                     continue;
                 }
-                if (conflicts_with_listing(context, start, true)) {
+                if (listing_conflicts.conflicts_with_listing(start, true)) {
                     ++main_listing_conflicts;
                     continue;
                 }
@@ -672,7 +770,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                     continue;
                 }
                 auto targets = read_table(context, start, region, pointer_size, context.options(), relocation_backed,
-                                          incoming_references, cancellation, &table_counters);
+                                          incoming_references, listing_conflicts, cancellation, &table_counters);
                 if (targets.size() < minimum_entries) {
                     ++short_runs;
                     continue;
@@ -709,6 +807,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                     continue;
                 }
                 ++accepted_tables;
+                listing_conflicts.rebuild(context);
                 target_entries += targets.size();
                 if (context.options().address_table_create_bookmarks && context.options().create_analysis_bookmarks) {
                     static_cast<void>(context.add_bookmark(Bookmark{
@@ -747,7 +846,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                     // AddressTable.setLabels() deliberately leaves element labels disabled in the original port.
                 }
                 const bool all_code = std::all_of(targets.begin(), targets.end(), [&](Address target) {
-                    return is_valid_code_target(context, target);
+                    return is_valid_code_target(context, target, listing_conflicts);
                 });
                 if (all_code) {
                     for (const Address target : targets) {
@@ -759,6 +858,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                             disassembly_successes += context.disassemble_flow(target) != 0U ? 1U : 0U;
                         }
                     }
+                    listing_conflicts.rebuild(context);
                     refresh_reference_index();
                 }
                 if (cancellation.is_cancelled()) {

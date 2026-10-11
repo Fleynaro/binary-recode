@@ -8,6 +8,7 @@ export module recode.runtime.project.software_model_reference_tests;
 
 import recode.core;
 import recode.core.events.code;
+import recode.core.events.function;
 import recode.runtime.projections.software_model;
 import std;
 
@@ -155,6 +156,68 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     ASSERT_TRUE(replayed_reference_fingerprint);
     EXPECT_EQ(*updated_reference_fingerprint, *replayed_reference_fingerprint);
     EXPECT_EQ(projection.references_from(call_source).size(), 2U);
+}
+
+/// Verifies a durable function snapshot keeps hot/cold ranges separate through projection replay.
+TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcrossReplay) {
+    const auto project = core::ProjectId{"discontiguous-function-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto entry = core::Address{ram, 0x2200U};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"discontiguous-function"}, entry};
+    function.name = "qsort";
+    function.body.add(core::AddressRange{entry, core::Address{ram, 0x244bU}});
+    function.body.add(core::AddressRange{core::Address{ram, 0x2450U}, core::Address{ram, 0x2597U}});
+
+    auto event = commit_envelope(core::events::function_state_changed(
+                                     project, function, core::CorrelationId{"discontiguous-function-snapshot"}),
+                                 1U);
+    const auto fields = core::events::decode_fields(event.payload);
+    EXPECT_EQ(fields.at("body_range_count"), "2");
+    EXPECT_EQ(fields.at("body_range.0.start"), "8704");
+    EXPECT_EQ(fields.at("body_range.0.end"), "9291");
+    EXPECT_EQ(fields.at("body_range.1.start"), "9296");
+    EXPECT_EQ(fields.at("body_range.1.end"), "9623");
+
+    const std::vector<core::events::EventEnvelope> history{event};
+    recode::runtime::projections::SoftwareModelProjection projection{project};
+    ASSERT_TRUE(projection.apply(history.front()));
+    const auto projected = projection.function_at(entry);
+    ASSERT_TRUE(projected.has_value());
+    EXPECT_EQ(projected->body.ranges(), function.body.ranges());
+    EXPECT_FALSE(projected->body.contains(core::Address{ram, 0x244cU}));
+    ASSERT_TRUE(projection.rebuild(history));
+    const auto replayed = projection.function_at(entry);
+    ASSERT_TRUE(replayed.has_value());
+    EXPECT_EQ(replayed->body.ranges(), function.body.ranges());
+    EXPECT_FALSE(replayed->body.contains(core::Address{ram, 0x244cU}));
+}
+
+/// Verifies older function snapshots without indexed regions retain their historical contiguous-end fallback.
+TEST(SoftwareModelFunctionProjection, ReadsLegacyFunctionBodyEndOnlyEvents) {
+    const auto project = core::ProjectId{"legacy-function-end-only-project"};
+    core::events::EventDraft draft{project,
+                                   "function",
+                                   "legacy-end-only-function",
+                                   "FunctionStateChanged",
+                                   1U,
+                                   core::CorrelationId{"legacy-function-end-only"},
+                                   std::nullopt,
+                                   "legacy-test",
+                                   "legacy-function-end-only-key",
+                                   core::events::encode_fields({{"id", "legacy-end-only-function"},
+                                                                {"space", "ram"},
+                                                                {"entry", "4096"},
+                                                                {"end", "4111"},
+                                                                {"name", "legacy_function"}})};
+    const auto event = commit_envelope(std::move(draft), 1U);
+    recode::runtime::projections::SoftwareModelProjection projection{project};
+    ASSERT_TRUE(projection.apply(event));
+    const auto function = projection.function_at(core::Address{core::AddressSpaceId{"ram"}, 0x1000U});
+    ASSERT_TRUE(function.has_value());
+    ASSERT_EQ(function->body.ranges().size(), 1U);
+    EXPECT_EQ(function->body.ranges().front().start.offset, 0x1000U);
+    EXPECT_EQ(function->body.ranges().front().end.offset, 0x100fU);
 }
 
 /// Verifies complete analyzer reference replacements preserve independent listing and resource-scoped reference facts.

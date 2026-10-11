@@ -2964,6 +2964,24 @@ public:
     virtual bool affectsTest(PcodeOp* op, Varnode* vn) const;
 };
 
+/// Aggregates merge decisions without retaining Varnode identities or Cover objects.
+struct MergeStatistics final {
+    /// Number of distinct HighVariable merge attempts, including cover-intersection rejections.
+    std::uint64_t attempt_count{};
+    /// Number of merge attempts that combined two distinct HighVariables.
+    std::uint64_t success_count{};
+    /// Number of speculative attempts that were rejected by a cover intersection.
+    std::uint64_t speculative_intersection_rejection_count{};
+    /// Number of required attempts that were rejected and required caller-side trimming or recovery.
+    std::uint64_t required_intersection_rejection_count{};
+    /// Number of successful speculative merges.
+    std::uint64_t speculative_success_count{};
+    /// Number of successful required merges.
+    std::uint64_t required_success_count{};
+    /// Number of COPY trims inserted to split reads when storage covers intersect.
+    std::uint64_t split_count{};
+};
+
 /// \brief Class for merging low-level Varnodes into high-level HighVariables
 ///
 /// As a node in Single Static Assignment (SSA) form, a Varnode has at most one defining
@@ -2984,7 +3002,7 @@ public:
 ///
 /// Speculative merges are attempted to reduce the overall number of variables defined by a
 /// function, but any given merge attempt is abandoned if there are Cover intersections. No
-/// modification is made to the data-flow to force the merge.  Speculative merges include:
+/// modification is made to the data-flow to force the merge. Speculative merges include:
 ///   - Merging an input and output Varnode of a single p-code op
 ///   - Merging Varnodes that hold the same data-type
 class Merge {
@@ -2993,6 +3011,8 @@ class Merge {
     HighIntersectTest testCache;         ///< Cached intersection tests
     vector<PcodeOp*> copyTrims;          ///< COPY ops inserted to facilitate merges
     vector<PcodeOp*> protoPartial;       ///< Roots of unmapped CONCAT trees
+    /// Aggregate decisions exposed at meaningful action-group boundaries.
+    MergeStatistics statistics_;
     static bool mergeTestRequired(HighVariable* high_out, HighVariable* high_in);
     static bool mergeTestAdjacent(HighVariable* high_out, HighVariable* high_in);
     static bool mergeTestSpeculative(HighVariable* high_out, HighVariable* high_in);
@@ -3026,6 +3046,11 @@ class Merge {
 public:
     Merge(Funcdata& fd)
         : data(fd), stackAffectingOps(fd), testCache(stackAffectingOps) {} ///< Construct given a specific function
+    /// Copies bounded merge totals for action-stage attribution.
+    /// @return Current merge, split, and intersection-rejection counts.
+    [[nodiscard]] MergeStatistics statistics(void) const {
+        return statistics_;
+    }
     void clear(void);
     static void markImplied(Varnode* vn);
     bool inflateTest(Varnode* a, HighVariable* high);

@@ -1,0 +1,846 @@
+#!/usr/bin/env python3
+"""Export a global Ghidra function snapshot for the analyzer integration executable.
+
+This script is the aggregate analysis oracle for the backend test suite. It
+mirrors the analyzer selection used by the existing analyzer integration
+fixture, then records stable per-function artifacts that can be compared with
+the native implementation. Function names never affect artifact filenames;
+the entry address is the stable identity used by downstream diff tooling.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+# Keep this registry aligned with the aggregate native analyzer fixture. The
+# Ghidra installation may omit optional analyzers, so unavailable requests are
+# listed in the summary instead of being mistaken for enabled analysis.
+WANTED_ANALYZERS = (
+    "Aggressive Instruction Finder",
+    "Apply Data Archives",
+    "ASCII Strings",
+    "Call Convention ID",
+    "Call-Fixup Installer",
+    "Constant Propagation",
+    "Condense Filler Bytes",
+    "Create Address Tables",
+    "Data Reference",
+    "Decompiler Parameter ID",
+    "Decompiler Switch Analysis",
+    "Demangler Microsoft",
+    "Disassemble Entry Points",
+    "Embedded Media",
+    "External Entry References",
+    "Function ID",
+    "Function Start Pre Search",
+    "Function Start Search",
+    "Function Start Search In Functions",
+    "Function Start Search After Code",
+    "Function Start Search After Data",
+    "Non-Returning Functions - Discovered",
+    "Non-Returning Functions - Known",
+    "PDB MSDIA",
+    "PDB Universal",
+    "Reference",
+    "Scalar Operand References",
+    "Shared Return Calls",
+    "Stack",
+    "Subroutine References",
+    "Variadic Function Signature Override",
+    "WindowsPE x86 Propagate External Parameters",
+    "WindowsResourceReference",
+    "x86 Constant Reference Analyzer",
+)
+
+DEFAULT_SAMPLE_LIMIT = 10
+DECOMPILER_TIMEOUT_SECONDS = 120
+GENERATED_NAME = re.compile(r"^FUN_[0-9A-F]+\.md$")
+
+
+def address_value(address: object) -> int:
+    """Return the numeric offset of a Ghidra address for sorting and filenames.
+
+    @param address Ghidra address object whose offset identifies a location.
+    @return Non-negative integer offset, independent of the display address space.
+    @raises AttributeError when the supplied value is not a Ghidra address.
+    """
+    return int(address.getOffset())
+
+
+def address_text(address: object) -> str:
+    """Render an address with a conventional hexadecimal prefix.
+
+    @param address Ghidra address object to display in Markdown.
+    @return Uppercase hexadecimal address, prefixed with `0x` and unpadded.
+    """
+    return f"0x{address_value(address):X}"
+
+
+def markdown_cell(value: object) -> str:
+    """Escape arbitrary metadata for a single Markdown table cell.
+
+    @param value Value supplied by Ghidra or the host process.
+    @return Text with pipe and newline characters made safe for a table row.
+    """
+    return str(value).replace("|", r"\|").replace("\r", "").replace("\n", "<br>")
+
+
+def code_fence(content: str, language: str = "") -> str:
+    """Build a Markdown code fence that cannot be closed by its own content.
+
+    @param content Decompiled source or p-code text to enclose.
+    @param language Optional Markdown code-language hint.
+    @return Complete fenced block, including opening and closing delimiters.
+    """
+    longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", content)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return f"{fence}{language}\n{content.rstrip()}\n{fence}"
+
+
+def body_ranges(function: object) -> list[tuple[object, object]]:
+    """Return the function's address ranges in ascending entry order.
+
+    @param function Ghidra function whose possibly discontiguous body is read.
+    @return Start/end address pairs sorted by numeric start offset.
+    """
+    ranges = [
+        (address_range.getMinAddress(), address_range.getMaxAddress())
+        for address_range in function.getBody().getAddressRanges()
+    ]
+    return sorted(ranges, key=lambda pair: address_value(pair[0]))
+
+
+def function_rows(program: object) -> list[object]:
+    """Return local functions in deterministic entry-address order.
+
+    @param program Imported Ghidra program after the requested analyzers finish.
+    @return Non-external functions, including thunks, sorted by entry address.
+    """
+    functions = [
+        function
+        for function in program.getFunctionManager().getFunctions(True)
+        if not function.isExternal()
+    ]
+    return sorted(functions, key=lambda function: address_value(function.getEntryPoint()))
+
+
+def option_value(options: object, name: str, option_type: object) -> str:
+    """Read one analyzer option using Ghidra's canonical text serialization.
+
+    @param options Ghidra options object owning the named parameter.
+    @param name Exact option name from the installed Ghidra analyzer.
+    @param option_type Ghidra OptionType value used to select a typed accessor.
+    @return Stable string form of the option value, or an explicit marker if
+        this Ghidra release exposes an unsupported option type.
+    """
+    type_name = str(option_type).upper()
+    try:
+        # Options owns type-specific serialization, including files and enums
+        # that cannot be faithfully read through primitive getters.
+        return str(options.getValueAsString(name))
+    except Exception:
+        pass
+
+    accessors = (
+        ("BOOLEAN", "getBoolean", False),
+        ("INT", "getInt", 0),
+        ("LONG", "getLong", 0),
+        ("SHORT", "getShort", 0),
+        ("BYTE", "getByte", 0),
+        ("FLOAT", "getFloat", 0.0),
+        ("DOUBLE", "getDouble", 0.0),
+        ("STRING", "getString", ""),
+    )
+    for marker, accessor_name, default_value in accessors:
+        if marker in type_name:
+            try:
+                value = getattr(options, accessor_name)(name, default_value)
+                return str(value).lower() if isinstance(default_value, bool) else str(value)
+            except Exception:
+                # Fall through to the generic accessor because some option
+                # providers expose compatibility types through object values.
+                break
+
+    for accessor_name in ("getObject", "getOption", "getValue"):
+        try:
+            accessor = getattr(options, accessor_name)
+            try:
+                value = accessor(name, None)
+            except TypeError:
+                value = accessor(name)
+            if value is not None:
+                return str(value)
+        except Exception:
+            continue
+    return f"<value unavailable for {type_name}>"
+
+
+def analyzer_parameters(analysis_options: object, enabled: list[str]) -> dict[str, list[tuple[str, str, str]]]:
+    """Collect each enabled analyzer's options after analyzer selection.
+
+    @param analysis_options Program-level Ghidra analysis options container.
+    @param enabled Analyzer names confirmed enabled by Ghidra.
+    @return Analyzer name to ordered (option, type, value) parameter rows.
+        An empty list means that the analyzer declares no extra parameters.
+    """
+    parameters: dict[str, list[tuple[str, str, str]]] = {}
+    for analyzer_name in enabled:
+        analyzer_options = analysis_options.getOptions(analyzer_name)
+        rows = []
+        for option_name in sorted(str(name) for name in analyzer_options.getOptionNames()):
+            option_type = analyzer_options.getType(option_name)
+            rows.append(
+                (option_name, str(option_type), option_value(analyzer_options, option_name, option_type))
+            )
+        parameters[analyzer_name] = rows
+    return parameters
+
+
+def configure_analysis(project: object, program: object) -> tuple[list[str], list[str], dict[str, list[tuple[str, str, str]]]]:
+    """Enable the shared aggregate analyzer set and snapshot its parameters.
+
+    @param project Open Ghidra project that owns the imported program.
+    @param program Imported program to configure before auto-analysis starts.
+    @return Enabled analyzer names, requested-but-unavailable names, and each
+        enabled analyzer's current parameter values.
+    @raises RuntimeError when Ghidra provides no analyzer configuration.
+    """
+    from ghidra.framework.options import OptionType
+
+    options = project.getAnalysisOptions(program)
+    available = set()
+    for name in options.getOptionNames():
+        rendered_name = str(name)
+        if options.getType(name) == OptionType.BOOLEAN_TYPE:
+            available.add(rendered_name)
+            # Match the existing integration oracle: its explicit analyzer
+            # registry is authoritative and unrelated analyzers stay disabled.
+            options.setBoolean(name, rendered_name in WANTED_ANALYZERS)
+
+    enabled = sorted(
+        str(name)
+        for name in options.getOptionNames()
+        if options.getType(name) == OptionType.BOOLEAN_TYPE and options.getBoolean(name, False)
+    )
+    if not enabled:
+        raise RuntimeError("Ghidra exposed no enabled analyzers after configuration")
+    missing = sorted(set(WANTED_ANALYZERS) - available)
+    parameters = analyzer_parameters(options, enabled)
+    return enabled, missing, parameters
+
+
+def memory_block_rows(program: object, function: object) -> list[tuple[str, str, str, str]]:
+    """Describe unique memory blocks intersecting the function body.
+
+    @param program Ghidra program providing its memory map.
+    @param function Local function whose body ranges determine block coverage.
+    @return Sorted rows containing block name, range, permissions, and state.
+    """
+    memory = program.getMemory()
+    rows = {}
+    for start, end in body_ranges(function):
+        start_block = memory.getBlock(start)
+        end_block = memory.getBlock(end)
+        for block in (start_block, end_block):
+            if block is None:
+                continue
+            block_key = (str(block.getName()), address_value(block.getStart()))
+            permissions = "".join(
+                letter if enabled else "-"
+                for letter, enabled in (
+                    ("R", block.isRead()),
+                    ("W", block.isWrite()),
+                    ("X", block.isExecute()),
+                )
+            )
+            state = "initialized" if block.isInitialized() else "uninitialized"
+            rows[block_key] = (
+                str(block.getName()),
+                f"{address_text(block.getStart())}-{address_text(block.getEnd())}",
+                permissions,
+                state,
+            )
+    return [rows[key] for key in sorted(rows)]
+
+
+def function_signature(function: object) -> str:
+    """Return Ghidra's display signature with a safe fallback for provider errors.
+
+    @param function Ghidra function to render.
+    @return C-like signature, or a diagnostic marker when the API cannot supply it.
+    """
+    try:
+        return str(function.getSignature())
+    except Exception as error:
+        return f"<signature unavailable: {error}>"
+
+
+def render_function_information(program: object, function: object) -> list[str]:
+    """Render identity, prototype, body ranges, and memory coverage.
+
+    @param program Ghidra program containing the function.
+    @param function Function whose analyzed properties are recorded.
+    @return Markdown lines for the function's metadata section.
+    """
+    entry = function.getEntryPoint()
+    ranges = body_ranges(function)
+    range_text = ", ".join(
+        f"{address_text(start)}-{address_text(end)}" for start, end in ranges
+    ) or "<empty body>"
+    # Ghidra's FunctionDB has no general getFunctionType accessor; thunk status
+    # is the stable classification the listing API exposes for local functions.
+    function_kind = "thunk" if function.isThunk() else "ordinary"
+    lines = [
+        "## Function information",
+        "",
+        f"- **Entry address:** `{address_text(entry)}`",
+        f"- **Name:** `{markdown_cell(function.getName())}`",
+        f"- **Namespace:** `{markdown_cell(function.getParentNamespace())}`",
+        f"- **Signature:** `{markdown_cell(function_signature(function))}`",
+        f"- **Body ranges:** `{range_text}`",
+        f"- **Body address count:** `{function.getBody().getNumAddresses()}`",
+        f"- **Function kind:** `{function_kind}`",
+        f"- **Thunk:** `{str(function.isThunk()).lower()}`",
+        f"- **No return:** `{str(function.hasNoReturn()).lower()}`",
+        f"- **Calling convention:** `{markdown_cell(function.getCallingConventionName())}`",
+        "",
+        "### Memory blocks",
+        "",
+        "| Block | Range | Permissions | State |",
+        "| --- | --- | --- | --- |",
+    ]
+    blocks = memory_block_rows(program, function)
+    if blocks:
+        lines.extend(
+            f"| `{markdown_cell(name)}` | `{span}` | `{permissions}` | `{state}` |"
+            for name, span, permissions, state in blocks
+        )
+    else:
+        lines.append("| `<unmapped>` | | | |")
+    lines.append("")
+    return lines
+
+
+def function_report_filename(function: object) -> str:
+    """Return the stable address-based Markdown filename for a Ghidra function.
+
+    @param function Function whose entry point identifies its report.
+    @return Uppercase `FUN_<address>.md` filename independent of the symbol name.
+    """
+    return f"FUN_{address_value(function.getEntryPoint()):X}.md"
+
+
+def render_function_call_relationships(function: object, exported_addresses: set[int]) -> list[str]:
+    """Render caller and callee call-reference rows as address-based report links.
+
+    Ghidra owns call-reference semantics, so these rows use its caller/callee
+    queries. External functions are omitted because this exporter creates
+    function Markdown only for local functions in the loaded image.
+
+    @param function Function whose incoming and outgoing call references are shown.
+    @param exported_addresses Entry offsets with reports in the current sample.
+    @return A collapsible section with stable links and sample-export notes.
+    """
+    from ghidra.util.task import TaskMonitor
+
+    lines = [
+        "## Call relationships",
+        "",
+        "<details>",
+        "<summary>Show called and calling functions</summary>",
+        "",
+    ]
+    relationship_queries = (
+        ("### Functions called", function.getCalledFunctions),
+        ("### Calling functions", function.getCallingFunctions),
+    )
+    for heading, query in relationship_queries:
+        lines.extend([heading, ""])
+        try:
+            related_functions = [related for related in query(TaskMonitor.DUMMY) if not related.isExternal()]
+            related_functions.sort(
+                key=lambda related: (
+                    address_value(related.getEntryPoint()),
+                    str(related.getName()),
+                )
+            )
+        except Exception as error:
+            lines.extend([f"- <call-reference query failed: {markdown_cell(error)}>", ""])
+            continue
+
+        if not related_functions:
+            lines.extend(["- None", ""])
+            continue
+        for related in related_functions:
+            related_address = address_value(related.getEntryPoint())
+            filename = function_report_filename(related)
+            export_note = " *(report not included in this sample)*" if related_address not in exported_addresses else ""
+            lines.append(
+                f"- [{filename}]({filename}) — `{markdown_cell(related.getName())}` at "
+                f"`{address_text(related.getEntryPoint())}`{export_note}"
+            )
+        lines.append("")
+    lines.extend(["</details>", ""])
+    return lines
+
+
+def pcode_varnode_text(program: object, varnode: object) -> str:
+    """Format a p-code varnode with register names and explicit address spaces.
+
+    @param program Ghidra program used to resolve architecture register names.
+    @param varnode P-code input or output value to format.
+    @return Readable register, constant, unique, or address-space expression.
+    """
+    address = varnode.getAddress()
+    offset = int(address.getOffset())
+    size = int(varnode.getSize())
+    if varnode.isConstant():
+        return f"0x{offset:X}:{size}"
+    if varnode.isRegister():
+        try:
+            register = program.getRegister(varnode)
+            if register is not None:
+                return str(register.getName())
+        except Exception:
+            # Register aliases may not resolve at a partial-width subregister;
+            # the address-space form still preserves the exact p-code operand.
+            pass
+    if varnode.isUnique():
+        return f"unique_{offset:X}:{size}"
+    space_name = str(address.getAddressSpace().getName())
+    return f"{space_name}[0x{offset:X}]:{size}"
+
+
+def pretty_pcode_operation(program: object, operation: object) -> str:
+    """Format one low p-code operation without hiding its opcode or operands.
+
+    @param program Ghidra program used for register-name resolution.
+    @param operation Instruction-level PcodeOp to serialize.
+    @return Assignment-like operation text with an explicit opcode and operands.
+    """
+    mnemonic = str(operation.getMnemonic())
+    output = operation.getOutput()
+    inputs = [
+        pcode_varnode_text(program, operation.getInput(index))
+        for index in range(operation.getNumInputs())
+    ]
+    expression = f"{mnemonic}({', '.join(inputs)})"
+    if output is not None:
+        return f"{pcode_varnode_text(program, output)} = {expression}"
+    return expression
+
+
+def render_low_pcode(program: object, function: object) -> tuple[list[str], int, int]:
+    """Render every instruction and its p-code in a collapsible Markdown block.
+
+    @param program Analyzed program supplying the instruction listing.
+    @param function Function body whose instruction semantics are exported.
+    @return Markdown lines, original machine-instruction count, and successfully
+        extracted low p-code operation count. Extraction errors remain visible.
+    """
+    instructions = program.getListing().getInstructions(function.getBody(), True)
+    instruction_rows = []
+    operation_count = 0
+    while instructions.hasNext():
+        instruction = instructions.next()
+        try:
+            operations = [pretty_pcode_operation(program, operation) for operation in instruction.getPcode()]
+            if not operations:
+                operations = ["<instruction has no p-code operations>"]
+            else:
+                operation_count += len(operations)
+        except Exception as error:
+            operations = [f"<p-code extraction failed: {error}>"]
+        instruction_rows.append((instruction, operations))
+
+    lines = [
+        "## Low p-code",
+        "",
+        f"- **Original instructions:** `{len(instruction_rows)}`",
+        f"- **P-code instructions (operations):** `{operation_count}`",
+        "",
+        "<details>",
+        "<summary>Expand low p-code</summary>",
+        "",
+    ]
+    for instruction, operations in instruction_rows:
+        lines.append(f"### `{address_text(instruction.getAddress())}` `{instruction}`")
+        lines.append("")
+        lines.append(code_fence("\n".join(operations), "text"))
+        lines.append("")
+    lines.extend(["</details>", ""])
+    return lines, len(instruction_rows), operation_count
+
+
+def decompile_function(decompiler: object, function: object, task_monitor: object) -> str:
+    """Return one Ghidra C decompilation or a visible per-function diagnostic.
+
+    @param decompiler Open DecompInterface associated with the analyzed program.
+    @param function Function to decompile after analysis completes.
+    @param task_monitor Ghidra monitor shared with the decompiler operation.
+    @return Decompiled C source, or an explicit failure status for the report.
+    """
+    result = decompiler.decompileFunction(function, DECOMPILER_TIMEOUT_SECONDS, task_monitor)
+    if result is None:
+        return f"<decompiler returned no result: {decompiler.getLastMessage()}>"
+    if not result.decompileCompleted():
+        return f"<decompilation failed: {result.getErrorMessage()}>"
+    decompiled = result.getDecompiledFunction()
+    if decompiled is None:
+        return f"<decompiler produced no C source: {decompiler.getLastMessage()}>"
+    return str(decompiled.getC())
+
+
+def render_function_report(
+    program: object, function: object, decompiler: object, exported_addresses: set[int]
+) -> str:
+    """Assemble one complete Markdown artifact for a local function.
+
+    @param program Analyzed Ghidra program containing the function body.
+    @param function Function to render, identified by its entry point.
+    @param decompiler Open Ghidra decompiler for this program.
+    @param exported_addresses Entry offsets whose reports are written by this run.
+    @return UTF-8-ready Markdown report with metadata, low p-code, and C output.
+    """
+    from ghidra.util.task import TaskMonitor
+
+    lines = [
+        f"# Function `{markdown_cell(function.getName())}` at `{address_text(function.getEntryPoint())}`",
+        "",
+    ]
+    lines.extend(render_function_information(program, function))
+    lines.extend(render_function_call_relationships(function, exported_addresses))
+    pcode_lines, _, _ = render_low_pcode(program, function)
+    lines.extend(pcode_lines)
+    lines.extend(["## Decompiled C", "", code_fence(decompile_function(decompiler, function, TaskMonitor.DUMMY), "c"), ""])
+    return "\n".join(lines)
+
+
+def file_sha256(path: Path) -> str:
+    """Compute the input executable's SHA-256 using bounded-memory chunks.
+
+    @param path Existing executable to identify in the global summary.
+    @return Lowercase 64-character SHA-256 digest.
+    """
+    digest = hashlib.sha256()
+    with path.open("rb") as executable:
+        for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ghidra_properties() -> dict[str, str]:
+    """Read public Ghidra version metadata without recording install paths.
+
+    @return Selected key/value properties, or an empty mapping when the install
+        metadata is absent or unreadable.
+    """
+    install_dir = os.environ.get("GHIDRA_INSTALL_DIR")
+    if not install_dir:
+        return {}
+    properties_path = Path(install_dir) / "Ghidra" / "application.properties"
+    if not properties_path.is_file():
+        return {}
+    selected = {}
+    for line in properties_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line or line.startswith(("#", "!")) or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key in {"application.version", "application.release.name", "application.build.date", "application.revision.ghidra"}:
+            selected[key] = value.strip()
+    return selected
+
+
+def format_analyzers(enabled: list[str], missing: list[str], parameters: dict[str, list[tuple[str, str, str]]]) -> list[str]:
+    """Render enabled analyzer names and all options exposed by this Ghidra build.
+
+    @param enabled Analyzer names confirmed active before analysis.
+    @param missing Requested names absent from the current Ghidra install.
+    @param parameters Captured option type and value rows per active analyzer.
+    @return Markdown lines for complete analyzer configuration disclosure.
+    """
+    lines = [
+        "## Analyzer configuration",
+        "",
+        f"- **Enabled analyzers:** `{len(enabled)}`",
+        f"- **Requested but unavailable:** `{len(missing)}`",
+        "",
+    ]
+    for analyzer_name in enabled:
+        lines.extend([f"### `{markdown_cell(analyzer_name)}`", ""])
+        rows = parameters.get(analyzer_name, [])
+        if rows:
+            lines.extend(["| Parameter | Type | Value |", "| --- | --- | --- |"])
+            lines.extend(
+                f"| `{markdown_cell(name)}` | `{markdown_cell(option_type)}` | `{markdown_cell(value)}` |"
+                for name, option_type, value in rows
+            )
+        else:
+            lines.append("No additional parameters are exposed by this analyzer in the current Ghidra build.")
+        lines.append("")
+    lines.extend(["### Requested but unavailable", ""])
+    lines.extend(f"- `{markdown_cell(name)}`" for name in missing or ["None"])
+    lines.append("")
+    return lines
+
+
+def render_summary(
+    input_path: Path,
+    repo_root: Path,
+    program: object,
+    before_count: int,
+    functions: list[object],
+    selected: list[object],
+    enabled: list[str],
+    missing: list[str],
+    parameters: dict[str, list[tuple[str, str, str]]],
+    run_seconds: float,
+) -> str:
+    """Render the run manifest and index of generated function reports.
+
+    @param input_path Executable imported into the temporary Ghidra project.
+    @param repo_root Repository root for stable relative input identification.
+    @param program Fully analyzed Ghidra program.
+    @param before_count Non-external function count before analyzer execution.
+    @param functions All non-external functions discovered after analysis.
+    @param selected Address-ordered functions included in this export.
+    @param enabled Analyzer names enabled for the analysis pass.
+    @param missing Requested analyzer names unavailable in this installation.
+    @param parameters Captured analyzer parameter values by analyzer name.
+    @param run_seconds Elapsed time from project import through report creation.
+    @return Summary Markdown including environment, binary, architecture, and index.
+    """
+    properties = ghidra_properties()
+    language = program.getLanguage()
+    compiler_spec = program.getCompilerSpec()
+    binary_path = input_path.resolve()
+    try:
+        relative_input = binary_path.relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        relative_input = binary_path.name
+    generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    lines = [
+        "# Ghidra Analyzer Integration Snapshot",
+        "",
+        "> Generated for backend differential analysis. The initial sample is limited by entry address; `--max-functions 0` exports all local functions.",
+        "",
+        "## Run and input",
+        "",
+        f"- **Generated at (UTC):** `{generated_at}`",
+        f"- **Input executable:** `{markdown_cell(relative_input)}`",
+        f"- **File size:** `{binary_path.stat().st_size}` bytes",
+        f"- **SHA-256:** `{file_sha256(binary_path)}`",
+        f"- **Executable format:** `{markdown_cell(program.getExecutableFormat())}`",
+        f"- **Ghidra version:** `{properties.get('application.version', '<unknown>')}`",
+        f"- **Ghidra release:** `{properties.get('application.release.name', '<unknown>')}`",
+        f"- **Ghidra build date:** `{properties.get('application.build.date', '<unknown>')}`",
+        f"- **Ghidra revision:** `{properties.get('application.revision.ghidra', '<unknown>')}`",
+        f"- **Elapsed import, analysis, and export time:** `{run_seconds:.2f}` seconds",
+        "",
+        "## Architecture",
+        "",
+        f"- **Processor:** `{markdown_cell(language.getProcessor())}`",
+        f"- **Language ID:** `{markdown_cell(program.getLanguageID())}`",
+        f"- **Compiler specification:** `{markdown_cell(compiler_spec.getCompilerSpecID())}`",
+        f"- **Pointer size:** `{program.getDefaultPointerSize()}` bytes",
+        f"- **Byte order:** `{'big-endian' if program.getLanguage().isBigEndian() else 'little-endian'}`",
+        f"- **Image base:** `{address_text(program.getImageBase())}`",
+        "",
+        "## Function counts",
+        "",
+        f"- **Local functions before analysis:** `{before_count}`",
+        f"- **Local functions after analysis:** `{len(functions)}`",
+        f"- **Functions exported in this run:** `{len(selected)}`",
+        f"- **Functions omitted by sample limit:** `{len(functions) - len(selected)}`",
+        "",
+        "## Exported functions",
+        "",
+        "| Entry address | Name | Report |",
+        "| --- | --- | --- |",
+    ]
+    for function in selected:
+        address = address_value(function.getEntryPoint())
+        filename = f"FUN_{address:X}.md"
+        lines.append(
+            f"| `{address_text(function.getEntryPoint())}` | `{markdown_cell(function.getName())}` | [{filename}]({filename}) |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Complete local function inventory",
+            "",
+            "| Entry address | Name | Body ranges | Individual report |",
+            "| --- | --- | --- | --- |",
+        ]
+    )
+    selected_addresses = {address_value(function.getEntryPoint()) for function in selected}
+    for function in functions:
+        address = address_value(function.getEntryPoint())
+        ranges = ", ".join(
+            f"{address_text(start)}-{address_text(end)}" for start, end in body_ranges(function)
+        ) or "<empty body>"
+        report_name = f"FUN_{address:X}.md"
+        report_status = f"[{report_name}]({report_name})" if address in selected_addresses else "not exported in this sample"
+        lines.append(
+            f"| `{address_text(function.getEntryPoint())}` | `{markdown_cell(function.getName())}` | `{ranges}` | {report_status} |"
+        )
+    lines.append("")
+    lines.extend(
+        [
+            "## Sample link coverage",
+            "",
+            "Call-relationship links to local functions omitted by the sample limit keep their expected `FUN_<address>.md` target and are marked as not exported in this sample.",
+            "",
+        ]
+    )
+    lines.extend(format_analyzers(enabled, missing, parameters))
+    return "\n".join(lines)
+
+
+def parse_arguments() -> argparse.Namespace:
+    """Parse supported input, output, and sample-size controls.
+
+    @return Parsed input path, output directory, and maximum function count.
+    @raises SystemExit when an option is malformed or the sample limit is negative.
+    """
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parents[2]
+    default_input = repo_root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe"
+    default_output = script_dir / "report" / "analyzers_integration"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=default_input, help="Executable to import; defaults to the all-analyzers integration binary.")
+    parser.add_argument("--output-dir", type=Path, default=default_output, help="Directory for SUMMARY.md and FUN_<address>.md reports.")
+    parser.add_argument(
+        "--max-functions",
+        type=int,
+        default=DEFAULT_SAMPLE_LIMIT,
+        help="Export this many local functions by entry address; use 0 to export all (default: 10).",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    """Import the executable, run full analysis, and write function reports.
+
+    @return Zero after writing a complete summary and selected reports; non-zero
+        for invalid input or a failed Ghidra project/decompiler lifecycle.
+    """
+    arguments = parse_arguments()
+    input_path = arguments.input.resolve()
+    output_dir = arguments.output_dir.resolve()
+    repo_root = Path(__file__).resolve().parents[3]
+    if arguments.max_functions < 0:
+        print("--max-functions must be zero (all functions) or a positive count", file=sys.stderr)
+        return 2
+    if not input_path.is_file():
+        print(f"Input executable does not exist: {input_path}", file=sys.stderr)
+        return 2
+
+    import pyghidra
+
+    pyghidra.start()
+    from ghidra.app.decompiler import DecompInterface
+    from ghidra.app.script import GhidraScriptUtil
+    from ghidra.base.project import GhidraProject
+    from ghidra.util.task import TaskMonitor
+    from java.io import File
+
+    started = time.perf_counter()
+    project_parent = Path(tempfile.mkdtemp(prefix="ghidra_analysis_oracle_"))
+    project = None
+    program = None
+    decompiler = None
+    script_host_acquired = False
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        # The resource analyzer can invoke GhidraScript modules. The bundle host
+        # reference keeps those modules available in a standalone PyGhidra run.
+        GhidraScriptUtil.acquireBundleHostReference()
+        script_host_acquired = True
+        project = GhidraProject.createProject(str(project_parent), "analyzers_integration", False)
+        imported = project.importProgram(File(str(input_path)))
+        if imported is None:
+            raise RuntimeError("Ghidra failed to import the analyzer integration executable")
+        project.saveAs(imported, "/", input_path.name, True)
+        project.close(imported)
+        program = project.openProgram("/", input_path.name, False)
+        if program is None:
+            raise RuntimeError("Ghidra failed to reopen the imported analyzer integration executable")
+
+        before_count = len(function_rows(program))
+        enabled, missing, parameters = configure_analysis(project, program)
+        project.analyze(program)
+        functions = function_rows(program)
+        selected = functions if arguments.max_functions == 0 else functions[: arguments.max_functions]
+        exported_addresses = {address_value(function.getEntryPoint()) for function in selected}
+
+        decompiler = DecompInterface()
+        if not decompiler.openProgram(program):
+            raise RuntimeError(f"Ghidra decompiler could not open the program: {decompiler.getLastMessage()}")
+
+        expected_names = {f"FUN_{address_value(function.getEntryPoint()):X}.md" for function in selected}
+        # The output folder is script-owned: discard stale files matching its
+        # generated naming contract so a limited sample cannot masquerade as a full export.
+        for existing in output_dir.iterdir():
+            if existing.is_file() and GENERATED_NAME.fullmatch(existing.name) and existing.name not in expected_names:
+                existing.unlink()
+
+        for function in selected:
+            address = address_value(function.getEntryPoint())
+            report_path = output_dir / f"FUN_{address:X}.md"
+            report_path.write_text(
+                render_function_report(program, function, decompiler, exported_addresses),
+                encoding="utf-8",
+                newline="\n",
+            )
+            print(f"[+] Wrote {report_path}")
+
+        project.save(program)
+        elapsed = time.perf_counter() - started
+        summary_path = output_dir / "SUMMARY.md"
+        summary_path.write_text(
+            render_summary(
+                input_path,
+                repo_root,
+                program,
+                before_count,
+                functions,
+                selected,
+                enabled,
+                missing,
+                parameters,
+                elapsed,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        print(f"[+] Analyzed {len(functions)} local functions; exported {len(selected)}")
+        print(f"[+] Wrote {summary_path}")
+        return 0
+    finally:
+        # Close the decompiler before the program and project release their
+        # shared database handles; then remove only the temporary project.
+        if decompiler is not None:
+            decompiler.closeProgram()
+            decompiler.dispose()
+        if project is not None:
+            if program is not None:
+                project.close(program)
+            project.close()
+        if script_host_acquired:
+            GhidraScriptUtil.releaseBundleHostReference()
+        shutil.rmtree(project_parent, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -10,5 +10,6 @@ The PE service adapts its checked value parser in [`src/pe_loader.cppm`](src/pe_
 - Project ingestion compares the fact parse with the separately retained memory-image parse before committing either view, rejecting a file replacement between the two opens.
 - The service does not create functions, mutate symbols, write SQLite, or write `events.log`; project ingestion emits events through the runtime coordinator.
 - Runtime telemetry records bounded parse/load/open-image spans with image, region, import, export, and relocation counts; binary paths and bytes are not emitted as attributes.
+- `LoadedPeImage::exception_functions()` preserves AMD64 `UNW_FLAG_CHAININFO` parent tuples. Chained rows are identified as body fragments so the shared analyzer seeds only their root function and can extend its provider boundary through linked cold blocks; ARM packed unwind rows remain separate metadata.
 - `PeImage::content_fingerprint()` exposes the verified input-byte digest together with bounded loader/mapping metadata for artifact-partition currentness; it does not expose image bytes through telemetry.
 - Parser and architecture-metadata coverage live in [`tests`](tests); service tests cover canonical language selection, code/data export classification, exact source-identity capture, and rejection of mismatched caller metadata.

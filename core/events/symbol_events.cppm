@@ -9,26 +9,118 @@ import recode.core.symbol;
 
 export namespace recode::core::events {
 
-/// Creates a symbol upsert event with source-priority information.
+/// Current durable schema for SymbolStateChanged payloads.
+inline constexpr std::uint32_t symbol_event_schema_version{2};
+
+/// Converts a symbol kind to its stable descriptive event token.
+/// @param kind Semantic category assigned to the symbol by its producer.
+/// @return Stable token stored in event history, independent of enum ordinals.
+[[nodiscard]] inline constexpr std::string_view symbol_kind_key(SymbolKind kind) noexcept {
+    switch (kind) {
+        case SymbolKind::function:
+            return "function";
+        case SymbolKind::data:
+            return "data";
+        case SymbolKind::label:
+            return "label";
+        case SymbolKind::external:
+            return "external";
+        case SymbolKind::namespace_scope:
+            return "namespace_scope";
+        case SymbolKind::unknown:
+            return "unknown";
+    }
+    return "unknown";
+}
+
+/// Parses one stable symbol-kind token from a durable event payload.
+/// @param key Token written by symbol_kind_key in the same schema version.
+/// @return Parsed kind, or no value when the payload requests an unsupported symbol category.
+[[nodiscard]] inline constexpr std::optional<SymbolKind> parse_symbol_kind_key(std::string_view key) noexcept {
+    if (key == "function")
+        return SymbolKind::function;
+    if (key == "data")
+        return SymbolKind::data;
+    if (key == "label")
+        return SymbolKind::label;
+    if (key == "external")
+        return SymbolKind::external;
+    if (key == "namespace_scope")
+        return SymbolKind::namespace_scope;
+    if (key == "unknown")
+        return SymbolKind::unknown;
+    return std::nullopt;
+}
+
+/// Converts symbol provenance to its stable descriptive event token.
+/// @param source Producer category that defines the symbol's trust and override behavior.
+/// @return Stable token stored in event history, independent of enum ordinals.
+[[nodiscard]] inline constexpr std::string_view symbol_source_key(SymbolSource source) noexcept {
+    switch (source) {
+        case SymbolSource::default_name:
+            return "default_name";
+        case SymbolSource::import:
+            return "import";
+        case SymbolSource::pdb:
+            return "pdb";
+        case SymbolSource::analysis:
+            return "analysis";
+        case SymbolSource::user:
+            return "user";
+        case SymbolSource::fid:
+            return "fid";
+    }
+    return "analysis";
+}
+
+/// Parses one stable symbol-source token from a durable event payload.
+/// @param key Token written by symbol_source_key in the same schema version.
+/// @return Parsed source, or no value when the payload requests an unsupported provenance.
+[[nodiscard]] inline constexpr std::optional<SymbolSource> parse_symbol_source_key(std::string_view key) noexcept {
+    if (key == "default_name")
+        return SymbolSource::default_name;
+    if (key == "import")
+        return SymbolSource::import;
+    if (key == "pdb")
+        return SymbolSource::pdb;
+    if (key == "analysis")
+        return SymbolSource::analysis;
+    if (key == "user")
+        return SymbolSource::user;
+    if (key == "fid")
+        return SymbolSource::fid;
+    return std::nullopt;
+}
+
+/// Creates a complete symbol upsert event with address, namespace, classification, and provenance metadata.
 /// @param project Project identity that scopes this operation.
 /// @param symbol Symbol state to persist in the project event stream.
 /// @param correlation Correlation identity used to associate this request with its result.
+/// @return Versioned event draft whose replay reconstructs the complete canonical symbol.
 [[nodiscard]] inline EventDraft symbol_state_changed(const ProjectId& project, const Symbol& symbol,
                                                      const CorrelationId& correlation) {
     return EventDraft{project,
                       "symbol",
                       symbol.id.value(),
                       "SymbolStateChanged",
-                      1,
+                      symbol_event_schema_version,
                       correlation,
                       std::nullopt,
                       "symbol",
                       "symbol-" + symbol.id.value(),
                       encode_fields({{"id", symbol.id.value()},
                                      {"address", symbol.address ? std::to_string(symbol.address->offset) : ""},
+                                     {"address_space", symbol.address ? std::string{symbol.address->space.name()} : ""},
+                                     {"external_identity", symbol.external_identity},
                                      {"name", symbol.name},
                                      {"namespace", symbol.namespace_name},
-                                     {"priority", std::to_string(symbol.source_priority)}})};
+                                     {"kind", std::string{symbol_kind_key(symbol.kind)}},
+                                     {"primary", symbol.primary ? "1" : "0"},
+                                     {"source", std::string{symbol_source_key(symbol.source)}},
+                                     {"priority", std::to_string(symbol.source_priority)},
+                                     {"supersedes", symbol.supersedes_symbol_id
+                                                          ? symbol.supersedes_symbol_id->value()
+                                                          : ""}})};
 }
 
 } // namespace recode::core::events

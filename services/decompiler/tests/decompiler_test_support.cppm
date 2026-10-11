@@ -372,7 +372,7 @@ private:
                                    RegisterDescription{"R14", Storage{"register", 0xb0, 8}},
                                    RegisterDescription{"R15", Storage{"register", 0xb8, 8}},
                                    RegisterDescription{"XMM0", Storage{"register", 0x1200, 16}},
-                                   RegisterDescription{"XMM1", Storage{"register", 0x1210, 16}},
+                                   RegisterDescription{"XMM1", Storage{"register", 0x1240, 16}},
                                    RegisterDescription{"ST0", Storage{"register", 0x1100, 10}},
                                    RegisterDescription{"ST1", Storage{"register", 0x1110, 10}}});
     return architecture;

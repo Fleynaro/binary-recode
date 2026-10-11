@@ -1028,6 +1028,55 @@ TEST(PeLoaderSynthetic, ParsesChpePackedExceptions) {
     EXPECT_EQ(*result->exception_functions()[0].packed_unwind_data, 7U);
 }
 
+/// Verifies AMD64 chained unwind metadata identifies its parent runtime row after the code-array alignment pad.
+TEST(PeLoaderSynthetic, ParsesAmd64ChainedRuntimeFunctionReference) {
+    auto bytes = make_extended_pe(true);
+    set_directory(bytes, true, 3U, 0x1100U, 24U);
+    const auto exception = section_raw_offset(0x1100U);
+    put_u32(bytes, exception, 0x1000U);
+    put_u32(bytes, exception + 4U, 0x1010U);
+    put_u32(bytes, exception + 8U, 0x1200U);
+    put_u32(bytes, exception + 12U, 0x1020U);
+    put_u32(bytes, exception + 16U, 0x1030U);
+    put_u32(bytes, exception + 20U, 0x1210U);
+
+    const auto chained_unwind = section_raw_offset(0x1210U);
+    bytes[chained_unwind] = 0x21U;
+    bytes[chained_unwind + 2U] = 1U;
+    // One unwind code occupies a padded two-slot array before the chained RUNTIME_FUNCTION tuple.
+    put_u32(bytes, chained_unwind + 8U, 0x1000U);
+    put_u32(bytes, chained_unwind + 12U, 0x1010U);
+    put_u32(bytes, chained_unwind + 16U, 0x1200U);
+
+    const auto image = pe::PeLoader::load(bytes);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    ASSERT_EQ(image->exception_functions().size(), 2U);
+    EXPECT_FALSE(image->exception_functions()[0].chained_function.has_value());
+    ASSERT_TRUE(image->exception_functions()[1].chained_function.has_value());
+    EXPECT_EQ(image->exception_functions()[1].chained_function->begin_rva, 0x1000U);
+    EXPECT_EQ(image->exception_functions()[1].chained_function->end_rva, 0x1010U);
+    EXPECT_EQ(image->exception_functions()[1].chained_function->unwind_info_rva, 0x1200U);
+}
+
+/// Verifies an incomplete chained tuple remains non-fatal and is not mistaken for trustworthy parent evidence.
+TEST(PeLoaderSynthetic, IgnoresUnmappedAmd64ChainedRuntimeFunctionTuple) {
+    auto bytes = make_extended_pe(true);
+    set_directory(bytes, true, 3U, 0x1100U, 12U);
+    const auto exception = section_raw_offset(0x1100U);
+    put_u32(bytes, exception, 0x1020U);
+    put_u32(bytes, exception + 4U, 0x1030U);
+    put_u32(bytes, exception + 8U, 0x13f8U);
+    const auto chained_unwind = section_raw_offset(0x13f8U);
+    bytes[chained_unwind] = 0x21U;
+    bytes[chained_unwind + 2U] = 0U;
+    put_u32(bytes, chained_unwind + 4U, 0x1000U);
+
+    const auto image = pe::PeLoader::load(bytes);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    ASSERT_EQ(image->exception_functions().size(), 1U);
+    EXPECT_FALSE(image->exception_functions()[0].chained_function.has_value());
+}
+
 /// Verifies that load-config fields after CodeIntegrity use the architecture-specific offsets from Ghidra.
 TEST(PeLoaderSynthetic, ParsesPostCodeIntegrityLoadConfigFields) {
     for (const bool pe32_plus : {false, true}) {

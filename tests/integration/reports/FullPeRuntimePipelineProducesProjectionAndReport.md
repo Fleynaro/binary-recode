@@ -103,7 +103,7 @@
 | ram | 5368713552 | recursive_score |  | false | false | decoded | 15 | ram:5368713552-5368713590 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | C source: int4 mutual_alpha(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713722,ram:5368713771-5368713776 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | C source: undefined8 sparse_mode(int4 param_1) | blocks=6, thunk=<none>, variables=0 |
 | ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | <none> | blocks=1, thunk=<none>, variables=0 |
@@ -147,16 +147,16 @@
 | Sequence | Event type | Service | Payload |
 | --- | --- | --- | --- |
 | 8 | MemoryStateChanged | pe_loader | id=memory-5;space=ram;start=5368729600;end=5368730623;name=.rsrc;r=1;w=0;x=0; |
-| 12 | SymbolStateChanged | symbol | id=export-3;address=5368713408;name=?combine@overload_fixture@@YAMMM@Z;namespace=;priority=0; |
-| 16 | SymbolStateChanged | symbol | id=export-7;address=5368714128;name=abort_path_two;namespace=;priority=0; |
-| 18 | SymbolStateChanged | symbol | id=export-9;address=5368713472;name=callback_mask;namespace=;priority=0; |
-| 28 | SymbolStateChanged | symbol | id=export-19;address=5368721456;name=engine_global_ticks;namespace=;priority=0; |
-| 31 | SymbolStateChanged | symbol | id=export-22;address=5368717856;name=engine_png;namespace=;priority=0; |
-| 36 | SymbolStateChanged | symbol | id=export-27;address=5368717776;name=engine_table_sentinel;namespace=;priority=0; |
-| 38 | SymbolStateChanged | symbol | id=export-29;address=5368717448;name=engine_unterminated;namespace=;priority=0; |
-| 53 | SymbolStateChanged | symbol | id=export-44;address=5368714016;name=snapshot_damage;namespace=;priority=0; |
-| 54 | SymbolStateChanged | symbol | id=export-45;address=5368715248;name=snapshot_eight_argument_callee;namespace=;priority=0; |
-| 58 | SymbolStateChanged | symbol | id=export-49;address=5368714352;name=system_calls;namespace=;priority=0; |
+| 12 | SymbolStateChanged | symbol | id=export-3;address=5368713408;address_space=ram;external_identity=;name=?combine@overload_fixtur... |
+| 16 | SymbolStateChanged | symbol | id=export-7;address=5368714128;address_space=ram;external_identity=;name=abort_path_two;namespace... |
+| 18 | SymbolStateChanged | symbol | id=export-9;address=5368713472;address_space=ram;external_identity=;name=callback_mask;namespace=... |
+| 28 | SymbolStateChanged | symbol | id=export-19;address=5368721456;address_space=ram;external_identity=;name=engine_global_ticks;nam... |
+| 31 | SymbolStateChanged | symbol | id=export-22;address=5368717856;address_space=ram;external_identity=;name=engine_png;namespace=;k... |
+| 36 | SymbolStateChanged | symbol | id=export-27;address=5368717776;address_space=ram;external_identity=;name=engine_table_sentinel;n... |
+| 38 | SymbolStateChanged | symbol | id=export-29;address=5368717448;address_space=ram;external_identity=;name=engine_unterminated;nam... |
+| 53 | SymbolStateChanged | symbol | id=export-44;address=5368714016;address_space=ram;external_identity=;name=snapshot_damage;namespa... |
+| 54 | SymbolStateChanged | symbol | id=export-45;address=5368715248;address_space=ram;external_identity=;name=snapshot_eight_argument... |
+| 58 | SymbolStateChanged | symbol | id=export-49;address=5368714352;address_space=ram;external_identity=;name=system_calls;namespace=... |
 | 68 | ListingStateChanged | sleigh | id=instruction-ram-5368715350;space=ram;address=5368715350;length=4;mnemonic=SUB;assembly=RSP,0x6... |
 | 81 | ListingStateChanged | sleigh | id=instruction-ram-5368715415;space=ram;address=5368715415;length=5;mnemonic=CALL;assembly=0x1400... |
 | 90 | ListingStateChanged | sleigh | id=instruction-ram-5368715459;space=ram;address=5368715459;length=2;mnemonic=INC;assembly=EBX;byt... |
@@ -633,7 +633,7 @@
 void filler_engine_c(void)
 
 {
-  DAT_14000302c = DAT_14000302c + 0x33;
+  engine_state = engine_state + 0x33;
   return;
 }
 
@@ -1059,13 +1059,13 @@ void abort_path_one(void)
 {
   code *pcVar1;
 
-  if (DAT_140003000 == -1) {
+  if (engine_selector == -1) {
     engine_abort();
     pcVar1 = (code *)userop_16(3);
     (*pcVar1)();
     return;
   }
-  DAT_14000302c = DAT_14000302c + 1;
+  engine_state = engine_state + 1;
   return;
 }
 

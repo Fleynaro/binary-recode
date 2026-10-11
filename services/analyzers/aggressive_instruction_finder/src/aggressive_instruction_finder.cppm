@@ -1,3 +1,6 @@
+// Module purpose: Finds new function starts in executable bytes by combining repeated instruction shapes with bounded
+// flow proofs. It owns the late, opt-in candidate search while delegating decoding and listing mutations to the shared
+// analyzer context, and preserves the existing one-discovery scheduling contract.
 export module analyzer_aggressive_instruction_finder;
 
 import analyzer;
@@ -21,12 +24,87 @@ public:
 namespace recode::analyzer {
 namespace {
 
+/// Describes one decoded instruction range retained by pseudo-flow validation.
+struct InstructionExtent {
+    /// First byte owned by the decoded instruction.
+    Address start{};
+    /// Number of bytes owned by the decoded instruction.
+    std::size_t length{};
+};
+
 /// Describes the bounded pseudo-flow validation result for one candidate.
 struct CandidateProof {
-    std::set<Address> instructions;
+    /// Instruction ranges decoded during proof, reused by later overlap validation.
+    std::vector<InstructionExtent> instructions;
+    /// Number of unique flow instructions accepted before proof termination.
     std::size_t count{};
+    /// Whether the body contains a call or a branch to already-listed code.
     bool adds_information{};
+    /// Whether every decoded flow and instruction met the conservative proof rules.
     bool valid{true};
+};
+
+/// Holds only the decoded fields needed to build a two-instruction shape key.
+struct ShapeInstruction {
+    /// Exact program address represented by this shape, used to reject ring-cache collisions.
+    Address address{};
+    /// Mnemonic used by the frequency key; operands are intentionally omitted.
+    std::string mnemonic;
+    /// Decoded byte length used both in the key and to find the following instruction.
+    std::size_t length{};
+};
+
+/// Reuses each look-ahead decode when the byte scan later reaches that exact address.
+/// The fixed ring bounds temporary memory, and exact-address checks make collisions an ordinary cache miss.
+struct ShapeDecodeLookaheadCache {
+    /// Number of future instruction addresses retained in the small ring.
+    static constexpr std::size_t capacity = 64U;
+
+    /// Bounded address-tagged decoded shapes; overwriting an entry only loses a possible reuse.
+    std::array<std::optional<ShapeInstruction>, capacity> entries{};
+    /// Number of look-ahead shapes reused at their exact address during one analyzer invocation.
+    std::size_t hits{};
+    /// Number of fresh Sleigh decodes requested by the shape scan during one invocation.
+    std::size_t decode_attempts{};
+
+    /// Gets a shape from the listing, the ring, or Sleigh while optionally consuming a ring entry.
+    /// @param context Analysis state providing authoritative listing records and instruction decoding.
+    /// @param address Exact address whose mnemonic and length form part of a candidate key.
+    /// @param consume_cached Whether a matching ring entry can be cleared because the byte scan reached it.
+    /// @return The address-tagged shape, or no value when decoding the address fails.
+    [[nodiscard]] std::optional<ShapeInstruction> read(AnalysisContext& context, Address address,
+                                                       bool consume_cached) {
+        const auto listed = context.instructions().find(address);
+        auto& slot = entries[static_cast<std::size_t>(address % capacity)];
+        if (listed != context.instructions().end()) {
+            if (slot && slot->address == address) {
+                slot.reset();
+            }
+            return ShapeInstruction{address, listed->second.instruction.mnemonic, listed->second.instruction.length};
+        }
+        if (slot && slot->address == address) {
+            ++hits;
+            const ShapeInstruction result = *slot;
+            if (consume_cached) {
+                slot.reset();
+            }
+            return result;
+        }
+        ++decode_attempts;
+        auto decoded = context.decode(address);
+        if (!decoded) {
+            return std::nullopt;
+        }
+        return ShapeInstruction{address, std::move(decoded->mnemonic), decoded->length};
+    }
+
+    /// Retains the second instruction so a later scan iteration can reuse its decoded shape.
+    /// @param instruction Successfully decoded look-ahead instruction with its original address.
+    void retain(const ShapeInstruction& instruction) {
+        if (instruction.length != 0U) {
+            entries[static_cast<std::size_t>(instruction.address % capacity)] = instruction;
+        }
+    }
 };
 
 /// Builds the masked instruction-byte key used by the original two-instruction hash.
@@ -70,22 +148,51 @@ struct CandidateProof {
     return key;
 }
 
-/// Builds a decoder-stable fallback key when the native Sleigh provider does
-/// not expose instruction masks for relative operands.
-[[nodiscard]] std::optional<std::vector<std::uint8_t>> instruction_shape_key(AnalysisContext& context, Address entry) {
-    const auto first = context.decode(entry);
-    if (!first || first->length == 0U) {
+/// Returns a two-instruction mnemonic/length key for candidate filtering, reusing listing records and look-ahead decodes.
+/// @param context Analysis state providing cached instruction records and decoding for undefined candidate bytes.
+/// @param entry Candidate function entry whose first two sequential instructions define its shape.
+/// @param lookahead_cache Optional invocation-local cache used by the executable-byte scan; null during frequency seeding.
+/// @return A stable mnemonic/length key, or no value when either instruction cannot be decoded safely.
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> instruction_shape_key(
+    AnalysisContext& context, Address entry, ShapeDecodeLookaheadCache* lookahead_cache = nullptr) {
+    // Existing function starts have already been decoded by earlier analyzers. Borrow their immutable records so this
+    // frequency pass does not pay for a second full Sleigh decode merely to read each mnemonic and length.
+    /// Resolves one exact instruction shape without retaining full p-code or operand state.
+    /// @param address Exact instruction address to read or decode.
+    /// @param consume_cached Whether a matching future shape has reached its scan address.
+    /// @return The compact shape, or no value when the instruction cannot be decoded.
+    const auto shape_at = [&](Address address, bool consume_cached) -> std::optional<ShapeInstruction> {
+        if (lookahead_cache != nullptr) {
+            return lookahead_cache->read(context, address, consume_cached);
+        }
+        if (const auto cached = context.instructions().find(address); cached != context.instructions().end()) {
+            return ShapeInstruction{address, cached->second.instruction.mnemonic, cached->second.instruction.length};
+        }
+        auto decoded = context.decode(address);
+        if (!decoded) {
+            return std::nullopt;
+        }
+        return ShapeInstruction{address, std::move(decoded->mnemonic), decoded->length};
+    };
+    const auto first = shape_at(entry, true);
+    if (!first || first->length == 0U || first->length > std::numeric_limits<Address>::max() - first->address) {
         return std::nullopt;
     }
-    const auto second = context.decode(first->address + first->length);
+    const Address second_address = first->address + static_cast<Address>(first->length);
+    const auto second = shape_at(second_address, false);
     if (!second || second->length == 0U) {
         return std::nullopt;
     }
+    if (lookahead_cache != nullptr) {
+        lookahead_cache->retain(*second);
+    }
     std::vector<std::uint8_t> result;
-    const auto append = [&](const sleigh_runtime::Instruction& instruction) {
+    /// Appends the mnemonic and byte length fields consumed by the stable candidate-frequency key.
+    /// @param instruction Compact instruction shape to append.
+    const auto append = [&](const ShapeInstruction& instruction) {
         result.insert(result.end(), instruction.mnemonic.begin(), instruction.mnemonic.end());
         result.push_back(0U);
-        result.push_back(instruction.length);
+        result.push_back(static_cast<std::uint8_t>(instruction.length));
     };
     append(*first);
     append(*second);
@@ -183,7 +290,7 @@ struct CandidateProof {
             proof.valid = false;
             break;
         }
-        proof.instructions.insert(address);
+        proof.instructions.push_back(InstructionExtent{address, decoded->length});
         ++proof.count;
         const auto kind = decoded->flow.kind;
         if (kind == sleigh_runtime::FlowKind::call || kind == sleigh_runtime::FlowKind::conditional_call ||
@@ -223,22 +330,31 @@ struct CandidateProof {
 }
 
 /// Returns whether a pseudo-flow body intersects an existing defined data object.
-[[nodiscard]] bool body_contains_data(AnalysisContext& context, const std::set<Address>& starts) {
-    for (const Address start : starts) {
-        const auto instruction = context.instructions().find(start);
-        const auto decoded = instruction == context.instructions().end()
-                                 ? context.decode(start)
-                                 : std::expected<sleigh_runtime::Instruction, sleigh_runtime::DecodeError>(
-                                       instruction->second.instruction);
-        if (!decoded) {
+/// @param context Current immutable analysis state containing ordered, non-overlapping data objects.
+/// @param instructions Decoded instruction extents retained by the candidate proof.
+/// @return True when any proven instruction range intersects an existing data range.
+[[nodiscard]] bool body_contains_data(const AnalysisContext& context,
+                                      std::span<const InstructionExtent> instructions) {
+    for (const auto& instruction : instructions) {
+        if (instruction.length == 0U ||
+            instruction.length - 1U > std::numeric_limits<Address>::max() - instruction.start) {
             continue;
         }
-        for (std::size_t offset = 0; offset < decoded->length; ++offset) {
-            for (const auto& [data_start, data] : context.data()) {
-                if (start + offset >= data_start && start + offset < data_start + data.size) {
-                    return true;
-                }
-            }
+        const Address instruction_end = instruction.start + static_cast<Address>(instruction.length - 1U);
+        const auto after = context.data().upper_bound(instruction_end);
+        if (after == context.data().begin()) {
+            continue;
+        }
+        // AnalysisContext keeps data ranges non-overlapping, so only the last data start at or before this
+        // instruction's end can intersect it. Reusing the proof extent also avoids decoding each instruction again.
+        const auto& [data_start, data] = *std::prev(after);
+        if (data.size == 0U ||
+            static_cast<Address>(data.size - 1U) > std::numeric_limits<Address>::max() - data_start) {
+            continue;
+        }
+        const Address data_end = data_start + static_cast<Address>(data.size - 1U);
+        if (data_end >= instruction.start) {
+            return true;
         }
     }
     return false;
@@ -288,6 +404,7 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     std::size_t defined_addresses = 0;
     std::size_t shape_candidates = 0;
     std::size_t frequency_rejections = 0;
+    ShapeDecodeLookaheadCache shape_decode_cache;
     std::size_t proofs_attempted = 0;
     std::size_t invalid_proofs = 0;
     std::size_t short_body_rejections = 0;
@@ -340,7 +457,7 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                 ++defined_addresses;
                 continue;
             }
-            const auto key = instruction_shape_key(context, entry);
+            const auto key = instruction_shape_key(context, entry, &shape_decode_cache);
             if (!key) {
                 continue;
             }
@@ -386,6 +503,9 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     span.attribute("recode.analyzer.defined_address_rejections", static_cast<std::int64_t>(defined_addresses));
     span.attribute("recode.analyzer.shape_candidates", static_cast<std::int64_t>(shape_candidates));
     span.attribute("recode.analyzer.frequency_rejections", static_cast<std::int64_t>(frequency_rejections));
+    span.attribute("recode.analyzer.shape_decode_cache_hits", static_cast<std::int64_t>(shape_decode_cache.hits));
+    span.attribute("recode.analyzer.shape_decode_attempts",
+                   static_cast<std::int64_t>(shape_decode_cache.decode_attempts));
     span.attribute("recode.analyzer.pseudo_flow_proofs_attempted", static_cast<std::int64_t>(proofs_attempted));
     span.attribute("recode.analyzer.invalid_proofs", static_cast<std::int64_t>(invalid_proofs));
     span.attribute("recode.analyzer.short_body_rejections", static_cast<std::int64_t>(short_body_rejections));

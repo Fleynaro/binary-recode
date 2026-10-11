@@ -19,13 +19,13 @@ Allowed: one selected body with a candidate-owned name, or an explicit conflict 
 
 ## Snapshot ledger
 
-| Snapshot | Revision | Selection result |
+| Snapshot | Revision delta from BEFORE | Selection result |
 |---|---:|---|
-| BEFORE | 43 | Two conflicting candidate IDs; no selection. |
-| AFTER selection | 49 | Long body selected; short preference is unsupported. |
-| AFTER rename | 53 | User name is supported by the selected long body. |
-| AFTER post-cut writers | 68 | Metadata changes and body candidates commit; selected long body remains unchanged. |
-| REPLAY | 69 | Same selection, support state, and name owner. |
+| BEFORE | 0 | Two conflicting candidate IDs; no selection. |
+| AFTER selection | 6 | Long body selected; short preference is unsupported. |
+| AFTER rename | 10 | User name is supported by the selected long body. |
+| AFTER post-cut writers | 25 | Metadata changes and body candidates commit; selected long body remains unchanged. |
+| REPLAY | 26 | Same selection, support state, and name owner. |
 
 ## BEFORE: conflicting preferences
 
