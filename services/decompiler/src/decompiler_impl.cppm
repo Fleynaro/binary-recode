@@ -3131,14 +3131,19 @@ public:
         std::weak_ptr<const HighPcodeCache> cache_token;
     };
 
-    /// Constructs one standalone native architecture.
+    /// Constructs one standalone native architecture and a focused action group for cached type recovery.
     State(ArchitectureDescription description, ProviderContext context)
         : description(std::move(description)), context(std::move(context)), provider(this->context.pcode),
           memory(this->context.memory),
           architecture(std::make_unique<detail::ProviderArchitecture>(this->description, this->provider, this->memory,
                                                                       this->context.injections,
                                                                       this->context.analysis_options)),
-          high_pcode_cache_owner(std::make_shared<const std::uint8_t>(0)) {}
+          high_pcode_cache_owner(std::make_shared<const std::uint8_t>(0)) {
+        // Cached graphs already completed full analysis, so expose just the native type-recovery group for later
+        // source-type changes without replaying provider flow or unrelated transformations.
+        static const char* high_pcode_type_groups[] = {"typerecovery", "casts", ""};
+        architecture->allacts.setGroup("high_pcode_typerecovery", high_pcode_type_groups);
+    }
 
     ArchitectureDescription description;
     ProviderContext context;
@@ -4861,11 +4866,11 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     }
 }
 
-/// Reuses the retained native High-Pcode graph and renders C with a type-only prototype update.
+/// Reuses the retained native High-Pcode graph, reapplies type recovery, and renders C with a type-only prototype update.
 /// @param function Function identity and body constraints that must match the cached graph.
 /// @param cache Session-bound High-Pcode snapshot and native graph handle from a successful full decompilation.
 /// @param prototype Updated prototype; ABI layout and widths are checked before the native FuncProto is changed.
-/// @return C source rendered from the cached graph without decoding instructions or rerunning native actions.
+/// @return C source rendered from the cached graph without decoding instructions or rerunning the full native pipeline.
 /// @throws std::invalid_argument when the cache does not match this session/function or when prototype layout changes.
 /// @throws std::runtime_error when native type application or C rendering fails.
 std::string Decompiler::redecompile_from_high_pcode(const FunctionDescription& function, const HighPcodeCache& cache,
@@ -5006,9 +5011,116 @@ std::string Decompiler::redecompile_from_high_pcode(const FunctionDescription& f
             }
         }
 
-        detail::apply_provider_prototype(state_->architecture.get(), cached_graph.function_data, function.name,
-                                         prototype, state_->context, state_->description.pointer_size,
-                                         state_->type_cache, &state_->type_declarations);
+        ghidra::FuncProto& retained_prototype = cached_graph.function_data->getFuncProto();
+        const std::size_t native_parameter_offset = prototype.hidden_return_storage.has_value() ? 1U : 0U;
+        // Reinstalling PrototypePieces after analysis replaces parameter symbols and disconnects them from High vars.
+        // Resolve changed types into the existing backing symbols so the cached graph retains every storage identity.
+        for (std::size_t index = 0; index < prototype.parameters.size(); ++index) {
+            const PrototypeParameterDescription& updated = prototype.parameters[index];
+            const PrototypeParameterDescription& original = original_prototype.parameters[index];
+            // Unchanged types need no native mutation, which avoids needless churn in the retained graph.
+            if (updated.type_name == original.type_name)
+                continue;
+            // The native API accepts a signed index; reject an unrepresentable provider index before casting it.
+            if (index > static_cast<std::size_t>(std::numeric_limits<ghidra::int4>::max()) - native_parameter_offset)
+                throw std::invalid_argument("High-Pcode re-decompilation has too many prototype parameters");
+            ghidra::Datatype* updated_type = detail::resolve_provider_type(
+                state_->context, state_->architecture->types, updated.type_name, state_->type_cache,
+                state_->description.pointer_size, &state_->type_declarations);
+            ghidra::ProtoParameter* native_parameter =
+                retained_prototype.getParam(static_cast<ghidra::int4>(index + native_parameter_offset));
+            // A missing slot means the cache and requested signature disagree; fail before touching native state.
+            if (native_parameter == nullptr)
+                throw std::runtime_error("Cached function prototype is missing a provider parameter symbol");
+            ghidra::Symbol* parameter_symbol = native_parameter->getSymbol();
+            // A parameter without its backing symbol cannot be retagged while preserving High-Pcode identity.
+            if (parameter_symbol == nullptr)
+                throw std::runtime_error("Cached function parameter has no backing symbol for its type update");
+            // Updating the mapped Symbol preserves the parameter's storage, HighVariable links, name, and SSA uses.
+            parameter_symbol->setProviderInfo(updated.name, updated_type);
+            // Full analysis created a locked input Varnode using the old prototype type; update that same node so
+            // cached type recovery can propagate the composite pointer through its existing High-Pcode uses.
+            ghidra::Varnode* parameter_input = cached_graph.function_data->findVarnodeInput(
+                native_parameter->getSize(), native_parameter->getAddress());
+            // A missing Varnode means the native prototype no longer maps to its cached SSA input.
+            if (parameter_input == nullptr)
+                throw std::runtime_error("Cached function parameter has no input Varnode for its type update");
+            parameter_input->updateType(updated_type, true, true);
+        }
+        // Return pieces can be replaced independently because they do not own the input symbols that identify High vars.
+        if (prototype.return_type != original_prototype.return_type) {
+            ghidra::Datatype* updated_return_type = detail::resolve_provider_type(
+                state_->context, state_->architecture->types, prototype.return_type, state_->type_cache,
+                state_->description.pointer_size, &state_->type_declarations);
+            const std::vector<Storage> output_storage = detail::provider_storage_sequence(
+                prototype.return_storage, prototype.return_storage_pieces, "Prototype return storage");
+            // Return type replacement has no safe inferred ABI location, so require its unchanged storage explicitly.
+            if (output_storage.empty())
+                throw std::invalid_argument("A changed return type requires explicit unchanged return storage");
+            const ghidra::ParameterPieces native_output = detail::make_provider_storage(
+                state_->architecture.get(), updated_return_type, output_storage,
+                ghidra::ParameterPieces::typelock | ghidra::ParameterPieces::sizelock,
+                "Prototype return storage");
+            retained_prototype.setOutput(native_output);
+        }
+
+        // The completed graph has already passed full analysis, but source-type changes must flow through pointer
+        // arithmetic and memory operations again so struct offsets can become named member accesses in C output.
+        // Strip only implied casts synthesized by the previous C typing pass; provider-authored operations and their
+        // SSA identities remain intact, while the selected action group will rebuild casts for the updated types.
+        std::vector<ghidra::PcodeOp*> synthesized_casts;
+        for (auto operation = cached_graph.function_data->beginOpAlive();
+             operation != cached_graph.function_data->endOpAlive(); ++operation) {
+            ghidra::PcodeOp* candidate = *operation;
+            if (candidate->code() == ghidra::CPUI_CAST && candidate->getOut() != nullptr &&
+                candidate->getOut()->isImplied()) {
+                synthesized_casts.push_back(candidate);
+            }
+        }
+        for (ghidra::PcodeOp* synthesized_cast : synthesized_casts) {
+            ghidra::Varnode* cast_output = synthesized_cast->getOut();
+            if (cast_output == nullptr)
+                continue;
+            ghidra::Varnode* original_input = synthesized_cast->getIn(0);
+            // Rewire every use before destroying the implied output; opDestroy requires it to have no descendants.
+            std::vector<ghidra::PcodeOp*> consumers(cast_output->beginDescend(), cast_output->endDescend());
+            for (ghidra::PcodeOp* consumer : consumers) {
+                for (ghidra::int4 slot = 0; slot < consumer->numInput(); ++slot) {
+                    if (consumer->getIn(slot) == cast_output)
+                        cached_graph.function_data->opSetInput(consumer, original_input, slot);
+                }
+            }
+            cached_graph.function_data->opDestroy(synthesized_cast);
+        }
+
+        ghidra::ActionDatabase& action_database = state_->architecture->allacts;
+        // ActionDatabase stores its active root globally, so restore the caller's configured full-analysis action.
+        const std::string previous_action = action_database.getCurrentName();
+        telemetry::Span type_recovery_span{"decompiler.high_pcode.type_recovery", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "decompiler"};
+        type_recovery_span.attribute("recode.function.name", function.name.substr(0, 256));
+        type_recovery_span.attribute("recode.function.address_hex", detail::hex_offset(function.entry));
+        type_recovery_span.attribute("recode.decompiler.ir.input_stage", "high_pcode");
+        type_recovery_span.attribute("recode.decompiler.high_pcode.reused", true);
+        try {
+            ghidra::Action* type_recovery = action_database.setCurrent("high_pcode_typerecovery");
+            if (type_recovery == nullptr)
+                throw std::runtime_error("Native High-Pcode type-recovery action is unavailable");
+            type_recovery->reset(*cached_graph.function_data);
+            const ghidra::int4 changes = type_recovery->perform(*cached_graph.function_data);
+            action_database.setCurrent(previous_action);
+            type_recovery_span.attribute("recode.decompiler.action.change_count", static_cast<std::int64_t>(changes));
+            if (changes < 0)
+                throw std::runtime_error("Native High-Pcode type recovery stopped before completion");
+            type_recovery_span.attribute("recode.decompiler.synthesized_cast_count",
+                                         static_cast<std::int64_t>(synthesized_casts.size()));
+            type_recovery_span.result("ok");
+        } catch (...) {
+            action_database.setCurrent(previous_action);
+            type_recovery_span.fail("Cached High-Pcode type recovery failed");
+            throw;
+        }
+
         std::ostringstream c_output;
         // Emit provider declarations before the cached function so new typedefs and composites remain self-contained.
         for (auto declaration = state_->type_declarations.rbegin(); declaration != state_->type_declarations.rend();

@@ -2162,60 +2162,237 @@ TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
     }
 }
 
-/// Verifies a full analysis can seed a session-local High-Pcode cache for a type-only C re-render.
-/// The explicit parameter and return storage keep the ABI fixed while changing the parameter from signed to unsigned;
-/// the decode counter proves the second call uses the prior native graph instead of returning to provider P-Code.
+/// Verifies complex control flow, typed memory, globals, and a scripted direct callee survive cached C re-rendering.
+/// The root parameter changes from opaque void * to CacheWidget *, so complete C goldens show the structure declaration
+/// and typed signature with field expressions after reuse while provider-read and stage-span counts prove High-Pcode
+/// was not rebuilt.
 TEST(DecompilerFrontend, RedecompilesFromCachedHighPcodeAfterParameterTypeChange) {
     telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t entry = 0x5200;
-    AdvancedLowPcodeProgram program{entry};
-    advanced_return(program, advanced_reg(0x10, 4));
-    const std::vector<Instruction> instructions = program.finish();
-    const auto decoded_record_count = std::make_shared<std::size_t>(0);
+    constexpr std::uint64_t helper_entry = 0x5300;
+    constexpr std::uint64_t global_bias_address = 0x2200;
+    const auto r = advanced_reg;
+    const auto k = advanced_const;
 
+    AdvancedLowPcodeProgram root_program{entry};
+    const Storage object = r(0x80), iteration_limit = r(0x88, 4), seed = r(0x90, 4);
+    const Storage field_value = r(0x98, 4), field_mode = r(0xa0, 4), index = r(0xa8, 4);
+    const Storage accumulator = r(0xb0, 4), condition = r(0xb8, 1), call_argument = r(0xc0, 4);
+    const Storage value_address = advanced_unique(0x20, 8), mode_address = advanced_unique(0x28, 8);
+    const Storage selected_result = r(0xc8, 4);
+    root_program.label("entry");
+    root_program.add(low_pcode::COPY(object, r(0x10)));
+    root_program.add(low_pcode::COPY(iteration_limit, r(0x18, 4)));
+    root_program.add(low_pcode::LOAD(seed, k(global_bias_address), "data"));
+    root_program.add(low_pcode::INT_ADD(value_address, object, k(8, 8)));
+    root_program.add(low_pcode::LOAD(field_value, value_address, "data"));
+    root_program.add(low_pcode::INT_ADD(mode_address, object, k(4, 8)));
+    root_program.add(low_pcode::LOAD(field_mode, mode_address, "data"));
+    root_program.add(low_pcode::INT_ADD(accumulator, seed, field_value));
+    root_program.add(low_pcode::COPY(index, k(0, 4)));
+    root_program.label("loop_head");
+    root_program.add(low_pcode::INT_LESS(condition, index, iteration_limit));
+    root_program.cbranch("loop_body", condition);
+    root_program.branch("loop_done");
+    root_program.label("loop_body");
+    root_program.add(low_pcode::INT_NOTEQUAL(condition, field_mode, k(0, 4)));
+    root_program.cbranch("use_field", condition);
+    root_program.add(low_pcode::COPY(call_argument, index));
+    root_program.branch("call_helper");
+    root_program.label("use_field");
+    root_program.add(low_pcode::COPY(call_argument, field_value));
+    root_program.label("call_helper");
+    // Preserve the original object and iteration count in locals before assigning the helper's ABI argument registers.
+    root_program.add(low_pcode::COPY(r(0x10, 4), call_argument));
+    root_program.add(low_pcode::COPY(r(0x18, 4), accumulator));
+    root_program.add(advanced_effect(PcodeOpcode::call, {Storage{"program", helper_entry, 8}}));
+    root_program.add(low_pcode::COPY(accumulator, r(0, 4)));
+    root_program.add(low_pcode::INT_ADD(index, index, k(1, 4)));
+    root_program.branch("loop_head");
+    root_program.label("loop_done");
+    root_program.add(low_pcode::STORE(value_address, accumulator, "data"));
+    root_program.add(low_pcode::INT_LESS(condition, accumulator, seed));
+    root_program.cbranch("return_seed", condition);
+    root_program.add(low_pcode::COPY(selected_result, accumulator));
+    advanced_return(root_program, selected_result);
+    root_program.label("return_seed");
+    advanced_return(root_program, seed);
+
+    AdvancedLowPcodeProgram helper_program{helper_entry};
+    const Storage helper_argument = r(0x80, 4), helper_accumulator = r(0x88, 4);
+    const Storage helper_condition = r(0x90, 1), helper_result = r(0x98, 4);
+    helper_program.label("entry");
+    helper_program.add(low_pcode::COPY(helper_argument, r(0x10, 4)));
+    helper_program.add(low_pcode::COPY(helper_accumulator, r(0x18, 4)));
+    helper_program.add(low_pcode::INT_EQUAL(helper_condition, helper_argument, k(0, 4)));
+    helper_program.cbranch("return_accumulator", helper_condition);
+    helper_program.add(low_pcode::INT_ADD(helper_result, helper_accumulator, helper_argument));
+    helper_program.branch("return_result");
+    helper_program.label("return_accumulator");
+    helper_program.add(low_pcode::COPY(helper_result, helper_accumulator));
+    helper_program.label("return_result");
+    advanced_return(helper_program, helper_result);
+
+    std::vector<Instruction> instructions = root_program.finish();
+    const std::size_t root_instruction_count = instructions.size();
+    std::vector<Instruction> helper_instructions = helper_program.finish();
+    const std::size_t helper_instruction_count = helper_instructions.size();
+    instructions.insert(instructions.end(), std::make_move_iterator(helper_instructions.begin()),
+                        std::make_move_iterator(helper_instructions.end()));
+    const auto decoded_record_count = std::make_shared<std::size_t>(0);
+    const auto decoded_addresses = std::make_shared<std::vector<std::uint64_t>>();
+
+    TypeDescription widget;
+    widget.name = "CacheWidget";
+    widget.size = 12;
+    widget.declaration = "struct CacheWidget { uint32 reserved; uint32 mode; uint32 value; };";
+    widget.kind = TypeKind::structure;
+    widget.signed_value = false;
+    // Keep both accessed fields off the structure base so cached recovery renders direct member expressions.
+    widget.fields = {{"reserved", "uint32", 0}, {"mode", "uint32", 4}, {"value", "uint32", 8}};
+    auto types = advanced_common_types();
+    types.push_back(widget);
+    // The initial prototype knows the object is an address but intentionally has no structure layout information.
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("CacheWidget *", "CacheWidget"));
+    const PrototypeDescription helper_prototype = make_prototype(
+        "generic_lowpcode_cc", "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"value", "uint32", 0x10, 4}, {"accumulator", "uint32", 0x18, 4}}));
+    const SymbolDescription helper_symbol{helper_entry, "accumulate_if_nonzero", "", SymbolKind::function};
+    const SymbolDescription global_bias_symbol{global_bias_address, "global_bias", "", SymbolKind::data, 4,
+                                               "uint32", false, DisplayFormat::none, "data"};
     ProviderContext providers = advanced_metadata(
-        entry, "int32", Storage{"registers", 0, 4}, advanced_parameters({{"value", "int32", 0x10, 4}}),
-        {integer_type("int32", 4, true), integer_type("uint32", 4, false)});
-    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>(instructions.size(), 0));
-    /// Supplies the original scripted instruction and increments a counter that distinguishes reuse from a full pass.
-    /// @param address Code address requested by the native flow walker.
-    /// @return The recorded instruction or a provider error when the address is outside this test function.
-    /// Each invocation increments the shared provider-read counter used by the cache-hit assertions below.
+        entry, "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"item", "void *", 0x10, 8}, {"iterations", "uint32", 0x18, 4}}),
+        std::move(types), {{helper_entry, helper_prototype}}, {helper_symbol, global_bias_symbol});
+    providers.functions = std::make_shared<FunctionTableProvider>(std::vector<FunctionDescription>{
+        FunctionDescription{"accumulate_if_nonzero", helper_entry, helper_entry + helper_instruction_count}});
+    providers.memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>(0x4000));
+    /// Supplies root and helper instructions from a single address-keyed provider and records every decode request.
+    /// @param address Synthetic instruction address requested for one of the declared function bodies.
+    /// @return Matching scripted instruction or a provider error for an undeclared address.
+    /// Each successful lookup records its address so the test can prove the helper body was supplied and reused.
     providers.pcode = std::make_shared<CallbackPcodeProvider>(
-        [instructions, decoded_record_count](std::uint64_t address)
+        [instructions, decoded_record_count, decoded_addresses](std::uint64_t address)
             -> std::expected<Instruction, ProviderError> {
             ++*decoded_record_count;
+            decoded_addresses->push_back(address);
             const auto found = std::ranges::find(instructions, address, &Instruction::address);
-            // Keep a missing provider address visible as a test failure instead of returning a fabricated instruction.
+            // A missing address means a bad control-flow target or undeclared child body, so do not invent an instruction.
             if (found == instructions.end())
                 return std::unexpected(ProviderError{"CachedHighPcodeTest has no instruction at the requested address"});
             return *found;
         });
     Decompiler decompiler(advanced_low_pcode_architecture(), std::move(providers));
-    const FunctionDescription function{"cached_typed_identity", entry, entry + instructions.size()};
+    const FunctionDescription function{"cached_widget_update", entry, entry + root_instruction_count};
 
     const DecompilationResult full_result = decompiler.decompile(function);
 
     ASSERT_NE(full_result.high_pcode_cache, nullptr);
     ASSERT_FALSE(full_result.high_pcode.empty());
     EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
+    EXPECT_EQ(full_result.raw_instructions.size(), root_instruction_count);
+    EXPECT_NE(std::ranges::find(*decoded_addresses, helper_entry), decoded_addresses->end());
+    EXPECT_NE(std::ranges::find(*decoded_addresses, entry), decoded_addresses->end());
     const std::size_t provider_reads_after_full_analysis = *decoded_record_count;
+    const std::size_t raw_flow_span_count_after_full_analysis = std::ranges::count(
+        spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name);
+    const std::size_t action_span_count_after_full_analysis = std::ranges::count(
+        spans.spans(), "decompiler.native_action_pipeline", &telemetry::CapturedSpanRecord::name);
     EXPECT_GT(provider_reads_after_full_analysis, 0U);
-    EXPECT_NE(full_result.c_source.find("int32"), std::string::npos);
+    EXPECT_EQ(raw_flow_span_count_after_full_analysis, 2U);
+    EXPECT_EQ(action_span_count_after_full_analysis, 1U);
 
     const PrototypeDescription updated_prototype = make_prototype(
-        "generic_lowpcode_cc", "int32", Storage{"registers", 0, 4},
-        advanced_parameters({{"value", "uint32", 0x10, 4}}));
+        "generic_lowpcode_cc", "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"item", "CacheWidget *", 0x10, 8}, {"iterations", "uint32", 0x18, 4}}));
     const std::string redecompiled_c =
         decompiler.redecompile_from_high_pcode(function, *full_result.high_pcode_cache, updated_prototype);
 
     EXPECT_EQ(*decoded_record_count, provider_reads_after_full_analysis);
     EXPECT_EQ(full_result.high_pcode_cache->high_pcode(), full_result.high_pcode);
     EXPECT_NE(full_result.c_source, redecompiled_c);
-    EXPECT_NE(redecompiled_c.find("uint32"), std::string::npos);
-    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name), 1);
+    // The initial render has no structure type for item, while the cached render adopts the new composite pointer.
+    EXPECT_NE(full_result.c_source.find("cached_widget_update(void * item"), std::string::npos);
+    EXPECT_NE(redecompiled_c.find("cached_widget_update(CacheWidget * item"), std::string::npos);
+    EXPECT_NE(redecompiled_c.find("item->value"), std::string::npos);
+    EXPECT_NE(redecompiled_c.find("item->mode"), std::string::npos);
+    // Exact goldens protect declarations, fields/globals, loop/branch layout, call arguments, and returns in both passes.
+    // Encode the printer's two-space blank line explicitly so the source file itself has no trailing whitespace.
+    const std::string expected_full_c = R"golden(
+uint32 generic_lowpcode_cc cached_widget_update(void * item,uint32 iterations)
+
+{
+  uint4 uVar1;
+  uint4 uVar2;
+  int4 iVar3;
+  uint4 uVar4;
+  uint32 accumulator;
+  uint32 value;
+)golden"
+        "  \n"
+        R"golden(  uVar2 = *(uint4 *)((int8)item + 8);
+  iVar3 = *(int4 *)((int8)item + 4);
+  accumulator = global_bias + uVar2;
+  uVar1 = global_bias;
+  for (uVar4 = 0; uVar4 < iterations; uVar4 = uVar4 + 1) {
+    if (iVar3 == 0) {
+      value = uVar4;
+    }
+    else {
+      value = uVar2;
+    }
+    accumulator = accumulate_if_nonzero(value,accumulator);
+  }
+  *(uint4 *)((int8)item + 8) = accumulator;
+  if (accumulator < uVar1) {
+    return uVar1;
+  }
+  return accumulator;
+}
+)golden";
+    const std::string expected_recompiled_c = R"golden(struct CacheWidget { uint32 reserved; uint32 mode; uint32 value; };
+
+uint32 generic_lowpcode_cc cached_widget_update(CacheWidget * item,uint32 iterations)
+
+{
+  uint4 uVar1;
+  uint4 uVar2;
+  int4 iVar3;
+  uint4 uVar4;
+  uint32 accumulator;
+  uint32 value;
+)golden"
+        "  \n"
+        R"golden(  uVar2 = item->value;
+  iVar3 = item->mode;
+  accumulator = global_bias + uVar2;
+  uVar1 = global_bias;
+  for (uVar4 = 0; uVar4 < iterations; uVar4 = uVar4 + 1) {
+    if (iVar3 == 0) {
+      value = uVar4;
+    }
+    else {
+      value = uVar2;
+    }
+    accumulator = accumulate_if_nonzero(value,accumulator);
+  }
+  item->value = accumulator;
+  if (accumulator < uVar1) {
+    return uVar1;
+  }
+  return accumulator;
+}
+)golden";
+    EXPECT_EQ(full_result.c_source, expected_full_c);
+    EXPECT_EQ(redecompiled_c, expected_recompiled_c);
+    EXPECT_EQ(decoded_addresses->size(), provider_reads_after_full_analysis);
+    EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.flow.raw_pcode", &telemetry::CapturedSpanRecord::name),
+              raw_flow_span_count_after_full_analysis);
     EXPECT_EQ(std::ranges::count(spans.spans(), "decompiler.native_action_pipeline",
-                                 &telemetry::CapturedSpanRecord::name), 1);
+                                 &telemetry::CapturedSpanRecord::name),
+              action_span_count_after_full_analysis);
     const auto reuse_span =
         std::ranges::find(spans.spans(), "decompiler.high_pcode.reuse", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(reuse_span, spans.spans().end());
@@ -2231,6 +2408,15 @@ TEST(DecompilerFrontend, RedecompilesFromCachedHighPcodeAfterParameterTypeChange
     EXPECT_TRUE(std::ranges::any_of(reuse_span->attributes, [](const telemetry::Field& field) {
         return field.key == "recode.decompiler.high_pcode.cache_hit" &&
                std::get_if<bool>(&field.value) != nullptr && std::get<bool>(field.value);
+    }));
+    // Confirms cached type recovery removed stale source casts and ran as its own bounded phase.
+    const auto type_recovery_span = std::ranges::find(spans.spans(), "decompiler.high_pcode.type_recovery",
+                                                       &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(type_recovery_span, spans.spans().end());
+    EXPECT_EQ(type_recovery_span->outcome, "ok");
+    EXPECT_TRUE(std::ranges::any_of(type_recovery_span->attributes, [](const telemetry::Field& field) {
+        const auto* cast_count = std::get_if<std::int64_t>(&field.value);
+        return field.key == "recode.decompiler.synthesized_cast_count" && cast_count != nullptr && *cast_count > 0;
     }));
 }
 

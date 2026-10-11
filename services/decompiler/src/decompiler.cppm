@@ -1024,14 +1024,15 @@ public:
     ///
     /// The cache must come from an earlier successful `decompile` call on this same object. The new prototype must
     /// preserve the calling convention, storage, parameter names, and other ABI-affecting fields; changed types must
-    /// keep their original width and use explicit storage so this path can safely skip flow and action analysis.
+    /// keep their original width and use explicit storage. This path skips decoding, flow, and the full action
+    /// pipeline, but reruns native type recovery and cast insertion against the retained High-Pcode graph.
     /// The cached native prototype is updated in place and this call mutates the owning decompiler's printer state.
     /// @param function Same function identity, bounds, and flow constraints used to produce `cache`.
     /// @param cache Session-bound High P-Code and native graph handle returned by an earlier full decompilation.
     /// @param prototype Updated provider prototype whose type changes are restricted to the existing ABI layout.
     /// @return Newly rendered C source using the cached native IR and updated prototype types.
     /// @throws std::invalid_argument if the cache is foreign, expired, mismatched, or the prototype changes ABI layout.
-    /// @throws std::runtime_error if native type application or C rendering fails.
+    /// @throws std::runtime_error if cached type recovery, cast insertion, or C rendering fails.
     [[nodiscard]] std::string redecompile_from_high_pcode(const FunctionDescription& function,
                                                           const HighPcodeCache& cache,
                                                           const PrototypeDescription& prototype) const;
