@@ -3326,16 +3326,14 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
     }
 
     // Re-generate the representative member reports through the public RPC selector so tests compare persisted,
-    // canonical prototypes rather than only the temporary analyzer context.
+    // canonical prototypes rather than only the temporary analyzer context. Function identifiers stay unqualified;
+    // PDB namespaces remain explicit in report metadata and receiver types.
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view, std::string_view>, 3>
         member_signature_expectations{{
-            {"0x140001070", "demangle_fixture::Calculator::add", "Calculator",
-             "int4 __thiscall demangle_fixture::Calculator::add(demangle_fixture::Calculator* this, int4 param_1, "
-             "int4 param_2)"},
-            {"0x140001E90", "engine::Asset::Asset", "Asset",
-             "engine::Asset* __thiscall engine::Asset::Asset(engine::Asset* this, uint4 param_1)"},
-            {"0x140002090", "engine::Entity::kind", "Entity",
-             "int1* __thiscall engine::Entity::kind(engine::Entity* this)"},
+            {"0x140001070", "add", "Calculator",
+             "int4 __thiscall add(demangle_fixture::Calculator* this, int4 param_1, int4 param_2)"},
+            {"0x140001E90", "Asset", "Asset", "engine::Asset* __thiscall Asset(engine::Asset* this, uint4 param_1)"},
+            {"0x140002090", "kind", "Entity", "int1* __thiscall kind(engine::Entity* this)"},
         }};
     JsonValue::Array member_function_ids;
     for (const auto& [address, expected_name, receiver_type, expected_signature] : member_signature_expectations) {
@@ -3380,7 +3378,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationWritesAllOracleSty
         else if (address == "0x140001E90")
             EXPECT_NE(c_body.find("return this;"), std::string_view::npos) << markdown;
         else
-            EXPECT_NE(c_body.find("return (int1*)"), std::string_view::npos) << markdown;
+            // The literal-string recovery should render the entity name directly instead of an integer pointer cast.
+            EXPECT_NE(c_body.find("return \"Entity\";"), std::string_view::npos) << markdown;
     }
 
     // The imported PDB prototype now identifies update_entity's second parameter, allowing the indirect virtual
