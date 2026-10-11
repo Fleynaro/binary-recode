@@ -2043,6 +2043,12 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
                 if (high != nullptr) {
                     if (ghidra::Symbol* symbol = high->getSymbol(); symbol != nullptr) {
                         snapshot.high_variable_name = symbol->getName();
+                        if (const ghidra::SymbolEntry* selected_entry = high->getSymbolEntry();
+                            selected_entry != nullptr && !selected_entry->isDynamic()) {
+                            const ghidra::Address& first_use = selected_entry->getFirstUseAddress();
+                            if (!first_use.isInvalid())
+                                snapshot.symbol_first_use_address = first_use.getOffset();
+                        }
                         std::vector<std::string> symbol_entry_identities;
                         symbol_entry_identities.reserve(static_cast<std::size_t>(symbol->numEntries()));
                         // A HighSymbol may cover several storage ranges, so sort and length-prefix every entry to
@@ -5782,9 +5788,17 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     }
 
     if (state_->context.variables) {
+        telemetry::Span variable_provider_span{"decompiler.local_variable.provider", telemetry::current_operation_id(),
+                                               telemetry::SpanKind::internal, "decompiler"};
+        variable_provider_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
+        std::uint64_t described_variable_count{};
+        std::uint64_t scope_bound_variable_count{};
+        std::uint64_t recommendation_variable_count{};
         for (const VariableDescription& variable : state_->context.variables->variables_at(function.entry)) {
+            ++described_variable_count;
             ghidra::AddrSpace* variable_space = state_->architecture->getSpaceByName(variable.storage.space.name());
             if (variable_space == nullptr) {
+                variable_provider_span.fail("A selected local references an unknown storage space");
                 throw std::runtime_error("Variable references an unknown storage space: " +
                                          variable.storage.space.name());
             }
@@ -5792,11 +5806,41 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             ghidra::Datatype* variable_type = detail::resolve_provider_type(
                 state_->context, state_->architecture->types, variable.type_name, state_->type_cache,
                 state_->description.pointer_size, &state_->type_declarations);
-            data->getScopeLocal()->addTypeRecommendation(variable_address, variable_type);
-            data->getScopeLocal()->addNameRecommendation(variable_address, entry, variable_type->getSize(),
-                                                         variable.name);
+            if (variable.first_use_address) {
+                // A mapped HighSymbol needs its storage and first-use scope installed before type recovery; an
+                // address-only recommendation can otherwise land on a different value reusing the same register.
+                const ghidra::Address usepoint(code_space, *variable.first_use_address);
+                ghidra::MapEntry* mapping =
+                    data->getScopeLocal()->addSymbol(variable.name, variable_type, variable_address, usepoint);
+                ghidra::Symbol* provider_symbol = mapping->getSymbol();
+                provider_symbol->setProviderInfo(variable.name, variable_type, variable.identity);
+                provider_symbol->setIsolated(variable.isolated);
+                ++scope_bound_variable_count;
+            } else {
+                // Legacy providers without a mapped scope still use native input recommendations.
+                data->getScopeLocal()->addTypeRecommendation(variable_address, variable_type);
+                data->getScopeLocal()->addNameRecommendation(variable_address, entry, variable_type->getSize(),
+                                                             variable.name);
+                ++recommendation_variable_count;
+            }
         }
         data->getScopeLocal()->applyTypeRecommendations();
+        variable_provider_span.attribute("recode.decompiler.local_variable.description_count",
+                                         static_cast<std::int64_t>(described_variable_count));
+        variable_provider_span.attribute("recode.decompiler.local_variable.scope_bound_count",
+                                         static_cast<std::int64_t>(scope_bound_variable_count));
+        variable_provider_span.attribute("recode.decompiler.local_variable.recommendation_count",
+                                         static_cast<std::int64_t>(recommendation_variable_count));
+        variable_provider_span.result(described_variable_count == 0U ? "no_variables" : "applied");
+        telemetry::log(telemetry::Severity::debug, "decompiler", "Local variable provider metadata was installed",
+                       std::array{telemetry::Field{"recode.function.address",
+                                                   static_cast<std::int64_t>(function.entry)},
+                                  telemetry::Field{"recode.decompiler.local_variable.description_count",
+                                                   static_cast<std::int64_t>(described_variable_count)},
+                                  telemetry::Field{"recode.decompiler.local_variable.scope_bound_count",
+                                                   static_cast<std::int64_t>(scope_bound_variable_count)},
+                                  telemetry::Field{"recode.decompiler.local_variable.recommendation_count",
+                                                   static_cast<std::int64_t>(recommendation_variable_count)}});
     }
 
     {
@@ -6100,8 +6144,19 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             ghidra::Datatype* variable_type = detail::resolve_provider_type(
                 state_->context, state_->architecture->types, variable.type_name, state_->type_cache,
                 state_->description.pointer_size, &state_->type_declarations);
-            if (ghidra::MapEntry* map = data->getScopeLocal()->findOverlap(
-                    ghidra::Address(variable_space, variable.storage.offset), variable_type->getSize())) {
+            const ghidra::Address variable_address(variable_space, variable.storage.offset);
+            ghidra::MapEntry* map = nullptr;
+            if (variable.first_use_address) {
+                // Restrict post-analysis confirmation to the exact mapped scope instead of another value at this offset.
+                const ghidra::Address usepoint(code_space, *variable.first_use_address);
+                map = data->getScopeLocal()->findSymbolBefore(variable_address, usepoint);
+                if (map != nullptr &&
+                    (map->getAddr() != variable_address || map->getFirstUseAddress() != usepoint))
+                    map = nullptr;
+            } else {
+                map = data->getScopeLocal()->findOverlap(variable_address, variable_type->getSize());
+            }
+            if (map != nullptr) {
                 map->getSymbol()->setProviderInfo(variable.name, variable_type, variable.identity);
                 map->getSymbol()->setIsolated(variable.isolated);
             }

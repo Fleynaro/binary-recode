@@ -223,8 +223,8 @@ public:
                 throw RpcError{-32602, "Unknown function parameter: " + id};
             }
             if (target_kind == "local") {
-                // Locals are presentation-only edits until the native decompiler exposes a writable symbol database;
-                // keep their type keyed by the storage identity so regeneration cannot silently drop the selection.
+                // Local edits remain session-scoped; type bindings also carry mapped storage and first-use scope into
+                // native analysis so the selected type affects expression recovery, not just the declaration text.
                 telemetry::Span span{"source.local_symbol.type", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
                 span.attribute("recode.symbol.kind", std::string{"local"});
@@ -280,6 +280,15 @@ public:
                                 storage_value->at("space").string(), offset,
                                 static_cast<std::uint32_t>(std::max<std::uint64_t>(
                                     static_cast<std::uint64_t>(source_size), type->size)));
+                            if (const JsonValue* first_use_value = storage_value->find("firstUseAddress");
+                                first_use_value != nullptr && first_use_value->is_string()) {
+                                const std::string& first_use_text = first_use_value->string();
+                                std::size_t first_use_characters{};
+                                const auto first_use = std::stoull(first_use_text, &first_use_characters, 0);
+                                if (first_use_characters != first_use_text.size())
+                                    throw std::invalid_argument("mapped local first-use address is malformed");
+                                binding.first_use_address = first_use;
+                            }
                             binding.source = "generated-source-local-type";
                             binding.isolated = true;
                             native_binding = std::move(binding);

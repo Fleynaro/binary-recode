@@ -206,6 +206,8 @@ public:
                              .object();
             if (!varnode.high_variable_name.empty())
                 value.emplace("highVariable", varnode.high_variable_name);
+            if (varnode.symbol_first_use_address)
+                value.emplace("firstUseAddress", address_string(*varnode.symbol_first_use_address));
             if (symbol_id) {
                 // Keep the native storage provenance tied to the exact source symbol token so DAP can
                 // map image RAM, register, and stack locations without treating C names as registers.

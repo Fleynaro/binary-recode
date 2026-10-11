@@ -562,6 +562,45 @@ TEST(DecompilerLowPcode, CastsWideTypedStackLocalAtNarrowReturn) {
     return low_pcode::operation(opcode, std::nullopt, inputs);
 }
 
+/// Verifies a selected wide type still drives a cast when the native value occupies a narrow return register.
+/// The helper returns `int32`, while the caller's mapped four-byte return value is named `lol` and selected as
+/// `uint64_t`. The output must assign to the scalar local, then narrow it explicitly at return without inventing a field;
+/// the provider span must confirm that the storage and first-use scoped symbol mapping was installed.
+TEST(DecompilerLowPcode, CastsWideTypedRegisterLocalAtNarrowReturn) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4070;
+    constexpr std::uint64_t callee_entry = 0x4080;
+    AdvancedLowPcodeProgram program{entry};
+    // The callee's 32-bit return is written to the same register-backed storage selected for the local.
+    program.add(advanced_operation(PcodeOpcode::call, Storage{"registers", 0, 4},
+                                   {Storage{"program", callee_entry, 8}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto callee = make_prototype("generic_lowpcode_cc", "int32", Storage{"registers", 0, 4}, {});
+    const std::vector<SymbolDescription> symbols{
+        SymbolDescription{callee_entry, "update_entity", "", SymbolKind::function}};
+    auto local = variable("lol", "uint64_t", Storage{"registers", 0, 4});
+    local.first_use_address = entry;
+    auto providers = advanced_metadata(
+        entry, "int32", Storage{"registers", 0, 4}, {}, advanced_common_types(), {{callee_entry, callee}}, symbols,
+        {{entry, {std::move(local)}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "update_entity_pointer", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeWideTypedRegisterLocalNarrowReturn", "update_entity_pointer",
+                                     "A selected uint64 register local narrows explicitly at an int32 function return.",
+                                     {"uint64_t lol;", "lol = update_entity();", "return (int32)lol;"});
+    expect_excludes(run->result.c_source, "lol._0_4_");
+    const auto local_provider_span =
+        std::ranges::find(spans.spans(), "decompiler.local_variable.provider", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(local_provider_span, spans.spans().end());
+    const auto scoped_mapping_count = std::ranges::find(
+        local_provider_span->attributes, "recode.decompiler.local_variable.scope_bound_count", &telemetry::Field::key);
+    ASSERT_NE(scoped_mapping_count, local_provider_span->attributes.end());
+    const auto* scoped_mapping_count_value = std::get_if<std::int64_t>(&scoped_mapping_count->value);
+    ASSERT_NE(scoped_mapping_count_value, nullptr);
+    EXPECT_EQ(*scoped_mapping_count_value, 1);
+}
+
 /// Verifies that typed parameters and a mixed arithmetic Low P-Code stream pass directly to native analysis.
 /// The provider supplies COPY, arithmetic, comparison, extension, and return operations as one source record,
 /// while the metadata binds its inputs and result to named C types and ABI register locations. Reaching complete

@@ -30,6 +30,8 @@ struct VariableDescription {
     std::string source;
     /// Whether this variable is isolated from other recovered storage.
     bool isolated{};
+    /// First native use address for mapped locals; it scopes edits that share register or stack storage.
+    std::optional<std::uint64_t> first_use_address;
 };
 
 } // namespace recode::core

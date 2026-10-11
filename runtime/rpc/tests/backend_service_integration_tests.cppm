@@ -6036,6 +6036,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
     EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
         << final_source.at("source").string();
+    EXPECT_NE(final_source.at("source").string().find("(int4)resultCode"), std::string::npos)
+        << "The selected uint64 local must be narrowed explicitly at the function's int4 return:\n"
+        << final_source.at("source").string();
     const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
     const auto resolved_local = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&

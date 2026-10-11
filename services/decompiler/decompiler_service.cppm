@@ -1143,7 +1143,7 @@ public:
             variables_.push_back(recode::decompiler::VariableDescription{
                 variable.name, variable.type.value(),
                 recode::decompiler::Storage{storage.space.name(), storage.offset, storage.size},
-                stable_identity(variable.id.value()), variable.isolated});
+                    stable_identity(variable.id.value()), variable.isolated, variable.first_use_address});
         }
     }
 
@@ -2718,6 +2718,7 @@ public:
                         varnode.clang_node_ids,
                         varnode.referenced_operation,
                         varnode.stable_symbol_identity,
+                        varnode.symbol_first_use_address,
                     });
                 }
                 for (const auto& operation : result.pcode_provenance) {

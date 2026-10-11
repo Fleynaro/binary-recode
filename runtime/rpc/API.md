@@ -242,6 +242,8 @@ The same `values` rows may include `registerName` for register-space values. Whe
 
 The `highPcode/get` response also carries optional `highControlFlowBlocks` and `highControlFlowEdges` for clients that need the transformed native CFG. Each operation may include `parentBlock`; `MULTIEQUAL` operations include ordered `phiInputs` with the predecessor block and paired outgoing/incoming slot ordinals when available. An edge may include `conditionState`, the numeric DFG-local `branchConditionValue`, `nativeTrueEdge`, and the raw native Boolean-flip/fall-through flags. A CBRANCH terminator can be absent from the alive High P-Code operation list after optimization, so clients should use the edge's value ID and not require a serialized CBRANCH operation. These identities belong to the High CFG used by SSA and must not be inferred from the separately decoded `cfg/get` result. Older backends may omit these optional fields.
 
+Addressable `highPcode/get` values may also include `firstUseAddress`, the canonical address string for the mapped HighSymbol's first-use scope. It accompanies `symbolId`, `symbolName`, and `displayType` when the native value is tied to a mapped local. Clients that create a local type binding should preserve this scope alongside storage so locals that reuse one register remain distinct. Dynamic locals continue to use their PC-plus-DynamicHash identity and do not expose this mapped-storage field.
+
 `FunctionMetadata.prototype` is present when the native or decompiled declaration
 can be recovered. The prototype shape contains `returnTypeId`, `returnTypeName`,
 ordered `parameters` (`id`, `name`, `typeId`, `displayType`, `ordinal`,

@@ -70,6 +70,8 @@ struct DecompilationVarnodeProvenance {
     std::optional<std::uint64_t> referenced_operation;
     /// Stable HighSymbol storage identity: mapped storage with first use, or dynamic PC plus DynamicHash.
     std::string stable_symbol_identity;
+    /// First native use address of the selected mapped HighSymbol, when one is available.
+    std::optional<std::uint64_t> symbol_first_use_address;
 };
 
 /// Provides a direct reverse relation from one machine instruction to native

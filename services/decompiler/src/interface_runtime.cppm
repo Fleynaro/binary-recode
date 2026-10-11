@@ -29445,6 +29445,17 @@ void PrintC::pushPartialSymbol(const Symbol* sym, int4 off, int4 sz, const Varno
 
     Datatype* ct = sym->getType();
 
+    // A narrower definition of a selected scalar local is a C assignment to that object. Rendering it as an artificial
+    // byte-range member would produce invalid source such as `value._0_4_` for an integer local.
+    // pushSymbolDetail uses slot -1 for the LHS and a non-negative operand ordinal for reads.
+    const bool is_definition = slot < 0;
+    const type_metatype metatype = ct->getMetatype();
+    if (is_definition && off == 0 && sz > 0 && sz < ct->getSize() &&
+        (metatype == TYPE_INT || metatype == TYPE_UINT || metatype == TYPE_UNKNOWN)) {
+        pushSymbol(sym, vn, op);
+        return;
+    }
+
     while (ct != (Datatype*)0) {
         if (off == 0) {
             if (sz == 0 || (sz == ct->getSize() && (!ct->needsResolution() || ct->getMetatype() == TYPE_PTR)))
