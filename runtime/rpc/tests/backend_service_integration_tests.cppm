@@ -2883,8 +2883,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
-/// Verifies language-declared Sleigh operations retain readable names in PDB-backed function reports.
-TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesNamedLockUserOperations) {
+/// Verifies named PDB arrays and language-declared Sleigh operations survive native function-report generation.
+TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAndLockUserOperations) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
         ("recode-runtime-rpc-pdb-lock-userops-" +
@@ -2918,6 +2918,25 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesNamedLockUserOperation
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
 
+    // Confirm the portable PDB installed each array at the oracle's preferred-image address before testing decompilation.
+    const std::array expected_arrays{
+        std::pair<std::string_view, std::string_view>{"function_pointers", "0x14001A000"},
+        std::pair<std::string_view, std::string_view>{"module_handles", "0x140017D80"},
+        std::pair<std::string_view, std::string_view>{"module_names", "0x14000CC90"},
+        std::pair<std::string_view, std::string_view>{"function_pointers", "0x140017F48"},
+        std::pair<std::string_view, std::string_view>{"module_handles", "0x140017F30"},
+        std::pair<std::string_view, std::string_view>{"module_names", "0x140010EB0"},
+    };
+    for (const auto& [name, address] : expected_arrays) {
+        const auto global_results = pdb_service.handle(
+            "search/global", object({{"query", std::string{name}}, {"filter", "globals"},
+                                     {"requestId", "pdb-global-" + std::string{name}}}));
+        const auto global = std::ranges::find_if(global_results.at("results").array(), [&](const JsonValue& row) {
+            return row.at("name").string() == name && row.at("navigation").at("address").string() == address;
+        });
+        ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
+    }
+
     const auto image = pdb_service.handle("workspace/load", object({}));
     const auto preferred_base = std::stoull(image.at("image").at("preferredImageBase").string(), nullptr, 0);
 
@@ -2944,12 +2963,24 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesNamedLockUserOperation
     };
 
     const std::string cached_export_c = generated_c_at_rva(0x3A7CU);
+    EXPECT_NE(cached_export_c.find("function_pointers["), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("module_handles["), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("module_names["), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("0x14001a000"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("0x140017d80"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("0x14000cc90"), std::string::npos) << cached_export_c;
     EXPECT_NE(cached_export_c.find("LOCK();"), std::string::npos) << cached_export_c;
     EXPECT_NE(cached_export_c.find("UNLOCK();"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("userop_17"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("userop_18"), std::string::npos) << cached_export_c;
 
     const std::string function_lookup_c = generated_c_at_rva(0x88CCU);
+    EXPECT_NE(function_lookup_c.find("function_pointers["), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("module_handles["), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("module_names["), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("0x140017f48"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("0x140017f30"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("0x140010eb0"), std::string::npos) << function_lookup_c;
     EXPECT_NE(function_lookup_c.find("LOCK();"), std::string::npos) << function_lookup_c;
     EXPECT_NE(function_lookup_c.find("UNLOCK();"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("userop_17"), std::string::npos) << function_lookup_c;

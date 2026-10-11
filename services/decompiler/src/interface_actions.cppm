@@ -28268,11 +28268,15 @@ MapEntry* ActionConstantPtr::isPointer(AddrSpace* spc, Varnode* vn, PcodeOp* op,
 
     if (rampoint.isInvalid())
         return (MapEntry*)0;
-    if (!rampoint.highPtrPossible(1))
-        return (MapEntry*)0;
     // Since we are looking for a global address
     // Assume it is address tied and use empty usepoint
     MapEntry* entry = data.getScopeLocal()->getParent()->queryContainer(rampoint, 1, Address());
+    // A typed array symbol is authoritative even in ranges conservatively marked as containing no high pointers;
+    // retain that mask for untyped addresses, interior non-string hits, and non-array symbols.
+    if (!rampoint.highPtrPossible(1) &&
+        (entry == nullptr || entry->getAddr() != rampoint ||
+         entry->getSymbol()->getType()->getMetatype() != TYPE_ARRAY))
+        return (MapEntry*)0;
     if (entry != (MapEntry*)0) {
         Datatype* ptrType = entry->getSymbol()->getType();
         if (ptrType->getMetatype() == TYPE_ARRAY) {

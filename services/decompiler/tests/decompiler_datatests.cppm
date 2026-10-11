@@ -1643,6 +1643,68 @@ TEST(DecompilerDatatests, PortedDataSymbolMetadata) {
     expect_contains(result.c_source, "readonly_value");
 }
 
+/// Verifies an indexed access whose base combines a constant image base with a static RVA resolves through a named
+/// array symbol. This is the addressing shape emitted by PE code that loads a global table through a saved image base.
+TEST(DecompilerDatatests, IndexedGlobalAccessResolvesAfterConstantImageBaseAddition) {
+    constexpr std::uint64_t entry = 0x140008800U;
+    constexpr std::uint64_t table_address = 0x140017F48U;
+    constexpr std::string_view direct_code = "49bf487f014001000000498b07c3";
+    const std::string code = "49bf0000004001000000498b84cf487f0100c3";
+
+    TypeDescription element = integer_type("uint8", 8U, false);
+    TypeDescription table = array_type("FunctionPointerTable", "uint8", 5U, 8U);
+    SymbolDescription table_symbol;
+    table_symbol.address = table_address;
+    table_symbol.name = "function_pointers";
+    table_symbol.kind = SymbolKind::data;
+    table_symbol.size = 40U;
+    table_symbol.type_name = table.name;
+    table_symbol.identity = 0x9120U;
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "uint8", Storage{"register", 0U, 8U},
+                       {PrototypeParameterDescription{"index", "uint8", Storage{"register", 8U, 8U}}});
+    const std::vector<TypeDescription> types{element, table};
+    const std::vector<std::pair<std::uint64_t, std::string>> table_chunks{
+        {table_address, std::string(80U, '0')},
+    };
+
+    const std::uint64_t direct_entry = entry + 0x100U;
+    const ProviderContext direct_metadata = make_metadata(
+        {{direct_entry, "direct_array_lookup", ""}, table_symbol}, types, {{direct_entry, prototype}});
+    const DecompilationResult direct_result = decompile_embedded_chunks(
+        direct_entry, {{direct_entry, std::string{direct_code}}, table_chunks.front()}, direct_code.size() / 2U,
+        "direct_array_lookup", direct_metadata);
+    expect_complete_analysis(direct_result);
+    EXPECT_NE(direct_result.c_source.find("function_pointers"), std::string::npos)
+        << "High P-code:\n" << direct_result.high_pcode << "C source:\n" << direct_result.c_source;
+
+    // A pointer-sized immediate used as the scaled-index base should become the same named array expression;
+    // this control separates dynamic indexing from image-base-plus-RVA constant folding below.
+    constexpr std::uint64_t direct_indexed_entry = entry + 0x200U;
+    constexpr std::string_view direct_indexed_code = "49bf487f014001000000498b04cfc3";
+    const ProviderContext direct_indexed_metadata = make_metadata(
+        {{direct_indexed_entry, "direct_dynamic_array_lookup", ""}, table_symbol}, types,
+        {{direct_indexed_entry, prototype}});
+    const DecompilationResult direct_indexed_result = decompile_embedded_chunks(
+        direct_indexed_entry,
+        {{direct_indexed_entry, std::string{direct_indexed_code}}, table_chunks.front()},
+        direct_indexed_code.size() / 2U, "direct_dynamic_array_lookup", direct_indexed_metadata);
+    expect_complete_analysis(direct_indexed_result);
+    EXPECT_NE(direct_indexed_result.c_source.find("function_pointers[index]"), std::string::npos)
+        << "High P-code:\n" << direct_indexed_result.high_pcode << "C source:\n" << direct_indexed_result.c_source;
+
+    const ProviderContext metadata = make_metadata(
+        {{entry, "dynamic_array_lookup", ""}, table_symbol}, types, {{entry, prototype}});
+
+    const DecompilationResult result = decompile_embedded_chunks(
+        entry, {{entry, code}, table_chunks.front()}, code.size() / 2U, "dynamic_array_lookup", metadata);
+
+    expect_complete_analysis(result);
+    EXPECT_NE(result.c_source.find("function_pointers[index]"), std::string::npos)
+        << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
+    EXPECT_EQ(result.c_source.find("0x140017f48"), std::string::npos) << result.c_source;
+}
+
 /// Keeps a named global usable when its provider type width conflicts with the declared storage extent.
 TEST(DecompilerDatatests, NamedGlobalSurvivesInconsistentProviderTypeWidth) {
     constexpr std::uint64_t entry = 0x40e850U;
