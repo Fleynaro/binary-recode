@@ -723,8 +723,8 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
 
     core::DecodedInstruction jump;
     jump.address = call_site;
-    jump.mnemonic = "JMP";
-    jump.flow.kind = core::FlowKind::indirect_branch;
+    // Durable listing snapshots can omit both fields even though provider decoding still yields exact BRANCHIND.
+    jump.flow.kind = core::FlowKind::none;
     jump.pcode.push_back(core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt,
                                        {core::StorageLocation{"ram", iat_slot, 8U}}});
 
@@ -747,9 +747,17 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
     non_import.source = core::SymbolSource::analysis;
     EXPECT_TRUE(identify_imported_tail_calls(instructions, std::array{non_import}, code_space).empty());
 
-    auto non_jump = jump;
-    non_jump.flow.kind = core::FlowKind::indirect_call;
-    EXPECT_TRUE(identify_imported_tail_calls(std::array{non_jump}, imports, code_space).empty());
+    auto indirect_call = jump;
+    indirect_call.mnemonic = "CALL";
+    indirect_call.flow.kind = core::FlowKind::indirect_call;
+    indirect_call.pcode.front().opcode = core::PcodeOpcode::call_ind;
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{indirect_call}, imports, code_space).empty());
+
+    auto conditional_jump = jump;
+    conditional_jump.mnemonic = "JNE";
+    conditional_jump.flow.kind = core::FlowKind::conditional_branch;
+    conditional_jump.pcode.front().opcode = core::PcodeOpcode::cbranch;
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{conditional_jump}, imports, code_space).empty());
 
     auto other_space_jump = jump;
     other_space_jump.pcode.front().inputs.front().space = core::AddressSpaceId{"other"};

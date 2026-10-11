@@ -772,8 +772,20 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
     std::vector<ImportedTailCallTarget> result;
     std::set<std::pair<std::uint64_t, std::uint64_t>> observed_call_sites;
     for (const auto& instruction : instructions) {
-        if (instruction.flow.kind != core::FlowKind::indirect_branch || instruction.mnemonic.empty() ||
-            (instruction.mnemonic.front() != 'J' && instruction.mnemonic.front() != 'j'))
+        const bool has_conditional_branch = std::ranges::any_of(instruction.pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::cbranch;
+        });
+        const bool has_indirect_call = std::ranges::any_of(instruction.pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::call_ind;
+        });
+        const bool named_non_jump = !instruction.mnemonic.empty() && instruction.mnemonic != "JMP" &&
+                                    instruction.mnemonic != "jmp";
+        // P-code is authoritative when persisted listing metadata omits its mnemonic or flow kind. Explicit calls,
+        // conditional transfers, and other named instructions still cannot be reinterpreted as a tail jump.
+        if (instruction.flow.kind == core::FlowKind::conditional_branch ||
+            instruction.flow.kind == core::FlowKind::conditional_call || instruction.flow.kind == core::FlowKind::call ||
+            instruction.flow.kind == core::FlowKind::indirect_call || instruction.flow.kind == core::FlowKind::return_op ||
+            has_conditional_branch || has_indirect_call || named_non_jump)
             continue;
         for (const auto& operation : instruction.pcode) {
             if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty())
@@ -1033,19 +1045,22 @@ public:
             const auto& instruction = *scoped_instructions.front();
             // The root signature is a valid import ABI only for a one-instruction IAT wrapper. Larger routines
             // preserve their independently recovered inputs instead of borrowing the export's prototype.
-            if (instruction.flow.kind == core::FlowKind::indirect_branch && !instruction.mnemonic.empty() &&
-                (instruction.mnemonic.front() == 'J' || instruction.mnemonic.front() == 'j')) {
-                ++evidence_.candidate_jump_count;
-                std::vector<core::DecodedInstruction> indirect_jumps;
-                // Project snapshots intentionally omit p-code to keep events small; decode only this wrapper jump.
-                const auto* decoded = decoded_instruction_at(instruction);
-                if (decoded != nullptr) {
+            std::vector<core::DecodedInstruction> indirect_jumps;
+            // A one-instruction body is cheap to decode and can recover BRANCHIND when persisted listing metadata
+            // retained the bytes but omitted the mnemonic or indirect-flow classification.
+            const auto* decoded = decoded_instruction_at(instruction);
+            if (decoded != nullptr) {
+                const bool has_branch_indirect = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
+                    return operation.opcode == core::PcodeOpcode::branch_ind && !operation.inputs.empty();
+                });
+                if (has_branch_indirect) {
+                    ++evidence_.candidate_jump_count;
                     ++evidence_.decoded_jump_count;
                     evidence_.decoded_pcode_operation_count += decoded->pcode.size();
                     indirect_jumps.push_back(*decoded);
                 }
-                targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_);
             }
+            targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_);
         }
 
         // A regular CALLIND can be named without borrowing an ABI: exact CALLIND <- COPY(IAT slot) evidence
