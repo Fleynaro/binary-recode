@@ -35,6 +35,20 @@ struct GlobalDfgContextReportObservation final {
     recode::core::contracts::GlobalDfgContextSearchResult result;
 };
 
+/// Couples one demanded callee-entry storage query to its caller-side resolution envelope.
+struct GlobalDfgCallInputReportObservation final {
+    /// Stable call-site identity whose pre-call state supplied the query.
+    std::string call_site;
+    /// Fixture function name for the target whose incoming storage was requested.
+    std::string callee_function;
+    /// Exact register, stack, or memory location requested at callee entry.
+    recode::core::contracts::GlobalDfgLocation requested_location;
+    /// Bounded resolver alternatives, guards, provenance, and unresolved remainder.
+    recode::core::contracts::GlobalDfgResolutionResult result;
+    /// Optional operation reference for the callee LOAD whose contents the query follows.
+    std::optional<recode::core::contracts::GlobalDfgNodeRef> callee_load;
+};
+
 /// Escapes Markdown table syntax while keeping each row on one physical line.
 /// @param value Arbitrary fixture text to place in a Markdown table cell.
 /// @return Escaped one-line cell text.
@@ -288,6 +302,174 @@ struct GlobalDfgContextReportObservation final {
             return "unknown";
     }
     return "unknown";
+}
+
+/// Finds the report record that owns one query-time graph reference.
+/// @param functions Local graphs included in the report.
+/// @param function Stable function identity carried by the query result.
+/// @param graph_version Graph revision carried by the query result.
+/// @return The matching report record, or null when provenance refers outside the rendered set.
+[[nodiscard]] const GlobalDfgReportFunction* find_report_function(
+    std::span<const GlobalDfgReportFunction> functions, const recode::core::FunctionKey& function,
+    std::uint64_t graph_version) {
+    const auto found = std::ranges::find_if(functions, [&](const GlobalDfgReportFunction& candidate) {
+        return candidate.graph && candidate.graph->function == function &&
+               candidate.graph->graph_version == graph_version;
+    });
+    return found == functions.end() ? nullptr : &*found;
+}
+
+/// Formats one symbolic resolver value while preserving its concrete, graph-owned, or unresolved status.
+/// @param value Symbolic value returned by the bounded Global DFG query.
+/// @param functions Report records used to name graph-owned values and register ranges.
+/// @return Stable readable value text suitable for one Markdown table cell.
+[[nodiscard]] std::string call_input_value_text(
+    const recode::core::contracts::GlobalDfgSymbolicValue& value,
+    std::span<const GlobalDfgReportFunction> functions) {
+    using recode::core::contracts::GlobalDfgValueKind;
+    if (value.kind == GlobalDfgValueKind::constant && value.constant_value)
+        return "constant `0x" + std::format("{:x}", *value.constant_value) + "`";
+
+    std::string text{value_kind_text(value.kind)};
+    const auto* owner = value.function && value.graph_version
+                            ? find_report_function(functions, *value.function, *value.graph_version)
+                            : nullptr;
+    if (owner)
+        text = owner->input.function.name + " " + text;
+    if (value.value_id)
+        text += " " + value_id_text(value.value_id);
+    if (value.storage) {
+        const auto storage = owner ? storage_text(*value.storage, owner->register_names)
+                                   : storage_text(*value.storage);
+        text += " (`" + storage + "`)";
+    }
+    if (value.memory_reaches_entry)
+        text += "; incoming memory remains possible";
+    if (!value.detail.empty())
+        text += ": " + markdown_cell(value.detail);
+    return text;
+}
+
+/// Formats a demanded callee location and retains the memory address space for content queries.
+/// @param observation Call-input query envelope with its requested location.
+/// @param functions Report records used to apply fixture aliases to the selected callee.
+/// @return Readable storage range or memory-space/address expression.
+[[nodiscard]] std::string call_input_location_text(
+    const GlobalDfgCallInputReportObservation& observation,
+    std::span<const GlobalDfgReportFunction> functions) {
+    const auto callee = std::ranges::find_if(functions, [&](const GlobalDfgReportFunction& candidate) {
+        return candidate.input.function.name == observation.callee_function;
+    });
+    const auto register_names = callee == functions.end()
+                                    ? std::map<std::string, std::string>{}
+                                    : callee->register_names;
+    // Register/stack queries name machine storage directly; memory-content queries must retain their address space.
+    if (!observation.requested_location.memory_contents)
+        return storage_text(observation.requested_location.storage, register_names);
+
+    std::string address = observation.requested_location.memory_base
+                              ? storage_text(*observation.requested_location.memory_base, register_names)
+                              : storage_text(observation.requested_location.storage, register_names);
+    if (observation.requested_location.memory_base && observation.requested_location.memory_offset &&
+        *observation.requested_location.memory_offset != 0) {
+        const auto offset = *observation.requested_location.memory_offset;
+        // This form also handles INT64_MIN without overflowing a signed negation.
+        const auto magnitude = offset < 0 ? static_cast<std::uint64_t>(-(offset + 1)) + 1U
+                                          : static_cast<std::uint64_t>(offset);
+        address += offset < 0 ? " - 0x" : " + 0x";
+        address += std::format("{:x}", magnitude);
+    }
+    const auto memory_space = observation.requested_location.memory_space
+                                  ? observation.requested_location.memory_space->name()
+                                  : "unspecified address space";
+    return "memory " + memory_space + " at [" + address + "] (" +
+           std::to_string(observation.requested_location.storage.size) + " bytes)";
+}
+
+/// Formats the callee LOAD that consumes a memory-backed call input.
+/// @param observation Call-input query and optional local LOAD reference.
+/// @param functions Report records used to resolve the operation and memory-access identities.
+/// @return Stable `M# / O# LOAD` identity, or a note explaining why no local LOAD can be shown.
+[[nodiscard]] std::string call_input_load_text(
+    const GlobalDfgCallInputReportObservation& observation,
+    std::span<const GlobalDfgReportFunction> functions) {
+    if (!observation.callee_load)
+        return "No direct callee LOAD supplied";
+    if (!observation.callee_load->is_operation)
+        return "Callee reference is not an operation";
+    const auto* owner = find_report_function(functions, observation.callee_load->function,
+                                            observation.callee_load->graph_version);
+    if (!owner)
+        return "Callee LOAD graph is outside this report";
+    const auto operation = std::ranges::find(owner->graph->operations, observation.callee_load->id,
+                                             &recode::core::contracts::GlobalDfgOperation::id);
+    if (operation == owner->graph->operations.end())
+        return "Callee LOAD operation is unavailable";
+    const auto access = std::ranges::find_if(owner->graph->memory_accesses, [&](const auto& candidate) {
+        return candidate.operation == operation->id && !candidate.is_write;
+    });
+    if (access == owner->graph->memory_accesses.end())
+        return "Callee operation has no LOAD access record";
+    return "M" + std::to_string(access->id) + " / " + owner->input.function.name + " O" +
+           std::to_string(operation->id) + " LOAD";
+}
+
+/// Formats exact caller STORE operations retained in call-input query provenance.
+/// @param observation Call-site query envelope whose alternatives contain operation provenance.
+/// @param functions Report records used to find local memory accesses and fixture aliases.
+/// @return De-duplicated caller STORE locations, or a note when no exact STORE was proven.
+[[nodiscard]] std::string call_input_store_evidence_text(
+    const GlobalDfgCallInputReportObservation& observation,
+    std::span<const GlobalDfgReportFunction> functions) {
+    std::set<std::string> stores;
+    for (const auto& alternative : observation.result.alternatives) {
+        for (const auto& reference : alternative.provenance) {
+            // STORE evidence is an operation reference; value references cannot identify a memory write location.
+            if (!reference.is_operation)
+                continue;
+            const auto* owner = find_report_function(functions, reference.function, reference.graph_version);
+            // Keep references outside this report's selected function set out of the local evidence column.
+            if (!owner)
+                continue;
+            const auto access = std::ranges::find_if(owner->graph->memory_accesses, [&](const auto& candidate) {
+                return candidate.operation == reference.id && candidate.is_write;
+            });
+            if (access == owner->graph->memory_accesses.end())
+                continue;
+
+            std::string location = "address unresolved";
+            if (access->normalized_base) {
+                location = "[" + storage_text(*access->normalized_base, owner->register_names);
+                if (access->normalized_offset && *access->normalized_offset != 0) {
+                    const auto offset = *access->normalized_offset;
+                    // This form also handles INT64_MIN without overflowing a signed negation.
+                    const auto magnitude = offset < 0
+                                               ? static_cast<std::uint64_t>(-(offset + 1)) + 1U
+                                               : static_cast<std::uint64_t>(offset);
+                    location += offset < 0 ? " - 0x" : " + 0x";
+                    location += std::format("{:x}", magnitude);
+                }
+                location += "]";
+            }
+            const auto operation = std::ranges::find(owner->graph->operations, reference.id,
+                                                     &recode::core::contracts::GlobalDfgOperation::id);
+            const auto opcode = operation == owner->graph->operations.end()
+                                    ? std::string{"STORE"}
+                                    : std::string{recode::core::pcode_opcode_name(operation->low_pcode.opcode)};
+            stores.insert(owner->input.function.name + " O" + std::to_string(reference.id) + " " + opcode +
+                          " at " + location);
+        }
+    }
+    // An empty store set is evidence that the result needs another explanation, not permission to guess a source.
+    if (stores.empty())
+        return "No exact caller STORE in query provenance";
+    std::string text;
+    for (const auto& store : stores) {
+        if (!text.empty())
+            text += "<br/>";
+        text += markdown_cell(store);
+    }
+    return text;
 }
 
 /// Returns a stable readable spelling for one local CFG edge predicate.
@@ -744,11 +926,13 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 /// @param functions Exact input/graph pairs to visualize in order.
 /// @param observations Query traces and expected semantics asserted by the integration case.
 /// @param context_observations Typed context-query envelopes rendered as rows with revisions and completeness.
+/// @param call_input_observations Typed caller-state resolutions for explicitly demanded callee-entry locations.
 /// @return Complete Markdown text with raw input, tables, and visual graph diagrams.
 [[nodiscard]] std::string generate_report(
     std::string_view test_name, std::string_view description,
     std::span<const GlobalDfgReportFunction> functions, std::span<const std::string> observations,
-    std::span<const GlobalDfgContextReportObservation> context_observations) {
+    std::span<const GlobalDfgContextReportObservation> context_observations,
+    std::span<const GlobalDfgCallInputReportObservation> call_input_observations) {
     using recode::core::contracts::GlobalDfgRegisterWriteMode;
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
@@ -796,11 +980,44 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                << " |\n";
     }
     output << "\n## Query observations\n\n";
-    if (observations.empty() && context_observations.empty())
+    if (observations.empty() && context_observations.empty() && call_input_observations.empty())
         output << "No interprocedural query was required for this report.\n\n";
     else {
         for (const auto& observation : observations)
             output << "- " << observation << "\n";
+        if (!call_input_observations.empty()) {
+            output << "\n### Interprocedural call input resolution\n\n";
+            output << "These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory "
+                      "contents, so its stack/global bytes do not appear as local entry-storage rows in the input "
+                      "table; the local graph keeps the `LOAD` and its address dependencies, while this query "
+                      "shows the caller-side memory source when it can be proven. Potential stack and global "
+                      "locations are not eagerly materialized as persistent entry nodes.\n\n";
+            output << "| Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | "
+                      "Caller STORE evidence | Result |\n"
+                      "|---|---|---|---|---|---|---|\n";
+            for (const auto& observation : call_input_observations) {
+                std::string values;
+                for (const auto& alternative : observation.result.alternatives) {
+                    if (!values.empty())
+                        values += "<br/>";
+                    values += call_input_value_text(alternative.value, functions);
+                    // Tautological guards add noise; retain every nontrivial path condition beside its value.
+                    if (alternative.guard != "true")
+                        values += " when `" + markdown_cell(alternative.guard) + "`";
+                }
+                if (values.empty())
+                    values = "No reaching alternatives";
+                std::string completeness = observation.result.has_unresolved_remainder ? "partial" : "complete";
+                if (!observation.result.incomplete_reason.empty())
+                    completeness += " (`" + markdown_cell(observation.result.incomplete_reason) + "`)";
+                output << "| " << markdown_cell(observation.call_site) << " | "
+                       << markdown_cell(observation.callee_function) << " | `"
+                       << markdown_cell(call_input_location_text(observation, functions)) << "` | "
+                       << call_input_load_text(observation, functions) << " | " << values << " | "
+                       << call_input_store_evidence_text(observation, functions) << " | "
+                       << completeness << " |\n";
+            }
+        }
         for (const auto& observation : context_observations) {
             const auto& result = observation.result;
             output << "\n### " << observation.label << "\n\n";
@@ -887,23 +1104,31 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 /// @param observations Selected query traces and expected semantic observations.
 /// @param update_golden Explicit request to replace the checked-in baseline after review.
 /// @param context_observations Typed context results whose complete envelopes are rendered and reviewed.
+/// @param call_input_observations Typed caller-state resolutions rendered as storage-to-source rows.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
 export void verify_function_report(std::string test_name, std::string description,
                                    std::vector<GlobalDfgReportFunction> functions,
                                    std::vector<std::string> observations = {}, bool update_golden = false,
-                                   std::vector<GlobalDfgContextReportObservation> context_observations = {}) {
+                                   std::vector<GlobalDfgContextReportObservation> context_observations = {},
+                                   std::vector<GlobalDfgCallInputReportObservation> call_input_observations = {}) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
         return function.graph != nullptr && !function.c_source.empty();
     }));
-    const auto generated = generate_report(test_name, description, functions, observations, context_observations);
+    const auto generated = generate_report(test_name, description, functions, observations, context_observations,
+                                           call_input_observations);
     // Read tables are a public test artifact: protect their explanations and the link from provenance back to a
     // concrete Low P-code operand so a report cannot regress to opaque storage IDs without failing its owner test.
     EXPECT_NE(generated.find("Entry-origin storage read"), std::string::npos);
     EXPECT_NE(generated.find("Raw Low P-code operand"), std::string::npos);
     EXPECT_NE(generated.find("Local entry-read certainty by storage range"), std::string::npos);
     EXPECT_NE(generated.find("provider-relative byte offsets"), std::string::npos);
+    if (!call_input_observations.empty()) {
+        EXPECT_NE(generated.find("Interprocedural call input resolution"), std::string::npos);
+        EXPECT_NE(generated.find("Callee LOAD"), std::string::npos);
+        EXPECT_NE(generated.find("Caller STORE evidence"), std::string::npos);
+    }
     for (const auto& function : functions) {
         for (const auto& read : function.graph->local_input_reads) {
             const auto operation = std::ranges::find(function.graph->operations, read.operation,

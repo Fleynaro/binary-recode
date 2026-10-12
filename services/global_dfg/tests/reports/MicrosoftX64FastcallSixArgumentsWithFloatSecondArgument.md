@@ -29,6 +29,15 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 - Callee stack:0x30 resolves to the caller's outgoing stack:0x28 write after subtracting the 8-byte return address.
 - Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5.
 
+### Interprocedural call input resolution
+
+These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory contents, so its stack/global bytes do not appear as local entry-storage rows in the input table; the local graph keeps the `LOAD` and its address dependencies, while this query shows the caller-side memory source when it can be proven. Potential stack and global locations are not eagerly materialized as persistent entry nodes.
+
+| Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
+|---|---|---|---|---|---|---|
+| fastcall_A@ram:53248/g:2/call:53256:0 | fastcall_B | `stack:0x28:8` | M1 / fastcall_B O6 LOAD | constant `0x55` | fastcall_A O6 STORE at [RSP + 0x20] | complete |
+| fastcall_A@ram:53248/g:2/call:53256:0 | fastcall_B | `stack:0x30:8` | M2 / fastcall_B O9 LOAD | constant `0x66` | fastcall_A O8 STORE at [RSP + 0x28] | complete |
+
 ## Function fastcall_A
 
 Entry: ram:0xd000; local graph revision: 2; incomplete CFG: no.

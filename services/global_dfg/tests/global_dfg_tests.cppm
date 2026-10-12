@@ -2660,6 +2660,73 @@ TEST(GlobalDfgCallBoundary, Win64StackArgumentsResolveFromRawStores) {
     EXPECT_EQ(sixth->alternatives.front().value.constant_value, 0x6666U);
 }
 
+/// Verifies a demand-driven global-memory input query resolves an exact caller STORE across a call boundary.
+/// Unlike stack-slot mapping, the global address needs no call-frame transform; an unwritten address remains Unknown.
+TEST(GlobalDfgCallBoundary, GlobalMemoryInputResolvesFromCallerStore) {
+    constexpr std::uint64_t caller_entry = 0x46f0U;
+    constexpr std::uint64_t callee_entry = 0x4700U;
+    const auto global_address = storage("const", 0x500U, 8U);
+    const auto requested_contents = GlobalDfgLocation{storage("const", 0x500U, 4U), true,
+                                                       AddressSpaceId{"ram"}};
+    const auto loaded_global = storage("unique", 0x20U, 4U);
+
+    // The callee's ordinary LOAD proves which global address its body consumes, while its call-boundary query
+    // asks the service to resolve those memory bytes in the caller's pre-call state.
+    auto callee = function_input(
+        "global_memory_input_callee", "ram", callee_entry,
+        {one_operation_instruction("global_memory_input_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::load, loaded_global,
+                                             {storage("const", 1U), global_address}, memory_space("ram"))),
+         one_operation_instruction("global_memory_input_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto caller = function_input(
+        "global_memory_input_caller", "ram", caller_entry,
+        {one_operation_instruction("global_memory_input_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), global_address,
+                                              storage("const", 0x1234U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("global_memory_input_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("global_memory_input_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    const auto* call = find_direct_call(**caller_graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+
+    const auto resolved = service.resolve_call_input(call->id, requested_contents);
+    ASSERT_TRUE(resolved);
+    EXPECT_FALSE(resolved->has_unresolved_remainder) << resolved->incomplete_reason;
+    ASSERT_EQ(resolved->alternatives.size(), 1U);
+    EXPECT_EQ(resolved->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(resolved->alternatives.front().value.constant_value, 0x1234U);
+    const auto store = std::ranges::find_if((*caller_graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    ASSERT_NE(store, (*caller_graph)->operations.end());
+    EXPECT_TRUE(std::ranges::any_of(resolved->alternatives.front().provenance, [&](const auto& reference) {
+        return reference.function == caller.function.key && reference.is_operation && reference.id == store->id;
+    })) << "The resolved global contents must retain the caller STORE that supplies them";
+
+    const auto unwritten_address = GlobalDfgLocation{storage("const", 0x600U, 4U), true,
+                                                      AddressSpaceId{"ram"}};
+    const auto unresolved = service.resolve_call_input(call->id, unwritten_address);
+    ASSERT_TRUE(unresolved);
+    EXPECT_TRUE(unresolved->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(unresolved->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "An unobserved global value must not be invented as a concrete entry value";
+}
+
 /// Verifies real memory-based stack forwarding composes a local frame adjustment with a LOAD-to-STORE copy.
 /// The callee argument maps to entry-SP+0, matching a STORE at adjusted-SP+0x20 after a 0x20-byte allocation.
 TEST(GlobalDfgCallBoundary, StackFrameAdjustmentWithRawLoadStoreCopy) {

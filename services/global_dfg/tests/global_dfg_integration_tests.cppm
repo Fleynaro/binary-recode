@@ -689,6 +689,9 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         std::tuple{callee_argument_five, caller_fifth_address, std::uint64_t{0x55U}},
         std::tuple{callee_argument_six, caller_sixth_address, std::uint64_t{0x66U}},
     };
+    // Keep stack-backed query envelopes for the report because their contents live in the memory layer, not in
+    // fastcall_B's persistent register-entry SSA values.
+    std::vector<report::GlobalDfgCallInputReportObservation> stack_input_observations;
     for (const auto& [callee_storage, caller_storage, expected_constant] : expected_arguments) {
         const auto resolved = service.resolve_call_input(call->id, GlobalDfgLocation{callee_storage, false, {}});
         ASSERT_TRUE(resolved);
@@ -699,6 +702,21 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
             // Real stack STORE queries resolve directly to the stored value operand, not a synthetic stack varnode.
             ASSERT_EQ(source.kind, GlobalDfgValueKind::constant);
             EXPECT_EQ(source.constant_value, expected_constant);
+            // The fixture uses one raw LOAD for each declared stack slot; retain that operation beside the query.
+            ASSERT_TRUE(callee_storage.offset == callee_argument_five.offset ||
+                        callee_storage.offset == callee_argument_six.offset);
+            const auto loaded_storage = callee_storage.offset == callee_argument_five.offset
+                                            ? loaded_fifth
+                                            : loaded_sixth;
+            const auto callee_load = std::ranges::find_if((*callee_graph)->operations, [&](const auto& operation) {
+                return operation.low_pcode.opcode == PcodeOpcode::load &&
+                       operation.low_pcode.output == std::optional<StorageLocation>{loaded_storage};
+            });
+            ASSERT_NE(callee_load, (*callee_graph)->operations.end());
+            stack_input_observations.push_back(
+                report::GlobalDfgCallInputReportObservation{
+                    call->id, "fastcall_B", GlobalDfgLocation{callee_storage, false, {}}, *resolved,
+                    GlobalDfgNodeRef{callee_input.function.key, (*callee_graph)->graph_version, callee_load->id, true}});
             continue;
         }
         ASSERT_EQ(source.kind, GlobalDfgValueKind::operation_output);
@@ -756,7 +774,8 @@ void __fastcall fastcall_A(void) {
         {"The four register argument slots resolve to the caller's pre-call writes: RCX, XMM1, R8, and R9.",
          "Callee stack:0x28 resolves to the caller's outgoing stack:0x20 write after subtracting the 8-byte return address.",
          "Callee stack:0x30 resolves to the caller's outgoing stack:0x28 write after subtracting the 8-byte return address.",
-         "Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5."});
+         "Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5."},
+        false, {}, std::move(stack_input_observations));
 }
 
 /// Verifies that local control flow keeps vehicle-only and ped-only field reads under their own type guards.
