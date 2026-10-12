@@ -1937,17 +1937,110 @@ static void validate_provider_pcode_arity(const PcodeOperation& operation) {
     }
 }
 
+/// Converts a native address into a stable textual address-space/offset identity.
+/// @param address Native address captured before its owning Funcdata graph is released.
+/// @return Stable address identity, or `unknown` when the native address is invalid.
+static std::string native_address_identity(const ghidra::Address& address) {
+    if (address.isInvalid() || address.getSpace() == nullptr)
+        return "unknown";
+    return std::string{address.getSpace()->getName()} + "." + std::to_string(address.getOffset());
+}
+
+/// Builds the same ordered storage/scope identity used by native HighSymbol varnode provenance.
+/// @param symbol Native symbol whose map entries define its storage and use scope.
+/// @return Length-prefixed identity that remains independent of native pointers and entry ordering.
+static std::string native_high_symbol_identity(const ghidra::Symbol& symbol) {
+    std::vector<std::string> entry_identities;
+    entry_identities.reserve(static_cast<std::size_t>(symbol.numEntries()));
+    for (ghidra::int4 index = 0; index < symbol.numEntries(); ++index) {
+        const ghidra::SymbolEntry* entry = symbol.getMapEntry(index);
+        if (entry->isDynamic()) {
+            const auto* dynamic = static_cast<const ghidra::DynamicEntry*>(entry);
+            entry_identities.push_back("dynamic." + native_address_identity(entry->getFirstUseAddress()) + "." +
+                                       std::to_string(dynamic->getHash()));
+        } else {
+            const auto* mapped = static_cast<const ghidra::MapEntry*>(entry);
+            entry_identities.push_back("mapped." + native_address_identity(mapped->getAddr()) + "." +
+                                       std::to_string(mapped->getSize()) + "." +
+                                       native_address_identity(entry->getFirstUseAddress()));
+        }
+    }
+    std::ranges::sort(entry_identities);
+    std::string identity;
+    for (const auto& entry_identity : entry_identities) {
+        identity.append(std::to_string(entry_identity.size()));
+        identity.push_back('.');
+        identity.append(entry_identity);
+        identity.push_back('.');
+    }
+    return identity;
+}
+
+/// Captures mapped function locals independently of whether Clang emitted a selectable variable token.
+/// @param data Live native function scope whose HighSymbols are still owned by Funcdata.
+/// @param result Output record that receives portable local names, storage, and first-use scope.
+/// @post Every representable mapped local is copied once; parameters and non-local address spaces are excluded.
+static void capture_native_local_symbols(const ghidra::Funcdata& data, DecompilationResult& result) {
+    result.recovered_variables.clear();
+    const ghidra::ScopeLocal* scope = data.getScopeLocal();
+    if (scope == nullptr)
+        return;
+
+    std::set<const ghidra::Symbol*> captured_symbols;
+    for (auto iterator = scope->begin(); iterator != scope->end(); ++iterator) {
+        const ghidra::MapEntry* mapped_entry = *iterator;
+        if (mapped_entry == nullptr)
+            continue;
+        const ghidra::Symbol* symbol = mapped_entry->getSymbol();
+        if (symbol == nullptr || symbol->getCategory() == ghidra::Symbol::function_parameter ||
+            symbol->getName().empty() || symbol->getType() == nullptr || symbol->getType()->getSize() <= 0 ||
+            !captured_symbols.insert(symbol).second)
+            continue;
+
+        recode::core::VariableDescription variable;
+        variable.id = recode::core::EntityId{native_high_symbol_identity(*symbol)};
+        variable.name = symbol->getName();
+        variable.type = recode::core::DataTypeId{symbol->getType()->getName()};
+        variable.source = "native-high-symbol";
+        variable.isolated = symbol->isIsolated();
+        for (ghidra::int4 index = 0; index < symbol->numEntries(); ++index) {
+            const ghidra::SymbolEntry* entry = symbol->getMapEntry(index);
+            // Dynamic-only entries have no addressable storage for the mapped-local type provider.
+            if (entry->isDynamic() || entry->getSize() <= 0)
+                continue;
+            const auto* storage_entry = static_cast<const ghidra::MapEntry*>(entry);
+            const ghidra::Address& address = storage_entry->getAddr();
+            if (address.isInvalid() || address.getSpace() == nullptr)
+                continue;
+            const std::string space_name = address.getSpace()->getName();
+            if (space_name != "stack" && space_name != "register" && space_name != "unique")
+                continue;
+            const auto storage_size = static_cast<std::uint32_t>(entry->getSize());
+            const recode::core::StorageLocation storage{space_name, address.getOffset(), storage_size};
+            if (!std::ranges::contains(variable.storage.pieces, storage))
+                variable.storage.pieces.push_back(storage);
+            const ghidra::Address first_use = entry->getFirstUseAddress();
+            if (!variable.first_use_address && !first_use.isInvalid())
+                variable.first_use_address = first_use.getOffset();
+        }
+        if (!variable.storage.pieces.empty())
+            result.recovered_variables.push_back(std::move(variable));
+    }
+}
+
 /// Copies the live native Funcdata provenance graph into stable value records.
 ///
 /// Original sources: `Ghidra/Features/Decompiler/src/decompile/cpp/funcdata.cc`
 /// (`Funcdata::beginOpAll`, `Funcdata::beginLoc`) and
 /// `Ghidra/Features/Decompiler/src/decompile/cpp/prettyprint.cc`
-/// (`EmitMarkup::tagVariable`, `EmitMarkup::tagOp`).  The sequence time is
-/// deliberately retained because it is the cross-representation key used by
-/// Clang markup `opref` attributes.
+/// (`EmitMarkup::tagVariable`, `EmitMarkup::tagOp`), plus `database.cc`
+/// (`ScopeLocal` storage mappings). Sequence time is deliberately retained as
+/// the cross-representation key for Clang `opref`; mapped local declarations
+/// are also captured directly because array accesses need not emit a variable token.
 static void capture_native_provenance(const ghidra::Funcdata& data, DecompilationResult& result) {
     result.pcode_provenance.clear();
     result.varnode_provenance.clear();
+    result.recovered_variables.clear();
     result.high_control_flow_blocks.clear();
     result.high_control_flow_edges.clear();
 
@@ -2043,6 +2136,28 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
                 if (high != nullptr) {
                     if (ghidra::Symbol* symbol = high->getSymbol(); symbol != nullptr) {
                         snapshot.high_variable_name = symbol->getName();
+                        if (const ghidra::SymbolEntry* selected_entry = high->getSymbolEntry();
+                            selected_entry != nullptr && !selected_entry->isDynamic()) {
+                            const ghidra::Address& first_use = selected_entry->getFirstUseAddress();
+                            if (!first_use.isInvalid())
+                                snapshot.symbol_first_use_address = first_use.getOffset();
+                        }
+                        // A HighSymbol may cover several storage ranges, so sort and length-prefix every entry to
+                        // preserve merge identity without depending on map order or ambiguous delimiters.
+                        snapshot.stable_symbol_identity = native_high_symbol_identity(*symbol);
+                        if (snapshot.stable_symbol_identity.empty()) {
+                            // A dynamic symbol can lack a stored entry while the symbol map is being assembled;
+                            // Ghidra's DFG hash then supplies its stable PC-plus-identity fallback.
+                            const ghidra::Varnode* representative = high->getNameRepresentative();
+                            if (representative != nullptr) {
+                                ghidra::DynamicHash dynamic_hash;
+                                // The native API keeps a mutable Funcdata signature although this hash reads its graph.
+                                dynamic_hash.uniqueHash(representative, const_cast<ghidra::Funcdata*>(&data));
+                                snapshot.stable_symbol_identity =
+                                    "dynamic." + native_address_identity(dynamic_hash.getAddress()) + "." +
+                                    std::to_string(dynamic_hash.getHash());
+                            }
+                        }
                     }
                 }
             } catch (const ghidra::LowlevelError&) {
@@ -2108,6 +2223,8 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
         }
         result.pcode_provenance.push_back(std::move(snapshot));
     }
+    // Native declaration emission can include locals omitted from Clang variable markup, so preserve ScopeLocal too.
+    capture_native_local_symbols(data, result);
 }
 
 /// Reads one signed markup integer while accepting the decimal and hexadecimal
@@ -5830,9 +5947,17 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     }
 
     if (state_->context.variables) {
+        telemetry::Span variable_provider_span{"decompiler.local_variable.provider", telemetry::current_operation_id(),
+                                               telemetry::SpanKind::internal, "decompiler"};
+        variable_provider_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
+        std::uint64_t described_variable_count{};
+        std::uint64_t scope_bound_variable_count{};
+        std::uint64_t recommendation_variable_count{};
         for (const VariableDescription& variable : state_->context.variables->variables_at(function.entry)) {
+            ++described_variable_count;
             ghidra::AddrSpace* variable_space = state_->architecture->getSpaceByName(variable.storage.space.name());
             if (variable_space == nullptr) {
+                variable_provider_span.fail("A selected local references an unknown storage space");
                 throw std::runtime_error("Variable references an unknown storage space: " +
                                          variable.storage.space.name());
             }
@@ -5840,11 +5965,47 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             ghidra::Datatype* variable_type = detail::resolve_provider_type(
                 state_->context, state_->architecture->types, variable.type_name, state_->type_cache,
                 state_->description.pointer_size, &state_->type_declarations);
-            data->getScopeLocal()->addTypeRecommendation(variable_address, variable_type);
-            data->getScopeLocal()->addNameRecommendation(variable_address, entry, variable_type->getSize(),
-                                                         variable.name);
+            const bool explicitly_typed_stack_object = variable_space->getType() == ghidra::IPTR_SPACEBASE &&
+                                                        variable.isolated;
+            if (variable.first_use_address || explicitly_typed_stack_object) {
+                // A mapped HighSymbol needs its storage and first-use scope installed before type recovery; an
+                // address-only recommendation can otherwise land on a different value reusing the same register.
+                // Stack objects without a first-use PC use a forced mapping only for explicit isolated user types;
+                // ordinary inferred locals keep the recommendation path so overlapping lifetimes do not collide.
+                const ghidra::Address usepoint = variable.first_use_address
+                                                      ? ghidra::Address(code_space, *variable.first_use_address)
+                                                      : ghidra::Address();
+                ghidra::MapEntry* mapping =
+                    data->getScopeLocal()->addSymbol(variable.name, variable_type, variable_address, usepoint);
+                ghidra::Symbol* provider_symbol = mapping->getSymbol();
+                provider_symbol->setProviderInfo(variable.name, variable_type, variable.identity);
+                provider_symbol->setIsolated(variable.isolated);
+                ++scope_bound_variable_count;
+            } else {
+                // Legacy providers without a mapped scope still use native input recommendations.
+                data->getScopeLocal()->addTypeRecommendation(variable_address, variable_type);
+                data->getScopeLocal()->addNameRecommendation(variable_address, entry, variable_type->getSize(),
+                                                             variable.name);
+                ++recommendation_variable_count;
+            }
         }
         data->getScopeLocal()->applyTypeRecommendations();
+        variable_provider_span.attribute("recode.decompiler.local_variable.description_count",
+                                         static_cast<std::int64_t>(described_variable_count));
+        variable_provider_span.attribute("recode.decompiler.local_variable.scope_bound_count",
+                                         static_cast<std::int64_t>(scope_bound_variable_count));
+        variable_provider_span.attribute("recode.decompiler.local_variable.recommendation_count",
+                                         static_cast<std::int64_t>(recommendation_variable_count));
+        variable_provider_span.result(described_variable_count == 0U ? "no_variables" : "applied");
+        telemetry::log(telemetry::Severity::debug, "decompiler", "Local variable provider metadata was installed",
+                       std::array{telemetry::Field{"recode.function.address",
+                                                   static_cast<std::int64_t>(function.entry)},
+                                  telemetry::Field{"recode.decompiler.local_variable.description_count",
+                                                   static_cast<std::int64_t>(described_variable_count)},
+                                  telemetry::Field{"recode.decompiler.local_variable.scope_bound_count",
+                                                   static_cast<std::int64_t>(scope_bound_variable_count)},
+                                  telemetry::Field{"recode.decompiler.local_variable.recommendation_count",
+                                                   static_cast<std::int64_t>(recommendation_variable_count)}});
     }
 
     {
@@ -6140,7 +6301,20 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     if (state_->context.variables) {
         data->getScopeLocal()->applyTypeRecommendations();
         data->getScopeLocal()->recoverNameRecommendationsForSymbols();
+        // Aggregate map outcomes distinguish identity misses from type-lock failures without emitting per-local events.
+        telemetry::Span local_symbol_span{"decompiler.local_variable.provider_finalize",
+                                          telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                          "decompiler"};
+        local_symbol_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
+        std::uint64_t described_variable_count{};
+        std::uint64_t mapped_variable_count{};
+        std::uint64_t missing_mapping_count{};
+        std::uint64_t mapping_scope_mismatch_count{};
+        std::uint64_t unique_rebind_count{};
+        std::uint64_t unique_type_lock_match_count{};
+        std::uint64_t unique_high_type_match_count{};
         for (const VariableDescription& variable : state_->context.variables->variables_at(function.entry)) {
+            ++described_variable_count;
             ghidra::AddrSpace* variable_space = state_->architecture->getSpaceByName(variable.storage.space.name());
             if (variable_space == nullptr) {
                 continue;
@@ -6148,12 +6322,63 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             ghidra::Datatype* variable_type = detail::resolve_provider_type(
                 state_->context, state_->architecture->types, variable.type_name, state_->type_cache,
                 state_->description.pointer_size, &state_->type_declarations);
-            if (ghidra::MapEntry* map = data->getScopeLocal()->findOverlap(
-                    ghidra::Address(variable_space, variable.storage.offset), variable_type->getSize())) {
-                map->getSymbol()->setProviderInfo(variable.name, variable_type, variable.identity);
-                map->getSymbol()->setIsolated(variable.isolated);
+            const ghidra::Address variable_address(variable_space, variable.storage.offset);
+            ghidra::MapEntry* map = nullptr;
+            if (variable.first_use_address) {
+                // Query the storage range at its exact usepoint; findSymbolBefore intentionally excludes a mapping
+                // that begins at this storage address and therefore misses mapped unique locals.
+                const ghidra::Address usepoint(code_space, *variable.first_use_address);
+                ghidra::uint4 flags{};
+                map = data->getScopeLocal()->queryProperties(variable_address, variable_type->getSize(), usepoint, flags);
+                if (map != nullptr &&
+                    (map->getAddr() != variable_address || map->getFirstUseAddress() != usepoint ||
+                     map->getSize() < variable_type->getSize())) {
+                    ++mapping_scope_mismatch_count;
+                    map = nullptr;
+                }
+            } else {
+                map = data->getScopeLocal()->findOverlap(variable_address, variable_type->getSize());
+            }
+            if (map != nullptr) {
+                ++mapped_variable_count;
+                ghidra::Symbol* provider_symbol = map->getSymbol();
+                provider_symbol->setProviderInfo(variable.name, variable_type, variable.identity);
+                provider_symbol->setIsolated(variable.isolated);
+                if (variable.storage.space.name() == "unique" && variable.first_use_address) {
+                    // Stack-local synchronization ignores internal unique space, so explicitly bind its exact first-use
+                    // Varnode after native analysis and finalize the HighVariable before C rendering can emit casts.
+                    ghidra::Varnode* selected_value = data->findLinkedVarnode(map);
+                    if (selected_value == nullptr || selected_value->getHigh() == nullptr)
+                        throw std::runtime_error(
+                            "The selected unique-space local could not be rebound to its recovered HighVariable");
+                    const ghidra::Address usepoint(code_space, *variable.first_use_address);
+                    data->remapVarnode(selected_value, provider_symbol, usepoint);
+                    selected_value->updateType(variable_type, true, true);
+                    selected_value->getHigh()->finalizeDatatype(state_->architecture->types);
+                    ++unique_rebind_count;
+                    unique_type_lock_match_count += selected_value->getType() == variable_type ? 1U : 0U;
+                    unique_high_type_match_count +=
+                        selected_value->getHigh()->getType() == variable_type ? 1U : 0U;
+                }
+            } else {
+                ++missing_mapping_count;
             }
         }
+        local_symbol_span.attribute("recode.decompiler.local_variable.description_count",
+                                    static_cast<std::int64_t>(described_variable_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.mapped_count",
+                                    static_cast<std::int64_t>(mapped_variable_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.missing_mapping_count",
+                                    static_cast<std::int64_t>(missing_mapping_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.mapping_scope_mismatch_count",
+                                    static_cast<std::int64_t>(mapping_scope_mismatch_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.unique_rebind_count",
+                                    static_cast<std::int64_t>(unique_rebind_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.unique_type_lock_match_count",
+                                    static_cast<std::int64_t>(unique_type_lock_match_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.unique_high_type_match_count",
+                                    static_cast<std::int64_t>(unique_high_type_match_count));
+        local_symbol_span.result("applied");
     }
     if (state_->context.prototypes) {
         const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(function.entry);

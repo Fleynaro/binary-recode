@@ -57,8 +57,12 @@ namespace runtime_project = recode::runtime::project;
     const std::map<std::string, std::pair<std::string, std::string>> global_renames;
     const std::map<std::string, std::pair<std::string, std::string>> function_renames;
     const std::map<std::string, std::string> global_type_overrides;
+    // Empty local overlays keep this helper focused on function declaration rendering while satisfying borrowed refs.
+    const std::map<std::string, std::string> local_type_overrides;
+    const std::map<std::string, core::VariableDescription> local_variable_type_bindings;
     std::map<std::string, std::string> global_symbol_names;
     std::map<std::string, std::string> parameter_symbol_names;
+    std::map<std::string, std::string> local_symbol_names;
 
     // Identity descriptors let the test exercise declaration rendering without a project type database.
     const auto find_type = [](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
@@ -87,8 +91,11 @@ namespace runtime_project = recode::runtime::project;
         .global_renames = global_renames,
         .function_renames = function_renames,
         .global_type_overrides = global_type_overrides,
+        .local_type_overrides = local_type_overrides,
+        .local_variable_type_bindings = local_variable_type_bindings,
         .global_symbol_names = global_symbol_names,
         .parameter_symbol_names = parameter_symbol_names,
+        .local_symbol_names = local_symbol_names,
         // Preserve the canonical snapshot signature so both native and signature-backed paths use production logic.
         .signature_for_source = [&function](const core::FunctionSnapshot&, std::string_view) {
             return function.signature;

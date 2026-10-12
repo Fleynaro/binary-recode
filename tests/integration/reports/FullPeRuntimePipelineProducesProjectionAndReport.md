@@ -820,10 +820,10 @@ int4 mutual_alpha(int4 param_1)
 
 #### Recovered Variables
 
-- Total items: 0
-- Items shown: 0
+- Total items: 1
+- Items shown: 1
 
-- _none_
+- `iVar1:int4 @register:0x0:4 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 
@@ -884,10 +884,10 @@ undefined8 sparse_mode(int4 param_1)
 
 #### Recovered Variables
 
-- Total items: 0
-- Items shown: 0
+- Total items: 1
+- Items shown: 1
 
-- _none_
+- `xVar1:xunknown8 @register:0x0:8 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 
@@ -934,10 +934,10 @@ undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 
 #### Recovered Variables
 
-- Total items: 0
-- Items shown: 0
+- Total items: 1
+- Items shown: 1
 
-- _none_
+- `xVar1:xunknown8 @register:0x0:8 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 
@@ -1082,10 +1082,10 @@ void abort_path_one(void)
 
 #### Recovered Variables
 
-- Total items: 0
-- Items shown: 0
+- Total items: 1
+- Items shown: 1
 
-- _none_
+- `pcVar1: @unique:0x97f00:8 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 

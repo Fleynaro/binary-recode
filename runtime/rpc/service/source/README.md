@@ -29,12 +29,37 @@ complete. A status endpoint reports progress/errors, and the manifest lets later
 opens reuse the finished tree without re-decompilation.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
-rename overlays. Function-scoped body, signature, comment, and symbol edits
+rename and local-type overlays. Native local source-map IDs use function scope
+and HighSymbol storage identity: mapped storage includes size and first use,
+while dynamic storage uses its first-use PC and DynamicHash. Function-scoped
+body, signature, comment, and symbol edits
 preserve cached artifacts for unrelated functions and invalidate the edited
-function so its generated files are refreshed on demand. Broader project/type
-mutations retain their wider invalidation scope. `BackendService` retains
+function so its generated files can be refreshed without rebuilding unrelated
+functions. Local type assignment immediately publishes the edited function
+through the interactive decompiler path, even while project-wide source
+generation is still pending. Broader project/type mutations retain their wider
+invalidation scope. `BackendService` retains
 canonical query adaptation, decompiler scheduling, resource ownership, and the
 lock-scoped callbacks consumed by these services.
+
+Local declaration maps keep the identifier as a rename target and expose the
+leading type/pointer tokens plus all trailing array or pointer-to-array
+dimensions as type targets. Balanced suffix parsing preserves arbitrary
+dimension counts and prevents a type replacement from leaving old extents in
+the generated declaration.
+
+Local type mutations are sent to native decompilation as explicit isolated
+HighSymbol overlays. Recovered bindings are relabeled as generated-source
+overlays before the query provider filters out ordinary native symbols; this
+ensures the selected type reaches native analysis and pointer uses retain their
+required casts. For selected stack arrays whose native mapping has no first-use
+PC, the decompiler installs an address-tied HighSymbol so indexed stores receive
+the selected element type and render the corresponding conversion. Ordinary
+inferred stack locals keep the recommendation path because distinct locals can
+reuse overlapping byte ranges at different points. The expanded qsort fixture
+checks array edits through `source/setSymbolType`, while the snapshot pointer
+fixture verifies that an int8-selected local still gets a pointer cast at its
+LOAD use.
 
 For listing navigation, `BackendService` handles `source/refreshEntity` for a
 function directly: it resolves one analyzed function, obtains its interactive
@@ -64,8 +89,13 @@ continue through `SourceMutationCoordinator`.
 - [`function_artifact_builder.cppm`](function_artifact_builder.cppm) converts
   one completed native decompilation into generated C text, High P-Code values
   and operations, instruction/source mappings, and editable symbol entries.
-  Its context borrows query snapshots and process-local name overlays; the
-  builder does not queue decompilation or own artifact-cache lifetime.
+  Its context borrows query snapshots and process-local name/type overlays; the
+  builder does not queue decompilation or own artifact-cache lifetime. Local
+  type overlays replace the generated declaration declarator after a stable
+  local ID has been resolved, preserving its initializer. Local declaration
+  tokens receive the same source-map ID as their P-Code uses so F2 and context
+  actions work on the declaration line as well; every local array extent is a
+  type-edit range, and retyping replaces the complete prior array declarator.
 - [`mutations.cppm`](mutations.cppm) owns source edit validation and applies
   type, bit-field, enum, comment, rename, and refresh operations. Canonical
   updates commit through `ProjectFacade`; short-lived callbacks preserve model

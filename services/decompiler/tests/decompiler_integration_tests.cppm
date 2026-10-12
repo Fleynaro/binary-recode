@@ -470,6 +470,202 @@ advanced_parameters(std::initializer_list<std::tuple<std::string, std::string, s
     return make_metadata(std::move(symbols), std::move(types), std::move(prototypes), std::move(locals));
 }
 
+/// Verifies that a user-selected stack-structure type controls native C member selection.
+/// The Low P-Code loads one complete stack aggregate, extracts both adjacent fields, and returns their sum. Type
+/// metadata locks the stack object to `Ped`; the C assertion and complete report protect behavior that must occur
+/// before the printer, rather than merely changing the declaration text afterward.
+TEST(DecompilerLowPcode, AppliesStructureTypeToStackLocal) {
+    constexpr std::uint64_t entry = 0x4050;
+    constexpr std::uint64_t ped_stack_offset = static_cast<std::uint64_t>(-0x20);
+    AdvancedLowPcodeProgram program{entry};
+    const auto ped_address = advanced_unique(0x100, 8);
+    const auto ped_value = advanced_unique(0x108, 8);
+    const auto health_value = advanced_unique(0x110, 4);
+    const auto ammo_value = advanced_unique(0x118, 4);
+    const auto fields_sum = advanced_unique(0x120, 4);
+    // The full-width stack access lets the isolated HighSymbol type reach both SUBPIECE windows before C printing.
+    program.add(low_pcode::INT_ADD(ped_address, advanced_reg(8), advanced_const(ped_stack_offset)));
+    program.add(low_pcode::LOAD(ped_value, ped_address, "data"));
+    program.add(low_pcode::SUBPIECE(health_value, ped_value, advanced_const(0)));
+    program.add(low_pcode::SUBPIECE(ammo_value, ped_value, advanced_const(4)));
+    program.add(low_pcode::INT_ADD(fields_sum, health_value, ammo_value));
+    program.add(low_pcode::COPY(advanced_reg(0, 4), fields_sum));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription ped_type;
+    ped_type.name = "Ped";
+    ped_type.size = 8;
+    ped_type.declaration = "struct Ped { uint32 health; uint32 ammo; };";
+    ped_type.kind = TypeKind::structure;
+    ped_type.fields = {TypeFieldDescription{"health", "uint32", 0},
+                       TypeFieldDescription{"ammo", "uint32", 4}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(ped_type));
+    auto ped_local = variable("ped", "Ped", Storage{"stack", ped_stack_offset, 8});
+    // This direct provider record represents an explicit type choice, so it opts into the forced mapping used by RPC
+    // edits.
+    ped_local.isolated = true;
+    auto providers = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4}, {}, std::move(types), {}, {},
+        {{entry, {std::move(ped_local)}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_stack_ped", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeTypedStackStructureLocal", "typed_stack_ped",
+                                     "A provider-assigned stack structure type selects both named fields in C output.",
+                                     {"ped.health", "ped.ammo"});
+}
+
+/// Verifies a stack array's complete provider type reaches indirect element stores before type propagation runs.
+/// The base pointer and index are derived in Low P-Code, so no whole-array input Varnode exists for a size-based
+/// recommendation; the mapped array symbol must instead supply its signed element type to the native STORE printer.
+TEST(DecompilerLowPcode, AppliesArrayElementTypeToIndexedStackStoreWithoutFirstUse) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4054;
+    constexpr std::uint64_t array_stack_offset = static_cast<std::uint64_t>(-0x40);
+    AdvancedLowPcodeProgram program{entry};
+    const auto array_address = advanced_unique(0x180, 8);
+    const auto element_offset = advanced_unique(0x188, 8);
+    const auto element_address = advanced_unique(0x190, 8);
+    const auto loaded_value = advanced_unique(0x198, 8);
+
+    // Reconstruct the common indexed-array address shape: frame base plus scaled index, then indirect memory access.
+    program.add(low_pcode::INT_ADD(array_address, advanced_reg(8), advanced_const(array_stack_offset)));
+    program.add(low_pcode::INT_MULT(element_offset, advanced_reg(0x18), advanced_const(8)));
+    program.add(low_pcode::INT_ADD(element_address, array_address, element_offset));
+    program.add(low_pcode::STORE(element_address, advanced_reg(0x10), "data"));
+    program.add(low_pcode::LOAD(loaded_value, element_address, "data"));
+    program.add(low_pcode::COPY(advanced_reg(0, 8), loaded_value));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription signed_word_array;
+    signed_word_array.name = "SignedWordArray2";
+    signed_word_array.size = 16;
+    signed_word_array.kind = TypeKind::array;
+    signed_word_array.element_type = "int64_t";
+    signed_word_array.element_count = 2;
+    auto types = advanced_common_types();
+    types.push_back(std::move(signed_word_array));
+    auto items = variable("items", "SignedWordArray2", Storage{"stack", array_stack_offset, 16});
+    // The selected array type must be present as a mapped HighSymbol before indirect element accesses are typed.
+    items.isolated = true;
+    auto providers = advanced_metadata(
+        entry, "uint64_t", Storage{"registers", 0, 8},
+        advanced_parameters({{"source", "uint8_t *", 0x10, 8}, {"index", "uint64_t", 0x18, 8}}),
+        std::move(types), {}, {}, {{entry, {std::move(items)}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_array_store", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(
+        *run, "DirectLowPcodeTypedStackArrayIndexedStore", "typed_array_store",
+        "A mapped int64 array supplies its element type to indexed STORE and LOAD expressions without a whole-array input.",
+        {"int64_t items [2];", "items[index] = (int64_t)source;"});
+
+    const auto provider_span = std::ranges::find(spans.spans(), "decompiler.local_variable.provider",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(provider_span, spans.spans().end());
+    const auto scoped_count = std::ranges::find(provider_span->attributes,
+                                                "recode.decompiler.local_variable.scope_bound_count",
+                                                &telemetry::Field::key);
+    ASSERT_NE(scoped_count, provider_span->attributes.end());
+    const auto* scoped_count_value = std::get_if<std::int64_t>(&scoped_count->value);
+    ASSERT_NE(scoped_count_value, nullptr);
+    EXPECT_EQ(*scoped_count_value, 1);
+    const auto recommendation_count = std::ranges::find(
+        provider_span->attributes, "recode.decompiler.local_variable.recommendation_count", &telemetry::Field::key);
+    ASSERT_NE(recommendation_count, provider_span->attributes.end());
+    const auto* recommendation_count_value = std::get_if<std::int64_t>(&recommendation_count->value);
+    ASSERT_NE(recommendation_count_value, nullptr);
+    EXPECT_EQ(*recommendation_count_value, 0);
+}
+
+/// Checks that a first-use scoped unique-space local receives its selected scalar type before C expressions render.
+/// The local is initially inferred as a pointer, then locked as an integer; the final source must cast that integer
+/// back to the pointer required by LOAD, while the mapped provider span proves the exact unique storage was rebound.
+TEST(DecompilerLowPcode, AppliesTypeToMappedUniquePointerLocalAndCastsItsUses) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4058;
+    constexpr std::uint64_t local_offset = 0x500;
+    AdvancedLowPcodeProgram program{entry};
+    const auto local_value = advanced_unique(local_offset, 8);
+    const auto loaded_value = advanced_unique(0x508, 4);
+    program.add(low_pcode::operation(PcodeOpcode::cast, local_value, {advanced_reg(0x10)}));
+    program.add(low_pcode::LOAD(loaded_value, local_value, "data"));
+    program.add(low_pcode::COPY(advanced_reg(0, 4), loaded_value));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto local = variable("piVar1", "uint64_t", Storage{"unique", local_offset, 8});
+    local.first_use_address = entry;
+    local.isolated = true;
+    auto providers = advanced_metadata(
+        entry, "int32", Storage{"registers", 0, 4}, advanced_parameters({{"source", "int32_t *", 0x10, 8}}),
+        advanced_common_types(), {}, {}, {{entry, {std::move(local)}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "unique_typed_pointer", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(
+        *run, "DirectLowPcodeMappedUniquePointerLocalCastUses", "unique_typed_pointer",
+        "A locked integer type on a mapped unique-space local remains visible in assignments and pointer-valued LOADs.",
+        {"uint64_t piVar1;", "piVar1 = (uint64_t)source;", "*(undefined4 *)piVar1"});
+
+    const auto finalize_span = std::ranges::find(spans.spans(), "decompiler.local_variable.provider_finalize",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(finalize_span, spans.spans().end());
+    /// Reads one numeric lifecycle metric while treating missing or differently typed fields as absent.
+    /// @param name Stable span attribute key to look up.
+    /// @return The numeric metric value, or zero when the attribute is unavailable.
+    const auto numeric_attribute = [finalize_span](std::string_view name) {
+        const auto attribute = std::ranges::find(finalize_span->attributes, name, &telemetry::Field::key);
+        if (attribute == finalize_span->attributes.end())
+            return std::int64_t{};
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value == nullptr ? std::int64_t{} : *value;
+    };
+    const auto provider_span = std::ranges::find(spans.spans(), "decompiler.local_variable.provider",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(provider_span, spans.spans().end());
+    const auto scope_bound = std::ranges::find(provider_span->attributes,
+                                               "recode.decompiler.local_variable.scope_bound_count",
+                                               &telemetry::Field::key);
+    ASSERT_NE(scope_bound, provider_span->attributes.end());
+    const auto* scope_bound_value = std::get_if<std::int64_t>(&scope_bound->value);
+    ASSERT_NE(scope_bound_value, nullptr);
+    EXPECT_EQ(*scope_bound_value, 1);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.mapped_count"), 1);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.missing_mapping_count"), 0);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.mapping_scope_mismatch_count"), 0);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.unique_type_lock_match_count"), 1);
+}
+
+/// Verifies a wide stack-local type makes a Low P-Code truncation visible as a native C cast.
+/// The stack value is loaded at its full eight-byte storage width, locked to `uint64_t`, and narrowed to the function's
+/// four-byte result with SUBPIECE. This protects the native cast path from declaration-only type presentation edits.
+TEST(DecompilerLowPcode, CastsWideTypedStackLocalAtNarrowReturn) {
+    constexpr std::uint64_t entry = 0x4060;
+    constexpr std::uint64_t result_stack_offset = static_cast<std::uint64_t>(-0x28);
+    AdvancedLowPcodeProgram program{entry};
+    const auto result_address = advanced_unique(0x200, 8);
+    const auto loaded_value = advanced_unique(0x208, 8);
+    const auto low_value = advanced_unique(0x210, 4);
+    const auto high_value = advanced_unique(0x218, 4);
+    const auto returned_value = advanced_unique(0x220, 4);
+    program.add(low_pcode::INT_ADD(result_address, advanced_reg(8), advanced_const(result_stack_offset)));
+    program.add(low_pcode::LOAD(loaded_value, result_address, "data"));
+    // Consume both halves so stack recovery must retain the full eight-byte input instead of folding it into a
+    // four-byte local. The selected uint64 type can then drive casts on the two explicit Low P-Code projections.
+    program.add(low_pcode::SUBPIECE(low_value, loaded_value, advanced_const(0)));
+    program.add(low_pcode::SUBPIECE(high_value, loaded_value, advanced_const(4)));
+    program.add(low_pcode::INT_ADD(returned_value, low_value, high_value));
+    program.add(low_pcode::COPY(advanced_reg(0, 4), returned_value));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto providers = advanced_metadata(
+        entry, "int32", Storage{"registers", 0, 4}, {}, advanced_common_types(), {}, {},
+        {{entry, {variable("resultCode", "uint64_t", Storage{"stack", result_stack_offset, 8})}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_wide_local_return", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeWideTypedStackLocalNarrowReturn", "typed_wide_local_return",
+                                     "A uint64 stack-local type preserves explicit narrow projections in C output.",
+                                     {"uint64_t resultCode;", "(int4)resultCode"});
+}
+
 /// Emits an operation with an output and ordered inputs, including opcodes without named builder wrappers.
 /// @param opcode Canonical Low P-Code operation identifier.
 /// @param output Destination varnode written by the operation.
@@ -486,6 +682,45 @@ advanced_parameters(std::initializer_list<std::tuple<std::string, std::string, s
 /// @return One canonical no-output operation record.
 [[nodiscard]] static PcodeOp advanced_effect(PcodeOpcode opcode, std::initializer_list<StorageLocation> inputs) {
     return low_pcode::operation(opcode, std::nullopt, inputs);
+}
+
+/// Verifies a selected wide type still drives a cast when the native value occupies a narrow return register.
+/// The helper returns `int32`, while the caller's mapped four-byte return value is named `lol` and selected as
+/// `uint64_t`. The output must assign to the scalar local, then narrow it explicitly at return without inventing a field;
+/// the provider span must confirm that the storage and first-use scoped symbol mapping was installed.
+TEST(DecompilerLowPcode, CastsWideTypedRegisterLocalAtNarrowReturn) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4070;
+    constexpr std::uint64_t callee_entry = 0x4080;
+    AdvancedLowPcodeProgram program{entry};
+    // The callee's 32-bit return is written to the same register-backed storage selected for the local.
+    program.add(advanced_operation(PcodeOpcode::call, Storage{"registers", 0, 4},
+                                   {Storage{"program", callee_entry, 8}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto callee = make_prototype("generic_lowpcode_cc", "int32", Storage{"registers", 0, 4}, {});
+    const std::vector<SymbolDescription> symbols{
+        SymbolDescription{callee_entry, "update_entity", "", SymbolKind::function}};
+    auto local = variable("lol", "uint64_t", Storage{"registers", 0, 4});
+    local.first_use_address = entry;
+    auto providers = advanced_metadata(
+        entry, "int32", Storage{"registers", 0, 4}, {}, advanced_common_types(), {{callee_entry, callee}}, symbols,
+        {{entry, {std::move(local)}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "update_entity_pointer", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(*run, "DirectLowPcodeWideTypedRegisterLocalNarrowReturn", "update_entity_pointer",
+                                     "A selected uint64 register local narrows explicitly at an int32 function return.",
+                                     {"uint64_t lol;", "lol = update_entity();", "return (int32)lol;"});
+    expect_excludes(run->result.c_source, "lol._0_4_");
+    const auto local_provider_span =
+        std::ranges::find(spans.spans(), "decompiler.local_variable.provider", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(local_provider_span, spans.spans().end());
+    const auto scoped_mapping_count = std::ranges::find(
+        local_provider_span->attributes, "recode.decompiler.local_variable.scope_bound_count", &telemetry::Field::key);
+    ASSERT_NE(scoped_mapping_count, local_provider_span->attributes.end());
+    const auto* scoped_mapping_count_value = std::get_if<std::int64_t>(&scoped_mapping_count->value);
+    ASSERT_NE(scoped_mapping_count_value, nullptr);
+    EXPECT_EQ(*scoped_mapping_count_value, 1);
 }
 
 /// Verifies that typed parameters and a mixed arithmetic Low P-Code stream pass directly to native analysis.

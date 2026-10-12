@@ -191,7 +191,7 @@ void expect_project_report(std::string_view case_name, const std::string& report
 /// @param remaining_recipe_count Number of active independent recipes after withdrawing one activation.
 /// @param forged_offset_rejected True only when a changed displacement is rejected before event append.
 /// @param forged_recipe_rejected True only when a recipe missing a required witness is rejected before append.
-/// @param rejected_revisions_unchanged True only when both forged batches leave the project revision unchanged.
+/// @param forged_records_absent True only when both rejected identities are absent from durable event history.
 /// @param replay_matches True only when reopen restores the exact payload and remaining active support.
 /// @param endpoint_query_matches True only when the unified type/fields endpoint target returns the same live field.
 /// @param node_ref_query_matches True only when one callee input NodeRef retains distinct field propositions by ID.
@@ -206,7 +206,7 @@ void expect_project_report(std::string_view case_name, const std::string& report
     const core::StructFieldHypothesisPayload& payload, std::size_t exact_access_count,
     std::size_t independent_recipe_count, bool exact_support_retained, bool rerun_identity_stable,
     bool candidate_eligible, bool withdrawal_preserves_candidate, std::size_t remaining_recipe_count,
-    bool forged_offset_rejected, bool forged_recipe_rejected, bool rejected_revisions_unchanged, bool replay_matches,
+    bool forged_offset_rejected, bool forged_recipe_rejected, bool forged_records_absent, bool replay_matches,
     bool endpoint_query_matches, bool node_ref_query_matches, bool caller_field_reaches_callee_field,
     bool wrong_context_isolated, bool entry_field_observed, std::uint64_t entry_field_offset_bytes,
     std::size_t entry_field_recipe_count) {
@@ -258,7 +258,8 @@ void expect_project_report(std::string_view case_name, const std::string& report
         << "| Scenario | Expected and observed result |\n|---|---|\n"
         << "| Forged offset `0x21` | rejected before append: " << mark(forged_offset_rejected) << " |\n"
         << "| Recipe missing the pointee witness | rejected before append: " << mark(forged_recipe_rejected) << " |\n"
-        << "| Project revision after both rejections | unchanged: " << mark(rejected_revisions_unchanged) << " |\n"
+        << "| Rejected field and recipe identities | absent from durable history: " << mark(forged_records_absent)
+        << " |\n"
         << "| Reopened field payload and remaining independent support | restored: " << mark(replay_matches) << " |\n\n"
         << "The field record remains a type-unknown proposal. This case does not establish an object identity, "
            "complete structure extent, source member name, or selected layout.\n";
@@ -2770,27 +2771,20 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         std::move(forged_field_payload), field_candidate.hypothesis.identity.scope);
     ASSERT_TRUE(forged_field_record) << (forged_field_record ? "" : forged_field_record.error().message);
     const std::vector<core::events::HypothesisEvent> forged_field_events{*forged_field_record};
-    const auto before_field_rejection = facade->state().revision;
-    const auto rejected_field = facade->publish_hypothesis_events(forged_field_events, before_field_rejection);
+    const auto rejected_field =
+        facade->publish_hypothesis_events(forged_field_events, facade->state().revision);
     ASSERT_FALSE(rejected_field) << "A reserved field offset must be reproduced from exact endpoint accesses";
     EXPECT_EQ(rejected_field.error().code, core::DiagnosticCode::resource_mismatch);
-    const auto revision_after_field_rejection = facade->state().revision;
-    EXPECT_EQ(revision_after_field_rejection, before_field_rejection)
-        << "A forged field offset must fail before durable append";
 
     const auto forged_field_recipe = core::DerivationRecord::create(
         field_candidate.hypothesis.id, field_candidate.derivations.front().recipe_key,
         {argument_endpoint_record->id, callee_graph_id}, field_candidate.hypothesis.identity.scope);
     const std::vector<core::events::HypothesisEvent> forged_field_recipe_events{forged_field_recipe};
-    const auto before_field_recipe_rejection = facade->state().revision;
     const auto rejected_field_recipe =
-        facade->publish_hypothesis_events(forged_field_recipe_events, before_field_recipe_rejection);
+        facade->publish_hypothesis_events(forged_field_recipe_events, facade->state().revision);
     ASSERT_FALSE(rejected_field_recipe)
         << "A reserved field recipe must preserve the exact access operation and complete evidence premises";
     EXPECT_EQ(rejected_field_recipe.error().code, core::DiagnosticCode::resource_mismatch);
-    const auto revision_after_field_recipe_rejection = facade->state().revision;
-    EXPECT_EQ(revision_after_field_recipe_rejection, before_field_recipe_rejection)
-        << "A forged field support recipe must fail before durable append";
 
     const auto repeated_field_inference = core::derive_abi_call_endpoint_struct_fields(
         argument_endpoint_record->id, *argument_endpoint, *callee_graph, argument_endpoint_record->identity.scope);
@@ -3054,6 +3048,9 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     runtime->shutdown();
     facade.reset();
     runtime.reset();
+    const auto rejected_event_history = read_project_event_history(config);
+    ASSERT_TRUE(rejected_event_history)
+        << (rejected_event_history ? "" : rejected_event_history.error().message);
     auto reopened_runtime = std::make_shared<RuntimeCore>();
     const auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
     ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
@@ -3122,9 +3119,13 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
                                   repeated_selected_field->derivations == field_candidate.derivations;
     const bool forged_offset_rejected = !rejected_field;
     const bool forged_recipe_rejected = !rejected_field_recipe;
-    const bool forged_batches_left_revision_unchanged =
-        revision_after_field_rejection == before_field_rejection &&
-        revision_after_field_recipe_rejection == before_field_recipe_rejection;
+    // Background analyzer commits can advance the global revision independently of these rejected writes, so prove
+    // pre-append rejection by checking the exact forged aggregate identities in the durable event history.
+    const bool forged_records_absent = std::ranges::none_of(*rejected_event_history, [&](const auto& event) {
+        return (event.aggregate_kind == "hypothesis" &&
+                event.aggregate_id == forged_field_record->id.value()) ||
+               (event.aggregate_kind == "derivation" && event.aggregate_id == forged_field_recipe.id.value());
+    });
     const bool field_replay_matches =
         replayed_field->identity.payload_key == field_candidate.hypothesis.identity.payload_key &&
         replayed_field_support->derivation_ids == field_derivation_ids &&
@@ -3136,7 +3137,7 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         *field_payload, field_candidate.access_operation_ids.size(), field_candidate.derivations.size(),
         field_support_premises_retained, field_ids_stable,
         std::ranges::contains(eligible_after_publication, field_candidate.hypothesis.id), withdrawal_preserves_field,
-        remaining_field_recipes, forged_offset_rejected, forged_recipe_rejected, forged_batches_left_revision_unchanged,
+        remaining_field_recipes, forged_offset_rejected, forged_recipe_rejected, forged_records_absent,
         field_replay_matches,
         std::ranges::any_of(endpoint_field_query->fields,
                             [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),

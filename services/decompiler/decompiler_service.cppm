@@ -1688,6 +1688,57 @@ imported_windows_api_prototype(std::string_view imported_name) {
     return std::nullopt;
 }
 
+/// Exposes only explicit generated-source local type edits to native stack/register type recovery.
+/// Recovered HighSymbols already belong to native analysis; replaying every recovered local as provider metadata can
+/// create overlapping forced ranges and changes untouched functions' declarations.
+class QueryVariableProvider final : public recode::decompiler::VariableProvider {
+public:
+    /// Copies representable single-storage overrides from the immutable function snapshot.
+    /// @param function Revision-bound function snapshot, including any caller-supplied local type overrides.
+    explicit QueryVariableProvider(const core::FunctionSnapshot& function) : entry_(function.key.entry.offset) {
+        variables_.reserve(function.variables.size());
+        for (const core::VariableDescription& variable : function.variables) {
+            // Native recovered symbols can overlap as lifetimes split/merge; only source-selected overlays need a new
+            // provider HighSymbol, while replaying ordinary recovered records duplicates native scope state.
+            if (variable.source != "generated-source-local-type")
+                continue;
+            if (variable.storage.pieces.size() != 1U)
+                continue;
+            const auto& storage = variable.storage.pieces.front();
+            variables_.push_back(recode::decompiler::VariableDescription{
+                variable.name, variable.type.value(),
+                recode::decompiler::Storage{storage.space.name(), storage.offset, storage.size},
+                    stable_identity(variable.id.value()), variable.isolated, variable.first_use_address});
+        }
+    }
+
+    /// Returns the mapped variable records only for the function snapshot that owns them.
+    /// @param address Function entry address queried by native scope initialization.
+    /// @return Copied source/local descriptors for the matching entry, otherwise an empty list.
+    [[nodiscard]] std::vector<recode::decompiler::VariableDescription>
+    variables_at(std::uint64_t address) const override {
+        return address == entry_ ? variables_ : std::vector<recode::decompiler::VariableDescription>{};
+    }
+
+private:
+    /// Entry offset that scopes this provider to the root function request.
+    std::uint64_t entry_{};
+    /// Native-compatible variable descriptors copied from the immutable request.
+    std::vector<recode::decompiler::VariableDescription> variables_;
+
+    /// Maps a stable project variable ID to a deterministic nonzero native identity.
+    /// @param identity Stable textual project identity supplied with the variable snapshot.
+    /// @return FNV-1a identity suitable for native provider metadata.
+    [[nodiscard]] static std::uint64_t stable_identity(std::string_view identity) noexcept {
+        std::uint64_t value = 14695981039346656037ULL;
+        for (const unsigned char byte : identity) {
+            value ^= byte;
+            value *= 1099511628211ULL;
+        }
+        return value == 0U ? 1U : value;
+    }
+};
+
 /// Exposes projected function signatures as address-keyed native prototypes.
 class QueryPrototypeProvider final : public recode::decompiler::PrototypeProvider {
 public:
@@ -2949,6 +3000,7 @@ public:
             auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
             const bool guard_dispatch_fixup_enabled = guard_dispatch_fixup.has_value();
             span.attribute("recode.decompiler.guard_dispatch_callfixup_enabled", guard_dispatch_fixup_enabled);
+            native_context.variables = std::make_shared<QueryVariableProvider>(request.function);
             const auto prototype_provider = std::make_shared<QueryPrototypeProvider>(
                 provider_project, address_space, request.function, imported_tail_calls, architecture, project_types,
                 guard_dispatch_fixup_enabled);
@@ -3312,8 +3364,11 @@ public:
                         varnode.high_variable_name,
                         varnode.clang_node_ids,
                         varnode.referenced_operation,
+                        varnode.stable_symbol_identity,
+                        varnode.symbol_first_use_address,
                     });
                 }
+                decompilation.recovered_variables = result.recovered_variables;
                 for (const auto& operation : result.pcode_provenance) {
                     core::DecompilationPcodeOperationProvenance snapshot{
                         operation.sequence,       operation.opcode,
@@ -3339,6 +3394,8 @@ public:
                                           static_cast<std::int64_t>(result.varnode_provenance.size()));
                 provenance_span.attribute("recode.decompiler.output_varnode_provenance_count",
                                           static_cast<std::int64_t>(decompilation.varnode_provenance.size()));
+                provenance_span.attribute("recode.decompiler.output_recovered_local_symbol_count",
+                                          static_cast<std::int64_t>(decompilation.recovered_variables.size()));
                 provenance_span.attribute("recode.decompiler.input_pcode_provenance_count",
                                           static_cast<std::int64_t>(result.pcode_provenance.size()));
                 provenance_span.attribute("recode.decompiler.output_pcode_provenance_count",

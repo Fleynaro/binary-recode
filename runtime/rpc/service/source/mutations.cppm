@@ -42,8 +42,16 @@ struct SourceMutationContext final {
     std::map<std::string, std::string>& global_symbol_names;
     /// Stable symbol names assigned to function parameters.
     std::map<std::string, std::string>& parameter_symbol_names;
+    /// Stable symbol names assigned to function locals.
+    std::map<std::string, std::string>& local_symbol_names;
     /// User-selected source types indexed by stable symbol identity.
     std::map<std::string, std::string>& global_type_overrides;
+    /// User-selected source types indexed by stable function-scoped local identity.
+    std::map<std::string, std::string>& local_type_overrides;
+    /// Local type overrides paired with the mapped storage required by native type-lock analysis.
+    std::map<std::string, core::VariableDescription>& local_variable_type_bindings;
+    /// Inferred function prototypes captured before local type locks can affect native return recovery.
+    std::map<std::string, core::FunctionSignature>& local_type_signature_overrides;
     /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
     /// Generated-source repository that owns artifact caching and lookup.
@@ -52,6 +60,8 @@ struct SourceMutationContext final {
     std::function<void(bool)> refresh_model;
     /// Callback that invalidates cached generated artifacts for a function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
+    /// Callback that immediately decompiles and publishes one changed function's current source.
+    std::function<JsonValue(std::string_view)> materialize_function_source;
     /// Callback that retrieves generated source and mappings for a function.
     std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that resolves the signature used to render a function declaration.
@@ -215,6 +225,150 @@ public:
                     return type_mutation_result(context, id, revision.value, function_id);
                 }
                 throw RpcError{-32602, "Unknown function parameter: " + id};
+            }
+            if (target_kind == "local") {
+                // Local edits remain session-scoped; type bindings also carry mapped storage and first-use scope into
+                // native analysis so the selected type affects expression recovery, not just the declaration text.
+                telemetry::Span span{"source.local_symbol.type", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+                span.attribute("recode.symbol.kind", std::string{"local"});
+                const auto separator = id.find(".local.");
+                if (separator == std::string::npos || !context.local_symbol_names.contains(id))
+                    throw RpcError{-32602, "Unknown generated local variable: " + id};
+                if (!owner_type_id.empty() && owner_type_id != id.substr(0, separator))
+                    throw RpcError{-32602, "Local variable owner does not match its function scope: " + id};
+                const auto type = context.facade->query()->data_type(target);
+                if (!type || type->kind == core::DataTypeKind::void_type ||
+                    type->kind == core::DataTypeKind::unknown || type->kind == core::DataTypeKind::function_definition)
+                    throw RpcError{-32602, "A local variable requires a concrete object data type"};
+                const auto function_id = id.substr(0, separator);
+                const auto function = std::ranges::find_if(context.functions, [&](const auto& candidate) {
+                    return candidate.key.entity.value() == function_id;
+                });
+                if (function == context.functions.end())
+                    throw RpcError{-32602, "Local variable owner function is unavailable: " + function_id};
+                if (!function->signature && !context.local_type_signature_overrides.contains(function_id)) {
+                    // Preserve the currently displayed ABI before a local storage type can widen native return
+                    // inference; the same prototype then drives casts and remains stable through source rebuilds.
+                    const auto& baseline = context.generated_function_artifact(*function);
+                    if (baseline.signature)
+                        context.local_type_signature_overrides.emplace(function_id, *baseline.signature);
+                }
+                const auto existing_binding = context.local_variable_type_bindings.find(id);
+                std::optional<core::VariableDescription> native_binding;
+                if (existing_binding != context.local_variable_type_bindings.end())
+                    native_binding = existing_binding->second;
+                if (!native_binding) {
+                    const auto& artifact = context.generated_function_artifact(*function);
+                    if (const auto recovered = artifact.local_symbol_bindings.find(id);
+                        recovered != artifact.local_symbol_bindings.end())
+                        native_binding = recovered->second;
+                    const JsonValue* storage_value = nullptr;
+                    if (!native_binding) {
+                        // Most locals have a selectable High-Pcode value; declaration-only arrays use captured scope storage.
+                        for (const auto& value : artifact.high_pcode_values) {
+                            if (value.find("symbolId") == nullptr || value.at("symbolId").string() != id)
+                                continue;
+                            const auto& space = value.at("space").string();
+                            const JsonValue* first_use_value = value.find("firstUseAddress");
+                            const bool mapped_unique_with_scope =
+                                space == "unique" && id.find(".mapped.") != std::string::npos &&
+                                first_use_value != nullptr && first_use_value->is_string() &&
+                                !first_use_value->string().empty();
+                            // A mapped unique-space HighSymbol is recoverable only with its mapped ID and first-use scope;
+                            // dynamic-only temporaries have neither native storage identity nor this stable mapping.
+                            if (space == "stack") {
+                                storage_value = &value;
+                                break;
+                            }
+                            if (space == "unique" && !mapped_unique_with_scope)
+                                continue;
+                            if (space != "const" && space != "ram" && storage_value == nullptr)
+                                storage_value = &value;
+                        }
+                    }
+                    if (!native_binding && storage_value != nullptr) {
+                        try {
+                            const std::string& offset_text = storage_value->at("offset").string();
+                            std::size_t parsed_characters{};
+                            const auto offset = std::stoull(offset_text, &parsed_characters, 0);
+                            const auto source_size = storage_value->at("size").integer();
+                            if (parsed_characters != offset_text.size() || source_size <= 0 ||
+                                type->size > std::numeric_limits<std::uint32_t>::max())
+                                throw std::invalid_argument("mapped local storage metadata is not representable");
+                            core::VariableDescription binding;
+                            binding.id = core::EntityId{id};
+                            binding.name = context.local_symbol_names.at(id);
+                            binding.type = core::DataTypeId{target};
+                            binding.storage.pieces.emplace_back(
+                                storage_value->at("space").string(), offset,
+                                static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                                    static_cast<std::uint64_t>(source_size), type->size)));
+                            if (const JsonValue* first_use_value = storage_value->find("firstUseAddress");
+                                first_use_value != nullptr && first_use_value->is_string()) {
+                                const std::string& first_use_text = first_use_value->string();
+                                std::size_t first_use_characters{};
+                                const auto first_use = std::stoull(first_use_text, &first_use_characters, 0);
+                                if (first_use_characters != first_use_text.size())
+                                    throw std::invalid_argument("mapped local first-use address is malformed");
+                                binding.first_use_address = first_use;
+                            }
+                            binding.source = "generated-source-local-type";
+                            binding.isolated = true;
+                            native_binding = std::move(binding);
+                        } catch (const std::exception&) {
+                            throw RpcError{-32602, "The selected local variable storage could not be mapped for " + id};
+                        }
+                    }
+                }
+                if (!native_binding || native_binding->storage.pieces.size() != 1U)
+                    throw RpcError{-32602,
+                                   "The selected local variable has no mapped storage for native type recovery: " + id};
+                native_binding->id = core::EntityId{id};
+                native_binding->name = context.local_symbol_names.at(id);
+                native_binding->type = core::DataTypeId{target};
+                // Mark recovered bindings as user overlays too, so the runtime provider does not mistake them for
+                // native facts and omit the selected type during the next decompilation pass.
+                native_binding->source = "generated-source-local-type";
+                // The selected source type is a user constraint, so native recovery must lock this HighSymbol instead
+                // of treating its type as a replaceable recommendation inferred from the original pointer use.
+                native_binding->isolated = true;
+                if (type->size > std::numeric_limits<std::uint32_t>::max())
+                    throw RpcError{-32602, "The selected local type is too large for native storage mapping: " + target};
+                native_binding->storage.pieces.front().size =
+                    static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                        native_binding->storage.pieces.front().size, type->size));
+                context.local_type_overrides[id] = target;
+                context.local_variable_type_bindings[id] = std::move(*native_binding);
+                span.attribute("recode.local_type.signature_preserved",
+                               context.local_type_signature_overrides.contains(function_id));
+                ++context.source_revision;
+                context.refresh_model(true);
+                context.invalidate_function_source_artifacts(function_id);
+                auto result = type_mutation_result(context, id, context.source_version(), target);
+                // A background source pass can leave the open function marked unmaterialized; publish this one
+                // interactive edit before acknowledging it so the editor never keeps showing the pre-edit C text.
+                const auto materialized = context.materialize_function_source(function_id);
+                const auto& materialized_paths = materialized.at("changedFiles").array();
+                auto& changed_paths = result.object().at("changedFiles").array();
+                for (const auto& path : materialized_paths)
+                    if (std::ranges::none_of(changed_paths, [&](const auto& existing) {
+                            return existing.string() == path.string();
+                        }))
+                        changed_paths.emplace_back(path);
+                auto& invalidated_paths = result.object().at("invalidatedFiles").array();
+                std::erase_if(invalidated_paths, [&](const auto& invalidated) {
+                    return std::ranges::any_of(materialized_paths, [&](const auto& published) {
+                        return invalidated.string() == published.string();
+                    });
+                });
+                result.object().insert_or_assign("sourceVersion", materialized.at("sourceVersion"));
+                span.attribute("recode.local_type.materialized_file_count",
+                               static_cast<std::int64_t>(materialized_paths.size()));
+                span.result("applied");
+                telemetry::log(telemetry::Severity::info, "source", "Local variable type override applied",
+                               std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
+                return result;
             }
             for (auto type : context.facade->query()->data_types()) {
                 if (target_kind == "typedef" && type.id == (owner_type_id.empty() ? id : owner_type_id)) {
@@ -521,6 +675,38 @@ public:
                 ++context.source_revision;
                 context.refresh_model(true);
                 context.invalidate_function_source_artifacts(scope);
+            }
+            if (const auto known = context.local_symbol_names.find(id); known != context.local_symbol_names.end()) {
+                telemetry::Span span{"source.local_symbol.rename", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+                span.attribute("recode.symbol.kind", std::string{"local"});
+                const auto separator = id.find(".local.");
+                if (separator == std::string::npos)
+                    throw RpcError{-32602, "Local variable symbol ID is malformed: " + id};
+                const auto function_id = id.substr(0, separator);
+                // C++ locals and parameters share one function namespace, so reject collisions before replacing text.
+                const auto duplicate = std::ranges::any_of(context.local_symbol_names, [&](const auto& candidate) {
+                    return candidate.first.starts_with(function_id + ".local.") && candidate.first != id &&
+                           candidate.second == name;
+                });
+                const auto duplicate_parameter = std::ranges::any_of(
+                    context.parameter_symbol_names, [&](const auto& candidate) {
+                        return candidate.first.starts_with(function_id + ".parameter.") && candidate.second == name;
+                    });
+                if (duplicate || duplicate_parameter)
+                    throw RpcError{-32602, "A variable with that name already exists in the function"};
+                auto original_name = known->second;
+                if (const auto existing = context.variable_renames.find(id); existing != context.variable_renames.end())
+                    original_name = existing->second.first;
+                context.variable_renames[id] = {std::move(original_name), name};
+                context.local_symbol_names[id] = name;
+                found_symbol = true;
+                ++context.source_revision;
+                context.refresh_model(true);
+                context.invalidate_function_source_artifacts(function_id);
+                span.result("applied");
+                telemetry::log(telemetry::Severity::info, "source", "Local variable renamed",
+                               std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
             }
             if (const auto known = context.global_symbol_names.find(id); known != context.global_symbol_names.end()) {
                 const auto duplicate = std::ranges::any_of(context.global_symbol_names, [&](const auto& candidate) {

@@ -18,7 +18,9 @@ import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
 import recode.core.debugger;
 import recode.core.condition_expression;
 import recode.core.pcode_opcode;
@@ -819,16 +821,18 @@ protected:
         ASSERT_TRUE(setup_error_.empty()) << setup_error_;
     }
 
-    /// Uses the expanded static-CRT image for snapshot, PDB-name, function-report, and source-map regressions.
+    /// Uses the expanded static-CRT image for snapshot, PDB-name, function-report, source-map, and local-type regressions.
     /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
     /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
     static void select_fixture_for_current_test() {
         const auto* current_test = ::testing::UnitTest::GetInstance()->current_test_info();
         const std::string_view test_name = current_test == nullptr ? std::string_view{} : current_test->name();
+        // The pointer-local RPC regression uses the same PDB-backed image that supplied the user's operation.
         const bool needs_expanded_fixture =
-            test_name.starts_with("SnapshotCreation") || test_name.starts_with("FunctionReportGeneration") ||
-            test_name.starts_with("GeneratedSourceMaps") || test_name.starts_with("SourceBreakpointMapping") ||
-            test_name.starts_with("PdbUniversalResolves");
+            test_name.starts_with("SnapshotCreation") || test_name.starts_with("SnapshotLocalTypeAssignment") ||
+            test_name.starts_with("GeneratedLocalArray") ||
+            test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
+            test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal");
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
             return;
@@ -5334,17 +5338,35 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
         EXPECT_EQ(second_edges_page.at("totalItems").integer(), first_edges_page.at("totalItems").integer());
     }
 
-    // Graph publication advances the project head, so selection uses a listing captured after that commit.
-    const auto current_candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
-    const auto selection = service().handle(
-        "function/candidate/select", object({{"functionId", function_id},
-                                             {"candidateId", candidate_id},
-                                             {"expectedRevision", current_candidates.at("revision").integer()}}));
-    EXPECT_EQ(selection.at("candidateId").string(), candidate_id);
-    EXPECT_GT(selection.at("revision").integer(), current_candidates.at("revision").integer());
-    ASSERT_EQ(selection.at("invalidatedFiles").array().size(), 2U);
-    EXPECT_TRUE(selection.at("invalidatedFiles").array()[0].string().ends_with(".cpp"));
-    EXPECT_TRUE(selection.at("invalidatedFiles").array()[1].string().ends_with(".h"));
+    // Graph publication advances the project head. Background analyzer deltas may also commit between a listing and
+    // selection, so refresh only after the documented optimistic-revision conflict and preserve all other failures.
+    JsonValue current_candidates;
+    std::optional<JsonValue> selection;
+    constexpr std::size_t maximum_selection_revision_retries{20U};
+    for (std::size_t attempt{}; attempt < maximum_selection_revision_retries && !selection; ++attempt) {
+        current_candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
+        try {
+            selection = service().handle(
+                "function/candidate/select",
+                object({{"functionId", function_id},
+                        {"candidateId", candidate_id},
+                        {"expectedRevision", current_candidates.at("revision").integer()}}));
+        } catch (const RpcError& error) {
+            // Re-reading is safe because selection is idempotent for the same candidate; do not weaken the explicit
+            // expectedRevision contract or hide unrelated RPC errors from this integration scenario.
+            if (error.code() != -32009 ||
+                std::string_view{error.what()}.find("Project revision changed before commit") == std::string_view::npos ||
+                attempt + 1U == maximum_selection_revision_retries)
+                throw;
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+    }
+    ASSERT_TRUE(selection) << "Candidate selection never found a stable project revision";
+    EXPECT_EQ(selection->at("candidateId").string(), candidate_id);
+    EXPECT_GT(selection->at("revision").integer(), current_candidates.at("revision").integer());
+    ASSERT_EQ(selection->at("invalidatedFiles").array().size(), 2U);
+    EXPECT_TRUE(selection->at("invalidatedFiles").array()[0].string().ends_with(".cpp"));
+    EXPECT_TRUE(selection->at("invalidatedFiles").array()[1].string().ends_with(".h"));
     // Each issued cursor keeps reading its original immutable registry even after selection advances the project head.
     const auto retained_payload_page = service().handle(
         "hypothesis/get",
@@ -6373,6 +6395,360 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     const auto restored = service().handle("function/prototype/set",
                                            object({{"functionId", function_id}, {"prototype", original_prototype}}));
     EXPECT_EQ(restored.at("entityId").string(), function_id);
+}
+
+/// Verifies a decompiled local keeps one storage-based RPC identity across rename, type assignment, and source rebuild.
+/// The real analyzer fixture owns update_entity_pointer, whose selected local is absent from the function signature;
+/// its type lock must preserve the prior ABI, emit a narrowing cast, and leave later symbol renames usable.
+TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto original_function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(original_function.find("prototype"), nullptr);
+    const auto original_prototype = original_function.at("prototype");
+    auto int4_prototype = original_prototype;
+    int4_prototype.object()["returnTypeId"] = "type.int4";
+    const auto source_tree = wait_for_generated_source_tree();
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" &&
+               candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+    const auto source_path = source_file->at("absolutePath").string();
+    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto initial_local = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "local";
+    });
+    ASSERT_NE(initial_local, initial_map.at("entries").array().end()) << initial_map.stringify();
+    const auto local_id = initial_local->at("entityId").string();
+    const auto original_local_name = initial_local->at("name").string();
+    EXPECT_NE(local_id.find(function_id + ".local."), std::string::npos)
+        << "Local IDs must be function-scoped and must not depend on a Clang line or Varnode create index";
+    EXPECT_TRUE(local_id.find(".mapped.") != std::string::npos || local_id.find(".dynamic.") != std::string::npos)
+        << "Local IDs must carry HighSymbol storage or dynamic-hash identity: " << local_id;
+
+    const auto initial_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto declaration_marker = original_local_name + ";";
+    const auto declaration_name_offset = initial_source.at("source").string().find(declaration_marker);
+    ASSERT_NE(declaration_name_offset, std::string::npos) << initial_source.at("source").string();
+    const std::string_view source_text{initial_source.at("source").string()};
+    const auto declaration_line = static_cast<std::int64_t>(
+        std::ranges::count(source_text.substr(0, declaration_name_offset), '\n'));
+    const auto previous_newline = source_text.rfind('\n', declaration_name_offset);
+    const auto declaration_column = declaration_name_offset -
+                                    (previous_newline == std::string_view::npos ? 0U : previous_newline + 1U);
+    const auto declaration_mapping = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
+        const auto& range = entry.at("range");
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               range.at("startLine").integer() == declaration_line &&
+               range.at("startCharacter").integer() <= static_cast<std::int64_t>(declaration_column) &&
+               range.at("endCharacter").integer() > static_cast<std::int64_t>(declaration_column);
+    });
+    EXPECT_NE(declaration_mapping, initial_map.at("entries").array().end())
+        << "The declaration token must resolve to the same stable local symbol ID";
+
+    const auto renamed =
+        service().handle("source/renameSymbol", object({{"symbolId", local_id}, {"newName", "resultCode"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), local_id);
+    const auto rename_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_NE(rename_source.at("source").string().find("resultCode"), std::string::npos);
+    EXPECT_EQ(rename_source.at("source").string().find(original_local_name), std::string::npos);
+
+    const auto retyped = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.uint64"}, {"targetKind", "local"}}));
+    EXPECT_EQ(retyped.at("entityId").string(), local_id);
+    EXPECT_TRUE(std::ranges::any_of(retyped.at("changedFiles").array(), [&](const auto& path) {
+        return path.string() == source_file->at("relativePath").string();
+    })) << retyped.stringify();
+    // A fresh rename forces source-tree regeneration while the local type lock is active, exercising the failure path
+    // that previously made every subsequent symbol rename return a generated-source error.
+    const auto first_parameter_id = function_id + ".parameter.0";
+    const auto renamed_parameter = service().handle(
+        "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    EXPECT_EQ(renamed_parameter.at("entityId").string(), first_parameter_id);
+    const auto preserved_abi_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_NE(preserved_abi_source.at("source").string().find("undefined8 update_entity_pointer(int8 entity"),
+              std::string::npos)
+        << "A local uint64_t annotation must not replace the fixture's original inferred undefined8 return:\n"
+        << preserved_abi_source.at("source").string();
+    const auto prototype_assigned = service().handle(
+        "function/prototype/set", object({{"functionId", function_id}, {"prototype", int4_prototype}}));
+    EXPECT_EQ(prototype_assigned.at("entityId").string(), function_id);
+    // Prototype edits reconcile parameter spelling, so repeat the user rename against the new canonical declaration.
+    const auto renamed_parameter_with_int4_prototype = service().handle(
+        "source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "entity"}}));
+    EXPECT_EQ(renamed_parameter_with_int4_prototype.at("entityId").string(), first_parameter_id);
+    const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
+        << final_source.at("source").string();
+    EXPECT_NE(final_source.at("source").string().find("update_entity_pointer(int8 entity"), std::string::npos)
+        << "The inferred function prototype must survive the local type lock and later parameter rename:\n"
+        << final_source.at("source").string();
+    EXPECT_NE(final_source.at("source").string().find("(int4)resultCode"), std::string::npos)
+        << "The selected uint64 local must be narrowed explicitly at the function's int4 return:\n"
+        << final_source.at("source").string();
+    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto resolved_local = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.at("name").string() == "resultCode";
+    });
+    EXPECT_NE(resolved_local, final_map.at("entries").array().end()) << final_map.stringify();
+    const auto local_type_token = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(local_type_token, final_map.at("entries").array().end()) << final_map.stringify();
+    const auto resolved_type_token = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", source_path},
+                {"line", local_type_token->at("range").at("startLine").integer()},
+                {"character", local_type_token->at("range").at("startCharacter").integer()}}));
+    ASSERT_FALSE(resolved_type_token.is_null());
+    EXPECT_EQ(resolved_type_token.at("entityId").string(), local_id);
+    EXPECT_EQ(resolved_type_token.at("editTarget").string(), "type");
+    const auto restored = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id}, {"prototype", original_prototype}}));
+    EXPECT_EQ(restored.at("entityId").string(), function_id);
+}
+
+/// Verifies array declarators resolve as type-edit targets, update indexed-store signedness, and accept a
+/// multidimensional pointer-array replacement while retaining the local's original stack extent.
+TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAcceptsMultidimensionalPointerType) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140002200");
+    const auto refreshed =
+        service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    EXPECT_EQ(refreshed.at("entityId").string(), function_id);
+    const auto source_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end()) << source_tree.stringify();
+    const auto source_path = source_file->at("absolutePath").string();
+    const auto source = service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    ASSERT_NE(source.find("auStack_438"), std::string::npos) << source;
+    ASSERT_NE(source.find("[62]"), std::string::npos) << source;
+    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto local_name_entry = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("name").string() == "auStack_438" &&
+               entry.find("editTarget") == nullptr;
+    });
+    ASSERT_NE(local_name_entry, initial_map.at("entries").array().end())
+        << "The array declaration needs a source-map rename target: " << initial_map.stringify();
+    const auto name_range = local_name_entry->at("range");
+    const auto local = service().handle(
+        "source/resolveSymbol", object({{"documentPath", source_path},
+                                        {"line", name_range.at("startLine")},
+                                        {"character", name_range.at("startCharacter")}}));
+    ASSERT_FALSE(local.is_null()) << "The stack array's mapped rename target must resolve";
+    ASSERT_EQ(local.at("entityType").string(), "local") << local.stringify();
+    const auto local_id = local.at("entityId").string();
+    EXPECT_TRUE(local_id.starts_with(function_id + ".local.")) << local_id;
+
+    const auto mapped_extent = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(mapped_extent, initial_map.at("entries").array().end())
+        << "Every array dimension must have a local type-edit range: " << initial_map.stringify();
+    const auto extent_range = mapped_extent->at("range");
+    const auto extent = service().handle("source/resolveSymbol",
+                                         object({{"documentPath", source_path},
+                                                 {"line", extent_range.at("startLine")},
+                                                 {"character", extent_range.at("startCharacter")}}));
+    ASSERT_FALSE(extent.is_null()) << "Every array dimension must expose a local type-edit range";
+    EXPECT_EQ(extent.at("entityType").string(), "local") << extent.stringify();
+    EXPECT_EQ(extent.at("entityId").string(), local_id);
+    EXPECT_EQ(extent.at("editTarget").string(), "type") << extent.stringify();
+
+    const auto renamed = service().handle(
+        "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), local_id);
+
+    // Matching the original whole-array extent keeps the storage identity stable while testing operation-level typing.
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.signed_words"},
+                                                 {"name", "LocalSignedWords62"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{496}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.int8"},
+                                                 {"elementCount", std::int64_t{62}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    const auto signed_array_type = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.signed_words"},
+                {"targetKind", "local"}}));
+    EXPECT_EQ(signed_array_type.at("entityId").string(), local_id);
+    const auto signed_array_source =
+        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    EXPECT_NE(signed_array_source.find("int8 arrayScratch[62];"), std::string::npos) << signed_array_source;
+    EXPECT_NE(signed_array_source.find("arrayScratch[iStack_448] = (int8)param_1;"), std::string::npos)
+        << "Changing only the declaration while retaining the old unsigned STORE cast is a regression:\n"
+        << signed_array_source;
+
+    // The user-facing type grammar must retain pointer binding and all array dimensions in the backend model.
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.byte_pointer"},
+                                                 {"name", "LocalArrayBytePointer"},
+                                                 {"kind", "pointer"},
+                                                 {"size", std::int64_t{8}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"targetTypeId", "type.uint1"},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.pointer_row"},
+                                                 {"name", "LocalArrayPointerRow"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{8}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.rpc.local_array.byte_pointer"},
+                                                 {"elementCount", std::int64_t{1}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.pointer_plane"},
+                                                 {"name", "LocalArrayPointerPlane"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{16}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.rpc.local_array.pointer_row"},
+                                                 {"elementCount", std::int64_t{2}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.pointer_grid"},
+                                                 {"name", "LocalArrayPointerGrid"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{496}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.rpc.local_array.pointer_plane"},
+                                                 {"elementCount", std::int64_t{31}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    const auto retyped = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.pointer_grid"}, {"targetKind", "local"}}));
+    EXPECT_EQ(retyped.at("entityId").string(), local_id);
+
+    const auto typed_source =
+        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    EXPECT_NE(typed_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << typed_source;
+    // The mutation response must publish the changed declaration to disk immediately, even while project-wide
+    // background source generation is pending; otherwise the open VS Code editor continues to show the old extent.
+    std::ifstream published_source_file{source_path, std::ios::binary};
+    ASSERT_TRUE(published_source_file.is_open()) << source_path;
+    const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
+                                       std::istreambuf_iterator<char>{}};
+    EXPECT_NE(published_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << published_source;
+    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto final_type_range = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(final_type_range, final_map.at("entries").array().end()) << final_map.stringify();
+    const auto grid_range = final_type_range->at("range");
+    const auto resolved_grid_type = service().handle("source/resolveSymbol",
+                                                     object({{"documentPath", source_path},
+                                                             {"line", grid_range.at("startLine")},
+                                                             {"character", grid_range.at("startCharacter")}}));
+    ASSERT_FALSE(resolved_grid_type.is_null()) << final_map.stringify();
+    EXPECT_EQ(resolved_grid_type.at("entityId").string(), local_id);
+    EXPECT_EQ(resolved_grid_type.at("editTarget").string(), "type") << resolved_grid_type.stringify();
+}
+
+/// Verifies a widened mapped type does not leak into another local that reuses part of its stack range.
+/// The synthetic artifact changes the selected HighSymbol's storage size while retaining its first-use address;
+/// the overlapping local has a distinct first-use scope and must keep its original scalar declaration.
+TEST(GeneratedFunctionArtifactBuilderTests, MappedLocalTypeOverrideRespectsFirstUseScope) {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function.typed_stack_locals"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x1000U}};
+    function.name = "typed_stack_locals";
+
+    core::Decompilation decompilation;
+    decompilation.c_source = "int4 typed_stack_locals() {\n  int4 ped;\n  int4 other;\n  return other;\n}\n";
+    decompilation.varnode_provenance = {
+        core::DecompilationVarnodeProvenance{.create_index = 1U,
+                                             .space = "stack",
+                                             .offset = 0x10U,
+                                             .size = 8U,
+                                             .high_variable_name = "ped",
+                                             .stable_symbol_identity = "mapped.stack.16.8.ram.4096",
+                                             .symbol_first_use_address = 0x1000U},
+        core::DecompilationVarnodeProvenance{.create_index = 2U,
+                                             .space = "stack",
+                                             .offset = 0x14U,
+                                             .size = 4U,
+                                             .high_variable_name = "other",
+                                             .stable_symbol_identity = "mapped.stack.20.4.ram.4112",
+                                             .symbol_first_use_address = 0x1010U},
+    };
+
+    std::vector<core::DataTypeDescriptor> data_types{
+        core::DataTypeDescriptor{.id = "type.Ped",
+                                 .name = "Ped",
+                                 .kind = core::DataTypeKind::structure,
+                                 .size = 8U,
+                                 .alignment = 4U},
+    };
+    std::vector<core::DataObject> data_objects;
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::pair<std::string, std::string>> global_renames;
+    std::map<std::string, std::pair<std::string, std::string>> function_renames;
+    std::map<std::string, std::string> global_type_overrides;
+    const auto selected_id = function.key.entity.value() + ".local.mapped.stack.16.4.ram.4096";
+    std::map<std::string, std::string> local_type_overrides{{selected_id, "type.Ped"}};
+    core::VariableDescription selected_binding;
+    selected_binding.id = core::EntityId{selected_id};
+    selected_binding.name = "ped";
+    selected_binding.type = core::DataTypeId{"type.Ped"};
+    selected_binding.storage.pieces.emplace_back("stack", 0x10U, 8U);
+    selected_binding.first_use_address = 0x1000U;
+    std::map<std::string, core::VariableDescription> local_variable_type_bindings{{selected_id, selected_binding}};
+    std::map<std::string, std::string> global_symbol_names;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::map<std::string, std::string> local_symbol_names{{selected_id, "ped"}};
+
+    const recode::runtime::rpc::service::source::GeneratedFunctionArtifactBuildContext context{
+        .data_types = data_types,
+        .data_objects = data_objects,
+        .variable_renames = variable_renames,
+        .global_renames = global_renames,
+        .function_renames = function_renames,
+        .global_type_overrides = global_type_overrides,
+        .local_type_overrides = local_type_overrides,
+        .local_variable_type_bindings = local_variable_type_bindings,
+        .global_symbol_names = global_symbol_names,
+        .parameter_symbol_names = parameter_symbol_names,
+        .local_symbol_names = local_symbol_names,
+        .signature_for_source = [](const auto&, std::string_view) -> std::optional<core::FunctionSignature> {
+            return std::nullopt;
+        },
+        .render_function_declaration = {},
+        .type_name = [](std::string_view type_id) { return std::string{type_id}; },
+        .called_functions = [](const auto&) { return std::vector<const core::FunctionSnapshot*>{}; },
+        .function_source_relative_path = [](const auto& target, std::string_view extension) {
+            return std::filesystem::path{target.name + std::string{extension}};
+        },
+        .function_source_name = [](const auto& target) { return target.name; },
+        .preceding_branch_condition_address = [](const auto&, std::uint64_t) -> std::optional<std::string> {
+            return std::nullopt;
+        },
+        .append_declaration_entries = [](auto&, const auto&, const auto&, std::string_view, std::size_t) {},
+    };
+    const auto artifact =
+        recode::runtime::rpc::service::source::GeneratedFunctionArtifactBuilder::build(function, decompilation,
+                                                                                       context);
+
+    EXPECT_NE(artifact.source.find("Ped ped;"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("int4 other;"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("Ped other;"), std::string::npos)
+        << "A widened type's byte range must not claim a local from another first-use scope:\n"
+        << artifact.source;
 }
 
 /// Verifies prototype search finds signature types and functions while bounding the returned page.

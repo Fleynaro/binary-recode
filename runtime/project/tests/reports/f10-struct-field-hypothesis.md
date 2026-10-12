@@ -54,7 +54,7 @@ The source-built PE has a function-entry counter update at `+0x18`, a caller-sid
 |---|---|
 | Forged offset `0x21` | rejected before append: yes |
 | Recipe missing the pointee witness | rejected before append: yes |
-| Project revision after both rejections | unchanged: yes |
+| Rejected field and recipe identities | absent from durable history: yes |
 | Reopened field payload and remaining independent support | restored: yes |
 
 The field record remains a type-unknown proposal. This case does not establish an object identity, complete structure extent, source member name, or selected layout.

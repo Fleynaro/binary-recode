@@ -365,8 +365,11 @@ public:
 
 /// Describes an externally supplied local variable and its storage location.
 struct VariableDescription {
+    /// User-visible variable name restored before C rendering.
     std::string name;
+    /// Canonical type spelling resolved by the provider's datatype table.
     std::string type_name;
+    /// Physical storage selected for this mapped local; its width may differ from the chosen type width.
     Storage storage;
     /// Stable database identity used when recovered pieces are revisited after
     /// partial merge/split analysis.
@@ -374,6 +377,8 @@ struct VariableDescription {
     /// Marks an explicitly isolated local whose storage must not be
     /// speculatively merged with a different provider identity.
     bool isolated = false;
+    /// First native use address for a mapped local, preserving scope when registers are reused.
+    std::optional<std::uint64_t> first_use_address;
 };
 
 /// Supplies source-level local names and types for a function.
@@ -732,6 +737,10 @@ struct VarnodeProvenance {
     std::vector<std::uint64_t> clang_node_ids;
     /// Stable sequence of the PcodeOp encoded by this Varnode when its address space is `iop`.
     std::optional<std::uint64_t> referenced_operation;
+    /// Stable HighSymbol storage identity: mapped storage with first use, or dynamic PC plus DynamicHash.
+    std::string stable_symbol_identity;
+    /// First native use address of this HighSymbol when its selected entry is mapped storage.
+    std::optional<std::uint64_t> symbol_first_use_address;
 };
 
 /// Captures one block in the native basic-block graph used by High P-Code.
@@ -889,6 +898,8 @@ struct DecompilationResult {
     std::vector<PcodeOpProvenance> pcode_provenance;
     /// Native Varnodes keyed by the markup `varref` creation index.
     std::vector<VarnodeProvenance> varnode_provenance;
+    /// Mapped function-local HighSymbols, including declarations that do not emit selectable varnode markup.
+    std::vector<recode::core::VariableDescription> recovered_variables;
     /// Basic blocks from the native graph that owns the captured High P-Code operations.
     std::vector<HighControlFlowBlockProvenance> high_control_flow_blocks;
     /// Ordered edges from that graph, including the matching incoming slot for parallel edges.

@@ -3475,7 +3475,10 @@ TEST(DecompilerDatatests, PointerRelativeMetadataPrintsAdjAccesses) {
     expect_complete_analysis(result);
     expect_contains(result.c_source, "typedef int32 * myptroff;");
     expect_function_body_contains(result, "process_array", "ptrrel");
-    expect_function_body_contains(result, "process_array", "ptrrel[-1]");
+    // Current native pointer-relative recovery rebases through ADJ and then selects the parent's named fields.
+    expect_function_body_contains(result, "process_array", "ADJ(ptrrel)->c");
+    expect_function_body_contains(result, "process_array", "ADJ(ptrrel)->d");
+    expect_function_body_contains(result, "process_array", "ADJ(ptrrel)->b");
 }
 
 /// Verifies that a relative pointer can address an inner field and recover the

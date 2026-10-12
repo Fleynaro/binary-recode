@@ -3251,9 +3251,13 @@ private:
         source_state_.variable_renames.clear();
         source_state_.global_renames.clear();
         source_state_.global_type_overrides.clear();
+        source_state_.local_type_overrides.clear();
+        source_state_.local_variable_type_bindings.clear();
+        source_state_.local_type_signature_overrides.clear();
         source_state_.global_symbol_names.clear();
         source_state_.repository.clear_generated_global_symbols();
         source_state_.parameter_symbol_names.clear();
+        source_state_.local_symbol_names.clear();
         source_state_.source_revision = 0;
         listing_state_.listing_version = 0;
         project_state_.descriptor = {};
@@ -5295,10 +5299,28 @@ private:
         }
         if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
+        std::vector<core::VariableDescription> local_variable_overrides;
+        const std::string local_prefix = function.key.entity.value() + ".local.";
+        for (const auto& [symbol_id, variable] : source_state_.local_variable_type_bindings)
+            if (symbol_id.starts_with(local_prefix))
+                local_variable_overrides.push_back(variable);
+        const bool requires_native_local_type_overrides = !local_variable_overrides.empty();
+        std::optional<core::FunctionSignature> local_type_signature_override;
+        if (!function.signature) {
+            // A later explicit prototype is authoritative; only use the session snapshot while the model still lacks
+            // a canonical ABI so local type locks cannot replace a user's newer signature.
+            if (const auto preserved = source_state_.local_type_signature_overrides.find(function.key.entity.value());
+                preserved != source_state_.local_type_signature_overrides.end())
+                local_type_signature_override = preserved->second;
+        }
         const core::Decompilation* result = supplied_decompilation;
         std::optional<core::Decompilation> owned_decompilation;
-        if (!result) {
-            auto task = project_state_.facade->decompile(function.key);
+        if (!result || requires_native_local_type_overrides) {
+            // Batch callers do not yet carry per-function source overlays, so an edited local gets one request-local
+            // native pass instead of reusing output that predates its type lock.
+            auto task = project_state_.facade->decompile(function.key, core::contracts::WorkPriority::interactive, false,
+                                                          std::move(local_variable_overrides),
+                                                          std::move(local_type_signature_override));
             if (!task.valid())
                 throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
             auto decompiled = task.get();
@@ -5321,8 +5343,11 @@ private:
             .global_renames = source_state_.global_renames,
             .function_renames = source_state_.function_renames,
             .global_type_overrides = source_state_.global_type_overrides,
+            .local_type_overrides = source_state_.local_type_overrides,
+            .local_variable_type_bindings = source_state_.local_variable_type_bindings,
             .global_symbol_names = source_state_.global_symbol_names,
             .parameter_symbol_names = source_state_.parameter_symbol_names,
+            .local_symbol_names = source_state_.local_symbol_names,
             .signature_for_source =
                 [this](const auto& target, std::string_view source_text) {
                     return function_signature_for_source(target, source_text);
@@ -5508,13 +5533,26 @@ private:
             .source_type_spelling = [this](std::string_view id) { return source_type_spelling_for_id(id); }}};
     }
 
-    /// Recovers the mutable function signature from generated C when analysis has not projected one yet.
+    /// Uses a signature preserved before a local type edit, or recovers one from generated C when analysis has not
+    /// projected it yet.
     /// @param function Function identity or snapshot to process.
     /// @param source Source text to inspect or transform.
+    /// @return The preserved or recovered function ABI, or no value when no usable prototype exists.
     [[nodiscard]] std::optional<core::FunctionSignature>
     function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source) const {
         if (function.signature)
             return function.signature;
+        if (const auto preserved = source_state_.local_type_signature_overrides.find(function.key.entity.value());
+            preserved != source_state_.local_type_signature_overrides.end()) {
+            auto signature = preserved->second;
+            for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+                const auto symbol_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                if (const auto rename = source_state_.variable_renames.find(symbol_id);
+                    rename != source_state_.variable_renames.end())
+                    signature.parameters[index].name = rename->second.second;
+            }
+            return signature;
+        }
         if (!project_state_.facade || source.empty())
             return std::nullopt;
 
@@ -5914,12 +5952,20 @@ private:
                 .function_renames = source_state_.function_renames,
                 .global_symbol_names = source_state_.global_symbol_names,
                 .parameter_symbol_names = source_state_.parameter_symbol_names,
+                .local_symbol_names = source_state_.local_symbol_names,
                 .global_type_overrides = source_state_.global_type_overrides,
+                .local_type_overrides = source_state_.local_type_overrides,
+                .local_variable_type_bindings = source_state_.local_variable_type_bindings,
+                .local_type_signature_overrides = source_state_.local_type_signature_overrides,
                 .source_revision = source_state_.source_revision,
                 .repository = source_state_.repository,
                 .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
                 .invalidate_function_source_artifacts =
                     [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
+                .materialize_function_source = [this](std::string_view function_id) {
+                    // Local type edits must publish their affected function without waiting for the project worker.
+                    return refresh_source_entity(object({{"entityId", std::string{function_id}}}));
+                },
                 .generated_function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
                     return generated_function_artifact(function);
                 },
@@ -6136,10 +6182,18 @@ private:
         std::map<std::string, std::pair<std::string, std::string>> global_renames;
         /// User-selected source types indexed by symbol identity.
         std::map<std::string, std::string> global_type_overrides;
+        /// User-selected source types indexed by stable function-scoped local identity.
+        std::map<std::string, std::string> local_type_overrides;
+        /// User-selected local variables with the mapped storage and type sent to native decompilation.
+        std::map<std::string, core::VariableDescription> local_variable_type_bindings;
+        /// Function ABI inferred before local type locks, reused to keep native casts and declarations stable.
+        std::map<std::string, core::FunctionSignature> local_type_signature_overrides;
         /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
         /// Stable symbol names assigned to function parameters.
         mutable std::map<std::string, std::string> parameter_symbol_names;
+        /// Stable symbol names assigned to function locals.
+        mutable std::map<std::string, std::string> local_symbol_names;
         /// Revision from which the generated source was produced.
         std::uint64_t source_revision{};
         /// Project identity for which the current asynchronous function-source generation is running.
