@@ -6136,7 +6136,20 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     if (state_->context.variables) {
         data->getScopeLocal()->applyTypeRecommendations();
         data->getScopeLocal()->recoverNameRecommendationsForSymbols();
+        // Aggregate map outcomes distinguish identity misses from type-lock failures without emitting per-local events.
+        telemetry::Span local_symbol_span{"decompiler.local_variable.provider_finalize",
+                                          telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                          "decompiler"};
+        local_symbol_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
+        std::uint64_t described_variable_count{};
+        std::uint64_t mapped_variable_count{};
+        std::uint64_t missing_mapping_count{};
+        std::uint64_t mapping_scope_mismatch_count{};
+        std::uint64_t unique_rebind_count{};
+        std::uint64_t unique_type_lock_match_count{};
+        std::uint64_t unique_high_type_match_count{};
         for (const VariableDescription& variable : state_->context.variables->variables_at(function.entry)) {
+            ++described_variable_count;
             ghidra::AddrSpace* variable_space = state_->architecture->getSpaceByName(variable.storage.space.name());
             if (variable_space == nullptr) {
                 continue;
@@ -6147,20 +6160,60 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             const ghidra::Address variable_address(variable_space, variable.storage.offset);
             ghidra::MapEntry* map = nullptr;
             if (variable.first_use_address) {
-                // Restrict post-analysis confirmation to the exact mapped scope instead of another value at this offset.
+                // Query the storage range at its exact usepoint; findSymbolBefore intentionally excludes a mapping
+                // that begins at this storage address and therefore misses mapped unique locals.
                 const ghidra::Address usepoint(code_space, *variable.first_use_address);
-                map = data->getScopeLocal()->findSymbolBefore(variable_address, usepoint);
+                ghidra::uint4 flags{};
+                map = data->getScopeLocal()->queryProperties(variable_address, variable_type->getSize(), usepoint, flags);
                 if (map != nullptr &&
-                    (map->getAddr() != variable_address || map->getFirstUseAddress() != usepoint))
+                    (map->getAddr() != variable_address || map->getFirstUseAddress() != usepoint ||
+                     map->getSize() < variable_type->getSize())) {
+                    ++mapping_scope_mismatch_count;
                     map = nullptr;
+                }
             } else {
                 map = data->getScopeLocal()->findOverlap(variable_address, variable_type->getSize());
             }
             if (map != nullptr) {
-                map->getSymbol()->setProviderInfo(variable.name, variable_type, variable.identity);
-                map->getSymbol()->setIsolated(variable.isolated);
+                ++mapped_variable_count;
+                ghidra::Symbol* provider_symbol = map->getSymbol();
+                provider_symbol->setProviderInfo(variable.name, variable_type, variable.identity);
+                provider_symbol->setIsolated(variable.isolated);
+                if (variable.storage.space.name() == "unique" && variable.first_use_address) {
+                    // Stack-local synchronization ignores internal unique space, so explicitly bind its exact first-use
+                    // Varnode after native analysis and finalize the HighVariable before C rendering can emit casts.
+                    ghidra::Varnode* selected_value = data->findLinkedVarnode(map);
+                    if (selected_value == nullptr || selected_value->getHigh() == nullptr)
+                        throw std::runtime_error(
+                            "The selected unique-space local could not be rebound to its recovered HighVariable");
+                    const ghidra::Address usepoint(code_space, *variable.first_use_address);
+                    data->remapVarnode(selected_value, provider_symbol, usepoint);
+                    selected_value->updateType(variable_type, true, true);
+                    selected_value->getHigh()->finalizeDatatype(state_->architecture->types);
+                    ++unique_rebind_count;
+                    unique_type_lock_match_count += selected_value->getType() == variable_type ? 1U : 0U;
+                    unique_high_type_match_count +=
+                        selected_value->getHigh()->getType() == variable_type ? 1U : 0U;
+                }
+            } else {
+                ++missing_mapping_count;
             }
         }
+        local_symbol_span.attribute("recode.decompiler.local_variable.description_count",
+                                    static_cast<std::int64_t>(described_variable_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.mapped_count",
+                                    static_cast<std::int64_t>(mapped_variable_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.missing_mapping_count",
+                                    static_cast<std::int64_t>(missing_mapping_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.mapping_scope_mismatch_count",
+                                    static_cast<std::int64_t>(mapping_scope_mismatch_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.unique_rebind_count",
+                                    static_cast<std::int64_t>(unique_rebind_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.unique_type_lock_match_count",
+                                    static_cast<std::int64_t>(unique_type_lock_match_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.unique_high_type_match_count",
+                                    static_cast<std::int64_t>(unique_high_type_match_count));
+        local_symbol_span.result("applied");
     }
     if (state_->context.prototypes) {
         const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(function.entry);

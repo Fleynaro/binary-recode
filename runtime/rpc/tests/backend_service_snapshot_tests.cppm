@@ -422,34 +422,34 @@ void write_snapshot_test_file(const std::filesystem::path& path, std::string_vie
     return messages;
 }
 
-/// Restores RPC-edited prototypes when an assertion exits a snapshot integration test early.
-class SnapshotPrototypeRestore final {
+/// Restores RPC-edited fixture state when an assertion exits an integration test early.
+class SnapshotMutationRestore final {
 public:
-    /// Retains the cleanup action that restores the pre-test function metadata.
-    /// @param action Callable that writes the saved prototypes back through RPC.
-    explicit SnapshotPrototypeRestore(std::function<void()> action) : action_{std::move(action)} {}
+    /// Retains the cleanup action that restores the pre-test project state.
+    /// @param action Callable that writes the saved type, prototype, or other source metadata back through RPC.
+    explicit SnapshotMutationRestore(std::function<void()> action) : action_{std::move(action)} {}
 
-    /// Restores the saved metadata and marks the GoogleTest case failed if cleanup cannot complete.
-    ~SnapshotPrototypeRestore() noexcept {
+    /// Restores the saved state and marks the GoogleTest case failed if cleanup cannot complete.
+    ~SnapshotMutationRestore() noexcept {
         if (!action_)
             return;
         try {
             action_();
         } catch (const std::exception& error) {
-            ADD_FAILURE() << "Unable to restore snapshot fixture prototypes: " << error.what();
+            ADD_FAILURE() << "Unable to restore snapshot fixture state: " << error.what();
         } catch (...) {
-            ADD_FAILURE() << "Unable to restore snapshot fixture prototypes after an unknown error";
+            ADD_FAILURE() << "Unable to restore snapshot fixture state after an unknown error";
         }
     }
 
-    /// Prohibits copying so prototype restoration runs exactly once at scope exit.
-    SnapshotPrototypeRestore(const SnapshotPrototypeRestore&) = delete;
+    /// Prohibits copying so fixture restoration runs exactly once at scope exit.
+    SnapshotMutationRestore(const SnapshotMutationRestore&) = delete;
 
-    /// Prohibits copying so prototype restoration runs exactly once at scope exit.
-    SnapshotPrototypeRestore& operator=(const SnapshotPrototypeRestore&) = delete;
+    /// Prohibits copying so fixture restoration runs exactly once at scope exit.
+    SnapshotMutationRestore& operator=(const SnapshotMutationRestore&) = delete;
 
 private:
-    /// Callback that returns the shared RPC fixture to its pre-test signature state.
+    /// Callback that returns the shared RPC fixture to its pre-test state.
     std::function<void()> action_;
 };
 
@@ -541,6 +541,63 @@ TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEigh
     EXPECT_EQ(unknown_type.at("size").integer(), 8);
 }
 
+/// Verifies the `snapshot_pointer_retarget` pointer local accepts the requested signed eight-byte type through RPC.
+/// Closing the temporary project afterward drops the process-local override so neighboring integration cases start
+/// from the fixture's original type state.
+TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForPointerLocal) {
+    const std::array<std::string_view, 1> target_functions{"snapshot_pointer_retarget"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(target_functions)) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("snapshot_pointer_retarget");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto function_entry = std::stoull(function.at("entry").string(), nullptr, 0);
+    const auto source_name = std::format("FUN_{:X}", function_entry);
+    const auto source_path =
+        (project_root_ / "recode" / "functions" / source_name / (source_name + ".cpp")).string();
+    const auto initial_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    ASSERT_NE(initial_source.at("source").string().find("piVar1"), std::string::npos)
+        << initial_source.at("source").string();
+    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto local_type = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("name").string() == "piVar1" &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(local_type, initial_map.at("entries").array().end()) << initial_map.stringify();
+    const auto local_id = local_type->at("entityId").string();
+    // This fixture regression must cover the mapped unique-space identity that the original RPC path rejected.
+    ASSERT_NE(local_id.find(".mapped.unique."), std::string::npos) << local_id;
+    SnapshotMutationRestore close_project{[] {
+        const auto closed = BackendServiceIntegrationTest::service().handle("project/close", object({}));
+        if (closed.at("state").string() != "closed")
+            throw std::runtime_error("The isolated local-type fixture project did not close cleanly");
+    }};
+
+    // This mapped unique-space HighSymbol carries first-use scope, so signed `int8` must flow through native storage
+    // recovery and source regeneration instead of being mistaken for a dynamic-only temporary.
+    JsonValue retyped;
+    try {
+        retyped = service().handle("source/setSymbolType",
+                                   object({{"symbolId", local_id},
+                                           {"typeId", "type.int8"},
+                                           {"ownerTypeId", function_id},
+                                           {"targetKind", "local"}}));
+    } catch (const std::exception& error) {
+        FAIL() << "Assigning int8 to snapshot_pointer_retarget::piVar1 through RPC failed: " << error.what();
+    }
+    EXPECT_EQ(retyped.at("entityId").string(), local_id) << retyped.stringify();
+    const auto typed_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto typed_high_pcode = service().handle("highPcode/get", object({{"functionId", function_id}}));
+    EXPECT_NE(typed_source.at("source").string().find("int8 piVar1;"), std::string::npos)
+        << typed_source.at("source").string();
+    EXPECT_EQ(typed_source.at("source").string().find("int4* piVar1;"), std::string::npos)
+        << typed_source.at("source").string();
+    // The native type lock must restore the LOAD's pointer type at the dereference, rather than leaving an invalid
+    // integer dereference after the local itself has been selected as int8.
+    EXPECT_NE(typed_source.at("source").string().find("*(int4 *)piVar1"), std::string::npos)
+        << typed_source.at("source").string() << typed_high_pcode.stringify();
+    EXPECT_EQ(typed_source.at("source").string().find("*piVar1"), std::string::npos)
+        << typed_source.at("source").string() << typed_high_pcode.stringify();
+}
+
 /// Replays a real indirect function-pointer call through RPC and checks that each TTD destination becomes a stable
 /// same-image mock identity rather than a serialized function-pointer value.
 TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDestinationPerInvocation) {
@@ -557,7 +614,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     const auto function_id = function_id_for_export("invoke_callback");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto original_prototype = function.at("prototype");
-    SnapshotPrototypeRestore restore_prototype{[function_id, original_prototype] {
+    SnapshotMutationRestore restore_prototype{[function_id, original_prototype] {
         static_cast<void>(BackendServiceIntegrationTest::service().handle(
             "function/prototype/set", object({{"functionId", function_id}, {"prototype", original_prototype}})));
     }};
@@ -767,7 +824,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
                                                {"parameters", JsonValue{entity_tick_parameters}}});
     // The PE fixture returns int from both functions; use that same explicit source ABI so the tail-JMP test does not
     // compare the callee's incomplete width-only prototype with the caller's unrelated eight-byte default.
-    SnapshotPrototypeRestore restore_prototypes{
+    SnapshotMutationRestore restore_prototypes{
         [target_function_id, callee_function_id, original_target_prototype, restorable_callee_prototype] {
             static_cast<void>(BackendServiceIntegrationTest::service().handle(
                 "function/prototype/set",
@@ -906,7 +963,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesComputedDirectTail
     for (std::size_t ordinal = 0U; ordinal < restorable_callee_parameters.size(); ++ordinal)
         restorable_callee_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
     restorable_callee_prototype.object()["parameters"] = JsonValue{std::move(restorable_callee_parameters)};
-    SnapshotPrototypeRestore restore_prototypes{
+    SnapshotMutationRestore restore_prototypes{
         [target_function_id, callee_function_id, original_target_prototype, restorable_callee_prototype] {
             static_cast<void>(BackendServiceIntegrationTest::service().handle(
                 "function/prototype/set",
@@ -1012,7 +1069,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerSupportE
     const auto callee = service().handle("function/get", object({{"functionId", callee_id}}));
     const auto original_function_prototype = function.at("prototype");
     const auto original_callee_prototype = callee.at("prototype");
-    SnapshotPrototypeRestore restore_prototypes{[function_id, callee_id, original_function_prototype,
+    SnapshotMutationRestore restore_prototypes{[function_id, callee_id, original_function_prototype,
                                                  original_callee_prototype] {
         static_cast<void>(BackendServiceIntegrationTest::service().handle(
             "function/prototype/set",
@@ -1313,7 +1370,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerRejectWr
     const auto function_name = function.at("name").string();
     ASSERT_FALSE(function_name.empty()) << function.stringify();
     const auto original_prototype = function.at("prototype");
-    SnapshotPrototypeRestore restore_prototype{[function_id, original_prototype] {
+    SnapshotMutationRestore restore_prototype{[function_id, original_prototype] {
         static_cast<void>(BackendServiceIntegrationTest::service().handle(
             "function/prototype/set", object({{"functionId", function_id}, {"prototype", original_prototype}})));
     }};
@@ -2119,7 +2176,7 @@ protected:
             // Keep the analyzer-produced signatures as restoration state, then correct only source contracts the PDB omits.
             // The test uses user-provided source ABIs only to replace missing or width-only fixture signatures.
             std::vector<std::pair<std::string, JsonValue>> original_prototypes;
-            SnapshotPrototypeRestore restore_snapshot_prototypes{[&original_prototypes] {
+            SnapshotMutationRestore restore_snapshot_prototypes{[&original_prototypes] {
                 for (const auto& [function_id, prototype] : original_prototypes)
                     static_cast<void>(BackendServiceIntegrationTest::service().handle(
                         "function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));

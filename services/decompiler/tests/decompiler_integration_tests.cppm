@@ -512,6 +512,63 @@ TEST(DecompilerLowPcode, AppliesStructureTypeToStackLocal) {
                                      {"ped.health", "ped.ammo"});
 }
 
+/// Checks that a first-use scoped unique-space local receives its selected scalar type before C expressions render.
+/// The local is initially inferred as a pointer, then locked as an integer; the final source must cast that integer
+/// back to the pointer required by LOAD, while the mapped provider span proves the exact unique storage was rebound.
+TEST(DecompilerLowPcode, AppliesTypeToMappedUniquePointerLocalAndCastsItsUses) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4058;
+    constexpr std::uint64_t local_offset = 0x500;
+    AdvancedLowPcodeProgram program{entry};
+    const auto local_value = advanced_unique(local_offset, 8);
+    const auto loaded_value = advanced_unique(0x508, 4);
+    program.add(low_pcode::operation(PcodeOpcode::cast, local_value, {advanced_reg(0x10)}));
+    program.add(low_pcode::LOAD(loaded_value, local_value, "data"));
+    program.add(low_pcode::COPY(advanced_reg(0, 4), loaded_value));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto local = variable("piVar1", "uint64_t", Storage{"unique", local_offset, 8});
+    local.first_use_address = entry;
+    local.isolated = true;
+    auto providers = advanced_metadata(
+        entry, "int32", Storage{"registers", 0, 4}, advanced_parameters({{"source", "int32_t *", 0x10, 8}}),
+        advanced_common_types(), {}, {}, {{entry, {std::move(local)}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "unique_typed_pointer", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(
+        *run, "DirectLowPcodeMappedUniquePointerLocalCastUses", "unique_typed_pointer",
+        "A locked integer type on a mapped unique-space local remains visible in assignments and pointer-valued LOADs.",
+        {"uint64_t piVar1;", "piVar1 = (uint64_t)source;", "*(undefined4 *)piVar1"});
+
+    const auto finalize_span = std::ranges::find(spans.spans(), "decompiler.local_variable.provider_finalize",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(finalize_span, spans.spans().end());
+    /// Reads one numeric lifecycle metric while treating missing or differently typed fields as absent.
+    /// @param name Stable span attribute key to look up.
+    /// @return The numeric metric value, or zero when the attribute is unavailable.
+    const auto numeric_attribute = [finalize_span](std::string_view name) {
+        const auto attribute = std::ranges::find(finalize_span->attributes, name, &telemetry::Field::key);
+        if (attribute == finalize_span->attributes.end())
+            return std::int64_t{};
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value == nullptr ? std::int64_t{} : *value;
+    };
+    const auto provider_span = std::ranges::find(spans.spans(), "decompiler.local_variable.provider",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(provider_span, spans.spans().end());
+    const auto scope_bound = std::ranges::find(provider_span->attributes,
+                                               "recode.decompiler.local_variable.scope_bound_count",
+                                               &telemetry::Field::key);
+    ASSERT_NE(scope_bound, provider_span->attributes.end());
+    const auto* scope_bound_value = std::get_if<std::int64_t>(&scope_bound->value);
+    ASSERT_NE(scope_bound_value, nullptr);
+    EXPECT_EQ(*scope_bound_value, 1);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.mapped_count"), 1);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.missing_mapping_count"), 0);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.mapping_scope_mismatch_count"), 0);
+    EXPECT_EQ(numeric_attribute("recode.decompiler.local_variable.unique_type_lock_match_count"), 1);
+}
+
 /// Verifies a wide stack-local type makes a Low P-Code truncation visible as a native C cast.
 /// The stack value is loaded at its full eight-byte storage width, locked to `uint64_t`, and narrowed to the function's
 /// four-byte result with SUBPIECE. This protects the native cast path from declaration-only type presentation edits.

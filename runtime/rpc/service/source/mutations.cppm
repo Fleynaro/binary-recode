@@ -263,13 +263,19 @@ public:
                         if (value.find("symbolId") == nullptr || value.at("symbolId").string() != id)
                             continue;
                         const auto& space = value.at("space").string();
-                        // Prefer stack storage, then a named register-space mapping. Unique-space values require a
-                        // PC-plus-DynamicHash type recommendation and are deliberately not mistaken for storage.
+                        const JsonValue* first_use_value = value.find("firstUseAddress");
+                        const bool mapped_unique_with_scope =
+                            space == "unique" && id.find(".mapped.") != std::string::npos && first_use_value != nullptr &&
+                            first_use_value->is_string() && !first_use_value->string().empty();
+                        // A mapped unique-space HighSymbol is recoverable only with its mapped ID and first-use scope;
+                        // dynamic-only temporaries have neither native storage identity nor this stable mapping.
                         if (space == "stack") {
                             storage_value = &value;
                             break;
                         }
-                        if (space != "unique" && space != "const" && space != "ram" && storage_value == nullptr)
+                        if (space == "unique" && !mapped_unique_with_scope)
+                            continue;
+                        if (space != "const" && space != "ram" && storage_value == nullptr)
                             storage_value = &value;
                     }
                     if (storage_value != nullptr) {

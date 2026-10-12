@@ -5351,6 +5351,9 @@ public:
     bool ancestorOpUse(int4 maxlevel, const Varnode* invn, const PcodeOp* op, ParamTrial& trial, int4 offset,
                        uint4 mainFlags) const;
     bool syncVarnodesWithSymbols(const ScopeLocal* lm, bool updateDatatypes, bool unmappedAliasCheck);
+    /// Synchronizes isolated provider locals in unique space before type propagation rewrites their uses.
+    /// @return True when a mapped unique Varnode gains provider name or type properties.
+    bool syncIsolatedUniqueVarnodesWithSymbols();
     void transferVarnodeProperties(Varnode* vn, Varnode* newVn, int4 lsbOffset);
     bool fillinReadOnly(Varnode* vn);  ///< Replace the given Varnode with its (constant) value in the load image
     bool replaceVolatile(Varnode* vn); ///< Replace accesses of the given Varnode with \e volatile operations
@@ -19142,6 +19145,53 @@ bool Funcdata::syncVarnodesWithSymbols(const ScopeLocal* lm, bool updateDatatype
             updateoccurred = true;
     }
     return updateoccurred;
+}
+
+/// Apply isolated provider maps to unique-space values before type propagation chooses operation casts.
+/// Stack synchronization is intentionally limited to the stack space, while user-mapped unique locals need the
+/// same locked type semantics to keep later LOAD/STORE expressions consistent with their declared C type.
+/// @return True when any mapped unique Varnode receives symbol properties or a locked provider type.
+bool Funcdata::syncIsolatedUniqueVarnodesWithSymbols() {
+    AddrSpace* unique_space = getArch()->getSpaceByName("unique");
+    if (unique_space == (AddrSpace*)0) {
+        // Architectures without unique space cannot have provider locals mapped to this internal storage class.
+        return false;
+    }
+
+    bool update_occurred = false;
+    VarnodeLocSet::const_iterator iter = vbank.beginLoc(unique_space);
+    const VarnodeLocSet::const_iterator enditer = vbank.endLoc(unique_space);
+    while (iter != enditer) {
+        Varnode* vn = *iter++;
+        if (vn->isAnnotation() || vn->isFree()) {
+            // Annotation and free nodes do not represent storage-backed locals that a user can edit.
+            continue;
+        }
+
+        uint4 flags = 0;
+        const Address usepoint = vn->getUsePoint(*this);
+        MapEntry* entry = localmap->queryProperties(vn->getAddr(), vn->getSize(), usepoint, flags);
+        if (entry == (MapEntry*)0 || entry->isDynamic()) {
+            // Dynamic identities require PC/data-flow matching and cannot be recovered from an exact storage map.
+            continue;
+        }
+
+        Symbol* symbol = entry->getSymbol();
+        if (!symbol->isIsolated() || !symbol->isTypeLocked()) {
+            // Only explicitly selected locals should override the type inferred from machine operations.
+            continue;
+        }
+        if (entry->getAddr() != vn->getAddr() || entry->getSize() < vn->getSize()) {
+            // Reject a containing or partial map so a neighboring storage identity cannot claim this Varnode.
+            continue;
+        }
+
+        // Isolated user locals are durable storage identities; attaching their locked map before inference makes
+        // operation types observe the selected scalar or aggregate instead of preserving the old pointer inference.
+        if (vn->setSymbolProperties(entry))
+            update_occurred = true;
+    }
+    return update_occurred;
 }
 
 /// If the Varnode is defined by an INDIRECT, mark PcodeOp causing the effect as having updated alias information

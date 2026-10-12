@@ -32829,6 +32829,9 @@ int4 ActionInferTypes::apply(Funcdata& data) {
         return 0;
     }
     data.getScopeLocal()->applyTypeRecommendations();
+    // Unique-space source locals are not visited by stack synchronization; bind their isolated provider types before
+    // this pass propagates types into LOAD/STORE operands and decides which casts the C printer must retain.
+    static_cast<void>(data.syncIsolatedUniqueVarnodesWithSymbols());
     buildLocaltypes(data); // Set up initial types (based on local info)
     for (iter = data.beginLoc(); iter != data.endLoc(); ++iter) {
         vn = *iter;

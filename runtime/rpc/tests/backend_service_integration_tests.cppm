@@ -821,15 +821,17 @@ protected:
         ASSERT_TRUE(setup_error_.empty()) << setup_error_;
     }
 
-    /// Uses the expanded static-CRT image for snapshot cases, the analyzer-report oracle, and source-map regressions.
+    /// Uses the expanded static-CRT image for snapshot cases, the analyzer-report oracle, source-map regressions, and
+    /// the `snapshot_pointer_retarget` local-type regression.
     /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
     /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
     static void select_fixture_for_current_test() {
         const auto* current_test = ::testing::UnitTest::GetInstance()->current_test_info();
         const std::string_view test_name = current_test == nullptr ? std::string_view{} : current_test->name();
+        // The pointer-local RPC regression uses the same PDB-backed image that supplied the user's operation.
         const bool needs_expanded_fixture =
-            test_name.starts_with("SnapshotCreation") || test_name.starts_with("FunctionReportGeneration") ||
-            test_name.starts_with("SourceBreakpointMapping");
+            test_name.starts_with("SnapshotCreation") || test_name.starts_with("SnapshotLocalTypeAssignment") ||
+            test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("SourceBreakpointMapping");
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
             return;
