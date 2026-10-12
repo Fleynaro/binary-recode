@@ -4,7 +4,7 @@ A three-entry irreducible Low P-code loop updates a wrapping state and exits whe
 
 ## Analysis boundary
 
-Input is hand-authored canonical Low P-code plus decoded instruction flow. No decompiler High P-code, source type, prototype parameter list, or user variable name participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
+Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
 
 ## Machine and ABI assumptions
 
@@ -28,6 +28,56 @@ Register aliases below are report-only names assigned by each synthetic fixture 
 ## Function irreducible_state_machine
 
 Entry: ram:0x8000; local graph revision: 1; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+uint32_t irreducible_state_machine(uint32_t seed, uint32_t left_input, uint32_t selector_input) {
+    // Keep the selector's low two bits so the entry can dispatch to three distinct regions.
+    uint32_t state = seed;
+    uint32_t left = left_input;
+    uint32_t start = selector_input & 3U;
+    uint32_t bit = 0U;
+
+    // This dispatch deliberately enters A, B, or C directly; these entries form an irreducible loop.
+    if (start == 0U) goto A;
+    if (start == 1U) goto B;
+    goto C;
+
+A:
+    // Every region consumes one unit of the shared budget before changing the rolling state.
+    if (left == 0U) goto done;
+    --left;
+    state ^= 1U;
+    bit = state & 1U;
+    if (bit != 0U) goto B;
+    goto C;
+
+B:
+    // B feeds either A or C based on the low two bits after adding three.
+    if (left == 0U) goto done;
+    --left;
+    state += 3U;
+    bit = state & 3U;
+    if (bit == 0U) goto C;
+    goto A;
+
+C:
+    // C applies an affine state update and chooses the next entry from its high bit.
+    if (left == 0U) goto done;
+    --left;
+    state = state * 5U + 7U;
+    bit = state & 0x80000000U;
+    if (bit != 0U) goto A;
+    goto B;
+
+done:
+    // The low-P-code fixture copies the final state into the return register.
+    return state;
+}
+```
 
 ### Input Low P-code
 

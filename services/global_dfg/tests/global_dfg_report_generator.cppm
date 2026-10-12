@@ -21,6 +21,8 @@ struct GlobalDfgReportFunction final {
     std::shared_ptr<const recode::core::contracts::GlobalDfgLocalGraph> graph;
     /// Fixture-specific names for exact register byte ranges, including deliberately named subregister slices.
     std::map<std::string, std::string> register_names;
+    /// Explanatory C-like source hard-coded by the integration fixture; it is never parsed into the graph.
+    std::string c_source;
 };
 
 /// Escapes Markdown table syntax while keeping each row on one physical line.
@@ -199,6 +201,13 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     output << "## Function " << function.name << "\n\n";
     output << "Entry: " << address_text(function.key.entry) << "; local graph revision: " << graph.graph_version
            << "; incomplete CFG: " << (graph.cfg_incomplete ? "yes" : "no") << ".\n\n";
+    output << "### C source sketch (fixture explanation)\n\n";
+    output << "This commented C sketch explains the fixture's intended behavior; the graph is built only from the "
+              "Low P-code shown below.\n\n";
+    output << std::string(3, static_cast<char>(96)) << "c\n" << record.c_source;
+    if (record.c_source.empty() || record.c_source.back() != '\n')
+        output << '\n';
+    output << std::string(3, static_cast<char>(96)) << "\n\n";
     output << "### Input Low P-code\n\n";
     output << "| Address | Ordinal | Operation | Output | Inputs |\n|---|---:|---|---|---|\n";
     for (const auto& instruction : record.input.instructions) {
@@ -417,9 +426,10 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
     output << "## Analysis boundary\n\n";
-    output << "Input is hand-authored canonical Low P-code plus decoded instruction flow. No decompiler High P-code, "
-              "source type, prototype parameter list, or user variable name participates in the graph. Function-local "
-              "graphs are rendered separately; call relations remain query-time links.\n\n";
+    output << "Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches "
+              "are explanatory fixture context only; they do not participate in graph construction. No decompiler "
+              "High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are "
+              "rendered separately; call relations remain query-time links.\n\n";
     output << "## Machine and ABI assumptions\n\n";
     output << "Register aliases below are report-only names assigned by each synthetic fixture to exact byte ranges; "
               "they do not claim ABI register identities. Branch targets come from explicit fixture FlowInfo. "
@@ -503,7 +513,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 /// Generates, saves, and complete-text-compares a multi-function Global DFG report.
 /// @param test_name Stable filename stem for the generated Markdown report.
 /// @param description Human-readable behavior covered by the fixture.
-/// @param functions Exact input/graph pairs that must all appear in the report.
+/// @param functions Exact input/graph pairs and explanatory C source sketches that must appear in the report.
 /// @param observations Selected query traces and expected semantic observations.
 /// @param update_golden Explicit request to replace the checked-in baseline after review.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
@@ -513,7 +523,7 @@ export void verify_function_report(std::string test_name, std::string descriptio
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
-        return function.graph != nullptr;
+        return function.graph != nullptr && !function.c_source.empty();
     }));
     const auto generated = generate_report(test_name, description, functions, observations);
     const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / (test_name + ".md");

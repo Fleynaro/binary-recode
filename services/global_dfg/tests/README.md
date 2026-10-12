@@ -9,9 +9,12 @@ telemetry, and report output.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a separate three-function transit
-  case. The inputs are rebuilt as portable service fixtures; no decompiler state or recovered type metadata is used.
+  case. Each test hard-codes a commented C source sketch beside its Low P-code fixture so reports can explain the
+  behavior in familiar terms. These sketches are explanatory only; graph inputs are rebuilt as portable service
+  fixtures and do not depend on decompiler state or recovered type metadata.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
-  renders complete graph data, Mermaid CFG/DFG views, inputs, call boundaries, guards, and selected resolution traces.
+  renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
+  Mermaid CFG/DFG views, inputs, call boundaries, guards, and selected resolution traces.
 - [reports/](reports/) stores deterministic Markdown goldens; generated copies are written below the build directory.
 - Parent build and module registration are in [../CMakeLists.txt](../CMakeLists.txt). Tests use the existing
   ReCode::Core, ReCode::RuntimeTelemetry, GoogleTest, and ReCode::GlobalDfg dependencies.

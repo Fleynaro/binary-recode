@@ -275,7 +275,50 @@ TEST(GlobalDfgLowPcodeReports, IrreducibleThreeEntryStateMachine) {
            {"register:0x18:4", "left_input"}, {"register:0x20:4", "selector_input"},
            {"register:0x80:4", "state"}, {"register:0x88:4", "left"},
            {"register:0x90:4", "start"}, {"register:0x98:4", "bit"},
-           {"register:0xa0:1", "condition"}}}},
+           {"register:0xa0:1", "condition"}},
+         R"c(uint32_t irreducible_state_machine(uint32_t seed, uint32_t left_input, uint32_t selector_input) {
+    // Keep the selector's low two bits so the entry can dispatch to three distinct regions.
+    uint32_t state = seed;
+    uint32_t left = left_input;
+    uint32_t start = selector_input & 3U;
+    uint32_t bit = 0U;
+
+    // This dispatch deliberately enters A, B, or C directly; these entries form an irreducible loop.
+    if (start == 0U) goto A;
+    if (start == 1U) goto B;
+    goto C;
+
+A:
+    // Every region consumes one unit of the shared budget before changing the rolling state.
+    if (left == 0U) goto done;
+    --left;
+    state ^= 1U;
+    bit = state & 1U;
+    if (bit != 0U) goto B;
+    goto C;
+
+B:
+    // B feeds either A or C based on the low two bits after adding three.
+    if (left == 0U) goto done;
+    --left;
+    state += 3U;
+    bit = state & 3U;
+    if (bit == 0U) goto C;
+    goto A;
+
+C:
+    // C applies an affine state update and chooses the next entry from its high bit.
+    if (left == 0U) goto done;
+    --left;
+    state = state * 5U + 7U;
+    bit = state & 0x80000000U;
+    if (bit != 0U) goto A;
+    goto B;
+
+done:
+    // The low-P-code fixture copies the final state into the return register.
+    return state;
+})c"}},
         {"The fixture preserves separate A/B/C branch destinations and cyclic back edges.",
          "Expected invariants: at least seven basic blocks, one INT_MULT operation, loop headers, and edge-indexed PHIs."});
 }
@@ -306,7 +349,33 @@ TEST(GlobalDfgLowPcodeReports, OverlappingSubregisterWritesThroughLoopJoins) {
            {"register:0x28:4", "initial_count"}, {"register:0x80:8", "accumulator"},
            {"register:0x81:2", "accumulator[1..3]"}, {"register:0x82:4", "accumulator[2..6]"},
            {"register:0x88:4", "count"}, {"register:0x90:1", "condition"},
-           {"register:0x98:8", "snapshot"}, {"register:0xa0:8", "mask"}}}},
+           {"register:0x98:8", "snapshot"}, {"register:0xa0:8", "mask"}},
+         R"c(uint64_t partial_register_feedback(uint64_t initial_accumulator, uint32_t initial_count,
+                                  uint16_t narrow_replacement, uint32_t wide_replacement) {
+    uint64_t accumulator = initial_accumulator;
+    uint32_t count = initial_count;
+
+    // The loop snapshots the full register before selecting one of two overlapping byte-range writes.
+    while (count != 0U) {
+        uint64_t snapshot = accumulator;
+        if ((count & 1U) != 0U) {
+            // Model the two-byte write at byte offset one while preserving every other accumulator byte.
+            const uint64_t mask = UINT64_C(0xffff) << 8U;
+            accumulator = (accumulator & ~mask) | ((uint64_t)narrow_replacement << 8U);
+        } else {
+            // Model the four-byte write at byte offset two with the same preserve-unwritten-bits contract.
+            const uint64_t mask = UINT64_C(0xffffffff) << 16U;
+            accumulator = (accumulator & ~mask) | ((uint64_t)wide_replacement << 16U);
+        }
+
+        // The low-P-code loop shifts, mixes with the prior snapshot, and decrements its induction value.
+        accumulator = (accumulator >> 1U) ^ snapshot;
+        --count;
+    }
+
+    // SUBPIECE extracts five bytes beginning at byte one, then zero-extends them to the return width.
+    return (accumulator >> 8U) & UINT64_C(0xffffffffff);
+})c"}},
         {"The fixture adapts AdvancedOverlappingSubregisterWritesThroughLoopJoins from services/decompiler/tests/decompiler_integration_tests.cppm.",
          "The report applies two explicit preserve-unwritten-bits rules and keeps their alternatives on the join PHI; no other register mapping is inferred."});
 }
@@ -399,10 +468,36 @@ TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
     report::verify_function_report(
         "TransitRegisterAcrossThreeFunctions",
         "A defines RCX, B neither consumes nor writes RCX locally, and C consumes RCX to address a four-byte field load.",
-        {{function_a, *graph_a, {{"register:0x8:8", "RCX"}}},
-         {function_b, *graph_b, {{"register:0x8:8", "RCX"}}},
+        {{function_a, *graph_a, {{"register:0x8:8", "RCX"}},
+          R"c(extern uint64_t RCX;
+void transit_B(void);
+
+void transit_A(void) {
+    // Establish a transit-only register value that the next function forwards implicitly.
+    RCX = UINT64_C(0x123400);
+    transit_B();
+    return;
+})c"},
+         {function_b, *graph_b, {{"register:0x8:8", "RCX"}},
+          R"c(void transit_C(void);
+
+void transit_B(void) {
+    // B does not read or write RCX; its only effect is to forward control to C.
+    transit_C();
+    return;
+})c"},
          {function_c, *graph_c,
-          {{"register:0x0:4", "return_value"}, {"register:0x8:8", "RCX"}}}},
+          {{"register:0x0:4", "return_value"}, {"register:0x8:8", "RCX"}},
+          R"c(extern uint64_t RCX;
+
+uint32_t transit_C(void) {
+    // Consume the value that A placed in RCX to compute the address of a four-byte field.
+    uintptr_t address = (uintptr_t)RCX + 0x30U;
+    uint32_t loaded = *(const uint32_t *)address;
+
+    // Return the loaded field; the graph records this as a local memory read.
+    return loaded;
+})c"}},
         {"A -> B call input RCX resolves to A's COPY output, whose raw Low P-code input is constant 0x123400.",
          "B -> C call input RCX is an implicit B entry; B stores no persistent RCX entry value.",
          "C's real RCX address use materializes one local entry value.",

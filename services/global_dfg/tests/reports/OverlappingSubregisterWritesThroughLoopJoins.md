@@ -4,7 +4,7 @@ Two branches write overlapping pieces of an eight-byte register before a loop-ca
 
 ## Analysis boundary
 
-Input is hand-authored canonical Low P-code plus decoded instruction flow. No decompiler High P-code, source type, prototype parameter list, or user variable name participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
+Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
 
 ## Machine and ABI assumptions
 
@@ -28,6 +28,39 @@ Register aliases below are report-only names assigned by each synthetic fixture 
 ## Function partial_register_feedback
 
 Entry: ram:0x8400; local graph revision: 1; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+uint64_t partial_register_feedback(uint64_t initial_accumulator, uint32_t initial_count,
+                                  uint16_t narrow_replacement, uint32_t wide_replacement) {
+    uint64_t accumulator = initial_accumulator;
+    uint32_t count = initial_count;
+
+    // The loop snapshots the full register before selecting one of two overlapping byte-range writes.
+    while (count != 0U) {
+        uint64_t snapshot = accumulator;
+        if ((count & 1U) != 0U) {
+            // Model the two-byte write at byte offset one while preserving every other accumulator byte.
+            const uint64_t mask = UINT64_C(0xffff) << 8U;
+            accumulator = (accumulator & ~mask) | ((uint64_t)narrow_replacement << 8U);
+        } else {
+            // Model the four-byte write at byte offset two with the same preserve-unwritten-bits contract.
+            const uint64_t mask = UINT64_C(0xffffffff) << 16U;
+            accumulator = (accumulator & ~mask) | ((uint64_t)wide_replacement << 16U);
+        }
+
+        // The low-P-code loop shifts, mixes with the prior snapshot, and decrements its induction value.
+        accumulator = (accumulator >> 1U) ^ snapshot;
+        --count;
+    }
+
+    // SUBPIECE extracts five bytes beginning at byte one, then zero-extends them to the return width.
+    return (accumulator >> 8U) & UINT64_C(0xffffffffff);
+}
+```
 
 ### Input Low P-code
 

@@ -4,7 +4,7 @@ A defines RCX, B neither consumes nor writes RCX locally, and C consumes RCX to 
 
 ## Analysis boundary
 
-Input is hand-authored canonical Low P-code plus decoded instruction flow. No decompiler High P-code, source type, prototype parameter list, or user variable name participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
+Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
 
 ## Machine and ABI assumptions
 
@@ -36,6 +36,22 @@ Register aliases below are report-only names assigned by each synthetic fixture 
 ## Function transit_A
 
 Entry: ram:0x9000; local graph revision: 3; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+extern uint64_t RCX;
+void transit_B(void);
+
+void transit_A(void) {
+    // Establish a transit-only register value that the next function forwards implicitly.
+    RCX = UINT64_C(0x123400);
+    transit_B();
+    return;
+}
+```
 
 ### Input Low P-code
 
@@ -117,6 +133,20 @@ F0_V4 -->|input 0| F0_O3
 
 Entry: ram:0xa000; local graph revision: 2; incomplete CFG: no.
 
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+void transit_C(void);
+
+void transit_B(void) {
+    // B does not read or write RCX; its only effect is to forward control to C.
+    transit_C();
+    return;
+}
+```
+
 ### Input Low P-code
 
 | Address | Ordinal | Operation | Output | Inputs |
@@ -186,6 +216,23 @@ F1_V2 -->|input 0| F1_O2
 ## Function transit_C
 
 Entry: ram:0xb000; local graph revision: 1; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+extern uint64_t RCX;
+
+uint32_t transit_C(void) {
+    // Consume the value that A placed in RCX to compute the address of a four-byte field.
+    uintptr_t address = (uintptr_t)RCX + 0x30U;
+    uint32_t loaded = *(const uint32_t *)address;
+
+    // Return the loaded field; the graph records this as a local memory read.
+    return loaded;
+}
+```
 
 ### Input Low P-code
 
