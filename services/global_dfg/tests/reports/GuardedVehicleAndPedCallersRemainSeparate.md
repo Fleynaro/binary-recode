@@ -522,3 +522,62 @@ Local entry-read certainty asks whether the original value in each tracked funct
 |---:|---:|---|---:|---:|---:|---|---|
 | M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
 
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: entity_inspect / V7 local entry / entity
+
+#### Backward traversal
+
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V7(("entity_inspect / V7 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
+F2_V4(["handle_ped / V4 local entry<br/>entity"])
+F1_V4(["handle_vehicle / V4 local entry<br/>entity"])
+F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; u_13018:4 == 0x2:4&#41; &amp;&amp; u_13018:4 == 0x2:4&#41;| F2_V4
+F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; u_12018:4 == 0x1:4&#41; &amp;&amp; u_12018:4 == 0x1:4&#41;| F1_V4
+class F0_V7 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V7_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
+F0_V7 -.->|incomplete frontier| F0_V7_BACKWARD_NOTE
+```
+
+#### Forward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **13**; nodes: **13**; edges: **12**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V1(["entity_inspect / V1 SSA output<br/>u_10:8<br/>def O1"])
+F0_V2(["entity_inspect / V2 SSA output<br/>u_18:4<br/>def O2"])
+F0_V3(["entity_inspect / V3 SSA output<br/>u_30:4<br/>def O3"])
+F0_V4(["entity_inspect / V4 SSA output<br/>u_20:8<br/>def O4"])
+F0_V5(["entity_inspect / V5 SSA output<br/>u_28:4<br/>def O5"])
+F0_V6(["entity_inspect / V6 SSA output<br/>u_38:4<br/>def O6"])
+F0_V7(("entity_inspect / V7 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
+F0_O1["entity_inspect / O1 INT_ADD<br/>ram:0x11000<br/>writes u_10:8<br/>inputs entity, 0x0:8"]
+F0_O2["entity_inspect / O2 LOAD<br/>ram:0x11001<br/>writes u_18:4<br/>inputs 0x1:8, u_10:8"]
+F0_O3["entity_inspect / O3 COPY<br/>ram:0x11002<br/>writes u_30:4<br/>inputs u_18:4"]
+F0_O4["entity_inspect / O4 INT_ADD<br/>ram:0x11003<br/>writes u_20:8<br/>inputs entity, 0x4:8"]
+F0_O5["entity_inspect / O5 LOAD<br/>ram:0x11004<br/>writes u_28:4<br/>inputs 0x1:8, u_20:8"]
+F0_O6["entity_inspect / O6 COPY<br/>ram:0x11005<br/>writes u_38:4<br/>inputs u_28:4"]
+F0_V1 -->|address / must| F0_O2
+F0_V2 -->|value / def-use / must| F0_O3
+F0_V4 -->|address / must| F0_O5
+F0_V5 -->|value / def-use / must| F0_O6
+F0_V7 -->|value / def-use / must| F0_O1
+F0_V7 -->|value / def-use / must| F0_O4
+F0_O1 -->|value / def-use / must| F0_V1
+F0_O2 -->|value / def-use / must| F0_V2
+F0_O3 -->|value / def-use / must| F0_V3
+F0_O4 -->|value / def-use / must| F0_V4
+F0_O5 -->|value / def-use / must| F0_V5
+F0_O6 -->|value / def-use / must| F0_V6
+class F0_V7 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+

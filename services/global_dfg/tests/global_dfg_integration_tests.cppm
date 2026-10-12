@@ -269,6 +269,7 @@ TEST(GlobalDfgLowPcodeReports, IrreducibleThreeEntryStateMachine) {
         return value.kind == GlobalDfgValueKind::phi;
     }));
     report::verify_function_report(
+        service,
         "IrreducibleThreeEntryStateMachine",
         "A three-entry irreducible Low P-code loop updates a wrapping state and exits when its path budget reaches zero.",
         {{input, *built,
@@ -342,6 +343,7 @@ TEST(GlobalDfgLowPcodeReports, OverlappingSubregisterWritesThroughLoopJoins) {
         return item.low_pcode.output == std::optional<StorageLocation>{storage("register", 0x81U, 2U)};
     }));
     report::verify_function_report(
+        service,
         "OverlappingSubregisterWritesThroughLoopJoins",
         "Two branches write overlapping pieces of an eight-byte register before a loop-carried whole-register read and five-byte SUBPIECE.",
         {{input, *built,
@@ -466,8 +468,39 @@ TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
     EXPECT_TRUE(std::ranges::any_of(slice.nodes, [&](const GlobalDfgNodeRef& node) {
         return node.function.entity.value() == "transit_A";
     }));
+    const GlobalDfgNodeRef a_value_ref{function_a.function.key, (*graph_a)->graph_version,
+                                       a_definition->id, false};
+    const GlobalDfgNodeRef b_call_ref{function_b.function.key, (*graph_b)->graph_version,
+                                      call_b_c->operation, true};
+    const GlobalDfgNodeRef c_entry_ref{function_c.function.key, (*graph_c)->graph_version,
+                                       c_local_entry->id, false};
+    EXPECT_TRUE(std::ranges::any_of(slice.edges, [&](const auto& edge) {
+        return edge.dependency == a_value_ref && edge.dependent == b_call_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "The backward path must show A's definition entering B's transit call.";
+    EXPECT_TRUE(std::ranges::any_of(slice.edges, [&](const auto& edge) {
+        return edge.dependency == b_call_ref && edge.dependent == c_entry_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "The backward path must show B's call forwarding the value into C.";
     EXPECT_FALSE(slice.incomplete);
+    const auto forward_slice = service.forward_slice(
+        GlobalDfgSliceOrigin{function_a.function.key, a_definition->id, false, (*graph_a)->graph_version});
+    EXPECT_TRUE(std::ranges::find(forward_slice.nodes, c_entry_ref) != forward_slice.nodes.end())
+        << "Forward traversal must resolve the transit-only B input and reach C's local entry.";
+    EXPECT_TRUE(std::ranges::any_of(forward_slice.edges, [&](const auto& edge) {
+        return edge.dependency == a_value_ref && edge.dependent == b_call_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(forward_slice.edges, [&](const auto& edge) {
+        return edge.dependency == b_call_ref && edge.dependent == c_entry_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    }));
+    EXPECT_FALSE(forward_slice.incomplete) << forward_slice.incomplete_reason;
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{function_a.function.key, a_definition->id, false, (*graph_a)->graph_version},
+        GlobalDfgSliceOrigin{function_c.function.key, c_local_entry->id, false, (*graph_c)->graph_version}};
     report::verify_function_report(
+        service,
         "TransitRegisterAcrossThreeFunctions",
         "A defines RCX, B neither consumes nor writes RCX locally, and C consumes RCX to address a four-byte field load.",
         {{function_a, *graph_a, {{"register:0x8:8", "RCX"}},
@@ -505,7 +538,9 @@ uint32_t transit_C(void) {
          "C's real RCX address use materializes one local entry value.",
          "B's effective MayReadInput(RCX) is may because C consumes the transit value.",
          "Backward slicing from C's local RCX entry crosses both call boundaries and reaches function transit_A.",
-         "The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store."});
+         "Forward slicing from A's RCX definition crosses transit-only B and reaches C's RCX use.",
+         "The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store."},
+        false, {}, {}, std::move(traversal_origins));
 }
 
 /// Verifies a two-arm diamond joins distinct definitions through a PHI indexed by both incoming CFG edges.
@@ -565,6 +600,7 @@ TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {
     EXPECT_EQ(incoming_constants, (std::set<std::uint64_t>{0x11U, 0x22U}));
 
     report::verify_function_report(
+        service,
         "DiamondJoinUsesExactIncomingEdgePhi",
         "A conditional diamond assigns different values to one temporary and consumes the merged value after the join.",
         {{input, *built,
@@ -587,9 +623,9 @@ TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {
          "The incoming definitions carry constants 0x11 and 0x22 on separate diamond arms."});
 }
 
-/// Verifies six Microsoft x64 fastcall argument locations through raw Low P-code register and memory operations.
-/// The second logical argument is a 32-bit float in XMM1; arguments five and six map from callee-entry stack LOADs
-/// to caller outgoing STOREs after accounting for the pushed return address.
+/// Verifies six Microsoft x64 fastcall arguments and a floating-point return through raw Low P-code operations.
+/// The second argument is a 32-bit float in XMM1; arguments five and six map from callee-entry stack LOADs to
+/// caller outgoing STOREs, and the XMM0 return is observed through its call-effect continuation.
 TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument) {
     constexpr std::uint64_t caller_entry = 0xd000U;
     constexpr std::uint64_t callee_entry = 0xe000U;
@@ -600,6 +636,7 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     const auto xmm0 = storage("register", 0x100U, 4U);
     const auto caller_fifth_address = storage("unique", 0x80U, 8U);
     const auto caller_sixth_address = storage("unique", 0x88U, 8U);
+    const auto caller_returned_float = storage("unique", 0xb0U, 4U);
     const auto callee_argument_five = storage("stack", 0x28U, 8U);
     const auto callee_argument_six = storage("stack", 0x30U, 8U);
     const auto callee_fifth_address = storage("unique", 0x90U, 8U);
@@ -630,6 +667,8 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
                          {storage("const", 1U, 8U), caller_sixth_address, storage("const", 0x66U, 8U)},
                          memory_space("ram")));
     caller.call(callee_entry);
+    // Retain the returned XMM0 value so a traversal can demonstrate the callee-exit call-effect edge.
+    caller.emit(operation(PcodeOpcode::copy, caller_returned_float, {xmm0}));
     caller.return_from_function();
     auto caller_input = caller.finish();
     caller_input.effect_profile = profile;
@@ -678,6 +717,49 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         return boundary.direct_target == callee_entry;
     });
     ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    const auto callee_rsp_entry = std::ranges::find_if((*callee_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == *profile.stack_pointer;
+    });
+    ASSERT_NE(callee_rsp_entry, (*callee_graph)->values.end());
+    const auto callee_xmm1_entry = std::ranges::find_if((*callee_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == xmm1;
+    });
+    ASSERT_NE(callee_xmm1_entry, (*callee_graph)->values.end());
+    const auto callee_xmm0_result = std::ranges::find_if((*callee_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == xmm0;
+    });
+    ASSERT_NE(callee_xmm0_result, (*callee_graph)->values.end());
+    const auto caller_xmm0_call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == xmm0 &&
+               value.call_site == call->id;
+    });
+    ASSERT_NE(caller_xmm0_call_effect, (*caller_graph)->values.end());
+    const auto caller_return_use = std::ranges::find_if((*caller_graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{caller_returned_float};
+    });
+    ASSERT_NE(caller_return_use, (*caller_graph)->operations.end());
+    const GlobalDfgNodeRef callee_xmm0_ref{callee_input.function.key, (*callee_graph)->graph_version,
+                                           callee_xmm0_result->id, false};
+    const GlobalDfgNodeRef caller_call_effect_ref{caller_input.function.key, (*caller_graph)->graph_version,
+                                                  caller_xmm0_call_effect->id, false};
+    const auto returned_value_slice = service.forward_slice(
+        GlobalDfgSliceOrigin{callee_input.function.key, callee_xmm1_entry->id, false,
+                             (*callee_graph)->graph_version});
+    EXPECT_FALSE(returned_value_slice.incomplete) << returned_value_slice.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(returned_value_slice.edges, [&](const auto& edge) {
+        return edge.dependency == callee_xmm0_ref && edge.dependent == caller_call_effect_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    })) << "The callee's XMM0 definition must reach its caller's matching call-effect value.";
+    EXPECT_TRUE(std::ranges::any_of(returned_value_slice.nodes, [&](const auto& node) {
+        return node.function == caller_input.function.key && node.is_operation &&
+               node.id == caller_return_use->id;
+    })) << "The returned call-effect value must continue to its caller-side consumer.";
+    // RSP makes the stack argument address paths visible; XMM1 follows a callee input through the returned XMM0.
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{callee_input.function.key, callee_rsp_entry->id, false,
+                             (*callee_graph)->graph_version},
+        GlobalDfgSliceOrigin{callee_input.function.key, callee_xmm1_entry->id, false,
+                             (*callee_graph)->graph_version}};
 
     // These pairs spell out the positional Microsoft x64 map: the first four logical arguments use their
     // position-specific registers, and callee stack offsets include the call-pushed return address.
@@ -736,10 +818,12 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
 
     // This fixture explicitly selects register:0x20:8 as its stack pointer, so the report can safely name it RSP.
     report::verify_function_report(
+        service,
         "MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument",
         "A calls B with six Microsoft x64 fastcall arguments: positions zero through three use registers, argument two is a 32-bit float, and positions four and five use raw SP-relative STORE/LOAD operations.",
         {{caller_input, *caller_graph,
-          {{"register:0x8:8", "RCX"}, {"register:0x20:8", "RSP"}, {"register:0x108:4", "XMM1"},
+          {{"register:0x8:8", "RCX"}, {"register:0x20:8", "RSP"}, {"register:0x100:4", "XMM0"},
+           {"register:0x108:4", "XMM1"},
            {"register:0x40:8", "R8"}, {"register:0x48:8", "R9"}},
           R"c(float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
                                 uint64_t fourth, uint64_t fifth, uint64_t sixth);
@@ -759,7 +843,9 @@ void __fastcall fastcall_A(void) {
     // Positions four and five are written by stores whose addresses are derived from the pre-call stack pointer.
     uint64_t fifth = 0x55U;
     uint64_t sixth = 0x66U;
-    fastcall_B(RCX, XMM1, R8, R9, fifth, sixth);
+    // Keep the callee's XMM0 return observable in the caller continuation.
+    volatile float observed_result = fastcall_B(RCX, XMM1, R8, R9, fifth, sixth);
+    (void)observed_result;
     return;
 })c"},
          {callee_input, *callee_graph,
@@ -774,8 +860,10 @@ void __fastcall fastcall_A(void) {
         {"The four register argument slots resolve to the caller's pre-call writes: RCX, XMM1, R8, and R9.",
          "Callee stack:0x28 resolves to the caller's outgoing stack:0x20 write after subtracting the 8-byte return address.",
          "Callee stack:0x30 resolves to the caller's outgoing stack:0x28 write after subtracting the 8-byte return address.",
-         "Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5."},
-        false, {}, std::move(stack_input_observations));
+         "Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5.",
+         "The returned XMM0 value crosses the call-effect boundary and reaches a caller-side observation."},
+        false, {}, std::move(stack_input_observations),
+        std::move(traversal_origins));
 }
 
 /// Verifies that local control flow keeps vehicle-only and ped-only field reads under their own type guards.
@@ -871,6 +959,7 @@ TEST(GlobalDfgLowPcodeReports, DiscriminatorSelectsVehicleAndPedFields) {
     }
 
     report::verify_function_report(
+        service,
         "DiscriminatorSelectsVehicleAndPedFields",
         "One entity function reads common id/type fields, then follows separate vehicle and ped discriminator guards to subtype-only data.",
         {{input, *built,
@@ -1026,6 +1115,7 @@ TEST(GlobalDfgLowPcodeReports, GuardedVehicleAndPedCallersRemainSeparate) {
     }));
 
     report::verify_function_report(
+        service,
         "GuardedVehicleAndPedCallersRemainSeparate",
         "Two callers check different Entity.type values before invoking one common function; the report keeps the callee's local guard separate from both caller-specific contexts and marks predicate compatibility unknown because X has no local tag guard.",
         {{entity_inspect_input, *entity_inspect_graph,
@@ -1217,6 +1307,7 @@ TEST(GlobalDfgLowPcodeReports, NestedTagContextsSelectDistinctFieldGroups) {
               std::string::npos);
 
     report::verify_function_report(
+        service,
         "NestedTagContextsSelectDistinctFieldGroups",
         "One shared function branches on Entity.type and then Entity.flags; callers constrained to (1, 3) and (2, 4) retain only their compatible field group.",
         {{target_input, *target_graph, {{"register:0x8:8", "entity"}},

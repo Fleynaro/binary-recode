@@ -760,3 +760,102 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
 | M2 | O7 | LOAD | V4 | V5 | 4 | M1 | no |
 
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: nested_entity_access / V15 local entry / entity
+
+#### Backward traversal
+
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V15(("nested_entity_access / V15 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
+F2_V7(["nested_ped_handler / V7 local entry<br/>entity"])
+F1_V7(["nested_vehicle_handler / V7 local entry<br/>entity"])
+F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; u_17018:4 == 0x2:4&#41; &amp;&amp; u_17028:4 == 0x4:4&#41; &amp;&amp; u_17028:4 == 0x4:4&#41; &amp;&amp; u_17018:4 == 0x2:4&#41;| F2_V7
+F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; u_16018:4 == 0x1:4&#41; &amp;&amp; u_16028:4 == 0x3:4&#41; &amp;&amp; u_16028:4 == 0x3:4&#41; &amp;&amp; u_16018:4 == 0x1:4&#41;| F1_V7
+class F0_V15 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V15_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
+F0_V15 -.->|incomplete frontier| F0_V15_BACKWARD_NOTE
+```
+
+#### Forward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **33**; nodes: **33**; edges: **32**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V1(["nested_entity_access / V1 SSA output<br/>u_15010:8<br/>def O1"])
+F0_V2(["nested_entity_access / V2 SSA output<br/>u_15018:4<br/>def O2"])
+F0_V3(["nested_entity_access / V3 SSA output<br/>register:0x90:1<br/>def O3"])
+F0_V4(["nested_entity_access / V4 SSA output<br/>register:0x90:1<br/>def O5"])
+F0_V5(["nested_entity_access / V5 SSA output<br/>u_15020:8<br/>def O8"])
+F0_V6(["nested_entity_access / V6 SSA output<br/>u_15028:4<br/>def O9"])
+F0_V7(["nested_entity_access / V7 SSA output<br/>register:0x91:1<br/>def O10"])
+F0_V8(["nested_entity_access / V8 SSA output<br/>u_15030:8<br/>def O13"])
+F0_V9(["nested_entity_access / V9 SSA output<br/>u_15038:4<br/>def O14"])
+F0_V10(["nested_entity_access / V10 SSA output<br/>u_15020:8<br/>def O16"])
+F0_V11(["nested_entity_access / V11 SSA output<br/>u_15028:4<br/>def O17"])
+F0_V12(["nested_entity_access / V12 SSA output<br/>register:0x91:1<br/>def O18"])
+F0_V13(["nested_entity_access / V13 SSA output<br/>u_15040:8<br/>def O21"])
+F0_V14(["nested_entity_access / V14 SSA output<br/>u_15048:4<br/>def O22"])
+F0_V15(("nested_entity_access / V15 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
+F0_O1["nested_entity_access / O1 INT_ADD<br/>ram:0x15000<br/>writes u_15010:8<br/>inputs entity, 0x4:8"]
+F0_O2["nested_entity_access / O2 LOAD<br/>ram:0x15001<br/>writes u_15018:4<br/>inputs 0x1:8, u_15010:8"]
+F0_O3["nested_entity_access / O3 INT_EQUAL<br/>ram:0x15002<br/>writes register:0x90:1<br/>inputs u_15018:4, 0x1:4"]
+F0_O4["nested_entity_access / O4 CBRANCH<br/>ram:0x15003<br/>inputs 0x15007:8, register:0x90:1"]
+F0_O5["nested_entity_access / O5 INT_EQUAL<br/>ram:0x15004<br/>writes register:0x90:1<br/>inputs u_15018:4, 0x2:4"]
+F0_O6["nested_entity_access / O6 CBRANCH<br/>ram:0x15005<br/>inputs 0x1500f:8, register:0x90:1"]
+F0_O8["nested_entity_access / O8 INT_ADD<br/>ram:0x15007<br/>writes u_15020:8<br/>inputs entity, 0x8:8"]
+F0_O9["nested_entity_access / O9 LOAD<br/>ram:0x15008<br/>writes u_15028:4<br/>inputs 0x1:8, u_15020:8"]
+F0_O10["nested_entity_access / O10 INT_EQUAL<br/>ram:0x15009<br/>writes register:0x91:1<br/>inputs u_15028:4, 0x3:4"]
+F0_O11["nested_entity_access / O11 CBRANCH<br/>ram:0x1500a<br/>inputs 0x1500c:8, register:0x91:1"]
+F0_O13["nested_entity_access / O13 INT_ADD<br/>ram:0x1500c<br/>writes u_15030:8<br/>inputs entity, 0x50:8"]
+F0_O14["nested_entity_access / O14 LOAD<br/>ram:0x1500d<br/>writes u_15038:4<br/>inputs 0x1:8, u_15030:8"]
+F0_O16["nested_entity_access / O16 INT_ADD<br/>ram:0x1500f<br/>writes u_15020:8<br/>inputs entity, 0x8:8"]
+F0_O17["nested_entity_access / O17 LOAD<br/>ram:0x15010<br/>writes u_15028:4<br/>inputs 0x1:8, u_15020:8"]
+F0_O18["nested_entity_access / O18 INT_EQUAL<br/>ram:0x15011<br/>writes register:0x91:1<br/>inputs u_15028:4, 0x4:4"]
+F0_O19["nested_entity_access / O19 CBRANCH<br/>ram:0x15012<br/>inputs 0x15014:8, register:0x91:1"]
+F0_O21["nested_entity_access / O21 INT_ADD<br/>ram:0x15014<br/>writes u_15040:8<br/>inputs entity, 0x60:8"]
+F0_O22["nested_entity_access / O22 LOAD<br/>ram:0x15015<br/>writes u_15048:4<br/>inputs 0x1:8, u_15040:8"]
+F0_V1 -->|address / must| F0_O2
+F0_V2 -->|value / def-use / must| F0_O3
+F0_V2 -->|value / def-use / must| F0_O5
+F0_V3 -->|control / must| F0_O4
+F0_V4 -->|control / must| F0_O6
+F0_V5 -->|address / must| F0_O9
+F0_V6 -->|value / def-use / must| F0_O10
+F0_V7 -->|control / must| F0_O11
+F0_V8 -->|address / must| F0_O14
+F0_V10 -->|address / must| F0_O17
+F0_V11 -->|value / def-use / must| F0_O18
+F0_V12 -->|control / must| F0_O19
+F0_V13 -->|address / must| F0_O22
+F0_V15 -->|value / def-use / must| F0_O1
+F0_V15 -->|value / def-use / must| F0_O8
+F0_V15 -->|value / def-use / must| F0_O13
+F0_V15 -->|value / def-use / must| F0_O16
+F0_V15 -->|value / def-use / must| F0_O21
+F0_O1 -->|value / def-use / must| F0_V1
+F0_O2 -->|value / def-use / must| F0_V2
+F0_O3 -->|value / def-use / must| F0_V3
+F0_O5 -->|value / def-use / must| F0_V4
+F0_O8 -->|value / def-use / must| F0_V5
+F0_O9 -->|value / def-use / must| F0_V6
+F0_O10 -->|value / def-use / must| F0_V7
+F0_O13 -->|value / def-use / must| F0_V8
+F0_O14 -->|value / def-use / must| F0_V9
+F0_O16 -->|value / def-use / must| F0_V10
+F0_O17 -->|value / def-use / must| F0_V11
+F0_O18 -->|value / def-use / must| F0_V12
+F0_O21 -->|value / def-use / must| F0_V13
+F0_O22 -->|value / def-use / must| F0_V14
+class F0_V15 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+

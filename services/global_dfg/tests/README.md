@@ -17,16 +17,22 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
-  SP-relative caller STOREs, and callee LOADs for its two outgoing stack arguments. It also reports a local Entity discriminator split into Vehicle and Ped field
+  SP-relative caller STOREs, callee LOADs for its two outgoing stack arguments, and an observed XMM0 return through
+  the call-effect boundary. It also reports a local Entity discriminator split into Vehicle and Ped field
   reads, plus separate Vehicle/Ped callers guarded by distinct `type` values before calling one shared Entity
   function. The latter deliberately builds and renders only the three local graphs; it does not aggregate caller
   discriminator evidence or infer a class family. Each report test hard-codes a commented C source sketch beside
   its Low P-code fixture so reports can explain the behavior in familiar terms. These sketches are explanatory
   only; graph inputs are rebuilt as portable service fixtures and do not depend on decompiler state or recovered
-  type metadata.
+  type metadata. Every integration report also starts a backward and forward slice from a selected data value and
+  follows all returned alternatives. The transit case renders both A-to-C and C-to-A traversals through B's virtual
+  register entry; the fastcall case includes both callee entry binding and returned call-effect flow; the diamond and
+  loop cases assert that every selected PHI input reaches the backward graph.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
-  Mermaid CFG/DFG views, call boundaries, guards, and selected resolution traces. Its input-read table links
+  Mermaid CFG/DFG views, call boundaries, guards, selected resolution traces, and a graph-only Mermaid section for
+  both directions of each selected slice. Traversal diagrams label data and operation nodes, typed edges, guards,
+  certainty, and incomplete frontiers without a separate node table. Its input-read table links
   entry-origin byte slices to the consuming operation, SSA value, and raw Low P-code operand; its certainty table
   shows fixture aliases with exact byte coordinates and groups adjacent byte facts only when their proof states agree.
   Typed contextual query envelopes show call chains, accumulated caller predicates, local callee guards, definite

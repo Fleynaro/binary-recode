@@ -187,3 +187,48 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
 
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: diamond_phi / V11 PHI / u_20:8
+
+#### Backward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V2(["diamond_phi / V2 SSA output<br/>u_20:8<br/>def O3"])
+F0_V3(["diamond_phi / V3 SSA output<br/>u_20:8<br/>def O5"])
+F0_V8(["diamond_phi / V8 constant<br/>0x22:8<br/>0x22"])
+F0_V10(["diamond_phi / V10 constant<br/>0x11:8<br/>0x11"])
+F0_V11(("diamond_phi / V11 PHI<br/>u_20:8<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+F0_O3["diamond_phi / O3 COPY<br/>ram:0xc002<br/>writes u_20:8<br/>inputs 0x22:8"]
+F0_O5["diamond_phi / O5 COPY<br/>ram:0xc004<br/>writes u_20:8<br/>inputs 0x11:8"]
+F0_V11 -.->|PHI alternative / may| F0_V2
+F0_V11 -.->|PHI alternative / may| F0_V3
+F0_O3 -->|value / def-use / must| F0_V8
+F0_O5 -->|value / def-use / must| F0_V10
+F0_V2 -->|value / def-use / must| F0_O3
+F0_V3 -->|value / def-use / must| F0_O5
+class F0_V11 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+
+#### Forward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V4(["diamond_phi / V4 SSA output<br/>return_value<br/>def O6"])
+F0_V11(("diamond_phi / V11 PHI<br/>u_20:8<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+F0_O6["diamond_phi / O6 COPY<br/>ram:0xc005<br/>writes return_value<br/>inputs u_20:8"]
+F0_V11 -->|value / def-use / must| F0_O6
+F0_O6 -->|value / def-use / must| F0_V4
+class F0_V11 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+

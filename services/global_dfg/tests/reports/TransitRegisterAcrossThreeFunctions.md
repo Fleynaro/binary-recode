@@ -31,6 +31,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 - C's real RCX address use materializes one local entry value.
 - B's effective MayReadInput(RCX) is may because C consumes the transit value.
 - Backward slicing from C's local RCX entry crosses both call boundaries and reaches function transit_A.
+- Forward slicing from A's RCX definition crosses transit-only B and reaches C's RCX use.
 - The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store.
 
 ## Function transit_A
@@ -380,4 +381,97 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
 | M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
+
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: transit_A / V1 SSA output / RCX
+
+#### Backward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V1(("transit_A / V1 SSA output<br/>RCX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+F0_V2(["transit_A / V2 constant<br/>0x123400:8<br/>0x123400"])
+F0_O1["transit_A / O1 COPY<br/>ram:0x9000<br/>writes RCX<br/>inputs 0x123400:8"]
+F0_O1 -->|value / def-use / must| F0_V2
+F0_V1 -->|value / def-use / must| F0_O1
+class F0_V1 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+
+#### Forward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **16**; nodes: **9**; edges: **8**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V1(("transit_A / V1 SSA output<br/>RCX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+F1_O1["transit_B / O1 CALL<br/>ram:0xa000<br/>inputs 0xb000:8"]
+F2_V1(["transit_C / V1 SSA output<br/>u_20:8<br/>def O1"])
+F2_V2(["transit_C / V2 SSA output<br/>u_28:4<br/>def O2"])
+F2_V3(["transit_C / V3 SSA output<br/>return_value<br/>def O3"])
+F2_V4(["transit_C / V4 local entry<br/>RCX"])
+F2_O1["transit_C / O1 INT_ADD<br/>ram:0xb000<br/>writes u_20:8<br/>inputs RCX, 0x30:8"]
+F2_O2["transit_C / O2 LOAD<br/>ram:0xb001<br/>writes u_28:4<br/>inputs 0x1:8, u_20:8"]
+F2_O3["transit_C / O3 COPY<br/>ram:0xb002<br/>writes return_value<br/>inputs u_28:4"]
+F0_V1 -.->|call input / may| F1_O1
+F1_O1 -.->|call input / may| F2_V4
+F2_V1 -->|address / must| F2_O2
+F2_V2 -->|value / def-use / must| F2_O3
+F2_V4 -->|value / def-use / must| F2_O1
+F2_O1 -->|value / def-use / must| F2_V1
+F2_O2 -->|value / def-use / must| F2_V2
+F2_O3 -->|value / def-use / must| F2_V3
+class F0_V1 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+
+### Traversal 2: transit_C / V4 local entry / RCX
+
+#### Backward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **5**; edges: **4**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V1(["transit_A / V1 SSA output<br/>RCX<br/>def O1"])
+F0_V2(["transit_A / V2 constant<br/>0x123400:8<br/>0x123400"])
+F0_O1["transit_A / O1 COPY<br/>ram:0x9000<br/>writes RCX<br/>inputs 0x123400:8"]
+F1_O1["transit_B / O1 CALL<br/>ram:0xa000<br/>inputs 0xb000:8"]
+F2_V4(("transit_C / V4 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
+F1_O1 -.->|call input / may| F0_V1
+F0_O1 -->|value / def-use / must| F0_V2
+F0_V1 -->|value / def-use / must| F0_O1
+F2_V4 -.->|call input / may| F1_O1
+class F2_V4 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+
+#### Forward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F2_V1(["transit_C / V1 SSA output<br/>u_20:8<br/>def O1"])
+F2_V2(["transit_C / V2 SSA output<br/>u_28:4<br/>def O2"])
+F2_V3(["transit_C / V3 SSA output<br/>return_value<br/>def O3"])
+F2_V4(("transit_C / V4 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
+F2_O1["transit_C / O1 INT_ADD<br/>ram:0xb000<br/>writes u_20:8<br/>inputs RCX, 0x30:8"]
+F2_O2["transit_C / O2 LOAD<br/>ram:0xb001<br/>writes u_28:4<br/>inputs 0x1:8, u_20:8"]
+F2_O3["transit_C / O3 COPY<br/>ram:0xb002<br/>writes return_value<br/>inputs u_28:4"]
+F2_V1 -->|address / must| F2_O2
+F2_V2 -->|value / def-use / must| F2_O3
+F2_V4 -->|value / def-use / must| F2_O1
+F2_O1 -->|value / def-use / must| F2_V1
+F2_O2 -->|value / def-use / must| F2_V2
+F2_O3 -->|value / def-use / must| F2_V3
+class F2_V4 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
 

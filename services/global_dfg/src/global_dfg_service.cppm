@@ -4088,6 +4088,8 @@ private:
             std::vector<SliceCallFrame> call_context;
             /// Bounded conjunction of local edge predicates accumulated for this dependency route.
             std::string guard{"true"};
+            /// Concrete relay node used only to draw and preserve paths through transit-only entries.
+            std::optional<GlobalDfgNodeRef> linkage_anchor;
         };
         GlobalDfgSliceResult result;
         result.target_snapshot_version = target_snapshot_version_;
@@ -4165,12 +4167,12 @@ private:
                     return value.kind == GlobalDfgValueKind::local_entry && value.storage == state.storage;
                 });
                 if (entry == owner->second->values.end())
-                    return std::nullopt;
+                    return state.linkage_anchor;
                 node_id = entry->id;
                 is_operation = false;
             }
             if (node_id == 0U)
-                return std::nullopt;
+                return state.linkage_anchor;
             const bool exists = is_operation
                                     ? std::ranges::any_of(owner->second->operations, [&](const auto& operation) {
                                           return operation.id == node_id;
@@ -4179,7 +4181,7 @@ private:
                                           return value.id == node_id;
                                       });
             if (!exists)
-                return std::nullopt;
+                return state.linkage_anchor;
             return GlobalDfgNodeRef{owner->second->function, owner->second->graph_version, node_id,
                                     is_operation};
         };
@@ -4218,7 +4220,11 @@ private:
                                      GlobalDfgProofState certainty) {
                 const auto current_node = slice_node_ref(current);
                 const auto next_node = slice_node_ref(next);
-                if (current_node && next_node) {
+                if (current_node && next_node && *current_node != *next_node) {
+                    // Keep the public node set closed over every edge endpoint, including virtual entry relays that
+                    // resolve to an existing call operation instead of a persistent local-entry value.
+                    result.nodes.push_back(*current_node);
+                    result.nodes.push_back(*next_node);
                     GlobalDfgSliceEdge edge;
                     edge.dependency = forward ? *current_node : *next_node;
                     edge.dependent = forward ? *next_node : *current_node;
@@ -4237,7 +4243,13 @@ private:
                                    std::to_string(current.implicit) + "/" + std::to_string(current.is_operation) +
                                    "/" + (current.storage ? storage_key(*current.storage) : std::string{"-"}) + "/" +
                                    std::to_string(current.call_depth) + "/" + serialized_call_context + "/" +
-                                   current.guard;
+                                   current.guard + "/" +
+                                   (current.linkage_anchor
+                                        ? function_key(current.linkage_anchor->function) + "/" +
+                                              std::to_string(current.linkage_anchor->graph_version) + "/" +
+                                              std::to_string(current.linkage_anchor->id) + "/" +
+                                              std::to_string(current.linkage_anchor->is_operation)
+                                        : std::string{"-"});
             if (!visited.insert(visit_key).second)
                 continue;
             ++result.visited_states;
@@ -4251,6 +4263,87 @@ private:
                 result.nodes.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version, current.node,
                                                         current.is_operation});
             if (current.implicit) {
+                if (forward) {
+                    if (!current.storage || current.call_depth >= policy.maximum_call_depth) {
+                        result.incomplete = true;
+                        result.incomplete_reason = current.storage ? "call_depth_budget" :
+                                                                     "missing_transit_storage";
+                        continue;
+                    }
+                    // A transit-only input has no SSA value to follow locally. Find nested calls that preserve
+                    // this exact incoming slice and enter their targets whose effective summary consumes it.
+                    for (const auto& boundary : graph.call_boundaries) {
+                        LocatedCall nested_call{graph_iterator->second, &boundary};
+                        const auto [targets, residual, target_revision] =
+                            target_keys_locked(boundary.id, boundary);
+                        static_cast<void>(target_revision);
+                        if (targets.empty() || residual)
+                            result.incomplete = true;
+                        std::set<std::string> active_calls;
+                        auto incoming = resolve_call_input_locked(
+                            nested_call, GlobalDfgLocation{*current.storage, false, {}}, policy, active_calls,
+                            current.call_depth + 1U);
+                        if (!incoming) {
+                            result.incomplete = true;
+                            continue;
+                        }
+                        result.alternatives.insert(result.alternatives.end(), incoming->alternatives.begin(),
+                                                   incoming->alternatives.end());
+                        for (const auto& binding : incoming->alternatives) {
+                            const bool carries_transit_input =
+                                binding.value.kind == GlobalDfgValueKind::local_entry &&
+                                binding.value.function &&
+                                function_key(*binding.value.function) == function_key(graph.function) &&
+                                !binding.value.value_id;
+                            if (!carries_transit_input)
+                                continue;
+                            auto call_guard = combine_guard(current.guard, binding.guard);
+                            const auto local_guard = graph.operation_guards.find(boundary.operation);
+                            if (local_guard == graph.operation_guards.end() || !local_guard->second.complete ||
+                                local_guard->second.expression.starts_with("unknown")) {
+                                call_guard = "unknown(call_context_guard)";
+                                result.incomplete = true;
+                            } else {
+                                call_guard = combine_guard(call_guard, local_guard->second.expression);
+                            }
+                            for (const auto& target_key : targets) {
+                                const auto target = functions_.find(target_key);
+                                if (target == functions_.end()) {
+                                    result.incomplete = true;
+                                    continue;
+                                }
+                                auto summary_policy = policy;
+                                summary_policy.maximum_visited_states =
+                                    policy.maximum_visited_states -
+                                    std::min(result.visited_states, policy.maximum_visited_states);
+                                auto summary = effective_input_locked(target->second->function, *current.storage,
+                                                                      summary_policy);
+                                const auto remaining_states = policy.maximum_visited_states -
+                                    std::min(result.visited_states, policy.maximum_visited_states);
+                                if (summary.visited_states > remaining_states) {
+                                    result.visited_states = policy.maximum_visited_states;
+                                    result.incomplete = true;
+                                    result.incomplete_reason = "visited_state_budget";
+                                    continue;
+                                }
+                                result.visited_states += summary.visited_states;
+                                if (summary.state == GlobalDfgProofState::proven_no)
+                                    continue;
+                                if (summary.state == GlobalDfgProofState::unknown) {
+                                    result.incomplete = true;
+                                    if (result.incomplete_reason.empty())
+                                        result.incomplete_reason = summary.incomplete_reason;
+                                }
+                                enqueue(SliceState{graph.function, boundary.operation, false, true,
+                                                   current.storage, current.call_depth,
+                                                   current.call_context, call_guard},
+                                        GlobalDfgEdgeKind::call_argument_binding, binding.certainty);
+                            }
+                        }
+                        result.incomplete = result.incomplete || incoming->has_unresolved_remainder;
+                    }
+                    continue;
+                }
                 if (current.call_depth >= policy.maximum_call_depth) {
                     result.incomplete = true;
                     result.incomplete_reason = "call_depth_budget";
@@ -4296,9 +4389,22 @@ private:
                             result.incomplete = true;
                         if (alternative.value.kind == GlobalDfgValueKind::local_entry &&
                             alternative.value.function && !alternative.value.value_id) {
-                            enqueue(SliceState{*alternative.value.function, 0U, true, false,
-                                               current.storage, current.call_depth + 1U,
-                                               caller_context, caller_guard},
+                            SliceState caller_entry{*alternative.value.function, 0U, true, false,
+                                                    current.storage, current.call_depth + 1U,
+                                                    caller_context, caller_guard};
+                            const auto caller_graph = functions_.find(function_key(*alternative.value.function));
+                            const bool has_persistent_entry = caller_graph != functions_.end() &&
+                                std::ranges::any_of(caller_graph->second->values, [&](const GlobalDfgValue& value) {
+                                    return value.kind == GlobalDfgValueKind::local_entry &&
+                                           value.storage == current.storage;
+                                });
+                            if (!has_persistent_entry && call.graph && call.boundary) {
+                                // The caller's call operation is the visible relay when its untouched input was
+                                // intentionally kept virtual in the local graph.
+                                caller_entry.linkage_anchor = GlobalDfgNodeRef{
+                                    call.graph->function, call.graph->graph_version, call.boundary->operation, true};
+                            }
+                            enqueue(std::move(caller_entry),
                                     GlobalDfgEdgeKind::call_argument_binding, alternative.certainty);
                         } else if (alternative.value.function && alternative.value.value_id) {
                             enqueue(SliceState{*alternative.value.function, *alternative.value.value_id,
@@ -4490,12 +4596,46 @@ private:
                                     result.incomplete = true;
                                     continue;
                                 }
+                                // Local read rows omit transit-only storage, so effective summaries supply the
+                                // additional exact register range needed to enter a virtual callee state.
+                                std::vector<StorageLocation> candidate_reads;
                                 for (const auto& read : target->second->local_input_reads) {
                                     if (read.storage.space.name() == "unique" || read.storage.space.name() == "const")
                                         continue;
+                                    if (std::ranges::find(candidate_reads, read.storage) == candidate_reads.end())
+                                        candidate_reads.push_back(read.storage);
+                                }
+                                std::optional<GlobalDfgInputSummaryResult> transit_summary;
+                                if (value->storage && value->storage->space.name() != "unique" &&
+                                    value->storage->space.name() != "const") {
+                                    auto summary_policy = policy;
+                                    summary_policy.maximum_visited_states =
+                                        policy.maximum_visited_states -
+                                        std::min(result.visited_states, policy.maximum_visited_states);
+                                    transit_summary = effective_input_locked(target->second->function,
+                                                                             *value->storage, summary_policy);
+                                    const auto remaining_states = policy.maximum_visited_states -
+                                        std::min(result.visited_states, policy.maximum_visited_states);
+                                    if (transit_summary->visited_states > remaining_states) {
+                                        result.visited_states = policy.maximum_visited_states;
+                                        result.incomplete = true;
+                                        result.incomplete_reason = "visited_state_budget";
+                                    } else {
+                                        result.visited_states += transit_summary->visited_states;
+                                    }
+                                    if (transit_summary->state == GlobalDfgProofState::unknown) {
+                                        result.incomplete = true;
+                                        if (result.incomplete_reason.empty())
+                                            result.incomplete_reason = transit_summary->incomplete_reason;
+                                    }
+                                    if (transit_summary->state != GlobalDfgProofState::proven_no &&
+                                        std::ranges::find(candidate_reads, *value->storage) == candidate_reads.end())
+                                        candidate_reads.push_back(*value->storage);
+                                }
+                                for (const auto& read_storage : candidate_reads) {
                                     std::set<std::string> input_calls;
                                     auto mapped = resolve_call_input_locked(
-                                        caller_call, GlobalDfgLocation{read.storage, false, {}}, policy, input_calls,
+                                        caller_call, GlobalDfgLocation{read_storage, false, {}}, policy, input_calls,
                                         current.call_depth + 1U);
                                     if (!mapped) {
                                         result.incomplete = true;
@@ -4504,12 +4644,10 @@ private:
                                     const auto entry = std::ranges::find_if(
                                         target->second->values, [&](const GlobalDfgValue& candidate) {
                                             return candidate.kind == GlobalDfgValueKind::local_entry &&
-                                                   candidate.storage == read.storage;
+                                                   candidate.storage == read_storage;
                                         });
-                                    if (entry == target->second->values.end()) {
-                                        result.incomplete = true;
-                                        continue;
-                                    }
+                                    const bool transit_only = value->storage == read_storage && transit_summary &&
+                                        transit_summary->state != GlobalDfgProofState::proven_no;
                                     for (const auto& binding : mapped->alternatives) {
                                         if (!binding.value.function ||
                                             function_key(*binding.value.function) != function_key(graph.function) ||
@@ -4518,11 +4656,24 @@ private:
                                         const auto bound_guard = combine_guard(current.guard, binding.guard);
                                         if (bound_guard.starts_with("unknown"))
                                             result.incomplete = true;
-                                        enqueue(SliceState{target->second->function, entry->id, false, false,
-                                                           {}, current.call_depth + 1U,
-                                                           enter_call(current, boundary.id, target_key),
-                                                           bound_guard},
-                                                GlobalDfgEdgeKind::call_argument_binding, binding.certainty);
+                                        if (entry != target->second->values.end()) {
+                                            enqueue(SliceState{target->second->function, entry->id, false, false,
+                                                               {}, current.call_depth + 1U,
+                                                               enter_call(current, boundary.id, target_key),
+                                                               bound_guard},
+                                                    GlobalDfgEdgeKind::call_argument_binding, binding.certainty);
+                                        } else if (transit_only) {
+                                            SliceState transit_entry{target->second->function, 0U, true, false,
+                                                                     read_storage, current.call_depth + 1U,
+                                                                     enter_call(current, boundary.id, target_key),
+                                                                     bound_guard};
+                                            transit_entry.linkage_anchor = GlobalDfgNodeRef{
+                                                graph.function, graph.graph_version, current.node, false};
+                                            enqueue(std::move(transit_entry),
+                                                    GlobalDfgEdgeKind::call_argument_binding, binding.certainty);
+                                        } else {
+                                            result.incomplete = true;
+                                        }
                                     }
                                     result.incomplete = result.incomplete || mapped->has_unresolved_remainder;
                                 }
@@ -4762,10 +4913,45 @@ private:
                                 result.incomplete = true;
                                 continue;
                             }
+                            // A relay call carries one requested entry slice; ordinary call-operation visits keep
+                            // the previous behavior of following every locally consumed target input.
+                            std::vector<StorageLocation> candidate_reads;
                             for (const auto& read : target->second->local_input_reads) {
+                                if (std::ranges::find(candidate_reads, read.storage) == candidate_reads.end())
+                                    candidate_reads.push_back(read.storage);
+                            }
+                            if (current.storage &&
+                                std::ranges::find(candidate_reads, *current.storage) == candidate_reads.end())
+                                candidate_reads.push_back(*current.storage);
+                            for (const auto& read_storage : candidate_reads) {
+                                const bool transit_candidate = current.storage == read_storage;
+                                if (transit_candidate) {
+                                    auto summary_policy = policy;
+                                    summary_policy.maximum_visited_states =
+                                        policy.maximum_visited_states -
+                                        std::min(result.visited_states, policy.maximum_visited_states);
+                                    const auto summary = effective_input_locked(target->second->function,
+                                                                                read_storage, summary_policy);
+                                    const auto remaining_states = policy.maximum_visited_states -
+                                        std::min(result.visited_states, policy.maximum_visited_states);
+                                    if (summary.visited_states > remaining_states) {
+                                        result.visited_states = policy.maximum_visited_states;
+                                        result.incomplete = true;
+                                        result.incomplete_reason = "visited_state_budget";
+                                        continue;
+                                    }
+                                    result.visited_states += summary.visited_states;
+                                    if (summary.state == GlobalDfgProofState::proven_no)
+                                        continue;
+                                    if (summary.state == GlobalDfgProofState::unknown) {
+                                        result.incomplete = true;
+                                        if (result.incomplete_reason.empty())
+                                            result.incomplete_reason = summary.incomplete_reason;
+                                    }
+                                }
                                 const auto entry = std::ranges::find_if(target->second->values, [&](const auto& item) {
                                     return item.kind == GlobalDfgValueKind::local_entry &&
-                                           item.storage == read.storage;
+                                           item.storage == read_storage;
                                 });
                                 if (entry != target->second->values.end())
                                     enqueue(SliceState{target->second->function, entry->id, false, false, {},
@@ -4774,6 +4960,17 @@ private:
                                                        call_guard},
                                             GlobalDfgEdgeKind::call_argument_binding,
                                             GlobalDfgProofState::may);
+                                else if (transit_candidate) {
+                                    SliceState transit_entry{target->second->function, 0U, true, false,
+                                                             read_storage, current.call_depth + 1U,
+                                                             enter_call(current, call->id, target_key),
+                                                             call_guard};
+                                    transit_entry.linkage_anchor = GlobalDfgNodeRef{
+                                        graph.function, graph.graph_version, operation->id, true};
+                                    enqueue(std::move(transit_entry),
+                                            GlobalDfgEdgeKind::call_argument_binding,
+                                            GlobalDfgProofState::may);
+                                }
                                 else
                                     result.incomplete = true;
                             }

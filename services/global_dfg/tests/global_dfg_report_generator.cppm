@@ -1,6 +1,6 @@
 // Module purpose: This module renders complete, deterministic Markdown evidence for Global DFG integration tests.
 // It presents raw Low P-code beside stable local DFG/CFG records, per-edge PHIs, local entry facts, call boundaries,
-// memory effects, guards, and query observations so graph behavior can be reviewed without relying on printer text.
+// memory effects, guards, traversal paths, and query observations so graph behavior can be reviewed without relying on printer text.
 // Its read tables retain byte-accurate provenance while translating provider-relative register offsets into readable
 // fixture aliases where possible, making partial-register behavior auditable without guessing an ABI register map.
 module;
@@ -12,6 +12,7 @@ export module global_dfg.report_generator;
 import std;
 import recode.core.pcode_opcode;
 import recode.core.contracts.global_dfg;
+import recode.service.global_dfg;
 
 export namespace recode::services::global_dfg::report {
 
@@ -49,6 +50,18 @@ struct GlobalDfgCallInputReportObservation final {
     std::optional<recode::core::contracts::GlobalDfgNodeRef> callee_load;
 };
 
+/// Couples one selected data value to both bounded traversal directions used by the integration report.
+struct GlobalDfgTraversalReportObservation final {
+    /// Human-readable function, value-kind, and storage label for the selected traversal origin.
+    std::string label;
+    /// Function-qualified graph value where both traversals begin.
+    recode::core::contracts::GlobalDfgSliceOrigin origin;
+    /// Dependencies and call inputs reached by walking backward from the origin.
+    recode::core::contracts::GlobalDfgSliceResult backward;
+    /// Consumers, call inputs, and call effects reached by walking forward from the origin.
+    recode::core::contracts::GlobalDfgSliceResult forward;
+};
+
 /// Escapes Markdown table syntax while keeping each row on one physical line.
 /// @param value Arbitrary fixture text to place in a Markdown table cell.
 /// @return Escaped one-line cell text.
@@ -66,9 +79,9 @@ struct GlobalDfgCallInputReportObservation final {
     return result;
 }
 
-/// Escapes labels and line breaks for Mermaid flowchart node text.
+/// Escapes labels and line breaks for Mermaid flowchart text.
 /// @param value Readable graph label that may contain punctuation from Low P-code.
-/// @return Mermaid-safe label with explicit HTML line breaks.
+/// @return Mermaid-safe label with explicit HTML line breaks and encoded shape delimiters.
 [[nodiscard]] std::string mermaid_label(std::string_view value) {
     std::string result;
     result.reserve(value.size());
@@ -81,12 +94,63 @@ struct GlobalDfgCallInputReportObservation final {
             result += "&lt;";
         else if (character == '>')
             result += "&gt;";
+        else if (character == '|')
+            result += "&#124;";
+        // The flowchart lexer tokenizes parentheses as node-shape delimiters even inside an unquoted edge label.
+        // Numeric entities preserve the visible guard syntax while ensuring those characters reach the renderer as text.
+        else if (character == '(')
+            result += "&#40;";
+        else if (character == ')')
+            result += "&#41;";
         else if (character == '\n' || character == '\r')
             result += "<br/>";
         else
             result.push_back(character);
     }
     return result;
+}
+
+/// Finds malformed or parser-ambiguous flowchart edge-label lines in generated Mermaid fences.
+/// @param report Complete Markdown report whose Mermaid diagrams must keep link-label delimiters parseable.
+/// @return One-based source line number for the first edge label with a missing delimiter or raw parenthesis; otherwise no value.
+[[nodiscard]] std::optional<std::size_t> first_unsafe_mermaid_link_label_line(std::string_view report) {
+    bool inside_mermaid = false;
+    std::size_t line_number = 0U;
+    while (!report.empty()) {
+        ++line_number;
+        const auto newline = report.find('\n');
+        const auto line = report.substr(0U, newline == std::string_view::npos ? report.size() : newline);
+        if (line == "```mermaid") {
+            // Only Mermaid source has link-label grammar; Markdown prose may contain ordinary parentheses.
+            inside_mermaid = true;
+        } else if (inside_mermaid && line == "```") {
+            inside_mermaid = false;
+        } else if (inside_mermaid) {
+            // Keep the scan limited to the flowchart links emitted by this report generator.
+            auto marker_start = line.find("-.->|");
+            std::size_t marker_width = 5U;
+            if (marker_start == std::string_view::npos) {
+                marker_start = line.find("-->|");
+                // Solid links use a shorter marker than may/unknown dotted links.
+                marker_width = 4U;
+            }
+            if (marker_start != std::string_view::npos) {
+                const auto label_start = marker_start + marker_width;
+                const auto label_end = line.find('|', label_start);
+                // Reject a missing separator before any label scan could mistake a node name for link text.
+                if (label_end == std::string_view::npos)
+                    return line_number;
+                const auto label = line.substr(label_start, label_end - label_start);
+                // Raw parentheses are shape tokens in Mermaid link labels rather than literal display characters.
+                if (label.find_first_of("()") != std::string_view::npos)
+                    return line_number;
+            }
+        }
+        if (newline == std::string_view::npos)
+            break;
+        report.remove_prefix(newline + 1U);
+    }
+    return std::nullopt;
 }
 
 /// Formats one machine address without assuming a single global address space.
@@ -920,6 +984,250 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     output << "\n";
 }
 
+/// Selects one nonconstant data value that makes a useful entry point for a report's two-way slice.
+/// @param functions Local graph records included in the same multi-function report.
+/// @return A function-qualified origin, preferring joins or callee inputs that reveal more than one path.
+[[nodiscard]] std::optional<recode::core::contracts::GlobalDfgSliceOrigin> select_traversal_origin(
+    std::span<const GlobalDfgReportFunction> functions) {
+    using recode::core::contracts::GlobalDfgSliceOrigin;
+    using recode::core::contracts::GlobalDfgValueKind;
+    std::optional<GlobalDfgSliceOrigin> selected;
+    std::int64_t best_score = std::numeric_limits<std::int64_t>::min();
+    for (const auto& owner : functions) {
+        if (!owner.graph)
+            continue;
+        const bool has_report_caller = std::ranges::any_of(functions, [&](const auto& caller) {
+            return std::ranges::any_of(caller.graph->call_boundaries, [&](const auto& call) {
+                return call.direct_target == owner.graph->function.entry.offset;
+            });
+        });
+        for (const auto& value : owner.graph->values) {
+            if (!value.storage || (value.storage->space.name() != "register" &&
+                                   value.storage->space.name() != "unique"))
+                continue;
+            std::int64_t score = static_cast<std::int64_t>(std::min<std::size_t>(value.uses.size(), 16U)) * 4;
+            switch (value.kind) {
+            case GlobalDfgValueKind::local_entry:
+                score += has_report_caller ? 72 : -12;
+                break;
+            case GlobalDfgValueKind::phi:
+                score += 76 + static_cast<std::int64_t>(value.inputs.size()) * 5;
+                break;
+            case GlobalDfgValueKind::register_composition:
+                score += 64 + static_cast<std::int64_t>(value.inputs.size()) * 3;
+                break;
+            case GlobalDfgValueKind::operation_output:
+                score += 40;
+                break;
+            case GlobalDfgValueKind::call_effect:
+                score += 24;
+                break;
+            case GlobalDfgValueKind::constant:
+            case GlobalDfgValueKind::memory_result:
+            case GlobalDfgValueKind::unknown:
+                continue;
+            }
+            score += value.storage->space.name() == "register" ? 12 : 6;
+            if (owner.input.effect_profile && owner.input.effect_profile->stack_pointer == value.storage)
+                score -= 64;
+            if (value.uses.empty())
+                score -= 32;
+            if (score <= best_score)
+                continue;
+            best_score = score;
+            selected = GlobalDfgSliceOrigin{owner.graph->function, value.id, false, owner.graph->graph_version};
+        }
+    }
+    return selected;
+}
+
+/// Gives every traversed local node a stable Mermaid identifier across separate function-local ID spaces.
+/// @param node Function/revision-qualified local operation or value.
+/// @param functions Graphs rendered by the owning integration report.
+/// @return Mermaid-safe identity that cannot collide between functions or node categories.
+[[nodiscard]] std::string traversal_node_id(
+    const recode::core::contracts::GlobalDfgNodeRef& node,
+    std::span<const GlobalDfgReportFunction> functions) {
+    for (std::size_t index = 0; index < functions.size(); ++index) {
+        const auto& owner = functions[index];
+        if (!owner.graph || owner.graph->function != node.function || owner.graph->graph_version != node.graph_version)
+            continue;
+        return "F" + std::to_string(index) + "_" + (node.is_operation ? "O" : "V") + std::to_string(node.id);
+    }
+    std::string identity = node.function.entity.value();
+    for (auto& character : identity) {
+        if (!std::isalnum(static_cast<unsigned char>(character)))
+            character = '_';
+    }
+    return "External_" + identity + "_" + (node.is_operation ? "O" : "V") + std::to_string(node.id) + "_R" +
+           std::to_string(node.graph_version);
+}
+
+/// Describes an operation or SSA value without relying on a separate traversal-node table.
+/// @param node Function/revision-qualified local operation or value.
+/// @param functions Graphs rendered by the owning integration report.
+/// @return Compact multiline machine-level label used directly inside a Mermaid node.
+[[nodiscard]] std::string traversal_node_label(
+    const recode::core::contracts::GlobalDfgNodeRef& node,
+    std::span<const GlobalDfgReportFunction> functions) {
+    using recode::core::contracts::GlobalDfgOperation;
+    using recode::core::contracts::GlobalDfgValue;
+    const auto* owner = find_report_function(functions, node.function, node.graph_version);
+    if (!owner)
+        return node.function.entity.value() + " / " + (node.is_operation ? "operation O" : "value V") +
+               std::to_string(node.id) + " / graph revision " + std::to_string(node.graph_version);
+    if (node.is_operation) {
+        const auto operation = std::ranges::find(owner->graph->operations, node.id, &GlobalDfgOperation::id);
+        if (operation == owner->graph->operations.end())
+            return owner->input.function.name + " / missing operation O" + std::to_string(node.id);
+        std::string label = owner->input.function.name + " / O" + std::to_string(operation->id) + " " +
+                            std::string{recode::core::pcode_opcode_name(operation->low_pcode.opcode)} + "\n" +
+                            address_text(operation->instruction_address);
+        if (operation->low_pcode.output)
+            label += "\nwrites " + storage_text(*operation->low_pcode.output, owner->register_names);
+        if (!operation->low_pcode.inputs.empty()) {
+            label += "\ninputs ";
+            for (std::size_t ordinal = 0; ordinal < operation->low_pcode.inputs.size(); ++ordinal) {
+                if (ordinal != 0U)
+                    label += ", ";
+                label += storage_text(operation->low_pcode.inputs[ordinal], owner->register_names);
+            }
+        }
+        return label;
+    }
+    const auto value = std::ranges::find(owner->graph->values, node.id, &GlobalDfgValue::id);
+    if (value == owner->graph->values.end())
+        return owner->input.function.name + " / missing value V" + std::to_string(node.id);
+    std::string label = owner->input.function.name + " / V" + std::to_string(value->id) + " " +
+                        std::string{value_kind_text(value->kind)};
+    if (value->storage)
+        label += "\n" + storage_text(*value->storage, owner->register_names);
+    if (value->constant_value)
+        label += "\n0x" + std::format("{:x}", *value->constant_value);
+    if (value->defining_operation)
+        label += "\ndef O" + std::to_string(*value->defining_operation);
+    if (value->kind == recode::core::contracts::GlobalDfgValueKind::phi)
+        label += "\n" + std::to_string(value->inputs.size()) + " incoming alternatives";
+    return label;
+}
+
+/// Names the typed semantic relationship and proof state shown on a traversal edge.
+/// @param kind Relation recorded by the slice engine.
+/// @return Stable concise relationship label for a Mermaid edge.
+[[nodiscard]] std::string_view traversal_edge_kind_text(recode::core::contracts::GlobalDfgEdgeKind kind) {
+    using recode::core::contracts::GlobalDfgEdgeKind;
+    switch (kind) {
+    case GlobalDfgEdgeKind::value_def_use:
+        return "value / def-use";
+    case GlobalDfgEdgeKind::phi_incoming:
+        return "PHI alternative";
+    case GlobalDfgEdgeKind::address_dependence:
+        return "address";
+    case GlobalDfgEdgeKind::memory_content:
+        return "memory contents";
+    case GlobalDfgEdgeKind::control_dependence:
+        return "control";
+    case GlobalDfgEdgeKind::call_argument_binding:
+        return "call input";
+    case GlobalDfgEdgeKind::call_effect:
+        return "call effect / return state";
+    case GlobalDfgEdgeKind::return_continuation:
+        return "return continuation";
+    case GlobalDfgEdgeKind::may_alias:
+        return "may alias";
+    case GlobalDfgEdgeKind::must_alias:
+        return "must alias";
+    case GlobalDfgEdgeKind::unknown_external:
+        return "unknown external";
+    }
+    return "unknown relation";
+}
+
+/// Names the certainty attached to a traversed relation.
+/// @param certainty Proof state retained by the Global DFG slice.
+/// @return Stable short certainty label for the edge.
+[[nodiscard]] std::string_view traversal_certainty_text(recode::core::contracts::GlobalDfgProofState certainty) {
+    using recode::core::contracts::GlobalDfgProofState;
+    switch (certainty) {
+    case GlobalDfgProofState::proven_no:
+        return "proven no";
+    case GlobalDfgProofState::may:
+        return "may";
+    case GlobalDfgProofState::must:
+        return "must";
+    case GlobalDfgProofState::unknown:
+        return "unknown";
+    }
+    return "unknown";
+}
+
+/// Writes one direction of a bounded traversal as a graph whose links preserve the service's returned alternatives.
+/// @param output Destination report stream; the caller owns it and later persists its complete contents.
+/// @param heading Markdown subheading distinguishing backward dependencies from forward consumers.
+/// @param result Typed traversal result whose node and edge references must stay visible in the diagram.
+/// @param origin Selected data value highlighted as the traversal start.
+/// @param functions Rendered function snapshots used to resolve stable function names for node labels.
+/// @param forward Whether links point from dependency to consumer; false reverses links toward inputs.
+/// @return No value; appends one complete Mermaid fence to output.
+/// @note The function performs no graph query and preserves partial-result explanations supplied by the service.
+void write_traversal_diagram(std::ostringstream& output, std::string_view heading,
+                             const recode::core::contracts::GlobalDfgSliceResult& result,
+                             const recode::core::contracts::GlobalDfgSliceOrigin& origin,
+                             std::span<const GlobalDfgReportFunction> functions, bool forward) {
+    using recode::core::contracts::GlobalDfgNodeRef;
+    output << "#### " << heading << "\n\n";
+    output << "Completeness: **" << (result.incomplete ? "partial" : "complete") << "**; reason: `"
+           << markdown_cell(result.incomplete_reason.empty() ? "none" : result.incomplete_reason)
+           << "`; traversed states: **" << result.visited_states << "**; nodes: **" << result.nodes.size()
+           << "**; edges: **" << result.edges.size() << "**. Arrows show this traversal's direction; dotted edges are "
+              "may/unknown alternatives.\n\n";
+    output << std::string(3, static_cast<char>(96)) << "mermaid\ngraph LR\n";
+    std::vector<GlobalDfgNodeRef> nodes = result.nodes;
+    for (const auto& edge : result.edges) {
+        if (std::ranges::find(nodes, edge.dependency) == nodes.end())
+            nodes.push_back(edge.dependency);
+        if (std::ranges::find(nodes, edge.dependent) == nodes.end())
+            nodes.push_back(edge.dependent);
+    }
+    for (const auto& node : nodes) {
+        const auto id = traversal_node_id(node, functions);
+        const auto raw_label = traversal_node_label(node, functions);
+        if (node.function == origin.function && node.graph_version == origin.graph_version.value_or(0U) &&
+            node.id == origin.node && node.is_operation == origin.is_operation)
+            output << id << "((\"" << mermaid_label(raw_label + "\n[TRAVERSAL ORIGIN]") << "\"))\n";
+        else if (node.is_operation)
+            output << id << "[\"" << mermaid_label(raw_label) << "\"]\n";
+        else
+            output << id << "([\"" << mermaid_label(raw_label) << "\"])\n";
+    }
+    for (const auto& edge : result.edges) {
+        const auto& source = forward ? edge.dependency : edge.dependent;
+        const auto& destination = forward ? edge.dependent : edge.dependency;
+        std::string label{traversal_edge_kind_text(edge.kind)};
+        label += " / ";
+        label += traversal_certainty_text(edge.certainty);
+        if (!edge.guard.empty() && edge.guard != "true")
+            label += " / " + normalize_storage_tokens(edge.guard);
+        const auto mermaid_edge = edge.certainty == recode::core::contracts::GlobalDfgProofState::must
+                                      ? " -->|"
+                                      : " -.->|";
+        output << traversal_node_id(source, functions) << mermaid_edge << mermaid_label(label) << "| "
+               << traversal_node_id(destination, functions) << "\n";
+    }
+    const auto origin_id = traversal_node_id(
+        recode::core::contracts::GlobalDfgNodeRef{origin.function, origin.graph_version.value_or(0U), origin.node,
+                                                  origin.is_operation},
+        functions);
+    output << "class " << origin_id << " traversalOrigin;\n"
+              "classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;\n";
+    if (result.incomplete) {
+        const auto note_id = origin_id + (forward ? "_FORWARD_NOTE" : "_BACKWARD_NOTE");
+        output << note_id << "{{\"Unresolved remainder: " << mermaid_label(result.incomplete_reason)
+               << "\"}}\n" << origin_id << " -.->|incomplete frontier| " << note_id << "\n";
+    }
+    output << std::string(3, static_cast<char>(96)) << "\n\n";
+}
+
 /// Produces the complete deterministic Markdown report for one or more local graphs.
 /// @param test_name Stable report and integration-case identity.
 /// @param description Behavior represented by the input functions.
@@ -927,12 +1235,14 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 /// @param observations Query traces and expected semantics asserted by the integration case.
 /// @param context_observations Typed context-query envelopes rendered as rows with revisions and completeness.
 /// @param call_input_observations Typed caller-state resolutions for explicitly demanded callee-entry locations.
+/// @param traversal_observations Both bounded slice results for every selected value origin.
 /// @return Complete Markdown text with raw input, tables, and visual graph diagrams.
 [[nodiscard]] std::string generate_report(
     std::string_view test_name, std::string_view description,
     std::span<const GlobalDfgReportFunction> functions, std::span<const std::string> observations,
     std::span<const GlobalDfgContextReportObservation> context_observations,
-    std::span<const GlobalDfgCallInputReportObservation> call_input_observations) {
+    std::span<const GlobalDfgCallInputReportObservation> call_input_observations,
+    std::span<const GlobalDfgTraversalReportObservation> traversal_observations) {
     using recode::core::contracts::GlobalDfgRegisterWriteMode;
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
@@ -1064,6 +1374,21 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     output << "\n";
     for (std::size_t index = 0; index < functions.size(); ++index)
         write_function_section(output, functions[index], index);
+    output << "\n";
+    output << "## DFG traversal\n\n";
+    output << "Each diagram starts at a selected register, unique-space, or constant-space value and follows every "
+              "dependency edge "
+              "returned by the bounded service query. Backward arrows point toward inputs; forward arrows point "
+              "toward consumers and call effects. A partial marker identifies any budget or modeling limit; the "
+              "diagrams show every edge the service returned, with no separate node inventory.\n\n";
+    for (std::size_t index = 0; index < traversal_observations.size(); ++index) {
+        const auto& traversal = traversal_observations[index];
+        output << "### Traversal " << index + 1U << ": " << markdown_cell(traversal.label) << "\n\n";
+        write_traversal_diagram(output, "Backward traversal", traversal.backward, traversal.origin, functions, false);
+        write_traversal_diagram(output, "Forward traversal", traversal.forward, traversal.origin, functions, true);
+    }
+    if (traversal_observations.empty())
+        output << "No eligible data value was available for traversal.\n\n";
     return output.str();
 }
 
@@ -1098,6 +1423,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 }
 
 /// Generates, saves, and complete-text-compares a multi-function Global DFG report.
+/// @param service Installed project-local service used to execute both bounded traversal directions.
 /// @param test_name Stable filename stem for the generated Markdown report.
 /// @param description Human-readable behavior covered by the fixture.
 /// @param functions Exact input/graph pairs and explanatory C source sketches that must appear in the report.
@@ -1105,25 +1431,105 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 /// @param update_golden Explicit request to replace the checked-in baseline after review.
 /// @param context_observations Typed context results whose complete envelopes are rendered and reviewed.
 /// @param call_input_observations Typed caller-state resolutions rendered as storage-to-source rows.
+/// @param traversal_origins Optional data values selected by the owning fixture; automatic selection is used when empty.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
-export void verify_function_report(std::string test_name, std::string description,
+export void verify_function_report(const recode::core::contracts::IGlobalDataFlowService& service,
+                                   std::string test_name, std::string description,
                                    std::vector<GlobalDfgReportFunction> functions,
                                    std::vector<std::string> observations = {}, bool update_golden = false,
                                    std::vector<GlobalDfgContextReportObservation> context_observations = {},
-                                   std::vector<GlobalDfgCallInputReportObservation> call_input_observations = {}) {
+                                   std::vector<GlobalDfgCallInputReportObservation> call_input_observations = {},
+                                   std::vector<recode::core::contracts::GlobalDfgSliceOrigin> traversal_origins = {}) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
         return function.graph != nullptr && !function.c_source.empty();
     }));
+    if (traversal_origins.empty()) {
+        const auto selected = select_traversal_origin(functions);
+        ASSERT_TRUE(selected) << "Every report fixture must expose at least one register/unique traversal origin.";
+        traversal_origins.push_back(*selected);
+    }
+    std::vector<GlobalDfgTraversalReportObservation> traversal_observations;
+    traversal_observations.reserve(traversal_origins.size());
+    for (const auto& origin : traversal_origins) {
+        const auto owner_iterator = std::ranges::find_if(functions, [&](const auto& candidate) {
+            return candidate.graph && candidate.graph->function == origin.function &&
+                   (!origin.graph_version || candidate.graph->graph_version == *origin.graph_version);
+        });
+        ASSERT_NE(owner_iterator, functions.end()) << "A traversal origin must refer to one graph rendered in this report.";
+        const auto* owner = &*owner_iterator;
+        const auto value = std::ranges::find(owner->graph->values, origin.node,
+                                             &recode::core::contracts::GlobalDfgValue::id);
+        ASSERT_FALSE(origin.is_operation) << "Report traversal origins must be data values, not operations.";
+        ASSERT_NE(value, owner->graph->values.end());
+        ASSERT_TRUE(value->storage);
+        ASSERT_TRUE(value->storage->space.name() == "register" || value->storage->space.name() == "unique" ||
+                    value->storage->space.name() == "const");
+        auto pinned_origin = origin;
+        pinned_origin.graph_version = owner->graph->graph_version;
+        GlobalDfgTraversalReportObservation observation;
+        observation.label = owner->input.function.name + " / V" + std::to_string(value->id) + " " +
+                            std::string{value_kind_text(value->kind)} + " / " +
+                            storage_text(*value->storage, owner->register_names);
+        observation.origin = pinned_origin;
+        observation.backward = service.backward_slice(pinned_origin);
+        observation.forward = service.forward_slice(pinned_origin);
+        for (const auto* result : {&observation.backward, &observation.forward}) {
+            EXPECT_TRUE(std::ranges::find(result->nodes,
+                recode::core::contracts::GlobalDfgNodeRef{owner->graph->function, owner->graph->graph_version,
+                                                          value->id, false}) != result->nodes.end())
+                << "Each traversal must retain its data origin in the returned graph.";
+            for (const auto& edge : result->edges) {
+                EXPECT_TRUE(std::ranges::find(result->nodes, edge.dependency) != result->nodes.end())
+                    << "Every reported dependency endpoint must be part of the returned slice.";
+                EXPECT_TRUE(std::ranges::find(result->nodes, edge.dependent) != result->nodes.end())
+                    << "Every reported consumer endpoint must be part of the returned slice.";
+            }
+        }
+        EXPECT_FALSE(observation.backward.edges.empty()) << "Backward traversal must expose at least one path edge.";
+        EXPECT_FALSE(observation.forward.edges.empty()) << "Forward traversal must expose at least one path edge.";
+        if (value->kind == recode::core::contracts::GlobalDfgValueKind::phi ||
+            value->kind == recode::core::contracts::GlobalDfgValueKind::register_composition) {
+            const auto origin_ref = recode::core::contracts::GlobalDfgNodeRef{
+                owner->graph->function, owner->graph->graph_version, value->id, false};
+            const auto expected_kind = value->kind == recode::core::contracts::GlobalDfgValueKind::phi
+                                           ? recode::core::contracts::GlobalDfgEdgeKind::phi_incoming
+                                           : recode::core::contracts::GlobalDfgEdgeKind::value_def_use;
+            for (const auto input_id : value->inputs) {
+                const recode::core::contracts::GlobalDfgNodeRef input_ref{
+                    owner->graph->function, owner->graph->graph_version, input_id, false};
+                EXPECT_TRUE(std::ranges::any_of(observation.backward.edges, [&](const auto& edge) {
+                    return edge.dependency == input_ref && edge.dependent == origin_ref &&
+                           edge.kind == expected_kind;
+                })) << "Backward traversal must include every incoming data alternative of its PHI/composition origin.";
+            }
+        }
+        traversal_observations.push_back(std::move(observation));
+    }
     const auto generated = generate_report(test_name, description, functions, observations, context_observations,
-                                           call_input_observations);
+                                           call_input_observations, traversal_observations);
+    // Mermaid flowchart lexing treats raw parentheses in link labels as shape tokens, so guard text must stay entity-escaped.
+    const auto unsafe_link_label_line = first_unsafe_mermaid_link_label_line(generated);
+    EXPECT_FALSE(unsafe_link_label_line)
+        << "A Mermaid edge label has a missing closing delimiter or raw shape parenthesis on generated report line "
+        << (unsafe_link_label_line ? std::to_string(*unsafe_link_label_line) : "none");
     // Read tables are a public test artifact: protect their explanations and the link from provenance back to a
     // concrete Low P-code operand so a report cannot regress to opaque storage IDs without failing its owner test.
     EXPECT_NE(generated.find("Entry-origin storage read"), std::string::npos);
     EXPECT_NE(generated.find("Raw Low P-code operand"), std::string::npos);
     EXPECT_NE(generated.find("Local entry-read certainty by storage range"), std::string::npos);
     EXPECT_NE(generated.find("provider-relative byte offsets"), std::string::npos);
+    EXPECT_NE(generated.find("## DFG traversal"), std::string::npos);
+    EXPECT_NE(generated.find("#### Backward traversal"), std::string::npos);
+    EXPECT_NE(generated.find("#### Forward traversal"), std::string::npos);
+    const auto traversal_begin = generated.find("## DFG traversal");
+    const auto last_function_section = generated.rfind("\n## Function ");
+    ASSERT_NE(last_function_section, std::string::npos);
+    EXPECT_GT(traversal_begin, last_function_section)
+        << "The traversal diagrams must follow every function's local report sections.";
+    EXPECT_EQ(generated.substr(traversal_begin).find("|---"), std::string::npos)
+        << "The traversal section must stay graph-only and must not add a node table.";
     if (!call_input_observations.empty()) {
         EXPECT_NE(generated.find("Interprocedural call input resolution"), std::string::npos);
         EXPECT_NE(generated.find("Callee LOAD"), std::string::npos);

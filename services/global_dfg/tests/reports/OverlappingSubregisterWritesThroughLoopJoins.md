@@ -376,3 +376,88 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
 
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: partial_register_feedback / V17 PHI / count
+
+#### Backward traversal
+
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **14**; nodes: **8**; edges: **11**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V2(["partial_register_feedback / V2 SSA output<br/>count<br/>def O2"])
+F0_V11(["partial_register_feedback / V11 SSA output<br/>count<br/>def O15"])
+F0_V15(["partial_register_feedback / V15 local entry<br/>initial_count"])
+F0_V17(("partial_register_feedback / V17 PHI<br/>count<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+F0_V21(["partial_register_feedback / V21 constant<br/>0x1:4<br/>0x1"])
+F0_V38(["partial_register_feedback / V38 PHI<br/>count<br/>2 incoming alternatives"])
+F0_O2["partial_register_feedback / O2 COPY<br/>ram:0x8401<br/>writes count<br/>inputs initial_count"]
+F0_O15["partial_register_feedback / O15 INT_SUB<br/>ram:0x840e<br/>writes count<br/>inputs count, 0x1:4"]
+F0_V17 -.->|PHI alternative / may| F0_V2
+F0_V17 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V2
+F0_V17 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V11
+F0_O2 -->|value / def-use / must| F0_V15
+F0_O2 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V15
+F0_V38 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V17
+F0_O15 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V21
+F0_O15 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V38
+F0_V2 -->|value / def-use / must| F0_O2
+F0_V2 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O2
+F0_V11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O15
+class F0_V17 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V17_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
+F0_V17 -.->|incomplete frontier| F0_V17_BACKWARD_NOTE
+```
+
+#### Forward traversal
+
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **24**; nodes: **12**; edges: **23**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V3(["partial_register_feedback / V3 SSA output<br/>condition<br/>def O4"])
+F0_V5(["partial_register_feedback / V5 SSA output<br/>mask<br/>def O7"])
+F0_V6(["partial_register_feedback / V6 SSA output<br/>condition<br/>def O8"])
+F0_V11(["partial_register_feedback / V11 SSA output<br/>count<br/>def O15"])
+F0_V17(("partial_register_feedback / V17 PHI<br/>count<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+F0_V38(["partial_register_feedback / V38 PHI<br/>count<br/>2 incoming alternatives"])
+F0_O4["partial_register_feedback / O4 INT_EQUAL<br/>ram:0x8403<br/>writes condition<br/>inputs count, 0x0:4"]
+F0_O5["partial_register_feedback / O5 CBRANCH<br/>ram:0x8404<br/>inputs 0x8410:8, condition"]
+F0_O7["partial_register_feedback / O7 INT_AND<br/>ram:0x8406<br/>writes mask<br/>inputs count, 0x1:4"]
+F0_O8["partial_register_feedback / O8 INT_NOTEQUAL<br/>ram:0x8407<br/>writes condition<br/>inputs mask, 0x0:4"]
+F0_O9["partial_register_feedback / O9 CBRANCH<br/>ram:0x8408<br/>inputs 0x840b:8, condition"]
+F0_O15["partial_register_feedback / O15 INT_SUB<br/>ram:0x840e<br/>writes count<br/>inputs count, 0x1:4"]
+F0_V3 -->|control / must| F0_O5
+F0_V3 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O5
+F0_V5 -->|value / def-use / must| F0_O8
+F0_V5 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O8
+F0_V6 -->|control / must| F0_O9
+F0_V6 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O9
+F0_V11 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V17
+F0_V17 -.->|PHI alternative / may| F0_V38
+F0_V17 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V38
+F0_V17 -->|value / def-use / must| F0_O4
+F0_V17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O4
+F0_V17 -->|value / def-use / must| F0_O7
+F0_V17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O7
+F0_V38 -->|value / def-use / must| F0_O15
+F0_V38 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O15
+F0_O4 -->|value / def-use / must| F0_V3
+F0_O4 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V3
+F0_O7 -->|value / def-use / must| F0_V5
+F0_O7 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V5
+F0_O8 -->|value / def-use / must| F0_V6
+F0_O8 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V6
+F0_O15 -->|value / def-use / must| F0_V11
+F0_O15 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V11
+class F0_V17 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V17_FORWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
+F0_V17 -.->|incomplete frontier| F0_V17_FORWARD_NOTE
+```
+

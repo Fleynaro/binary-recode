@@ -31,6 +31,9 @@ index; it does not rebuild a local graph.
 Forward and backward slices retain storage, accumulated guards, and matched call frames in their visited-state keys.
 Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and
 call effects, alongside guarded alternatives and an explicit incomplete reason when a relation cannot be modeled.
+Transit-only register or stack entry storage stays virtual while the slice crosses a function; the returned path uses
+the relevant call operation as a concrete relay, and the public node list remains closed over every returned edge
+endpoint.
 
 Effective input-use summaries visit the installed call graph with a finite monotone worklist. A revisited function
 does not create a new existential may-use fact, while missing bodies, residual targets, incomplete CFGs, and budgets

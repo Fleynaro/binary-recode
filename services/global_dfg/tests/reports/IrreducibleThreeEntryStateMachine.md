@@ -494,3 +494,132 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
 
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: irreducible_state_machine / V32 PHI / left
+
+#### Backward traversal
+
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **19**; nodes: **13**; edges: **23**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V2(["irreducible_state_machine / V2 SSA output<br/>left<br/>def O2"])
+F0_V7(["irreducible_state_machine / V7 SSA output<br/>left<br/>def O11"])
+F0_V12(["irreducible_state_machine / V12 SSA output<br/>left<br/>def O19"])
+F0_V17(["irreducible_state_machine / V17 SSA output<br/>left<br/>def O27"])
+F0_V24(["irreducible_state_machine / V24 local entry<br/>left_input"])
+F0_V29(["irreducible_state_machine / V29 constant<br/>0x1:4<br/>0x1"])
+F0_V32(("irreducible_state_machine / V32 PHI<br/>left<br/>3 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+F0_V35(["irreducible_state_machine / V35 PHI<br/>left<br/>3 incoming alternatives"])
+F0_V37(["irreducible_state_machine / V37 PHI<br/>left<br/>3 incoming alternatives"])
+F0_O2["irreducible_state_machine / O2 COPY<br/>ram:0x8001<br/>writes left<br/>inputs left_input"]
+F0_O11["irreducible_state_machine / O11 INT_SUB<br/>ram:0x800a<br/>writes left<br/>inputs left, 0x1:4"]
+F0_O19["irreducible_state_machine / O19 INT_SUB<br/>ram:0x8012<br/>writes left<br/>inputs left, 0x1:4"]
+F0_O27["irreducible_state_machine / O27 INT_SUB<br/>ram:0x801a<br/>writes left<br/>inputs left, 0x1:4"]
+F0_V32 -.->|PHI alternative / may / register:144:4 == 0x0:4| F0_V2
+F0_V32 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V2
+F0_V35 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V2
+F0_V37 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V2
+F0_V35 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V7
+F0_V37 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V7
+F0_V32 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V12
+F0_V37 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V12
+F0_V32 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V17
+F0_V35 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V17
+F0_O2 -->|value / def-use / must / register:144:4 == 0x0:4| F0_V24
+F0_O2 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V24
+F0_O11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V29
+F0_O19 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V29
+F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V29
+F0_O11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V32
+F0_O19 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V35
+F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V37
+F0_V2 -->|value / def-use / must / register:144:4 == 0x0:4| F0_O2
+F0_V2 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O2
+F0_V7 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O11
+F0_V12 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O19
+F0_V17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O27
+class F0_V32 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V32_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
+F0_V32 -.->|incomplete frontier| F0_V32_BACKWARD_NOTE
+```
+
+#### Forward traversal
+
+Completeness: **partial**; reason: `loop_reaching_definition_cycle`; traversed states: **42**; nodes: **18**; edges: **44**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V6(["irreducible_state_machine / V6 SSA output<br/>condition<br/>def O9"])
+F0_V7(["irreducible_state_machine / V7 SSA output<br/>left<br/>def O11"])
+F0_V11(["irreducible_state_machine / V11 SSA output<br/>condition<br/>def O17"])
+F0_V12(["irreducible_state_machine / V12 SSA output<br/>left<br/>def O19"])
+F0_V16(["irreducible_state_machine / V16 SSA output<br/>condition<br/>def O25"])
+F0_V17(["irreducible_state_machine / V17 SSA output<br/>left<br/>def O27"])
+F0_V32(("irreducible_state_machine / V32 PHI<br/>left<br/>3 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+F0_V35(["irreducible_state_machine / V35 PHI<br/>left<br/>3 incoming alternatives"])
+F0_V37(["irreducible_state_machine / V37 PHI<br/>left<br/>3 incoming alternatives"])
+F0_O9["irreducible_state_machine / O9 INT_EQUAL<br/>ram:0x8008<br/>writes condition<br/>inputs left, 0x0:4"]
+F0_O10["irreducible_state_machine / O10 CBRANCH<br/>ram:0x8009<br/>inputs 0x8021:8, condition"]
+F0_O11["irreducible_state_machine / O11 INT_SUB<br/>ram:0x800a<br/>writes left<br/>inputs left, 0x1:4"]
+F0_O17["irreducible_state_machine / O17 INT_EQUAL<br/>ram:0x8010<br/>writes condition<br/>inputs left, 0x0:4"]
+F0_O18["irreducible_state_machine / O18 CBRANCH<br/>ram:0x8011<br/>inputs 0x8021:8, condition"]
+F0_O19["irreducible_state_machine / O19 INT_SUB<br/>ram:0x8012<br/>writes left<br/>inputs left, 0x1:4"]
+F0_O25["irreducible_state_machine / O25 INT_EQUAL<br/>ram:0x8018<br/>writes condition<br/>inputs left, 0x0:4"]
+F0_O26["irreducible_state_machine / O26 CBRANCH<br/>ram:0x8019<br/>inputs 0x8021:8, condition"]
+F0_O27["irreducible_state_machine / O27 INT_SUB<br/>ram:0x801a<br/>writes left<br/>inputs left, 0x1:4"]
+F0_V6 -->|control / must| F0_O10
+F0_V6 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O10
+F0_V7 -.->|PHI alternative / may / register:152:4 != 0x0:4| F0_V35
+F0_V7 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V35
+F0_V7 -.->|PHI alternative / may| F0_V37
+F0_V7 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V37
+F0_V11 -->|control / must / register:152:4 != 0x0:4| F0_O18
+F0_V11 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O18
+F0_V12 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V32
+F0_V12 -.->|PHI alternative / may / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_V37
+F0_V12 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V37
+F0_V16 -->|control / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_O26
+F0_V16 -->|control / must| F0_O26
+F0_V16 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O26
+F0_V17 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V32
+F0_V17 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V35
+F0_V32 -->|value / def-use / must| F0_O9
+F0_V32 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O9
+F0_V32 -->|value / def-use / must| F0_O11
+F0_V32 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O11
+F0_V35 -->|value / def-use / must / register:152:4 != 0x0:4| F0_O17
+F0_V35 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O17
+F0_V35 -->|value / def-use / must / register:152:4 != 0x0:4| F0_O19
+F0_V35 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O19
+F0_V37 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_O25
+F0_V37 -->|value / def-use / must| F0_O25
+F0_V37 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O25
+F0_V37 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_O27
+F0_V37 -->|value / def-use / must| F0_O27
+F0_V37 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O27
+F0_O9 -->|value / def-use / must| F0_V6
+F0_O9 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V6
+F0_O11 -->|value / def-use / must| F0_V7
+F0_O11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V7
+F0_O17 -->|value / def-use / must / register:152:4 != 0x0:4| F0_V11
+F0_O17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V11
+F0_O19 -->|value / def-use / must / register:152:4 != 0x0:4| F0_V12
+F0_O19 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V12
+F0_O25 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_V16
+F0_O25 -->|value / def-use / must| F0_V16
+F0_O25 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V16
+F0_O27 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_V17
+F0_O27 -->|value / def-use / must| F0_V17
+F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V17
+class F0_V32 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V32_FORWARD_NOTE{{"Unresolved remainder: loop_reaching_definition_cycle"}}
+F0_V32 -.->|incomplete frontier| F0_V32_FORWARD_NOTE
+```
+

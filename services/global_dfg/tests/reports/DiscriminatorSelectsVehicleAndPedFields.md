@@ -348,3 +348,54 @@ Local entry-read certainty asks whether the original value in each tracked funct
 | M5 | O19 | LOAD | V14 | V15 | 4 | M4 | no |
 | M6 | O21 | LOAD | V16 | V17 | 4 | M5 | no |
 
+
+## DFG traversal
+
+Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
+
+### Traversal 1: inspect_entity / V6 SSA output / is_vehicle
+
+#### Backward traversal
+
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **12**; nodes: **10**; edges: **9**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V4(["inspect_entity / V4 SSA output<br/>u_38:8<br/>def O4"])
+F0_V5(["inspect_entity / V5 SSA output<br/>u_40:4<br/>def O5"])
+F0_V6(("inspect_entity / V6 SSA output<br/>is_vehicle<br/>def O6<br/>[TRAVERSAL ORIGIN]"))
+F0_V19(["inspect_entity / V19 local entry<br/>entity"])
+F0_V21(["inspect_entity / V21 constant<br/>0x1:8<br/>0x1"])
+F0_V22(["inspect_entity / V22 constant<br/>0x4:8<br/>0x4"])
+F0_V23(["inspect_entity / V23 constant<br/>0x1:4<br/>0x1"])
+F0_O4["inspect_entity / O4 INT_ADD<br/>ram:0xf003<br/>writes u_38:8<br/>inputs entity, 0x4:8"]
+F0_O5["inspect_entity / O5 LOAD<br/>ram:0xf004<br/>writes u_40:4<br/>inputs 0x1:8, u_38:8"]
+F0_O6["inspect_entity / O6 INT_EQUAL<br/>ram:0xf005<br/>writes is_vehicle<br/>inputs u_40:4, 0x1:4"]
+F0_O5 -->|address / must| F0_V4
+F0_O6 -->|value / def-use / must| F0_V5
+F0_O4 -->|value / def-use / must| F0_V19
+F0_O5 -->|value / def-use / must| F0_V21
+F0_O4 -->|value / def-use / must| F0_V22
+F0_O6 -->|value / def-use / must| F0_V23
+F0_V4 -->|value / def-use / must| F0_O4
+F0_V5 -->|value / def-use / must| F0_O5
+F0_V6 -->|value / def-use / must| F0_O6
+class F0_V6 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V6_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
+F0_V6 -.->|incomplete frontier| F0_V6_BACKWARD_NOTE
+```
+
+#### Forward traversal
+
+Completeness: **complete**; reason: `none`; traversed states: **2**; nodes: **2**; edges: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+F0_V6(("inspect_entity / V6 SSA output<br/>is_vehicle<br/>def O6<br/>[TRAVERSAL ORIGIN]"))
+F0_O7["inspect_entity / O7 CBRANCH<br/>ram:0xf006<br/>inputs 0xf00b:8, is_vehicle"]
+F0_V6 -->|control / must| F0_O7
+class F0_V6 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+```
+
