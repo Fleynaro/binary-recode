@@ -2893,6 +2893,35 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
 
     const auto type_summaries = pdb_service.handle("types/get", object({}));
+    // Every source-compatible global PDB declaration must own a real header instead of a search fallback path.
+    const auto is_cpp_identifier = [](std::string_view name) {
+        if (name.empty())
+            return false;
+        const auto is_initial = [](unsigned char character) {
+            return std::isalpha(character) != 0 || character == '_';
+        };
+        if (!is_initial(static_cast<unsigned char>(name.front())))
+            return false;
+        return std::ranges::all_of(name.substr(1U), [](unsigned char character) {
+            return std::isalnum(character) != 0 || character == '_';
+        });
+    };
+    std::vector<std::string> unbound_global_pdb_types;
+    for (const auto& type : type_summaries.array()) {
+        const auto kind = type.at("kind").string();
+        const bool declaration = kind == "struct" || kind == "union" || kind == "enum" || kind == "typedef";
+        if (type.at("id").string().starts_with("type.pdb.named.") &&
+            type.at("namespaceName").string().empty() && declaration &&
+            is_cpp_identifier(type.at("name").string()) && type.at("fileId").string().empty())
+            unbound_global_pdb_types.push_back(type.at("name").string());
+    }
+    std::ranges::sort(unbound_global_pdb_types);
+    std::string unbound_global_pdb_type_names;
+    for (const auto& name : unbound_global_pdb_types)
+        unbound_global_pdb_type_names += (unbound_global_pdb_type_names.empty() ? "" : ", ") + name;
+    EXPECT_TRUE(unbound_global_pdb_types.empty())
+        << "Global named PDB declarations without generated type files: " << unbound_global_pdb_type_names;
+
     const auto ped_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
         return type.at("name").string() == "Ped" && type.at("namespaceName").string() == "engine";
     });
@@ -2946,6 +2975,44 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_NE(current_doserrno, crt_detail.at("fields").array().end()) << crt_detail.stringify();
     EXPECT_EQ(current_doserrno->at("offset").integer(), 52);
 
+    // These global CRT/exception records previously appeared in search without owning generated definition files.
+    const auto find_global_pdb_type = [&](std::string_view name) {
+        return std::ranges::find_if(type_summaries.array(), [&](const JsonValue& type) {
+            return type.at("id").string().starts_with("type.pdb.named.") && type.at("name").string() == name &&
+                   type.at("namespaceName").string().empty();
+        });
+    };
+    const auto iobuf_type = find_global_pdb_type("_iobuf");
+    ASSERT_NE(iobuf_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(iobuf_type->at("fileId").string().starts_with("type-file.pdb.")) << iobuf_type->stringify();
+    const auto iobuf_file = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == iobuf_type->at("fileId").string();
+    });
+    ASSERT_NE(iobuf_file, type_files.array().end()) << type_files.stringify();
+    EXPECT_TRUE(iobuf_file->at("relativePath").string().starts_with("types/pdb/_iobuf_")) << iobuf_file->stringify();
+    const auto iobuf_detail = pdb_service.handle("type/get", object({{"typeId", iobuf_type->at("id")}}));
+    EXPECT_TRUE(std::ranges::any_of(iobuf_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_Placeholder";
+    })) << iobuf_detail.stringify();
+
+    const auto exception_list_type = find_global_pdb_type("_s_ESTypeList");
+    ASSERT_NE(exception_list_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(exception_list_type->at("fileId").string().starts_with("type-file.pdb."))
+        << exception_list_type->stringify();
+    const auto exception_list_file = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == exception_list_type->at("fileId").string();
+    });
+    ASSERT_NE(exception_list_file, type_files.array().end()) << type_files.stringify();
+    EXPECT_TRUE(exception_list_file->at("relativePath").string().starts_with("types/pdb/_s_ESTypeList_"))
+        << exception_list_file->stringify();
+    const auto exception_list_detail =
+        pdb_service.handle("type/get", object({{"typeId", exception_list_type->at("id")}}));
+    for (const auto expected_field : {"nCount", "dispTypeArray"}) {
+        EXPECT_TRUE(std::ranges::any_of(exception_list_detail.at("fields").array(), [&](const JsonValue& field) {
+            return field.at("name").string() == expected_field;
+        })) << exception_list_detail.stringify();
+    }
+
     // Nested CodeView template aggregates keep their inner names so the recovered field accesses remain meaningful.
     const auto errno_cache = pdb_service.handle("type/get", object({{"typeId", current_errno->at("typeId")}}));
     const auto errno_value = std::ranges::find_if(errno_cache.at("fields").array(), [](const JsonValue& field) {
@@ -2991,8 +3058,45 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const auto& damage_markdown = damage_reports.at("reports").array().front().at("markdown").string();
     EXPECT_NE(damage_markdown.find("engine::Ped* param_1"), std::string::npos) << damage_markdown;
     EXPECT_NE(damage_markdown.find("param_1->health"), std::string::npos) << damage_markdown;
+    const auto exception_spec_function = std::ranges::find_if(
+        fclose_workspace.at("functions").array(), [](const JsonValue& function) {
+            return function.at("name").string() == "IsInExceptionSpec";
+        });
+    ASSERT_NE(exception_spec_function, fclose_workspace.at("functions").array().end())
+        << fclose_workspace.stringify();
+    // Prime this function too, because the source tree only materializes cached function artifacts synchronously.
+    const auto exception_spec_decompiled =
+        pdb_service.handle("decompiler/get", object({{"functionId", exception_spec_function->at("id")}}));
+    EXPECT_NE(exception_spec_decompiled.at("source").string().find("_s_ESTypeList"), std::string::npos)
+        << exception_spec_decompiled.at("source").string();
+
     // Imported PDB fields need stable source-map IDs so F2 and Change Type target the real declaration from body uses.
     const auto pdb_source_tree = pdb_service.handle("source/tree", object({}));
+    std::set<std::string> sourceable_global_pdb_file_ids;
+    for (const auto& type : type_summaries.array()) {
+        const auto kind = type.at("kind").string();
+        const bool declaration = kind == "struct" || kind == "union" || kind == "enum" || kind == "typedef";
+        if (type.at("id").string().starts_with("type.pdb.named.") &&
+            type.at("namespaceName").string().empty() && declaration &&
+            is_cpp_identifier(type.at("name").string()))
+            sourceable_global_pdb_file_ids.insert(type.at("fileId").string());
+    }
+    for (const auto& file_id : sourceable_global_pdb_file_ids) {
+        const auto binding = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+            return file.at("fileId").string() == file_id;
+        });
+        ASSERT_NE(binding, type_files.array().end()) << "Missing PDB type/file binding: " << file_id;
+        const auto generated_header = std::ranges::find_if(
+            pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+                return file.at("kind").string() == "type-header" && file.at("fileId").string() == file_id;
+            });
+        ASSERT_NE(generated_header, pdb_source_tree.at("files").array().end())
+            << "Missing generated PDB header for " << file_id;
+        EXPECT_TRUE(generated_header->at("materialized").boolean()) << generated_header->stringify();
+        EXPECT_TRUE(std::filesystem::is_regular_file(generated_header->at("absolutePath").string()))
+            << generated_header->stringify();
+    }
+
     const auto fclose_header = std::ranges::find_if(
         pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
             return file.at("kind").string() == "function-header" &&
@@ -3006,13 +3110,26 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     fclose_header_file.close();
     EXPECT_NE(fclose_header_source.find("#include \"types/pdb/__crt_cached_ptd_host_"), std::string::npos)
         << fclose_header_source;
+    EXPECT_NE(fclose_header_source.find("#include \"types/pdb/_iobuf_"), std::string::npos) << fclose_header_source;
 
-    // Read the materialized type file too: the UI file binding must point at a real declaration for F12 navigation.
-    const auto crt_header = std::ranges::find_if(
-        pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
-            return file.at("kind").string() == "type-header" &&
-                   file.at("fileId").string() == crt_type->at("fileId").string();
-        });
+    // Read each generated PDB header to ensure its file binding points at a materialized definition for F12.
+    const auto iobuf_header = std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+        return file.at("kind").string() == "type-header" &&
+               file.at("fileId").string() == iobuf_type->at("fileId").string();
+    });
+    ASSERT_NE(iobuf_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream iobuf_header_file(iobuf_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(iobuf_header_file) << iobuf_header->stringify();
+    const std::string iobuf_header_source((std::istreambuf_iterator<char>(iobuf_header_file)),
+                                          std::istreambuf_iterator<char>());
+    iobuf_header_file.close();
+    EXPECT_NE(iobuf_header_source.find("struct alignas(8) _iobuf"), std::string::npos) << iobuf_header_source;
+    EXPECT_NE(iobuf_header_source.find("_Placeholder"), std::string::npos) << iobuf_header_source;
+
+    const auto crt_header = std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+        return file.at("kind").string() == "type-header" &&
+               file.at("fileId").string() == crt_type->at("fileId").string();
+    });
     ASSERT_NE(crt_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
     std::ifstream crt_header_file(crt_header->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(crt_header_file) << crt_header->stringify();
@@ -3021,6 +3138,58 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     crt_header_file.close();
     EXPECT_NE(crt_header_source.find("_current_errno"), std::string::npos) << crt_header_source;
     EXPECT_NE(crt_header_source.find("_current_doserrno"), std::string::npos) << crt_header_source;
+
+    const auto exception_list_header =
+        std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "type-header" &&
+                   file.at("fileId").string() == exception_list_type->at("fileId").string();
+        });
+    ASSERT_NE(exception_list_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream exception_list_header_file(exception_list_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(exception_list_header_file) << exception_list_header->stringify();
+    const std::string exception_list_header_source((std::istreambuf_iterator<char>(exception_list_header_file)),
+                                                   std::istreambuf_iterator<char>());
+    exception_list_header_file.close();
+    EXPECT_NE(exception_list_header_source.find("struct alignas(4) _s_ESTypeList"), std::string::npos)
+        << exception_list_header_source;
+    EXPECT_NE(exception_list_header_source.find("nCount"), std::string::npos) << exception_list_header_source;
+    EXPECT_NE(exception_list_header_source.find("dispTypeArray"), std::string::npos) << exception_list_header_source;
+
+    const auto exception_spec_header =
+        std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "function-header" &&
+                   file.at("entityId").string() == exception_spec_function->at("id").string();
+        });
+    ASSERT_NE(exception_spec_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream exception_spec_header_file(exception_spec_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(exception_spec_header_file) << exception_spec_header->stringify();
+    const std::string exception_spec_header_source((std::istreambuf_iterator<char>(exception_spec_header_file)),
+                                                   std::istreambuf_iterator<char>());
+    exception_spec_header_file.close();
+    EXPECT_NE(exception_spec_header_source.find("#include \"types/pdb/_s_ESTypeList_"), std::string::npos)
+        << exception_spec_header_source;
+
+    // Search navigation must use the owned generated paths, never the legacy synthetic `types/<name>.h` fallback.
+    const auto iobuf_search = pdb_service.handle(
+        "search/global", object({{"query", "_iobuf"}, {"filter", "types"}, {"requestId", "pdb-type-iobuf"}}));
+    const auto iobuf_search_result = std::ranges::find_if(
+        iobuf_search.at("results").array(), [](const JsonValue& result) {
+            return result.at("kind").string() == "types" && result.at("name").string() == "_iobuf";
+        });
+    ASSERT_NE(iobuf_search_result, iobuf_search.at("results").array().end()) << iobuf_search.stringify();
+    EXPECT_EQ(iobuf_search_result->at("navigation").at("file").string(), iobuf_file->at("absolutePath").string());
+
+    const auto exception_list_search = pdb_service.handle(
+        "search/global", object({{"query", "_s_ESTypeList"}, {"filter", "types"},
+                                 {"requestId", "pdb-type-exception-list"}}));
+    const auto exception_list_search_result = std::ranges::find_if(
+        exception_list_search.at("results").array(), [](const JsonValue& result) {
+            return result.at("kind").string() == "types" && result.at("name").string() == "_s_ESTypeList";
+        });
+    ASSERT_NE(exception_list_search_result, exception_list_search.at("results").array().end())
+        << exception_list_search.stringify();
+    EXPECT_EQ(exception_list_search_result->at("navigation").at("file").string(),
+              exception_list_file->at("absolutePath").string());
 
     const auto damage_source = std::ranges::find_if(
         pdb_source_tree.at("files").array(), [&](const JsonValue& file) {

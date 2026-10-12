@@ -1191,11 +1191,9 @@ public:
                     break;
                 scope_begin = separator + 2U;
             }
-            // This CRT aggregate is intentionally emitted with its exact PDB spelling: generated function prototypes
-            // already use it, and omitting its declaration breaks both field-aware lifting and type navigation.
-            return type.namespace_name.empty()
-                       ? type.name.front() != '_' || type.name == "__crt_cached_ptd_host"
-                       : true;
+            // Leading underscores are common in global CRT and ABI records such as `_iobuf`; keeping valid names
+            // source-declarable gives them real headers instead of search-only fallback paths.
+            return true;
         };
 
         std::map<std::uint32_t, const legacy::PdbTypeRecord*> by_index;
