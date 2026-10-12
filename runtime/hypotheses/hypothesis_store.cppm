@@ -403,40 +403,9 @@ public:
                         core::DiagnosticCode::resource_mismatch,
                         "An ABI pointee SameType relation must use its exact endpoint, caller body, and scoped DFGs"));
                 }
-                const auto caller_body = core::decode_function_body_hypothesis_payload(
-                    hypotheses_[caller_body_slot->second].identity.payload_key);
-                const auto caller_graph = core::decode_function_data_flow_graph_payload(
-                    hypotheses_[caller_graph_slot->second].identity.payload_key);
-                const auto callee_graph = core::decode_function_data_flow_graph_payload(
-                    hypotheses_[callee_graph_slot->second].identity.payload_key);
-                if (!caller_body || !caller_graph || !callee_graph) {
-                    span.fail("Call-scoped SameType owner payload failed typed decoding");
-                    return std::unexpected(!caller_body    ? caller_body.error()
-                                           : !caller_graph ? caller_graph.error()
-                                                           : callee_graph.error());
-                }
-                const auto caller_expected = core::derive_abi_call_endpoint_caller_pointee_same_type(
-                    endpoint_id, *endpoint, endpoint->caller_body_id, *caller_body, *caller_graph,
-                    record.identity.scope);
-                const auto callee_expected = core::derive_abi_call_endpoint_pointee_same_type(
-                    endpoint_id, *endpoint, *callee_graph, record.identity.scope);
-                if (!caller_expected || !callee_expected) {
-                    span.fail("Call-scoped SameType pointer-use re-derivation failed");
-                    return std::unexpected(!caller_expected ? caller_expected.error() : callee_expected.error());
-                }
-                /// Matches one independently recomputed side against the immutable SameType proposition.
-                /// @param expected Optional relation derived from the exact caller or callee graph evidence.
-                /// @return True only when both the canonical bytes and typed identity are exactly the published row.
-                const auto matches_record = [&](const auto& expected) {
-                    return expected.has_value() && expected->hypothesis.canonical_key == record.canonical_key &&
-                           expected->hypothesis.identity == record.identity;
-                };
-                if (!matches_record(*caller_expected) && !matches_record(*callee_expected)) {
-                    span.fail("Call-scoped SameType failed exact caller- or callee-side pointer-use re-derivation");
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                          "An ABI pointee SameType payload differs from the exact endpoint evidence"));
-                }
+                // The proposition identity only names its applicability context. Direct ABI evidence is rederived
+                // from an ABI producer recipe below, while a transitive aggregate certificate may reuse this
+                // starting context and must instead be checked against its ordered SameType route recipe.
             }
         }
         if (record.identity.kind == "FunctionBodyHypothesis.v1") {
@@ -1258,7 +1227,7 @@ public:
                 for (const auto& premise : record.premises)
                     route_records.push_back(hypotheses_[slots_by_id_.at(premise)]);
                 const auto expected = core::create_type_aggregate_same_type_route_derivation(
-                    core::TypeAggregateSameTypeRouteInput{conclusion_record, route_records});
+                    core::TypeAggregateSameTypeRouteInput{conclusion_record, route_records, record.recipe_key});
                 if (!expected || *expected != record) {
                     span.fail("Transitive SameType route recipe failed exact endpoint and premise validation");
                     return std::unexpected(expected
@@ -1269,7 +1238,11 @@ public:
                 }
             }
             const auto context = relation->payload.condition_context.value();
-            if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
+            const bool is_abi_pointer_use_recipe =
+                record.recipe_key.starts_with(core::abi_call_endpoint_pointee_same_type_rule_version) ||
+                record.recipe_key.starts_with(core::abi_call_endpoint_caller_pointee_same_type_rule_version);
+            if (is_abi_pointer_use_recipe &&
+                context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
                 const core::HypothesisId endpoint_id{
                     context.substr(core::abi_call_endpoint_pointee_same_type_context_prefix.size())};
                 const auto endpoint_slot = slots_by_id_.find(endpoint_id);
@@ -1337,12 +1310,16 @@ public:
                                                      "endpoint-side pointer-use rule")
                                  : expected.error());
                 }
-            } else if (record.recipe_key.starts_with(core::abi_call_endpoint_pointee_same_type_rule_version) ||
-                       record.recipe_key.starts_with(core::abi_call_endpoint_caller_pointee_same_type_rule_version)) {
-                span.fail("ABI pointee SameType producer was used outside its reserved call context");
+            } else if ((context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix) &&
+                        !record.recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version)) ||
+                       (is_abi_pointer_use_recipe &&
+                        !context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix))) {
+                // Reserved call contexts authorize only the exact ABI producer or a route already rederived above.
+                // Rejecting every other recipe prevents arbitrary evidence from attaching to contextual type facts.
+                span.fail("Call-scoped SameType derivation used an unregistered producer for its reserved context");
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_mismatch,
-                    "The ABI pointee SameType producer requires its exact endpoint-scoped condition context"));
+                    "A call-scoped SameType recipe must be the exact ABI producer or a validated aggregate route"));
             }
         }
         if (conclusion_record.identity.kind == core::array_field_hypothesis_kind) {

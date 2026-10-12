@@ -28,6 +28,7 @@ inline constexpr std::string_view type_aggregate_complete_same_type_rule_version
 /// Versioned rule that preserves one complete route as an alternative support for a transitive SameType proposition.
 inline constexpr std::string_view type_aggregate_same_type_route_rule_version{
     "type-aggregate-same-type-route.v1"};
+inline constexpr std::size_t maximum_type_aggregate_same_type_route_edges{4096U};
 /// Versioned rule that records an explicitly requested overlap group on an observed partial structure candidate.
 inline constexpr std::string_view type_aggregate_explicit_union_group_rule_version{
     "type-aggregate-explicit-union-member-group.v1"};
@@ -72,7 +73,7 @@ struct TypeAggregateUnionMemberGroup final {
     friend bool operator==(const TypeAggregateUnionMemberGroup&, const TypeAggregateUnionMemberGroup&) = default;
 };
 
-/// Stores an immutable structure candidate assembled from exact, unconditional field propositions.
+/// Stores an immutable structure candidate assembled from exact field propositions and preserved applicability.
 struct TypeAggregateHypothesisPayload final {
     /// Representation kind; schema version 1 currently admits structure candidates only.
     TypeAggregateLayoutKind layout_kind{TypeAggregateLayoutKind::structure};
@@ -84,6 +85,8 @@ struct TypeAggregateHypothesisPayload final {
     std::optional<std::string> enumeration_fingerprint;
     /// Caller-declared overlapping alternatives; absent groups never infer a union from conflicting observations.
     std::vector<TypeAggregateUnionMemberGroup> explicit_union_member_groups;
+    /// Exact root-query context when SameType routes cross static callsites; empty preserves context-free identity.
+    ConditionContextRef applicability_context;
 
     /// Compares the candidate's layout meaning while leaving support recipes in the derivation layer.
     friend bool operator==(const TypeAggregateHypothesisPayload&, const TypeAggregateHypothesisPayload&) = default;
@@ -101,7 +104,7 @@ struct TypeAggregateValidationInput final {
 struct TypeAggregateCreationInput final {
     /// Stable nominated type subject; mutable SameType component IDs are not valid substitutes.
     SubjectRef type_subject;
-    /// Exact unconditional field propositions to include; the span is borrowed only during creation.
+    /// Exact field propositions to include; partial layouts may preserve exact guards and contexts on members.
     std::span<const HypothesisRecord> field_records;
     /// Resource/history scope shared by the aggregate and all members.
     ScopeRef scope;
@@ -112,6 +115,8 @@ struct TypeAggregateCreationInput final {
     /// Optional caller-declared overlap groups; complete candidates bind these groups to the enumeration token.
     /// Each span is borrowed only during creation.
     std::span<const TypeAggregateUnionMemberGroup> explicit_union_member_groups{};
+    /// Exact field-query context for route composition; complete aggregates remain context-free.
+    ConditionContextRef applicability_context;
 };
 
 /// Supplies exact aggregate members and one conjunction of SameType propositions that relates their subjects to root.
@@ -130,6 +135,8 @@ struct TypeAggregateSameTypeRouteInput final {
     const HypothesisRecord& route_relation;
     /// Exact unconditional SameType edges forming one connected proof route; borrowed only during validation.
     std::span<const HypothesisRecord> relation_records;
+    /// Existing recipe key when validating persisted content; contextual keys encode the ordered path over sorted IDs.
+    std::string_view existing_recipe_key;
 };
 
 /// Encodes one aggregate proposal as bounded canonical JSON.

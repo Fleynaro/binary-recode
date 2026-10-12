@@ -206,7 +206,7 @@ inline constexpr std::string_view abi_call_endpoint_pointee_same_type_rule_versi
     "abi-call-endpoint-pointee-preservation.v1"};
 /// Identifies the stricter caller-side rule that links an unchanged formal pointer value to one call boundary.
 inline constexpr std::string_view abi_call_endpoint_caller_pointee_same_type_rule_version{
-    "abi-call-endpoint-caller-pointee-preservation.v1"};
+    "abi-call-endpoint-caller-pointee-preservation.v2"};
 /// Context namespace reserved for type relations derived from one exact ABI call endpoint.
 inline constexpr std::string_view abi_call_endpoint_pointee_same_type_context_prefix{"abi-call-endpoint-pointee.v1:"};
 /// Identifies the bounded rule that proposes type-unknown members from exact ABI-rooted memory accesses.
@@ -2723,29 +2723,52 @@ derive_abi_call_endpoint_pointee_same_type(const HypothesisId& endpoint_hypothes
     if (!accesses)
         return std::unexpected(accesses.error());
 
-    // A memory base is accepted only when the exact SSA value has an entry-slot High-use row and no definition.
-    const auto pointer_use = std::ranges::find_if(*accesses, [&](const auto& access) {
-        if (access.graph_scope != endpoint.caller_data_flow_id.value() || !access.address_expression ||
-            access.instruction_address_space != caller_body.entry.space.name() ||
-            access.address_expression->pointer_width_bytes != entry_slot.slot_storage.size ||
-            !std::ranges::any_of(caller_body.body_ranges, [&](const auto& range) {
-                return range.start <= access.instruction_address && access.instruction_address < range.end_exclusive;
-            }))
-            return false;
-        return std::ranges::any_of(caller_graph.abi_high_value_candidates, [&](const auto& candidate) {
-            if (candidate.slot_observation_index != *entry_slot_index || candidate.control_flow_overapproximated ||
-                (high_call_value_id && candidate.high_value_id != *high_call_value_id) ||
-                !covers_complete_slot(candidate.matched_storage_pieces, entry_slot.slot_storage))
+    // A raw call snapshot has no High CALL argument row, so map its full entry-backed slot directly to one unchanged
+    // formal SSA value. Requiring that value to appear as an unscaled memory base proves caller-side pointee use.
+    const MemoryAccessObservation* pointer_use{};
+    std::uint32_t pointer_value_id{};
+    std::size_t pointer_value_count{};
+    for (const auto& value : caller_graph.values) {
+        if (value.defining_operation || value.width_bytes != entry_slot.slot_storage.size || value.width_bytes == 0U ||
+            value.width_bytes > std::numeric_limits<std::uint64_t>::max() - value.offset ||
+            (high_call_value_id && value.id != *high_call_value_id))
+            continue;
+        const auto value_end = value.offset + value.width_bytes;
+        std::vector<StorageLocation> value_slot_pieces;
+        for (const auto& piece : entry_slot.entry_backed_pieces) {
+            if (piece.space.name() != value.address_space || piece.size == 0U ||
+                piece.size > std::numeric_limits<std::uint64_t>::max() - piece.offset)
+                continue;
+            const auto piece_end = piece.offset + piece.size;
+            const auto overlap_begin = std::max(piece.offset, value.offset);
+            const auto overlap_end = std::min(piece_end, value_end);
+            if (overlap_begin < overlap_end)
+                value_slot_pieces.push_back(StorageLocation{
+                    piece.space, overlap_begin, static_cast<std::uint32_t>(overlap_end - overlap_begin)});
+        }
+        if (!covers_complete_slot(std::move(value_slot_pieces), entry_slot.slot_storage))
+            continue;
+
+        const auto value_use = std::ranges::find_if(*accesses, [&](const auto& access) {
+            if (access.graph_scope != endpoint.caller_data_flow_id.value() || !access.address_expression ||
+                access.instruction_address_space != caller_body.entry.space.name() ||
+                access.address_expression->pointer_width_bytes != entry_slot.slot_storage.size ||
+                !std::ranges::any_of(caller_body.body_ranges, [&](const auto& range) {
+                    return range.start <= access.instruction_address && access.instruction_address < range.end_exclusive;
+                }))
                 return false;
-            const auto value = std::ranges::find(caller_graph.values, candidate.high_value_id, &HighPcodeValue::id);
-            const auto base = std::ranges::find(access.address_expression->terms, candidate.high_value_id,
+            const auto base = std::ranges::find(access.address_expression->terms, value.id,
                                                 &MemoryExpressionTerm::value_id);
-            return value != caller_graph.values.end() && value->width_bytes == entry_slot.slot_storage.size &&
-                   !value->defining_operation && base != access.address_expression->terms.end() &&
-                   base->coefficient == 1U && base->atom_kind == MemoryExpressionAtomKind::value;
+            return base != access.address_expression->terms.end() && base->coefficient == 1U &&
+                   base->atom_kind == MemoryExpressionAtomKind::value;
         });
-    });
-    if (pointer_use == accesses->end())
+        if (value_use == accesses->end())
+            continue;
+        ++pointer_value_count;
+        pointer_value_id = value.id;
+        pointer_use = &*value_use;
+    }
+    if (pointer_value_count != 1U || !pointer_use)
         return std::optional<AbiCallEndpointPointeeSameType>{};
 
     const auto caller_subject = function_entry_type_subject(caller_body_id, endpoint.candidate.profile_id,
@@ -2769,7 +2792,8 @@ derive_abi_call_endpoint_pointee_same_type(const HypothesisId& endpoint_hypothes
     const auto derivation = DerivationRecord::create(
         record->id,
         std::string{abi_call_endpoint_caller_pointee_same_type_rule_version} + ":" + endpoint_hypothesis_id.value() +
-            ":" + caller_graph.export_fingerprint + ":" + std::to_string(pointer_use->operation_id),
+            ":" + caller_graph.export_fingerprint + ":" + std::to_string(pointer_value_id) + ":" +
+            std::to_string(pointer_use->operation_id),
         {endpoint_hypothesis_id, caller_body_id, endpoint.caller_data_flow_id}, std::move(scope));
     return std::optional<AbiCallEndpointPointeeSameType>{
         AbiCallEndpointPointeeSameType{*record, derivation, pointer_use->operation_id}};

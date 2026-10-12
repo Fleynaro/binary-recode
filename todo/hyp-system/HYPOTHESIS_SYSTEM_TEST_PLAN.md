@@ -713,7 +713,7 @@ Owner: field interpretation analyzers; F01–F09/F16/F22.
 
 Owner: StructRecovery/variant analyzers and resolver; F05/F09/F12/F27/F28.
 
-The typed partial-aggregate foundation is implemented and covered by `LAYOUT-00` below. The project facade has bounded partial and complete-query publishers, and `LAYOUT-03` has stale-claim/currentness lifecycle coverage for member addition, new routes, and direct field-support loss. Revision-pinned aggregate RPCs and Hypothesis List build actions are wired and focused-tested. A no-PDB native RPC fixture now preserves four-byte and eight-byte field propositions at the same offset; the production endpoint rejects ungrouped overlap in both modes, accepts a selected partial group and a full-enumeration complete group, reports partial/current status respectively, and replays both writes idempotently. The frontend exposes explicit grouping while reporting group count. Complete union freshness is now covered by project and native RPC tests. Producer-wide/transitive membership deltas, scheduler refresh, selected-layout materialization/capability checks, and `LAYOUT-05` through `LAYOUT-08` remain open; a partial aggregate proposal is not a completeness or selected-layout claim.
+The typed partial-aggregate foundation is implemented and covered by `LAYOUT-00` below. The project facade has bounded partial and complete-query publishers, and `LAYOUT-03` has stale-claim/currentness lifecycle coverage for member addition, new routes, and direct field-support loss. Revision-pinned aggregate RPCs and Hypothesis List build actions are wired and focused-tested. A no-PDB native RPC fixture now preserves four-byte and eight-byte field propositions at the same offset; the production endpoint rejects ungrouped overlap in both modes, accepts a selected partial group and a full-enumeration complete group, reports partial/current status respectively, and replays both writes idempotently. The frontend exposes explicit grouping while reporting group count. Complete union freshness is now covered by project and native RPC tests. `INC-49` adds a separate stripped-PE constructor-to-constructor aggregate path, including scaled High Pcode stores and a High `CALL` with no arguments; it validates one partial layout assembled from root and SameType-routed fields. Exact field guards and contexts remain visible in partial members, but this does not infer discriminator disjointness or default routes. Producer-wide/transitive membership deltas, scheduler refresh, selected-layout materialization/capability checks, and `LAYOUT-05` through `LAYOUT-08` remain open; a partial aggregate proposal is not a completeness or selected-layout claim.
 
 | ID | Input/action | Expected report contract |
 |---|---|---|
@@ -2327,3 +2327,35 @@ passed all five selected GoogleTests in one CTest target. F05 still needs a
 native multi-caller aggregate fixture, incremental arrival/refresh coverage,
 and explicit large-component bounds; this checkpoint does not close F05 as a
 whole or claim full plan completion.
+
+### INC-49: Native constructor aggregation through scaled High Pcode and omitted call arguments
+
+Analyze the supplied stripped PE bytes without a PDB. At `0x140001FA0`, the
+High `CALL` into `0x140001EB0` exposes only its target operand; recover the
+complete Microsoft x64 raw call-boundary slot, relate the unchanged caller
+formal to the call endpoint, and compose that caller-side SameType proof with
+the callee-side pointer-use proof. Normalize `PTRADD(base, 1, 8)` and
+`PTRADD(base, 2, 8)` to fixed byte fields at `+0x8` and `+0x10`, independently
+of array-like rendering. Query those fields together with caller stores at
+`+0x0` and `+0x18`, then publish one partial aggregate on the caller's stable
+subject. Preserve exact member guards and contexts; never promote a guarded
+member to unconditional membership.
+
+`ProjectRuntimeTest.NativeConstructorsAggregateScaledFieldsWithoutPdb` checks
+the no-PDB binary, missing High call arguments, endpoint evidence, both
+SameType edges, all four exact field widths, ordered contextual routes, partial
+aggregate publication, and currentness. `TypeAggregate.PartialLayoutPreservesExactGuardsAndRejectsUnsafeApplicability`,
+`ProjectRuntimeTest.PartialAggregatePreservesExactGuardContext`, and the
+Webview C-style preview test check that exact guard/context identities remain
+visible and complete aggregates reject conditional fields. These tests do not
+close `LAYOUT-05/06`: same-object discriminator identity, guard disjointness,
+default routes, stale-load effects, and full conditional variants remain open.
+
+Focused validation passed with the project filter selecting the constructor,
+native F05/F10, guarded partial, and routed aggregate cases (one CTest target;
+26.67 seconds); the eight-case core hypothesis/DFG filter (one CTest target;
+0.08 seconds); the F01/F10 aggregate RPC integration filter (three CTest
+entries; 5.39 seconds); 18/18 Hypothesis List Webview tests; and Webview
+typecheck. This covers the native two-constructor route only. Multi-caller
+aggregate collection/refresh, general guarded variant reasoning, and wider
+F00-F28 plan acceptance remain open.

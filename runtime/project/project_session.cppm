@@ -1414,7 +1414,8 @@ private:
                             route_records.push_back(*record);
                         }
                         const auto expected = core::create_type_aggregate_same_type_route_derivation(
-                            core::TypeAggregateSameTypeRouteInput{*conclusion_record, route_records});
+                            core::TypeAggregateSameTypeRouteInput{*conclusion_record, route_records,
+                                                                   derivation->recipe_key});
                         if (!expected || *expected != *derivation) {
                             span.fail("Transitive SameType recipe failed exact route re-derivation before append");
                             return std::unexpected(expected
@@ -1425,7 +1426,12 @@ private:
                         }
                     }
                     const auto context = relation->payload.condition_context.value();
-                    if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
+                    const bool is_abi_pointer_use_recipe =
+                        derivation->recipe_key.starts_with(core::abi_call_endpoint_pointee_same_type_rule_version) ||
+                        derivation->recipe_key.starts_with(
+                            core::abi_call_endpoint_caller_pointee_same_type_rule_version);
+                    if (is_abi_pointer_use_recipe &&
+                        context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
                         const core::HypothesisId endpoint_id{
                             context.substr(core::abi_call_endpoint_pointee_same_type_context_prefix.size())};
                         /// Resolves the owners needed to rederive a call-scoped type producer before append.
@@ -1504,12 +1510,16 @@ private:
                                                "pointer-use rule")
                                          : expected.error());
                         }
-                    } else if (derivation->recipe_key.starts_with(
-                                   core::abi_call_endpoint_pointee_same_type_rule_version)) {
-                        span.fail("ABI pointee SameType producer was used outside its reserved call context");
+                    } else if ((context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix) &&
+                                !derivation->recipe_key.starts_with(
+                                    core::type_aggregate_same_type_route_rule_version)) ||
+                               (is_abi_pointer_use_recipe &&
+                                !context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix))) {
+                        // Context-scoped facts accept only exact ABI evidence or the route recipe checked above.
+                        span.fail("Call-scoped SameType derivation used an unregistered producer for its context");
                         return std::unexpected(core::Error::make(
                             core::DiagnosticCode::resource_mismatch,
-                            "The ABI pointee SameType producer requires its exact endpoint-scoped context"));
+                            "A call-scoped SameType recipe must be the exact ABI producer or a validated aggregate route"));
                     }
                 }
                 if (conclusion_record && conclusion_record->identity.kind == core::struct_field_hypothesis_kind) {
@@ -2125,7 +2135,13 @@ private:
                     return std::unexpected(relation.error());
                 }
                 const auto context = relation->payload.condition_context.value();
-                if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix)) {
+                const bool has_aggregate_route_recipe = std::ranges::any_of(events, [&](const auto& candidate_event) {
+                    const auto* route_recipe = std::get_if<core::DerivationRecord>(&candidate_event);
+                    return route_recipe != nullptr && route_recipe->conclusion == record->id &&
+                           route_recipe->recipe_key.starts_with(core::type_aggregate_same_type_route_rule_version);
+                });
+                if (context.starts_with(core::abi_call_endpoint_pointee_same_type_context_prefix) &&
+                    !has_aggregate_route_recipe) {
                     const auto endpoint_id_text =
                         context.substr(core::abi_call_endpoint_pointee_same_type_context_prefix.size());
                     const core::HypothesisId endpoint_id{endpoint_id_text};
@@ -2749,7 +2765,7 @@ public:
         return publication->revision;
     }
 
-    /// Builds one partial aggregate from a complete, revision-pinned query of exact unconditional fields.
+    /// Builds one partial aggregate from a complete, revision-pinned field query in one exact context.
     /// @param root Stable nominated type subject used as the aggregate identity and field-query origin.
     /// @param scope Exact resource/history scope required for the aggregate and every included field.
     /// @param expected Expected project revision; omission pins query and publication to the revision observed here.
@@ -2757,6 +2773,8 @@ public:
     /// all-supported-fields proposal behavior.
     /// @param explicit_union_member_groups Explicit overlap groups inside the selected partial layout; each group is
     /// an intentional interpretation and never inferred from field overlap.
+    /// @param applicability_context Exact root-query context for callsite SameType route composition; empty keeps the
+    /// query context-free.
     /// @return Aggregate identity, exact member count, stable sufficient route recipes, query fingerprint, and
     /// committed revision; an identical active publication is reported without appending duplicate events.
     /// @errors Rejects stale revisions, selected fields absent or unsafe in the query, incomplete or inconsistent
@@ -2767,9 +2785,11 @@ public:
         const core::SubjectRef& root, const core::ScopeRef& scope,
         std::optional<core::Revision> expected = std::nullopt,
         std::span<const core::HypothesisId> selected_field_ids = {},
-        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {}) {
+        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {},
+        core::ConditionContextRef applicability_context = {}) {
         return derive_and_publish_struct_aggregate(root, scope, core::TypeAggregateCompleteness::partial, expected,
-                                                   selected_field_ids, explicit_union_member_groups);
+                                                   selected_field_ids, explicit_union_member_groups,
+                                                   std::move(applicability_context));
     }
 
     /// Builds one complete aggregate only when every enumerated field is safe and every overlap is explicitly grouped.
@@ -2785,7 +2805,7 @@ public:
         std::optional<core::Revision> expected = std::nullopt,
         std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {}) {
         return derive_and_publish_struct_aggregate(root, scope, core::TypeAggregateCompleteness::complete_enumeration,
-                                                   expected, {}, explicit_union_member_groups);
+                                                   expected, {}, explicit_union_member_groups, {});
     }
 
     /// Rechecks selected-member support or the complete membership token without mutating project history.
@@ -2817,50 +2837,97 @@ public:
                                           view->revision(),
                                           std::nullopt};
         if (payload->completeness == core::TypeAggregateCompleteness::partial) {
-            // Partial layouts make no completeness claim, but every explicitly selected member must still be eligible.
-            std::set<std::string> remaining_fields;
-            for (const auto& field_id : payload->field_hypothesis_ids)
-                remaining_fields.insert(field_id.value());
-            std::size_t offset{};
-            std::optional<std::size_t> expected_total;
+            // Exact member contexts are queried separately so a conditional field cannot disappear from currentness
+            // merely because the default context-free view intentionally excludes it.
+            std::map<std::pair<std::string, bool>, std::set<std::string>> remaining_fields_by_query;
+            for (const auto& field_id : payload->field_hypothesis_ids) {
+                const auto field_record = view->hypothesis(field_id);
+                const auto field_payload = field_record &&
+                                                   field_record->identity.kind == core::struct_field_hypothesis_kind
+                                               ? core::decode_struct_field_hypothesis_payload(
+                                                     field_record->identity.payload_key)
+                                               : core::Result<core::StructFieldHypothesisPayload>{
+                                                     std::unexpected(core::Error::make(
+                                                         core::DiagnosticCode::resource_unavailable,
+                                                         "An aggregate member is absent from the current field view"))};
+                if (!field_record || !field_payload || field_record->identity.scope != record->identity.scope ||
+                    field_payload->type_subject != field_record->identity.subject ||
+                    ((field_payload->guard_expression || !field_payload->condition_context.empty()) &&
+                     (field_payload->guard_precision != core::GuardPrecision::exact ||
+                      field_payload->condition_context.empty()))) {
+                    result.status = StructAggregateCurrentnessStatus::stale;
+                    result.unavailable_reason = "one or more selected fields have invalid or unsupported applicability";
+                    break;
+                }
+                const bool uses_same_type_routes = field_record->identity.subject != record->identity.subject;
+                const auto& context = uses_same_type_routes ? payload->applicability_context
+                                                            : field_payload->condition_context;
+                if (uses_same_type_routes && context.empty()) {
+                    result.status = StructAggregateCurrentnessStatus::stale;
+                    result.unavailable_reason = "a routed member has no retained root-query context";
+                    break;
+                }
+                remaining_fields_by_query[{context.value(), uses_same_type_routes}].insert(field_id.value());
+            }
             bool enumeration_finished{};
             constexpr std::size_t maximum_partial_currentness_candidates{4096U};
             constexpr std::size_t partial_currentness_page_size{64U};
-            for (;;) {
-                const auto page = view->hypothesis_candidates(
-                    record->identity.subject, std::string{core::struct_field_hypothesis_kind}, record->identity.scope,
-                    offset, partial_currentness_page_size);
-                if (!page) {
-                    result.status = StructAggregateCurrentnessStatus::unavailable;
-                    result.unavailable_reason = "the selected-member support query failed";
-                    break;
+            if (remaining_fields_by_query.size() > core::maximum_struct_field_query_context_roots) {
+                result.status = StructAggregateCurrentnessStatus::unavailable;
+                result.unavailable_reason = "the selected aggregate exceeds the bounded number of field contexts";
+            } else if (result.status != StructAggregateCurrentnessStatus::stale) {
+                const core::StructFieldQueryTarget target{
+                    core::TypeOccurrenceRef{record->identity.subject, core::TypeInterpretationLevel::pointee}};
+                enumeration_finished = true;
+                for (auto& [query_identity, remaining_fields] : remaining_fields_by_query) {
+                    core::StructFieldQueryOptions options;
+                    options.scope = record->identity.scope;
+                    options.condition_context = core::ConditionContextRef{query_identity.first};
+                    options.allow_context_composition = query_identity.second;
+                    options.limit = partial_currentness_page_size;
+                    std::optional<std::size_t> expected_total;
+                    std::optional<std::string> expected_read_set;
+                    std::size_t offset{};
+                    for (;;) {
+                        options.offset = offset;
+                        const auto page = view->struct_fields(target, options);
+                        if (!page || !page->complete || !page->enumeration_complete ||
+                            !page->read_set_fingerprint || page->offset != offset ||
+                            page->total_items > maximum_partial_currentness_candidates ||
+                            page->fields.size() > options.limit || offset > page->total_items ||
+                            page->fields.size() > page->total_items - offset ||
+                            (expected_total && *expected_total != page->total_items) ||
+                            (expected_read_set && *expected_read_set != *page->read_set_fingerprint)) {
+                            result.status = StructAggregateCurrentnessStatus::unavailable;
+                            result.unavailable_reason =
+                                "the selected-member context query was incomplete or inconsistent";
+                            enumeration_finished = false;
+                            break;
+                        }
+                        expected_total = page->total_items;
+                        expected_read_set = page->read_set_fingerprint;
+                        for (const auto& candidate : page->fields)
+                            if (candidate.record.identity.scope == record->identity.scope &&
+                                !candidate.supports.empty())
+                                remaining_fields.erase(candidate.record.id.value());
+                        if (offset + page->fields.size() >= page->total_items)
+                            break;
+                        if (page->fields.empty()) {
+                            result.status = StructAggregateCurrentnessStatus::unavailable;
+                            result.unavailable_reason =
+                                "the selected-member context query stopped before its final page";
+                            enumeration_finished = false;
+                            break;
+                        }
+                        offset += page->fields.size();
+                    }
+                    if (!enumeration_finished)
+                        break;
                 }
-                if (page->subject != record->identity.subject || page->offset != offset ||
-                    page->total_items > maximum_partial_currentness_candidates ||
-                    page->candidates.size() > partial_currentness_page_size || offset > page->total_items ||
-                    page->candidates.size() > page->total_items - offset ||
-                    (expected_total && *expected_total != page->total_items)) {
-                    result.status = StructAggregateCurrentnessStatus::unavailable;
-                    result.unavailable_reason = "the selected-member support page is incomplete or inconsistent";
-                    break;
-                }
-                expected_total = page->total_items;
-                for (const auto& candidate : page->candidates)
-                    if (candidate.kind == core::struct_field_hypothesis_kind &&
-                        candidate.scope == record->identity.scope && candidate.eligible)
-                        remaining_fields.erase(candidate.id.value());
-                if (offset + page->candidates.size() >= page->total_items) {
-                    enumeration_finished = true;
-                    break;
-                }
-                if (page->candidates.empty()) {
-                    result.status = StructAggregateCurrentnessStatus::unavailable;
-                    result.unavailable_reason = "the selected-member support query stopped before its end";
-                    break;
-                }
-                offset += page->candidates.size();
             }
-            if (enumeration_finished && !remaining_fields.empty()) {
+            const bool has_missing_members = std::ranges::any_of(
+                remaining_fields_by_query, [](const auto& entry) { return !entry.second.empty(); });
+            if (enumeration_finished && has_missing_members) {
                 result.status = StructAggregateCurrentnessStatus::stale;
                 result.unavailable_reason = "one or more selected member fields are no longer eligible";
             } else if (enumeration_finished) {
@@ -2871,7 +2938,7 @@ public:
                                      : result.status == StructAggregateCurrentnessStatus::unavailable ? "unavailable"
                                                                                                       : "current";
             span.attribute("recode.hypothesis.aggregate.currentness", status_name);
-            span.attribute("recode.hypothesis.aggregate.selected_fields_current", remaining_fields.empty());
+            span.attribute("recode.hypothesis.aggregate.selected_fields_current", !has_missing_members);
             span.result(status_name);
             return result;
         }
@@ -3205,7 +3272,8 @@ public:
     [[nodiscard]] core::Result<StructAggregatePublication> derive_and_publish_struct_aggregate(
         const core::SubjectRef& root, const core::ScopeRef& scope, core::TypeAggregateCompleteness completeness,
         std::optional<core::Revision> expected, std::span<const core::HypothesisId> selected_field_ids = {},
-        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {}) {
+        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {},
+        core::ConditionContextRef applicability_context = {}) {
         const bool claims_complete_membership = completeness == core::TypeAggregateCompleteness::complete_enumeration;
         telemetry::Span span{claims_complete_membership ? "project.hypothesis.complete_struct_aggregate"
                                                         : "project.hypothesis.partial_struct_aggregate",
@@ -3278,6 +3346,8 @@ public:
             }
         }
         span.attribute("recode.hypothesis.aggregate.explicit_field_selection", !selected_ids.empty());
+        span.attribute("recode.hypothesis.aggregate.applicability_context_present",
+                       !applicability_context.empty());
         span.attribute("recode.hypothesis.aggregate.selected_field_count",
                        static_cast<std::int64_t>(selected_ids.size()));
         span.attribute("recode.hypothesis.aggregate.explicit_union_group_count",
@@ -3285,9 +3355,76 @@ public:
 
         core::StructFieldQueryOptions options;
         options.scope = scope;
+        options.condition_context = applicability_context;
+        options.allow_context_composition = !applicability_context.empty();
         options.limit = 256U;
         const core::StructFieldQueryTarget target{
             core::TypeOccurrenceRef{root, core::TypeInterpretationLevel::pointee}};
+        if (claims_complete_membership && !applicability_context.empty()) {
+            span.fail("Complete aggregate cannot be scoped to a callsite field-query context");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Complete structure candidates must use the context-free field enumeration",
+                "Build an explicitly partial structure candidate for callsite-scoped fields."));
+        }
+        if (claims_complete_membership) {
+            // A context-free complete claim must not silently omit an eligible field that only applies under a guard.
+            constexpr std::size_t maximum_guarded_completeness_scan{4096U};
+            constexpr std::size_t guarded_completeness_page_size{64U};
+            std::size_t candidate_offset{};
+            std::optional<std::size_t> candidate_total;
+            for (;;) {
+                const auto candidates = view->hypothesis_candidates(
+                    root, std::string{core::struct_field_hypothesis_kind}, scope, candidate_offset,
+                    guarded_completeness_page_size);
+                if (!candidates || candidates->subject != root || candidates->offset != candidate_offset ||
+                    candidates->total_items > maximum_guarded_completeness_scan ||
+                    candidates->candidates.size() > guarded_completeness_page_size ||
+                    candidate_offset > candidates->total_items ||
+                    candidates->candidates.size() > candidates->total_items - candidate_offset ||
+                    (candidate_total && *candidate_total != candidates->total_items)) {
+                    span.fail("Complete aggregate could not inspect bounded conditional field candidates");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "A complete structure cannot be published while its direct field inventory is incomplete",
+                        "Narrow the type scope or retry after the field query can inspect every candidate."));
+                }
+                candidate_total = candidates->total_items;
+                for (const auto& candidate : candidates->candidates) {
+                    if (!candidate.eligible || candidate.kind != core::struct_field_hypothesis_kind ||
+                        candidate.scope != scope)
+                        continue;
+                    const auto field_record = view->hypothesis(candidate.id);
+                    const auto field_payload = field_record
+                                                   ? core::decode_struct_field_hypothesis_payload(
+                                                         field_record->identity.payload_key)
+                                                   : core::Result<core::StructFieldHypothesisPayload>{
+                                                         std::unexpected(core::Error::make(
+                                                             core::DiagnosticCode::event_corrupt,
+                                                             "An eligible field candidate has no immutable record"))};
+                    if (!field_payload) {
+                        span.fail("Complete aggregate encountered an undecodable field candidate");
+                        return std::unexpected(field_payload.error());
+                    }
+                    if (field_payload->guard_expression || !field_payload->condition_context.empty()) {
+                        span.fail("Complete aggregate cannot omit an exact contextual field interpretation");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "A complete structure cannot omit eligible guarded or context-specific fields",
+                            "Review the conditional fields and build an explicitly partial structure candidate."));
+                    }
+                }
+                if (candidate_offset + candidates->candidates.size() >= candidates->total_items)
+                    break;
+                if (candidates->candidates.empty()) {
+                    span.fail("Complete aggregate conditional-field scan stopped before its final page");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "The conditional field scan ended before every candidate was checked"));
+                }
+                candidate_offset += candidates->candidates.size();
+            }
+        }
         std::map<std::string, core::HypothesisRecord> fields_by_id;
         std::map<std::string, std::set<std::vector<std::string>>> route_proofs_by_subject;
         std::optional<std::size_t> expected_total;
@@ -3337,18 +3474,20 @@ public:
                 const auto& payload = candidate.payload;
                 if (!selected_ids.empty() && !selected_ids.contains(record.id.value()))
                     continue;
-                // Conditional, approximate, differently scoped, and unsupported candidates remain inspectable but
-                // cannot be promoted into an ordinary unconditional structure member.
+                // Approximate guards, mismatched scopes, and unsupported candidates remain inspectable but cannot
+                // enter this exact partial-layout claim.
                 if (record.identity.kind != core::struct_field_hypothesis_kind || record.identity.scope != scope ||
-                    payload.type_subject != record.identity.subject || payload.guard_expression ||
-                    !payload.condition_context.empty() || payload.guard_precision != core::GuardPrecision::exact ||
+                    payload.type_subject != record.identity.subject ||
+                    ((payload.guard_expression || !payload.condition_context.empty()) &&
+                     (claims_complete_membership || payload.guard_precision != core::GuardPrecision::exact ||
+                      payload.condition_context.empty())) ||
                     candidate.supports.empty()) {
                     if (selected_ids.contains(record.id.value())) {
                         span.fail("Explicit aggregate selection includes an unsafe or unsupported field candidate");
                         return std::unexpected(core::Error::make(
                             core::DiagnosticCode::resource_unavailable,
-                            "A selected field is conditional, approximate, out of scope, or unsupported",
-                            "Refresh the field list and choose only eligible unconditional field alternatives."));
+                            "A selected field is approximate, outside the exact subject/scope, or unsupported",
+                            "Refresh the field list and select a supported exact field in this type context."));
                     }
                     if (claims_complete_membership) {
                         span.fail("Complete aggregate enumeration includes an unsafe or unsupported field candidate");
@@ -3364,15 +3503,17 @@ public:
                 if (record.identity.subject != root) {
                     for (const auto& type_route : candidate.type_routes) {
                         const auto& proof = type_route.proof;
-                        if (!type_route.condition_context.empty() || !proof.guard_expressions.empty() ||
+                        if (type_route.condition_context != applicability_context || !proof.guard_expressions.empty() ||
                             proof.precision != core::GuardPrecision::exact || proof.relation_ids.empty())
                             continue;
                         std::vector<std::string> relation_ids;
                         relation_ids.reserve(proof.relation_ids.size());
                         for (const auto& relation_id : proof.relation_ids)
                             relation_ids.push_back(relation_id.value());
-                        std::ranges::sort(relation_ids);
-                        relation_ids.erase(std::unique(relation_ids.begin(), relation_ids.end()), relation_ids.end());
+                        if (applicability_context.empty()) {
+                            std::ranges::sort(relation_ids);
+                            relation_ids.erase(std::unique(relation_ids.begin(), relation_ids.end()), relation_ids.end());
+                        }
                         if (!relation_ids.empty())
                             route_proofs_by_subject[record.identity.subject.value()].insert(std::move(relation_ids));
                     }
@@ -3413,6 +3554,93 @@ public:
         }
 
         if (!selected_ids.empty()) {
+            // A field selected from its exact contextual inspector query is intentionally absent from the
+            // context-free enumeration. Requery that immutable context on the same pinned view before accepting it.
+            for (const auto& selected_id : selected_ids) {
+                if (fields_by_id.contains(selected_id))
+                    continue;
+                const core::HypothesisId field_id{selected_id};
+                const auto selected_record = view->hypothesis(field_id);
+                const auto selected_payload = selected_record
+                                                  ? core::decode_struct_field_hypothesis_payload(
+                                                        selected_record->identity.payload_key)
+                                                  : core::Result<core::StructFieldHypothesisPayload>{
+                                                        std::unexpected(core::Error::make(
+                                                            core::DiagnosticCode::resource_unavailable,
+                                                            "A selected field is absent from the pinned hypothesis view"))};
+                if (!selected_record || !selected_payload ||
+                    selected_record->identity.kind != core::struct_field_hypothesis_kind ||
+                    selected_record->identity.scope != scope || selected_payload->type_subject != root ||
+                    selected_payload->condition_context.empty() ||
+                    selected_payload->guard_precision != core::GuardPrecision::exact ||
+                    (selected_payload->guard_expression && selected_payload->condition_context.empty())) {
+                    span.fail("A context-specific selected member is not an exact same-subject field");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "A selected conditional field must have an exact guard/context on the nominated type subject",
+                        "Refresh the field query and select an exact guarded member from this subject."));
+                }
+
+                auto contextual_options = options;
+                contextual_options.condition_context = selected_payload->condition_context;
+                std::optional<std::size_t> contextual_total;
+                std::optional<std::string> contextual_read_set;
+                std::size_t contextual_offset{};
+                bool selected_candidate_found{};
+                for (;;) {
+                    contextual_options.offset = contextual_offset;
+                    const auto contextual_page = view->struct_fields(target, contextual_options);
+                    if (!contextual_page || !contextual_page->complete || !contextual_page->read_set_fingerprint ||
+                        contextual_page->offset != contextual_offset ||
+                        contextual_page->total_items > core::maximum_struct_field_query_candidates ||
+                        contextual_page->fields.size() > contextual_options.limit ||
+                        contextual_offset > contextual_page->total_items ||
+                        contextual_page->fields.size() > contextual_page->total_items - contextual_offset ||
+                        (contextual_total && *contextual_total != contextual_page->total_items) ||
+                        (contextual_read_set &&
+                         *contextual_read_set != *contextual_page->read_set_fingerprint)) {
+                        span.fail("A selected field's exact-context query was incomplete or inconsistent");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "The selected field's exact condition context could not be completely revalidated",
+                            "Refresh the field query after the current analysis finishes."));
+                    }
+                    contextual_total = contextual_page->total_items;
+                    contextual_read_set = contextual_page->read_set_fingerprint;
+                    const auto contextual_candidate = std::ranges::find(
+                        contextual_page->fields, field_id,
+                        [](const core::StructFieldCandidate& field) { return field.record.id; });
+                    if (contextual_candidate != contextual_page->fields.end()) {
+                        if (contextual_candidate->record.identity != selected_record->identity ||
+                            contextual_candidate->supports.empty() ||
+                            contextual_candidate->payload != *selected_payload) {
+                            span.fail("The selected field changed while its exact-context proof was checked");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "The contextual field query did not return the selected immutable field content"));
+                        }
+                        fields_by_id.emplace(selected_id, *selected_record);
+                        selected_candidate_found = true;
+                        break;
+                    }
+                    if (contextual_offset + contextual_page->fields.size() >= contextual_page->total_items)
+                        break;
+                    if (contextual_page->fields.empty()) {
+                        span.fail("A selected exact-context field query stopped before its final page");
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The selected field's exact-context query ended before all candidates were read"));
+                    }
+                    contextual_offset += contextual_page->fields.size();
+                }
+                if (!selected_candidate_found) {
+                    span.fail("A selected exact-context field was no longer present in its pinned query");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "The selected conditional field is no longer eligible in its captured context",
+                        "Refresh the hypothesis list and select a currently supported field."));
+                }
+            }
             const bool every_selected_field_was_found =
                 std::ranges::all_of(selected_ids, [&](const std::string& id) { return fields_by_id.contains(id); });
             if (!every_selected_field_was_found) {
@@ -3446,7 +3674,7 @@ public:
                 core::SameTypeHypothesisPayload{
                     core::TypeOccurrenceRef{root, core::TypeInterpretationLevel::pointee},
                     core::TypeOccurrenceRef{member_subject, core::TypeInterpretationLevel::pointee}, std::nullopt,
-                    core::GuardPrecision::exact, {}},
+                    core::GuardPrecision::exact, applicability_context},
                 scope);
             if (!certificate) {
                 span.fail("A factored SameType route certificate could not be constructed");
@@ -3562,7 +3790,7 @@ public:
                       *enumeration_fingerprint)
                 : core::create_partial_type_aggregate_hypothesis_record(core::TypeAggregateCreationInput{
                       root, field_records, scope, core::TypeAggregateCompleteness::partial, std::nullopt,
-                      explicit_union_member_groups});
+                      explicit_union_member_groups, applicability_context});
         if (!aggregate) {
             span.fail("Collected fields do not form one safe partial structure candidate");
             return std::unexpected(aggregate.error());

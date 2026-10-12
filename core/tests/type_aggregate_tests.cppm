@@ -63,9 +63,39 @@ TEST(TypeAggregate, PartialStructureRoundTripsWithExactFieldSetAndStableRoot) {
     ASSERT_TRUE(payload);
     EXPECT_TRUE(payload->layout_kind == TypeAggregateLayoutKind::structure);
     EXPECT_TRUE(payload->completeness == TypeAggregateCompleteness::partial);
+    EXPECT_TRUE(payload->applicability_context.empty());
     EXPECT_TRUE(std::ranges::equal(payload->field_hypothesis_ids, aggregate->identity.required_references));
     const auto valid_record = validate_type_aggregate_hypothesis_record({*aggregate, fields});
     EXPECT_TRUE(valid_record.has_value());
+}
+
+/// Verifies the starting call context changes aggregate identity while exact member IDs remain unchanged.
+TEST(TypeAggregate, PartialContextIsCanonicalIdentityContent) {
+    const SubjectRef root{"type-root:context-identity"};
+    const ScopeRef scope{"resource:context-identity"};
+    const auto field = make_aggregate_field(root, 0x18U, 8U, scope);
+    ASSERT_TRUE(field);
+    const std::array fields{*field};
+    const auto first = create_partial_type_aggregate_hypothesis_record(
+        TypeAggregateCreationInput{root, fields, scope, TypeAggregateCompleteness::partial, std::nullopt, {},
+                                  ConditionContextRef{"callsite:first"}});
+    const auto second = create_partial_type_aggregate_hypothesis_record(
+        TypeAggregateCreationInput{root, fields, scope, TypeAggregateCompleteness::partial, std::nullopt, {},
+                                  ConditionContextRef{"callsite:second"}});
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_NE(first->id, second->id);
+    const auto decoded = decode_type_aggregate_hypothesis_payload(first->identity.payload_key);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->applicability_context, ConditionContextRef{"callsite:first"});
+
+    TypeAggregateHypothesisPayload invalid_complete;
+    invalid_complete.completeness = TypeAggregateCompleteness::complete_enumeration;
+    invalid_complete.field_hypothesis_ids = {field->id};
+    invalid_complete.enumeration_fingerprint =
+        "struct-fields-enumeration-sha256-v1-" + std::string(64U, 'c');
+    invalid_complete.applicability_context = ConditionContextRef{"callsite:first"};
+    EXPECT_FALSE(encode_type_aggregate_hypothesis_payload(invalid_complete));
 }
 
 /// Verifies independent field-support routes remain separate from the aggregate's stable exact field-set identity.
@@ -148,8 +178,8 @@ TEST(TypeAggregate, CompleteMembershipFingerprintChangesIdentityWithoutChangingP
     EXPECT_NE(first_recipe->recipe_key.find(first_fingerprint), std::string::npos);
 }
 
-/// Verifies overlapping, guarded, context-specific, and differently scoped fields remain separate alternatives.
-TEST(TypeAggregate, RejectsOverlappingOrNonunconditionalMembers) {
+/// Verifies partial layouts retain exact applicability while full layouts and approximate guards remain fail-closed.
+TEST(TypeAggregate, PartialLayoutPreservesExactGuardsAndRejectsUnsafeApplicability) {
     const SubjectRef root{"type-root:fixture-layout"};
     const ScopeRef scope{"resource:fixture-layout"};
     const auto first = make_aggregate_field(root, 0x08U, 4U, scope);
@@ -165,7 +195,11 @@ TEST(TypeAggregate, RejectsOverlappingOrNonunconditionalMembers) {
         scope);
     ASSERT_TRUE(contextual);
     const std::array contextual_fields{*contextual};
-    EXPECT_FALSE(create_partial_type_aggregate_hypothesis_record({root, contextual_fields, scope}));
+    const auto contextual_aggregate = create_partial_type_aggregate_hypothesis_record({root, contextual_fields, scope});
+    ASSERT_TRUE(contextual_aggregate) << (contextual_aggregate ? "" : contextual_aggregate.error().message);
+    EXPECT_TRUE(create_type_aggregate_support_derivation({*contextual_aggregate, contextual_fields, {}}));
+    EXPECT_FALSE(create_complete_type_aggregate_hypothesis_record(
+        {root, contextual_fields, scope}, "struct-fields-enumeration-sha256-v1-" + std::string(64U, 'b')));
 
     const auto guarded = create_struct_field_hypothesis_record(
         StructFieldHypothesisPayload{root, 0x28U, 4U, std::nullopt, ConditionExpressionId{"guard:layout"},
@@ -173,10 +207,29 @@ TEST(TypeAggregate, RejectsOverlappingOrNonunconditionalMembers) {
         scope);
     ASSERT_TRUE(guarded);
     const std::array guarded_fields{*guarded};
-    EXPECT_FALSE(create_partial_type_aggregate_hypothesis_record({root, guarded_fields, scope}));
+    const auto guarded_aggregate = create_partial_type_aggregate_hypothesis_record({root, guarded_fields, scope});
+    ASSERT_TRUE(guarded_aggregate) << (guarded_aggregate ? "" : guarded_aggregate.error().message);
+    const auto guarded_payload = decode_type_aggregate_hypothesis_payload(guarded_aggregate->identity.payload_key);
+    ASSERT_TRUE(guarded_payload);
+    ASSERT_EQ(guarded_payload->field_hypothesis_ids.size(), 1U);
+    const auto retained_guard = decode_struct_field_hypothesis_payload(guarded->identity.payload_key);
+    ASSERT_TRUE(retained_guard);
+    EXPECT_EQ(retained_guard->guard_expression, ConditionExpressionId{"guard:layout"});
+    EXPECT_EQ(retained_guard->condition_context, ConditionContextRef{"caller-context:two"});
+    EXPECT_TRUE(create_type_aggregate_support_derivation({*guarded_aggregate, guarded_fields, {}}));
     EXPECT_FALSE(create_complete_type_aggregate_hypothesis_record(
         {root, guarded_fields, scope}, "struct-fields-enumeration-sha256-v1-" + std::string(64U, 'c')))
         << "A valid token cannot turn a guarded field interpretation into an unconditional complete member.";
+
+    const auto widened_guard = create_struct_field_hypothesis_record(
+        StructFieldHypothesisPayload{root, 0x2cU, 4U, std::nullopt, ConditionExpressionId{"guard:widened"},
+                                     GuardPrecision::necessary_overapproximation,
+                                     ConditionContextRef{"caller-context:two"}},
+        scope);
+    ASSERT_TRUE(widened_guard);
+    const std::array widened_guard_fields{*widened_guard};
+    EXPECT_FALSE(create_partial_type_aggregate_hypothesis_record({root, widened_guard_fields, scope}))
+        << "A widened path condition cannot be presented as an exact conditional member.";
 
     const SubjectRef other_root{"type-root:another-layout"};
     const auto other_subject = make_aggregate_field(other_root, 0x30U, 4U, scope);
@@ -412,6 +465,55 @@ TEST(TypeAggregate, SameTypeRouteRequiresExactUnconditionalPointeeConnectivity) 
     ASSERT_TRUE(disconnected);
     const std::array disconnected_route{*disconnected};
     EXPECT_FALSE(create_type_aggregate_support_derivation({*aggregate, fields, disconnected_route}));
+}
+
+/// Verifies composed callsite routes preserve order, match their starting context, and reject path splicing.
+TEST(TypeAggregate, ContextualSameTypeRouteRequiresOrderedCallerPath) {
+    const SubjectRef root{"type-root:context-route"};
+    const SubjectRef middle{"type-middle:context-route"};
+    const SubjectRef leaf{"type-leaf:context-route"};
+    const ScopeRef scope{"resource:context-route"};
+    const ConditionContextRef first_context{"callsite:root-to-middle"};
+    const ConditionContextRef second_context{"callsite:middle-to-leaf"};
+    const auto conclusion = create_same_type_hypothesis_record(
+        SameTypeHypothesisPayload{TypeOccurrenceRef{root, TypeInterpretationLevel::pointee},
+                                  TypeOccurrenceRef{leaf, TypeInterpretationLevel::pointee}, std::nullopt,
+                                  GuardPrecision::exact, first_context},
+        scope);
+    const auto first = create_same_type_hypothesis_record(
+        SameTypeHypothesisPayload{TypeOccurrenceRef{root, TypeInterpretationLevel::pointee},
+                                  TypeOccurrenceRef{middle, TypeInterpretationLevel::pointee}, std::nullopt,
+                                  GuardPrecision::exact, first_context},
+        scope);
+    const auto second = create_same_type_hypothesis_record(
+        SameTypeHypothesisPayload{TypeOccurrenceRef{middle, TypeInterpretationLevel::pointee},
+                                  TypeOccurrenceRef{leaf, TypeInterpretationLevel::pointee}, std::nullopt,
+                                  GuardPrecision::exact, second_context},
+        scope);
+    ASSERT_TRUE(conclusion);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    const std::array ordered_route{*first, *second};
+    const auto valid = create_type_aggregate_same_type_route_derivation({*conclusion, ordered_route});
+    ASSERT_TRUE(valid) << (valid ? "" : valid.error().message);
+    EXPECT_NE(valid->recipe_key.find(":ordered-v1:"), std::string::npos);
+
+    const std::array reversed_route{*second, *first};
+    EXPECT_FALSE(create_type_aggregate_same_type_route_derivation({*conclusion, reversed_route}));
+    const auto replayed = create_type_aggregate_same_type_route_derivation(
+        TypeAggregateSameTypeRouteInput{*conclusion, reversed_route, valid->recipe_key});
+    ASSERT_TRUE(replayed) << (replayed ? "" : replayed.error().message);
+    EXPECT_EQ(replayed->id, valid->id)
+        << "Persisted ordered-path identity must recover traversal even though AND premises are stored sorted";
+
+    const auto wrong_start = create_same_type_hypothesis_record(
+        SameTypeHypothesisPayload{TypeOccurrenceRef{root, TypeInterpretationLevel::pointee},
+                                  TypeOccurrenceRef{middle, TypeInterpretationLevel::pointee}, std::nullopt,
+                                  GuardPrecision::exact, ConditionContextRef{"callsite:other-root"}},
+        scope);
+    ASSERT_TRUE(wrong_start);
+    const std::array mismatched_route{*wrong_start, *second};
+    EXPECT_FALSE(create_type_aggregate_same_type_route_derivation({*conclusion, mismatched_route}));
 }
 
 } // namespace recode::core::tests

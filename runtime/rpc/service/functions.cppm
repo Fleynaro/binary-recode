@@ -2736,6 +2736,15 @@ public:
             if (completeness != "partial" && completeness != "complete")
                 throw RpcError{-32602, "completeness must be partial or complete"};
 
+            core::ConditionContextRef applicability_context;
+            if (const auto* encoded_context = params.find("conditionContext"); encoded_context != nullptr) {
+                if (!encoded_context->is_string() || encoded_context->string().size() > 4096U)
+                    throw RpcError{-32602, "conditionContext must be a string containing at most 4096 bytes"};
+                applicability_context = core::ConditionContextRef{encoded_context->string()};
+            }
+            if (completeness == "complete" && !applicability_context.empty())
+                throw RpcError{-32602, "conditionContext is supported only for partial aggregates"};
+
             std::vector<core::HypothesisId> selected_field_ids;
             bool has_explicit_field_selection{};
             if (const auto* encoded_selection = params.find("fieldHypothesisIds"); encoded_selection != nullptr) {
@@ -2802,12 +2811,14 @@ public:
                           core::SubjectRef{root_subject}, core::ScopeRef{scope}, expected, explicit_union_member_groups)
                     : context_.facade->derive_and_publish_partial_struct_aggregate(
                           core::SubjectRef{root_subject}, core::ScopeRef{scope}, expected, selected_field_ids,
-                          explicit_union_member_groups);
+                          explicit_union_member_groups, applicability_context);
             if (!publication)
                 throw_project_error(publication.error());
             span.attribute("recode.hypothesis.aggregate.field_count",
                            static_cast<std::int64_t>(publication->field_count));
             span.attribute("recode.hypothesis.aggregate.completeness", completeness);
+            span.attribute("recode.hypothesis.aggregate.applicability_context_present",
+                           !applicability_context.empty());
             span.attribute("recode.hypothesis.aggregate.explicit_field_selection", !selected_field_ids.empty());
             span.attribute("recode.hypothesis.aggregate.selected_field_count",
                            static_cast<std::int64_t>(selected_field_ids.size()));

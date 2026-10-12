@@ -2189,6 +2189,7 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
         {"completeness", "partial"},
         {"expectedRevision", second_nomination.at("revision").integer()},
         {"fieldHypothesisIds", JsonValue::Array{JsonValue{merged_counter->at("hypothesisId").string()}}},
+        {"conditionContext", "rpc:test-call-context"},
     });
     const auto selected_partial = field_service.handle("hypothesis/aggregate/build", selected_partial_params);
     EXPECT_EQ(selected_partial.at("fieldCount").integer(), 1);
@@ -2196,6 +2197,19 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFi
     EXPECT_EQ(selected_partial.at("unionGroupCount").integer(), 0);
     EXPECT_FALSE(selected_partial.at("alreadyApplied").boolean());
     EXPECT_GT(selected_partial.at("revision").integer(), second_nomination.at("revision").integer());
+
+    // A complete context-free enumeration cannot be mislabeled as one caller's context-specific layout.
+    expect_rpc_error(
+        [&] {
+            return field_service.handle(
+                "hypothesis/aggregate/build",
+                object({{"rootSubject", nominated_subject->value()},
+                        {"scope", field_row->at("scope").string()},
+                        {"completeness", "complete"},
+                        {"expectedRevision", selected_partial.at("revision").integer()},
+                        {"conditionContext", "rpc:test-call-context"}}));
+        },
+        -32602, "conditionContext is supported only for partial aggregates");
 
     // Empty partial selections are rejected before field enumeration or publication.
     expect_rpc_error(

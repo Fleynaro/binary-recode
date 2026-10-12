@@ -135,6 +135,7 @@ public:
     /// @param selected_field_ids Optional exact alternative chosen from the revision-pinned field query; an empty
     /// span retains the default all-supported-fields behavior.
     /// @param explicit_union_member_groups Exact selected overlaps explicitly proposed as union alternatives.
+    /// @param applicability_context Exact starting context for partial SameType route composition.
     /// @return Aggregate identity, member count, stable proof alternatives, query fingerprint, and publication
     /// revision.
     /// @errors Rejects selected IDs that are stale, unsafe, duplicated, unsupported, or overlapping outside one
@@ -143,9 +144,11 @@ public:
         const core::SubjectRef& root, const core::ScopeRef& scope,
         std::optional<core::Revision> expected = std::nullopt,
         std::span<const core::HypothesisId> selected_field_ids = {},
-        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {}) {
+        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {},
+        core::ConditionContextRef applicability_context = {}) {
         return session_->derive_and_publish_partial_struct_aggregate(root, scope, expected, selected_field_ids,
-                                                                     explicit_union_member_groups);
+                                                                     explicit_union_member_groups,
+                                                                     std::move(applicability_context));
     }
 
     /// Publishes a complete-structure candidate tied to the exact bounded enumeration visible at one revision.

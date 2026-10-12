@@ -382,8 +382,8 @@ Result<AbiCallEndpointStructFieldInference> derive_entry_pointer_fixture_fields(
                                                body_record.identity.scope, 100U);
 }
 
-/// Builds a retained graph where the first raw entry-slot observation precedes a direct High field access.
-/// @return Exact body and graph records for testing later direct uses of one complete pointer input.
+/// Builds a retained graph where the first raw entry-slot observation precedes a scaled High P-Code field write.
+/// @return Exact body and graph records for testing constant PTRADD normalization through field inference.
 Result<std::tuple<HypothesisRecord, FunctionBodyHypothesisPayload, FunctionGraphHypothesisRecords>>
 make_later_direct_entry_field_fixture() {
     constexpr std::uint64_t entry_address = 0x2000U;
@@ -403,16 +403,17 @@ make_later_direct_entry_field_fixture() {
         DecompilationHighControlFlowBlock{0U, "ram", entry_address});
     decompilation.varnode_provenance = {
         {0U, "register", 8U, 8U, std::nullopt, "param_1", {}},
-        {1U, "const", 0x10U, 8U, std::nullopt, {}, {}},
-        {2U, "unique", 0x80U, 8U, 10U, "field_address", {}},
-        {3U, "const", 1U, 4U, std::nullopt, {}, {}},
-        {4U, "unique", 0x88U, 4U, 11U, "field_value", {}},
+        {1U, "const", 2U, 8U, std::nullopt, {}, {}},
+        {2U, "const", 8U, 8U, std::nullopt, {}, {}},
+        {3U, "unique", 0x80U, 8U, 10U, "field_address", {}},
+        {4U, "const", 1U, 4U, std::nullopt, {}, {}},
+        {5U, "const", 0x12345678U, 8U, std::nullopt, {}, {}},
     };
     decompilation.pcode_provenance = {
-        {10U, "INT_ADD", std::to_underlying(PcodeOpcode::int_add), "ram", entry_address + 1U, 2U, {0U, 1U}, {},
-         0U, {}, std::nullopt},
-        {11U, "LOAD", std::to_underlying(PcodeOpcode::load), "ram", entry_address + 2U, 4U, {3U, 2U}, {},
-         0U, {}, "ram"},
+        {10U, "PTRADD", std::to_underlying(PcodeOpcode::ptradd), "ram", entry_address + 1U, 3U, {0U, 1U, 2U},
+         {}, 0U, {}, std::nullopt},
+        {11U, "STORE", std::to_underlying(PcodeOpcode::store), "ram", entry_address + 2U, std::nullopt, {4U, 3U, 5U},
+         {}, 0U, {}, "ram"},
     };
     decompilation.instruction_provenance = {
         {"ram", entry_address + 1U, 1U, {10U}, {}},
@@ -438,12 +439,14 @@ make_later_direct_entry_field_fixture() {
                  {StorageLocation{"register", 8U, 8U}}}}));
     decompilation.raw_instructions.push_back(make_instruction(
         entry_address + 1U,
-        {PcodeOp{PcodeOpcode::int_add, StorageLocation{"unique", 0x80U, 8U},
-                 {StorageLocation{"register", 8U, 8U}, StorageLocation{"const", 0x10U, 8U}}}}));
+        {PcodeOp{PcodeOpcode::ptradd, StorageLocation{"unique", 0x80U, 8U},
+                 {StorageLocation{"register", 8U, 8U}, StorageLocation{"const", 2U, 8U},
+                  StorageLocation{"const", 8U, 8U}}}}));
     decompilation.raw_instructions.push_back(make_instruction(
         entry_address + 2U,
-        {PcodeOp{PcodeOpcode::load, StorageLocation{"unique", 0x88U, 4U},
-                 {StorageLocation{"const", 1U, 4U}, StorageLocation{"unique", 0x80U, 8U}},
+        {PcodeOp{PcodeOpcode::store, std::nullopt,
+                 {StorageLocation{"const", 1U, 4U}, StorageLocation{"unique", 0x80U, 8U},
+                  StorageLocation{"const", 0x12345678U, 8U}},
                  AddressSpaceId{"ram"}}}));
 
     const std::array register_spaces{make_abi_test_space("register", 1U, AddressSpaceKind::reg)};
@@ -3482,7 +3485,7 @@ TEST(AbiCallEndpointStructField, RecoversEntryPointerFieldOnlyWithPreservedCopyP
     expect_no_field(true, true, true, "the target register is overwritten before the load");
 }
 
-/// Verifies a later direct High use remains tied to the exact entry slot when raw ABI sampling happened earlier.
+/// Verifies a constant-scaled PTRADD store remains a fixed field after raw ABI sampling of its entry pointer.
 TEST(AbiCallEndpointStructField, RecoversDirectEntryFieldAfterEarlierSlotObservation) {
     const auto fixture = make_later_direct_entry_field_fixture();
     ASSERT_TRUE(fixture) << (fixture ? "" : fixture.error().message);
@@ -3515,7 +3518,7 @@ TEST(AbiCallEndpointStructField, RecoversDirectEntryFieldAfterEarlierSlotObserva
     ASSERT_FALSE(inference->budget_exceeded);
     const auto field = std::ranges::find_if(inference->candidates, [](const auto& candidate) {
         const auto payload = decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
-        return payload && payload->byte_offset == 0x10U && payload->storage_width_bytes == 4U;
+        return payload && payload->byte_offset == 0x10U && payload->storage_width_bytes == 8U;
     });
     std::ostringstream evidence_summary;
     evidence_summary << "slot storage=" << entry_slot->slot_storage.space.name() << ':' << entry_slot->slot_storage.offset

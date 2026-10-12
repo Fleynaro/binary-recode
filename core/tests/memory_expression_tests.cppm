@@ -281,6 +281,62 @@ TEST(MemoryExpression, UsesNumericPcodeIdentityForNativeCastAndArithmeticSpellin
               MemoryExpressionAtomKind::residual);
 }
 
+/// Verifies High P-Code PTRADD and PTRSUB normalize by their numeric pointer semantics, not their rendered shape.
+TEST(MemoryExpression, ExpandsScaledPointerArithmeticAndKeepsVariableIndexesAffine) {
+    MemoryExpressionGraphInput graph;
+    graph.graph_scope = "dfg.pointer-arithmetic-field.fixture";
+    // Native High P-Code may carry a 32-bit index and element size alongside a 64-bit pointer result.
+    graph.values = {{0U, "const", 1U, 4U},       {1U, "register", 8U, 8U}, {2U, "const", 2U, 4U},
+                    {3U, "const", 8U, 4U},       {4U, "unique", 0U, 8U},   {5U, "unique", 0U, 4U},
+                    {6U, "register", 0x18U, 4U}, {7U, "unique", 0U, 8U},   {8U, "unique", 0U, 4U},
+                    {9U, "const", 0x20U, 4U},     {10U, "unique", 0U, 8U},  {11U, "unique", 0U, 4U}};
+    graph.operations = {
+        {10U, "PTRADD", "ram", 0x4000U, 4U, {1U, 2U, 3U}, std::nullopt,
+         std::to_underlying(PcodeOpcode::ptradd)},
+        {11U, "LOAD", "ram", 0x4001U, 5U, {0U, 4U}, AddressSpaceId{"ram"},
+         std::to_underlying(PcodeOpcode::load)},
+        {12U, "PTRADD", "ram", 0x4002U, 7U, {1U, 6U, 3U}, std::nullopt,
+         std::to_underlying(PcodeOpcode::ptradd)},
+        {13U, "LOAD", "ram", 0x4003U, 8U, {0U, 7U}, AddressSpaceId{"ram"},
+         std::to_underlying(PcodeOpcode::load)},
+        {14U, "PTRSUB", "ram", 0x4004U, 10U, {4U, 9U}, std::nullopt,
+         std::to_underlying(PcodeOpcode::ptrsub)},
+        {15U, "LOAD", "ram", 0x4005U, 11U, {0U, 10U}, AddressSpaceId{"ram"},
+         std::to_underlying(PcodeOpcode::load)},
+    };
+
+    const auto accesses = derive_memory_access_observations(graph);
+    ASSERT_TRUE(accesses) << (accesses ? "" : accesses.error().message);
+    ASSERT_EQ(accesses->size(), 3U);
+    const auto* fixed_scaled = find_access(*accesses, 11U);
+    const auto* variable_scaled = find_access(*accesses, 13U);
+    const auto* subfield = find_access(*accesses, 15U);
+    ASSERT_NE(fixed_scaled, nullptr);
+    ASSERT_NE(variable_scaled, nullptr);
+    ASSERT_NE(subfield, nullptr);
+    ASSERT_TRUE(fixed_scaled->address_expression);
+    EXPECT_EQ(fixed_scaled->address_expression->displacement_bits, 0x10U);
+    ASSERT_EQ(fixed_scaled->address_expression->terms.size(), 1U);
+    EXPECT_EQ(fixed_scaled->address_expression->terms.front().value_id, 1U);
+    EXPECT_EQ(fixed_scaled->address_expression->terms.front().coefficient, 1U);
+
+    // A variable PTRADD index stays visible with its scale so array analysis can consider it without forcing a field.
+    ASSERT_TRUE(variable_scaled->address_expression);
+    EXPECT_EQ(variable_scaled->address_expression->displacement_bits, 0U);
+    ASSERT_EQ(variable_scaled->address_expression->terms.size(), 2U);
+    const auto scaled_index = std::ranges::find(variable_scaled->address_expression->terms, 6U,
+                                                &MemoryExpressionTerm::value_id);
+    ASSERT_NE(scaled_index, variable_scaled->address_expression->terms.end());
+    EXPECT_EQ(scaled_index->coefficient, 8U);
+    EXPECT_EQ(scaled_index->atom_kind, MemoryExpressionAtomKind::value);
+
+    // PTRSUB is Ghidra's pointer-to-subfield operation, whose exact transfer adds its byte offset.
+    ASSERT_TRUE(subfield->address_expression);
+    EXPECT_EQ(subfield->address_expression->displacement_bits, 0x30U);
+    ASSERT_EQ(subfield->address_expression->terms.size(), 1U);
+    EXPECT_EQ(subfield->address_expression->terms.front().value_id, 1U);
+}
+
 /// Verifies negative displacement and wraparound remain bit-vector facts at their original address width.
 TEST(MemoryExpression, PreservesNegativeDisplacementAndAddressWraparound) {
     MemoryExpressionGraphInput graph;

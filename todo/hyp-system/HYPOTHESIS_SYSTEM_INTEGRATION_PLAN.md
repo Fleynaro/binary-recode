@@ -2462,3 +2462,37 @@ and [LAYOUT-01/02 in the test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER
 Open F05 work still includes deriving the aggregate from native multi-caller
 call evidence, incremental membership refresh, and bounded large-component
 behavior. Other layout selection and broader producer/UI gates also remain.
+
+## Native constructor aggregate through scaled High Pcode (2026-10-12 UTC)
+
+The no-PDB constructor pair at `0x140001FA0` and `0x140001EB0` now exercises
+the project aggregation path end to end. The High `CALL` contains only its
+target operand, so caller-side SameType inference uses the exact complete raw
+Microsoft x64 call-boundary slot, maps it to one unique unchanged formal SSA
+value, and requires that value to be an independent memory-address base in the
+caller DFG. This closes the prior gap where caller parameters without a
+same-instruction High operand row could not reach their call-boundary subject.
+The recipe version advanced to v2 to distinguish the strengthened evidence
+contract. Callee field inference consumes normalized memory accesses, so the
+helper's `PTRADD(param_1, 1, 8)` and `PTRADD(param_1, 2, 8)` produce fields at
+`+0x8`/4 and `+0x10`/8. The outer constructor contributes `+0x0`/8 and
+`+0x18`/4. One explicit partial aggregate is published from the caller's
+stable ABI subject with both exact SameType route edges retained.
+
+Exact guarded field hypotheses remain conditional members in partial layouts.
+The project regression verifies the exact `tag-equals-two` condition ID,
+precision, and DFG context survive publication; complete layout creation still
+rejects conditional members. The C-style preview shows member guards and
+contexts. This preserves guard evidence but does not yet infer whether
+different discriminator predicates are mutually exclusive, model default
+routes, or publish a complete discriminated variant. LAYOUT-05/06 and F05
+multi-caller aggregate refresh remain open.
+
+Focused validation passed: the selected five-case project filter (one CTest
+entry, 26.67 seconds), the selected eight-case core filter (one CTest entry,
+0.08 seconds), the aggregate RPC integration (three CTest entries, 5.39
+seconds), 18/18 focused Webview viewer tests, and Webview typecheck. See
+[INC-49](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-49-native-constructor-aggregation-through-scaled-high-pcode-and-omitted-call-arguments),
+[progress checkpoint 82](HYPOTHESIS_SYSTEM_PROGRESS_REPORT.md#82-native-constructor-aggregate-through-scaled-high-pcode-2026-10-12),
+the [project integration test](../../runtime/project/tests/project_tests.cppm),
+and [`tasks/2026-10-12_02-41-40_hypothesis-system-integration.md`](../../tasks/2026-10-12_02-41-40_hypothesis-system-integration.md).

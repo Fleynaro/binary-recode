@@ -1563,3 +1563,44 @@ in the test plan](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-47-public-pinned-common-str
 the [integration plan](HYPOTHESIS_SYSTEM_INTEGRATION_PLAN.md), the
 [test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md), and the
 [execution report](../../tasks/2026-10-09_01-21-52_hypothesis-system-integration.md).
+
+## 82. Native constructor aggregate through scaled High Pcode (2026-10-12)
+
+The user-supplied `test_analyzers_integration.exe` was analyzed without PDB
+symbols. Its SHA-256 matches the checked-in no-PDB test fixture. The new
+`ProjectRuntimeTest.NativeConstructorsAggregateScaledFieldsWithoutPdb` copies
+only those PE bytes into an isolated project, analyzes the constructor pair at
+`0x140001FA0` and `0x140001EB0`, and verifies the High `CALL` has no argument
+inputs. A complete Microsoft x64 raw call-boundary slot now connects the
+unchanged caller formal to the endpoint through exact caller-side SameType;
+the helper pointer-use evidence supplies the second SameType edge. `PTRADD`
+normalization yields width-four `+0x8` and width-eight `+0x10` fields, which
+compose with the caller's `+0x0` and `+0x18` fields into one explicit partial
+aggregate on the caller root. The payload and currentness query retain all four
+selected field propositions and the ordered route proof.
+
+The caller-side recipe advanced to `abi-call-endpoint-caller-pointee-preservation.v2`.
+Raw-boundary derivation maps the complete entry-backed register slot to one
+unique unchanged High SSA value and requires an independent unscaled address
+use; ambiguous values remain inconclusive. A project regression additionally
+checks an exact `tag-equals-two` guard, its exact precision and DFG context
+survive partial aggregate publication. Complete candidates continue to reject
+conditional fields. This preserves guard facts but does not implement
+discriminator disjointness, default routes, or complete conditional variants;
+LAYOUT-05/06 remain open.
+
+Focused validation passed: the five-case constructor/F05/F10/guard/aggregate
+project filter (one CTest entry, 26.67 seconds), eight core DFG/aggregate/ABI
+cases (one CTest entry, 0.08 seconds), the selected aggregate RPC integration
+(three CTest entries, 5.39 seconds), 18/18 Hypothesis List Webview tests, and
+Webview typecheck. One earlier project build failed because diagnostic test
+code passed a `FunctionBodyCandidate` where its payload was required; the
+argument was corrected. Two no-PDB integration runs then exposed the genuine
+missing caller-side SameType path and guided the v2 fix. Initial broad project
+and RPC builds spent approximately 160 and 127 seconds compiling dependency
+graphs. One RPC generator pass printed two nonfatal CMake module-location
+disagreements for unrelated analyzer IFC modules, but completed and all three
+selected CTest entries passed. The full F00-F28 matrix, full-project suite,
+multi-caller aggregate refresh, and general guarded variant inference remain
+open. See [INC-49](HYPOTHESIS_SYSTEM_TEST_PLAN.md#inc-49-native-constructor-aggregation-through-scaled-high-pcode-and-omitted-call-arguments)
+and the [task execution report](../../tasks/2026-10-12_02-41-40_hypothesis-system-integration.md).

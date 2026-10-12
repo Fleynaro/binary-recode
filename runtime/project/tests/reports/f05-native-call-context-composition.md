@@ -8,6 +8,9 @@
 | Retained context sequence | root-to-middle x 2; middle-to-leaf x 2 |
 | Leaf field | `+0x40`, width 4, type unknown |
 | Composition query exposes leaf field | yes |
+| Context-scoped aggregate has exact leaf field | yes |
+| Aggregate currentness replays call-context composition | yes |
+| Aggregate SameType route preserves ordered relation edges | yes |
 | Second caller reaches same leaf field through its own context | yes |
 | Cross-caller starting-context substitution | rejected |
 | Strict exact-context query exposes leaf field | no |

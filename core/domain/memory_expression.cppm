@@ -420,6 +420,31 @@ derive_memory_access_observations(std::string_view graph_scope, const Values& va
                 return std::nullopt;
             return expression;
         };
+        /// Converts a possibly narrow pointer offset operand without losing its P-Code bit-vector boundary.
+        /// @param ordinal Input position of the integer offset, index, or element-size operand.
+        /// @return The operand widened to the result pointer width, or no value when its width or definition is unsafe.
+        const auto pointer_offset_operand = [&](std::size_t ordinal) -> std::optional<AffineValue> {
+            if (ordinal >= operation.input_values.size())
+                return std::nullopt;
+            const auto input = values_by_id.find(operation.input_values[ordinal]);
+            if (input == values_by_id.end() || input->second->width_bytes == 0U ||
+                input->second->width_bytes > value.width_bytes)
+                return std::nullopt;
+            auto expression = expression_for_value(input->first, depth + 1U);
+            if (!expression || expression->cyclic)
+                return std::nullopt;
+            if (expression->width_bytes == value.width_bytes)
+                return expression;
+
+            // Preserve the narrow SSA result as one unsigned input atom; expanding its definitions could discard
+            // truncation that PTRADD/PTRSUB apply before widening the operand into the output pointer width.
+            if (!expression->terms.empty())
+                return AffineValue{value.width_bytes, 0U,
+                                   {{input->first, 1U, MemoryExpressionAtomKind::value}}};
+            expression->width_bytes = value.width_bytes;
+            expression->displacement &= width_mask(value.width_bytes);
+            return expression;
+        };
         // Same-width COPY and CAST preserve every bit; numeric identity keeps the printer's `(cast)` spelling safe.
         const bool exact_copy = operation_is_opcode(operation, PcodeOpcode::copy, "COPY");
         const bool exact_cast =
@@ -453,6 +478,31 @@ derive_memory_access_observations(std::string_view graph_scope, const Values& va
                     if (auto scaled = combine(AffineValue{value.width_bytes, 0U, {}}, *left, right->displacement))
                         return finish(std::move(*scaled));
                 }
+            }
+            return residual();
+        }
+        if (operation_is_opcode(operation, PcodeOpcode::ptradd, "PTRADD") &&
+            operation.input_values.size() == 3U) {
+            auto base = operand(0U);
+            auto index = pointer_offset_operand(1U);
+            auto element_size = pointer_offset_operand(2U);
+            // High P-Code keeps scaled pointer arithmetic as one ternary operation. A constant element size is an
+            // exact affine coefficient, so constant indexes collapse to byte offsets while variable indexes remain
+            // scaled terms that the array-candidate pass can inspect separately.
+            if (base && index && element_size && element_size->terms.empty()) {
+                if (auto combined = combine(*base, *index, element_size->displacement))
+                    return finish(std::move(*combined));
+            }
+            return residual();
+        }
+        if (operation_is_opcode(operation, PcodeOpcode::ptrsub, "PTRSUB") &&
+            operation.input_values.size() == 2U) {
+            auto base = operand(0U);
+            auto byte_offset = pointer_offset_operand(1U);
+            // Ghidra defines PTRSUB as forming the address of a subfield; its numeric transfer is base plus offset.
+            if (base && byte_offset) {
+                if (auto combined = combine(*base, *byte_offset, 1U))
+                    return finish(std::move(*combined));
             }
             return residual();
         }
