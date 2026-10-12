@@ -12,7 +12,7 @@ Register aliases below are report-only names assigned by each synthetic fixture 
 
 | Function | Effect profile | Convention established | Partial-register rules |
 |---|---|---|---|
-| partial_register_feedback | fixture_explicit_preserving_register_slices | no | accumulator[2..6] -> accumulator (preserve other bits); accumulator[1..3] -> accumulator (preserve other bits) |
+| partial_register_feedback | fixture_explicit_preserving_register_slices | no | accumulator bytes 2 through 5 -> accumulator (preserve other bits); accumulator bytes 1 through 2 -> accumulator (preserve other bits) |
 
 ## Function inventory
 
@@ -75,9 +75,9 @@ uint64_t partial_register_feedback(uint64_t initial_accumulator, uint32_t initia
 | ram:0x8406 | 0 | INT_AND | mask | count, const:0x1:4 |
 | ram:0x8407 | 0 | INT_NOTEQUAL | condition | mask, const:0x0:4 |
 | ram:0x8408 | 0 | CBRANCH | — | const:0x840b:8, condition |
-| ram:0x8409 | 0 | COPY | accumulator[2..6] | replacement |
+| ram:0x8409 | 0 | COPY | accumulator bytes 2 through 5 | replacement |
 | ram:0x840a | 0 | BRANCH | — | const:0x840c:8 |
-| ram:0x840b | 0 | COPY | accumulator[1..3] | accumulator[0..2] |
+| ram:0x840b | 0 | COPY | accumulator bytes 1 through 2 | accumulator bytes 0 through 1 |
 | ram:0x840c | 0 | INT_RIGHT | mask | accumulator, const:0x1:4 |
 | ram:0x840d | 0 | INT_XOR | accumulator | mask, snapshot |
 | ram:0x840e | 0 | INT_SUB | count | count, const:0x1:4 |
@@ -131,8 +131,8 @@ F0_V3["V3 SSA output\ncondition"]
 F0_V4["V4 SSA output\nsnapshot"]
 F0_V5["V5 SSA output\nmask"]
 F0_V6["V6 SSA output\ncondition"]
-F0_V7["V7 SSA output\naccumulator[2..6]"]
-F0_V8["V8 SSA output\naccumulator[1..3]"]
+F0_V7["V7 SSA output\naccumulator bytes 2 through 5"]
+F0_V8["V8 SSA output\naccumulator bytes 1 through 2"]
 F0_V9["V9 SSA output\nmask"]
 F0_V10["V10 SSA output\naccumulator"]
 F0_V11["V11 SSA output\ncount"]
@@ -153,11 +153,11 @@ F0_V25["V25 PHI\nreplacement"]
 F0_V26["V26 PHI\nreplacement"]
 F0_V27["V27 PHI\nreplacement"]
 F0_V28["V28 constant\nconst:0x840c:8\n0x840c"]
-F0_V29["V29 PHI\naccumulator[0..2]"]
-F0_V30["V30 local entry\naccumulator[0..2]"]
-F0_V31["V31 PHI\naccumulator[0..2]"]
-F0_V32["V32 PHI\naccumulator[0..2]"]
-F0_V33["V33 PHI\naccumulator[0..2]"]
+F0_V29["V29 PHI\naccumulator bytes 0 through 1"]
+F0_V30["V30 local entry\naccumulator bytes 0 through 1"]
+F0_V31["V31 PHI\naccumulator bytes 0 through 1"]
+F0_V32["V32 PHI\naccumulator bytes 0 through 1"]
+F0_V33["V33 PHI\naccumulator bytes 0 through 1"]
 F0_V34["V34 PHI\naccumulator"]
 F0_V35["V35 register composition\naccumulator"]
 F0_V36["V36 register composition\naccumulator"]
@@ -243,9 +243,9 @@ F0_V4 -->|phi e8 slot 1| F0_V37
 F0_V17 -->|phi e7 slot 0| F0_V38
 F0_V17 -->|phi e8 slot 1| F0_V38
 F0_V20 -->|preserved prior bits| F0_V35
-F0_V7 -->|written accumulator[2..6]| F0_V35
+F0_V7 -->|written accumulator bytes 2 through 5| F0_V35
 F0_V20 -->|preserved prior bits| F0_V36
-F0_V8 -->|written accumulator[1..3]| F0_V36
+F0_V8 -->|written accumulator bytes 1 through 2| F0_V36
 ```
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
@@ -280,8 +280,8 @@ F0_V8 -->|written accumulator[1..3]| F0_V36
 | V4 | SSA output | snapshot | O6 | — |  | yes |
 | V5 | SSA output | mask | O7 | — |  | yes |
 | V6 | SSA output | condition | O8 | — |  | yes |
-| V7 | SSA output | accumulator[2..6] | O10 | — |  | yes |
-| V8 | SSA output | accumulator[1..3] | O12 | — |  | yes |
+| V7 | SSA output | accumulator bytes 2 through 5 | O10 | — |  | yes |
+| V8 | SSA output | accumulator bytes 1 through 2 | O12 | — |  | yes |
 | V9 | SSA output | mask | O13 | — |  | yes |
 | V10 | SSA output | accumulator | O14 | — |  | yes |
 | V11 | SSA output | count | O15 | — |  | yes |
@@ -302,14 +302,14 @@ F0_V8 -->|written accumulator[1..3]| F0_V36
 | V26 | PHI | replacement | — | — |  | yes |
 | V27 | PHI | replacement | — | — |  | yes |
 | V28 | constant | const:0x840c:8 | — | 0x840c |  | yes |
-| V29 | PHI | accumulator[0..2] | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
-| V30 | local entry | accumulator[0..2] | — | — |  | yes |
-| V31 | PHI | accumulator[0..2] | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
-| V32 | PHI | accumulator[0..2] | — | — |  | yes |
-| V33 | PHI | accumulator[0..2] | — | — |  | yes |
+| V29 | PHI | accumulator bytes 0 through 1 | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
+| V30 | local entry | accumulator bytes 0 through 1 | — | — |  | yes |
+| V31 | PHI | accumulator bytes 0 through 1 | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
+| V32 | PHI | accumulator bytes 0 through 1 | — | — |  | yes |
+| V33 | PHI | accumulator bytes 0 through 1 | — | — |  | yes |
 | V34 | PHI | accumulator | — | — | V35 via e7[slot 0], V36 via e8[slot 1] | yes |
-| V35 | register composition | accumulator | O10 | — | V20, V7; write accumulator[2..6]; preserve other bits | yes |
-| V36 | register composition | accumulator | O12 | — | V20, V8; write accumulator[1..3]; preserve other bits | yes |
+| V35 | register composition | accumulator | O10 | — | V20, V7; write accumulator bytes 2 through 5; preserve other bits | yes |
+| V36 | register composition | accumulator | O12 | — | V20, V8; write accumulator bytes 1 through 2; preserve other bits | yes |
 | V37 | PHI | snapshot | — | — | V4 via e7[slot 0], V4 via e8[slot 1] | yes |
 | V38 | PHI | count | — | — | V17 via e7[slot 0], V17 via e8[slot 1] | yes |
 | V39 | constant | const:0x0:8 | — | 0x0 |  | yes |
@@ -327,7 +327,7 @@ F0_V8 -->|written accumulator[1..3]| F0_V36
 | mask | O8 | 0 |
 | condition | O9 | 1 |
 | replacement | O10 | 0 |
-| accumulator[0..2] | O12 | 0 |
+| accumulator bytes 0 through 1 | O12 | 0 |
 | accumulator | O13 | 0 |
 | mask | O14 | 0 |
 | snapshot | O14 | 1 |
@@ -339,14 +339,14 @@ F0_V8 -->|written accumulator[1..3]| F0_V36
 |---|---|
 | return_value | proven no |
 | accumulator | may read |
-| accumulator[1..3] | proven no |
-| accumulator[2..6] | proven no |
+| accumulator bytes 1 through 2 | proven no |
+| accumulator bytes 2 through 5 | proven no |
 | count | may read |
 | condition | may read |
 | snapshot | may read |
 | mask | may read |
 | initial_accumulator | must read |
-| accumulator[0..2] | may read |
+| accumulator bytes 0 through 1 | may read |
 | replacement | may read |
 | initial_count | must read |
 
