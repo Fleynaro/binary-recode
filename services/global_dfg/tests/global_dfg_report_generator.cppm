@@ -19,6 +19,8 @@ struct GlobalDfgReportFunction final {
     recode::core::contracts::GlobalDfgFunctionInput input;
     /// Graph built from the exact input above.
     std::shared_ptr<const recode::core::contracts::GlobalDfgLocalGraph> graph;
+    /// Fixture-specific names for exact register byte ranges, including deliberately named subregister slices.
+    std::map<std::string, std::string> register_names;
 };
 
 /// Escapes Markdown table syntax while keeping each row on one physical line.
@@ -70,10 +72,41 @@ struct GlobalDfgReportFunction final {
 
 /// Formats a storage slice using its address space, byte offset, and width.
 /// @param storage Machine storage or constant varnode.
+/// @param register_names Optional fixture aliases keyed by exact register-space byte ranges.
 /// @return Stable human-readable byte-slice identity.
-[[nodiscard]] std::string storage_text(const recode::core::StorageLocation& storage) {
-    return storage.space.name() + ":0x" + std::format("{:x}", storage.offset) + ":" +
-           std::to_string(storage.size);
+[[nodiscard]] std::string storage_text(const recode::core::StorageLocation& storage,
+                                       const std::map<std::string, std::string>& register_names = {}) {
+    const auto identity = storage.space.name() + ":0x" + std::format("{:x}", storage.offset) + ":" +
+                          std::to_string(storage.size);
+    const auto name = register_names.find(identity);
+    return name == register_names.end() ? identity : name->second;
+}
+
+/// Replaces storage identities embedded in service-generated predicate text with fixture aliases.
+/// @param expression Guard text whose numeric storage locations should use the report's declared names.
+/// @param register_names Exact register-range aliases declared by the integration fixture.
+/// @return Guard text with matching hexadecimal or decimal register identities replaced by readable names.
+[[nodiscard]] std::string named_expression(std::string expression,
+                                           const std::map<std::string, std::string>& register_names) {
+    for (const auto& [identity, name] : register_names) {
+        if (!identity.starts_with("register:0x"))
+            continue;
+        const auto separator = identity.find(':', 9U);
+        if (separator == std::string::npos)
+            continue;
+        const auto offset = std::stoull(identity.substr(9U, separator - 9U), nullptr, 16);
+        const auto decimal_identity = "register:" + std::to_string(offset) + identity.substr(separator);
+        const auto replace_all = [&](std::string_view token) {
+            std::size_t position = 0;
+            while ((position = expression.find(token, position)) != std::string::npos) {
+                expression.replace(position, token.size(), name);
+                position += name.size();
+            }
+        };
+        replace_all(identity);
+        replace_all(decimal_identity);
+    }
+    return expression;
 }
 
 /// Formats an optional local value identity for graph and operation tables.
@@ -162,6 +195,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     using namespace recode::core::contracts;
     const auto& graph = *record.graph;
     const auto& function = record.input.function;
+    const auto& register_names = record.register_names;
     output << "## Function " << function.name << "\n\n";
     output << "Entry: " << address_text(function.key.entry) << "; local graph revision: " << graph.graph_version
            << "; incomplete CFG: " << (graph.cfg_incomplete ? "yes" : "no") << ".\n\n";
@@ -174,11 +208,12 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
             for (std::size_t input_index = 0; input_index < operation.inputs.size(); ++input_index) {
                 if (input_index != 0U)
                     inputs += ", ";
-                inputs += storage_text(operation.inputs[input_index]);
+                inputs += storage_text(operation.inputs[input_index], register_names);
             }
             output << "| " << markdown_cell(address_text(instruction.key.address)) << " | " << ordinal << " | "
                    << recode::core::pcode_opcode_name(operation.opcode) << " | "
-                   << (operation.output ? markdown_cell(storage_text(*operation.output)) : "—") << " | "
+                   << (operation.output ? markdown_cell(storage_text(*operation.output, register_names)) : "—")
+                   << " | "
                    << markdown_cell(inputs) << " |\n";
         }
     }
@@ -229,7 +264,8 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                                     : edge.external_target ? address_text(*edge.external_target) : "unknown")
                << " | "
                << (edge.incoming_ordinal ? std::to_string(*edge.incoming_ordinal) : "—") << " | "
-               << predicate << " | " << markdown_cell(edge.guard_expression) << " | "
+               << predicate << " | " << markdown_cell(named_expression(edge.guard_expression, register_names))
+               << " | "
                << (edge.is_back_edge ? "yes" : "no") << " |\n";
     }
     output << "\n### Local DFG\n\n";
@@ -237,7 +273,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     for (const auto& value : graph.values) {
         std::string label = "V" + std::to_string(value.id) + " " + std::string{value_kind_text(value.kind)};
         if (value.storage)
-            label += "\\n" + storage_text(*value.storage);
+            label += "\\n" + storage_text(*value.storage, register_names);
         if (value.constant_value)
             label += "\\n0x" + std::format("{:x}", *value.constant_value);
         output << "F" << function_index << "_V" << value.id << "[\"" << mermaid_label(label) << "\"]\n";
@@ -276,7 +312,8 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
             const auto label = index == 0U && value.register_composition->mode ==
                                                    GlobalDfgRegisterWriteMode::preserve_unwritten_bits
                                    ? "preserved prior bits"
-                                   : "written " + storage_text(value.register_composition->written_storage);
+                                   : "written " + storage_text(value.register_composition->written_storage,
+                                                               register_names);
             output << "F" << function_index << "_V" << value.inputs[index] << " -->|" << label << "| F"
                    << function_index << "_V" << value.id << "\n";
         }
@@ -296,7 +333,9 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                << address_text(operation.instruction_address) << " + " << operation.pcode_ordinal << " | "
                << recode::core::pcode_opcode_name(operation.low_pcode.opcode) << " | " << inputs << " | "
                << value_id_text(operation.output) << " | "
-               << (guard == graph.operation_guards.end() ? "unknown" : markdown_cell(guard->second.expression))
+               << (guard == graph.operation_guards.end()
+                       ? "unknown"
+                       : markdown_cell(named_expression(guard->second.expression, register_names)))
                << " | "
                << (guard == graph.operation_guards.end() ? "unknown"
                                                           : (guard->second.complete ? "exact under CFG" : "incomplete"))
@@ -316,14 +355,14 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                           std::to_string(index) + "]";
         }
         if (value.register_composition) {
-            inputs += "; write " + storage_text(value.register_composition->written_storage);
+            inputs += "; write " + storage_text(value.register_composition->written_storage, register_names);
             inputs += value.register_composition->mode ==
                               GlobalDfgRegisterWriteMode::preserve_unwritten_bits
                           ? "; preserve other bits"
                           : "; zero extend high bits";
         }
         output << "| V" << value.id << " | " << value_kind_text(value.kind) << " | "
-               << (value.storage ? markdown_cell(storage_text(*value.storage)) : "—") << " | "
+               << (value.storage ? markdown_cell(storage_text(*value.storage, register_names)) : "—") << " | "
                << (value.defining_operation ? "O" + std::to_string(*value.defining_operation) : "—") << " | "
                << (value.constant_value ? "0x" + std::format("{:x}", *value.constant_value) : "—") << " | "
                << markdown_cell(inputs) << " | " << (value.persistent ? "yes" : "no") << " |\n";
@@ -331,11 +370,12 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     output << "\n### Actual local input reads\n\n";
     output << "| Storage | Operation | Input ordinal |\n|---|---:|---:|\n";
     for (const auto& read : graph.local_input_reads)
-        output << "| " << markdown_cell(storage_text(read.storage)) << " | O" << read.operation << " | "
+        output << "| " << markdown_cell(storage_text(read.storage, register_names)) << " | O" << read.operation
+               << " | "
                << read.input_ordinal << " |\n";
     output << "\n| Input storage | Local read certainty |\n|---|---|\n";
     for (const auto& summary : graph.input_summaries)
-        output << "| " << markdown_cell(storage_text(summary.storage)) << " | "
+        output << "| " << markdown_cell(storage_text(summary.storage, register_names)) << " | "
                << proof_state_text(summary.state) << " |\n";
     output << "\n### Call boundaries\n\n";
     output << "| Call site | Kind | Operation | Target value | Direct target | Effect contract |\n"
@@ -381,9 +421,10 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
               "source type, prototype parameter list, or user variable name participates in the graph. Function-local "
               "graphs are rendered separately; call relations remain query-time links.\n\n";
     output << "## Machine and ABI assumptions\n\n";
-    output << "Register and stack identities below are literal address-space, byte-offset, and width tuples. Branch "
-              "targets come from the fixture's explicit FlowInfo. Partial-register semantics are applied only when "
-              "the input supplies an exact write-slice rule; neither register names nor source types imply one.\n\n";
+    output << "Register aliases below are report-only names assigned by each synthetic fixture to exact byte ranges; "
+              "they do not claim ABI register identities. Branch targets come from explicit fixture FlowInfo. "
+              "Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels "
+              "do not imply source types or write behavior.\n\n";
     output << "| Function | Effect profile | Convention established | Partial-register rules |\n"
               "|---|---|---|---|\n";
     for (const auto& record : functions) {
@@ -393,7 +434,8 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
             for (const auto& rule : profile->register_write_rules) {
                 if (!register_rules.empty())
                     register_rules += "; ";
-                register_rules += storage_text(rule.written_storage) + " -> " + storage_text(rule.full_storage);
+                register_rules += storage_text(rule.written_storage, record.register_names) + " -> " +
+                                  storage_text(rule.full_storage, record.register_names);
                 register_rules += rule.mode == GlobalDfgRegisterWriteMode::preserve_unwritten_bits
                                       ? " (preserve other bits)"
                                       : " (zero extend high bits)";

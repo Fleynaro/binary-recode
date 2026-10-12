@@ -8,11 +8,11 @@ Input is hand-authored canonical Low P-code plus decoded instruction flow. No de
 
 ## Machine and ABI assumptions
 
-Register and stack identities below are literal address-space, byte-offset, and width tuples. Branch targets come from the fixture's explicit FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; neither register names nor source types imply one.
+Register aliases below are report-only names assigned by each synthetic fixture to exact byte ranges; they do not claim ABI register identities. Branch targets come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels do not imply source types or write behavior.
 
 | Function | Effect profile | Convention established | Partial-register rules |
 |---|---|---|---|
-| partial_register_feedback | fixture_explicit_preserving_register_slices | no | register:0x82:4 -> register:0x80:8 (preserve other bits); register:0x81:2 -> register:0x80:8 (preserve other bits) |
+| partial_register_feedback | fixture_explicit_preserving_register_slices | no | accumulator[2..6] -> accumulator (preserve other bits); accumulator[1..3] -> accumulator (preserve other bits) |
 
 ## Function inventory
 
@@ -33,24 +33,24 @@ Entry: ram:0x8400; local graph revision: 1; incomplete CFG: no.
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0x8400 | 0 | COPY | register:0x80:8 | register:0x10:8 |
-| ram:0x8401 | 0 | COPY | register:0x88:4 | register:0x28:4 |
+| ram:0x8400 | 0 | COPY | accumulator | initial_accumulator |
+| ram:0x8401 | 0 | COPY | count | initial_count |
 | ram:0x8402 | 0 | BRANCH | — | const:0x8403:8 |
-| ram:0x8403 | 0 | INT_EQUAL | register:0x90:1 | register:0x88:4, const:0x0:4 |
-| ram:0x8404 | 0 | CBRANCH | — | const:0x8410:8, register:0x90:1 |
-| ram:0x8405 | 0 | COPY | register:0x98:8 | register:0x80:8 |
-| ram:0x8406 | 0 | INT_AND | register:0xa0:8 | register:0x88:4, const:0x1:4 |
-| ram:0x8407 | 0 | INT_NOTEQUAL | register:0x90:1 | register:0xa0:8, const:0x0:4 |
-| ram:0x8408 | 0 | CBRANCH | — | const:0x840b:8, register:0x90:1 |
-| ram:0x8409 | 0 | COPY | register:0x82:4 | register:0x20:4 |
+| ram:0x8403 | 0 | INT_EQUAL | condition | count, const:0x0:4 |
+| ram:0x8404 | 0 | CBRANCH | — | const:0x8410:8, condition |
+| ram:0x8405 | 0 | COPY | snapshot | accumulator |
+| ram:0x8406 | 0 | INT_AND | mask | count, const:0x1:4 |
+| ram:0x8407 | 0 | INT_NOTEQUAL | condition | mask, const:0x0:4 |
+| ram:0x8408 | 0 | CBRANCH | — | const:0x840b:8, condition |
+| ram:0x8409 | 0 | COPY | accumulator[2..6] | replacement |
 | ram:0x840a | 0 | BRANCH | — | const:0x840c:8 |
-| ram:0x840b | 0 | COPY | register:0x81:2 | register:0x18:2 |
-| ram:0x840c | 0 | INT_RIGHT | register:0xa0:8 | register:0x80:8, const:0x1:4 |
-| ram:0x840d | 0 | INT_XOR | register:0x80:8 | register:0xa0:8, register:0x98:8 |
-| ram:0x840e | 0 | INT_SUB | register:0x88:4 | register:0x88:4, const:0x1:4 |
+| ram:0x840b | 0 | COPY | accumulator[1..3] | accumulator[0..2] |
+| ram:0x840c | 0 | INT_RIGHT | mask | accumulator, const:0x1:4 |
+| ram:0x840d | 0 | INT_XOR | accumulator | mask, snapshot |
+| ram:0x840e | 0 | INT_SUB | count | count, const:0x1:4 |
 | ram:0x840f | 0 | BRANCH | — | const:0x8403:8 |
-| ram:0x8410 | 0 | SUBPIECE | unique:0x20:5 | register:0x80:8, const:0x1:4 |
-| ram:0x8411 | 0 | INT_ZEXT | register:0x0:8 | unique:0x20:5 |
+| ram:0x8410 | 0 | SUBPIECE | unique:0x20:5 | accumulator, const:0x1:4 |
+| ram:0x8411 | 0 | INT_ZEXT | return_value | unique:0x20:5 |
 | ram:0x8412 | 0 | RETURN | — | const:0x0:8 |
 
 ### CFG and exact incoming-edge slots
@@ -80,10 +80,10 @@ F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
-| e3 | B2 | 0 | B7 | 0 | taken | register:136:4 == const:0:4 | no |
-| e4 | B2 | 0 | B3 | 0 | fallthrough | !(register:136:4 == const:0:4) | no |
-| e5 | B3 | 0 | B5 | 0 | taken | register:136:4 == const:0:4 | no |
-| e6 | B3 | 0 | B4 | 0 | fallthrough | !(register:136:4 == const:0:4) | no |
+| e3 | B2 | 0 | B7 | 0 | taken | count == const:0:4 | no |
+| e4 | B2 | 0 | B3 | 0 | fallthrough | !(count == const:0:4) | no |
+| e5 | B3 | 0 | B5 | 0 | taken | count == const:0:4 | no |
+| e6 | B3 | 0 | B4 | 0 | fallthrough | !(count == const:0:4) | no |
 | e7 | B4 | 0 | B6 | 0 | unconditional | true | no |
 | e8 | B5 | 0 | B6 | 1 | unconditional | true | no |
 | e9 | B6 | 0 | B2 | 1 | unconditional | true | yes |
@@ -92,44 +92,44 @@ F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 
 ```mermaid
 flowchart LR
-F0_V1["V1 SSA output\nregister:0x80:8"]
-F0_V2["V2 SSA output\nregister:0x88:4"]
-F0_V3["V3 SSA output\nregister:0x90:1"]
-F0_V4["V4 SSA output\nregister:0x98:8"]
-F0_V5["V5 SSA output\nregister:0xa0:8"]
-F0_V6["V6 SSA output\nregister:0x90:1"]
-F0_V7["V7 SSA output\nregister:0x82:4"]
-F0_V8["V8 SSA output\nregister:0x81:2"]
-F0_V9["V9 SSA output\nregister:0xa0:8"]
-F0_V10["V10 SSA output\nregister:0x80:8"]
-F0_V11["V11 SSA output\nregister:0x88:4"]
+F0_V1["V1 SSA output\naccumulator"]
+F0_V2["V2 SSA output\ncount"]
+F0_V3["V3 SSA output\ncondition"]
+F0_V4["V4 SSA output\nsnapshot"]
+F0_V5["V5 SSA output\nmask"]
+F0_V6["V6 SSA output\ncondition"]
+F0_V7["V7 SSA output\naccumulator[2..6]"]
+F0_V8["V8 SSA output\naccumulator[1..3]"]
+F0_V9["V9 SSA output\nmask"]
+F0_V10["V10 SSA output\naccumulator"]
+F0_V11["V11 SSA output\ncount"]
 F0_V12["V12 SSA output\nunique:0x20:5"]
-F0_V13["V13 SSA output\nregister:0x0:8"]
-F0_V14["V14 local entry\nregister:0x10:8"]
-F0_V15["V15 local entry\nregister:0x28:4"]
+F0_V13["V13 SSA output\nreturn_value"]
+F0_V14["V14 local entry\ninitial_accumulator"]
+F0_V15["V15 local entry\ninitial_count"]
 F0_V16["V16 constant\nconst:0x8403:8\n0x8403"]
-F0_V17["V17 PHI\nregister:0x88:4"]
+F0_V17["V17 PHI\ncount"]
 F0_V18["V18 constant\nconst:0x0:4\n0x0"]
 F0_V19["V19 constant\nconst:0x8410:8\n0x8410"]
-F0_V20["V20 PHI\nregister:0x80:8"]
+F0_V20["V20 PHI\naccumulator"]
 F0_V21["V21 constant\nconst:0x1:4\n0x1"]
 F0_V22["V22 constant\nconst:0x840b:8\n0x840b"]
-F0_V23["V23 PHI\nregister:0x20:4"]
-F0_V24["V24 local entry\nregister:0x20:4"]
-F0_V25["V25 PHI\nregister:0x20:4"]
-F0_V26["V26 PHI\nregister:0x20:4"]
-F0_V27["V27 PHI\nregister:0x20:4"]
+F0_V23["V23 PHI\nreplacement"]
+F0_V24["V24 local entry\nreplacement"]
+F0_V25["V25 PHI\nreplacement"]
+F0_V26["V26 PHI\nreplacement"]
+F0_V27["V27 PHI\nreplacement"]
 F0_V28["V28 constant\nconst:0x840c:8\n0x840c"]
-F0_V29["V29 PHI\nregister:0x18:2"]
-F0_V30["V30 local entry\nregister:0x18:2"]
-F0_V31["V31 PHI\nregister:0x18:2"]
-F0_V32["V32 PHI\nregister:0x18:2"]
-F0_V33["V33 PHI\nregister:0x18:2"]
-F0_V34["V34 PHI\nregister:0x80:8"]
-F0_V35["V35 register composition\nregister:0x80:8"]
-F0_V36["V36 register composition\nregister:0x80:8"]
-F0_V37["V37 PHI\nregister:0x98:8"]
-F0_V38["V38 PHI\nregister:0x88:4"]
+F0_V29["V29 PHI\naccumulator[0..2]"]
+F0_V30["V30 local entry\naccumulator[0..2]"]
+F0_V31["V31 PHI\naccumulator[0..2]"]
+F0_V32["V32 PHI\naccumulator[0..2]"]
+F0_V33["V33 PHI\naccumulator[0..2]"]
+F0_V34["V34 PHI\naccumulator"]
+F0_V35["V35 register composition\naccumulator"]
+F0_V36["V36 register composition\naccumulator"]
+F0_V37["V37 PHI\nsnapshot"]
+F0_V38["V38 PHI\ncount"]
 F0_V39["V39 constant\nconst:0x0:8\n0x0"]
 F0_O1["O1 COPY\nB1"]
 F0_V14 -->|input 0| F0_O1
@@ -210,9 +210,9 @@ F0_V4 -->|phi e8 slot 1| F0_V37
 F0_V17 -->|phi e7 slot 0| F0_V38
 F0_V17 -->|phi e8 slot 1| F0_V38
 F0_V20 -->|preserved prior bits| F0_V35
-F0_V7 -->|written register:0x82:4| F0_V35
+F0_V7 -->|written accumulator[2..6]| F0_V35
 F0_V20 -->|preserved prior bits| F0_V36
-F0_V8 -->|written register:0x81:2| F0_V36
+F0_V8 -->|written accumulator[1..3]| F0_V36
 ```
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
@@ -241,81 +241,81 @@ F0_V8 -->|written register:0x81:2| F0_V36
 
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
-| V1 | SSA output | register:0x80:8 | O1 | — |  | yes |
-| V2 | SSA output | register:0x88:4 | O2 | — |  | yes |
-| V3 | SSA output | register:0x90:1 | O4 | — |  | yes |
-| V4 | SSA output | register:0x98:8 | O6 | — |  | yes |
-| V5 | SSA output | register:0xa0:8 | O7 | — |  | yes |
-| V6 | SSA output | register:0x90:1 | O8 | — |  | yes |
-| V7 | SSA output | register:0x82:4 | O10 | — |  | yes |
-| V8 | SSA output | register:0x81:2 | O12 | — |  | yes |
-| V9 | SSA output | register:0xa0:8 | O13 | — |  | yes |
-| V10 | SSA output | register:0x80:8 | O14 | — |  | yes |
-| V11 | SSA output | register:0x88:4 | O15 | — |  | yes |
+| V1 | SSA output | accumulator | O1 | — |  | yes |
+| V2 | SSA output | count | O2 | — |  | yes |
+| V3 | SSA output | condition | O4 | — |  | yes |
+| V4 | SSA output | snapshot | O6 | — |  | yes |
+| V5 | SSA output | mask | O7 | — |  | yes |
+| V6 | SSA output | condition | O8 | — |  | yes |
+| V7 | SSA output | accumulator[2..6] | O10 | — |  | yes |
+| V8 | SSA output | accumulator[1..3] | O12 | — |  | yes |
+| V9 | SSA output | mask | O13 | — |  | yes |
+| V10 | SSA output | accumulator | O14 | — |  | yes |
+| V11 | SSA output | count | O15 | — |  | yes |
 | V12 | SSA output | unique:0x20:5 | O17 | — |  | yes |
-| V13 | SSA output | register:0x0:8 | O18 | — |  | yes |
-| V14 | local entry | register:0x10:8 | — | — |  | yes |
-| V15 | local entry | register:0x28:4 | — | — |  | yes |
+| V13 | SSA output | return_value | O18 | — |  | yes |
+| V14 | local entry | initial_accumulator | — | — |  | yes |
+| V15 | local entry | initial_count | — | — |  | yes |
 | V16 | constant | const:0x8403:8 | — | 0x8403 |  | yes |
-| V17 | PHI | register:0x88:4 | — | — | V2 via e2[slot 0], V11 via e9[slot 1] | yes |
+| V17 | PHI | count | — | — | V2 via e2[slot 0], V11 via e9[slot 1] | yes |
 | V18 | constant | const:0x0:4 | — | 0x0 |  | yes |
 | V19 | constant | const:0x8410:8 | — | 0x8410 |  | yes |
-| V20 | PHI | register:0x80:8 | — | — | V1 via e2[slot 0], V10 via e9[slot 1] | yes |
+| V20 | PHI | accumulator | — | — | V1 via e2[slot 0], V10 via e9[slot 1] | yes |
 | V21 | constant | const:0x1:4 | — | 0x1 |  | yes |
 | V22 | constant | const:0x840b:8 | — | 0x840b |  | yes |
-| V23 | PHI | register:0x20:4 | — | — | V24 via e2[slot 0], V25 via e9[slot 1] | yes |
-| V24 | local entry | register:0x20:4 | — | — |  | yes |
-| V25 | PHI | register:0x20:4 | — | — | V26 via e7[slot 0], V27 via e8[slot 1] | yes |
-| V26 | PHI | register:0x20:4 | — | — |  | yes |
-| V27 | PHI | register:0x20:4 | — | — |  | yes |
+| V23 | PHI | replacement | — | — | V24 via e2[slot 0], V25 via e9[slot 1] | yes |
+| V24 | local entry | replacement | — | — |  | yes |
+| V25 | PHI | replacement | — | — | V26 via e7[slot 0], V27 via e8[slot 1] | yes |
+| V26 | PHI | replacement | — | — |  | yes |
+| V27 | PHI | replacement | — | — |  | yes |
 | V28 | constant | const:0x840c:8 | — | 0x840c |  | yes |
-| V29 | PHI | register:0x18:2 | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
-| V30 | local entry | register:0x18:2 | — | — |  | yes |
-| V31 | PHI | register:0x18:2 | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
-| V32 | PHI | register:0x18:2 | — | — |  | yes |
-| V33 | PHI | register:0x18:2 | — | — |  | yes |
-| V34 | PHI | register:0x80:8 | — | — | V35 via e7[slot 0], V36 via e8[slot 1] | yes |
-| V35 | register composition | register:0x80:8 | O10 | — | V20, V7; write register:0x82:4; preserve other bits | yes |
-| V36 | register composition | register:0x80:8 | O12 | — | V20, V8; write register:0x81:2; preserve other bits | yes |
-| V37 | PHI | register:0x98:8 | — | — | V4 via e7[slot 0], V4 via e8[slot 1] | yes |
-| V38 | PHI | register:0x88:4 | — | — | V17 via e7[slot 0], V17 via e8[slot 1] | yes |
+| V29 | PHI | accumulator[0..2] | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
+| V30 | local entry | accumulator[0..2] | — | — |  | yes |
+| V31 | PHI | accumulator[0..2] | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
+| V32 | PHI | accumulator[0..2] | — | — |  | yes |
+| V33 | PHI | accumulator[0..2] | — | — |  | yes |
+| V34 | PHI | accumulator | — | — | V35 via e7[slot 0], V36 via e8[slot 1] | yes |
+| V35 | register composition | accumulator | O10 | — | V20, V7; write accumulator[2..6]; preserve other bits | yes |
+| V36 | register composition | accumulator | O12 | — | V20, V8; write accumulator[1..3]; preserve other bits | yes |
+| V37 | PHI | snapshot | — | — | V4 via e7[slot 0], V4 via e8[slot 1] | yes |
+| V38 | PHI | count | — | — | V17 via e7[slot 0], V17 via e8[slot 1] | yes |
 | V39 | constant | const:0x0:8 | — | 0x0 |  | yes |
 
 ### Actual local input reads
 
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
-| register:0x10:8 | O1 | 0 |
-| register:0x28:4 | O2 | 0 |
-| register:0x88:4 | O4 | 0 |
-| register:0x90:1 | O5 | 1 |
-| register:0x80:8 | O6 | 0 |
-| register:0x88:4 | O7 | 0 |
-| register:0xa0:8 | O8 | 0 |
-| register:0x90:1 | O9 | 1 |
-| register:0x20:4 | O10 | 0 |
-| register:0x18:2 | O12 | 0 |
-| register:0x80:8 | O13 | 0 |
-| register:0xa0:8 | O14 | 0 |
-| register:0x98:8 | O14 | 1 |
-| register:0x88:4 | O15 | 0 |
-| register:0x80:8 | O17 | 0 |
+| initial_accumulator | O1 | 0 |
+| initial_count | O2 | 0 |
+| count | O4 | 0 |
+| condition | O5 | 1 |
+| accumulator | O6 | 0 |
+| count | O7 | 0 |
+| mask | O8 | 0 |
+| condition | O9 | 1 |
+| replacement | O10 | 0 |
+| accumulator[0..2] | O12 | 0 |
+| accumulator | O13 | 0 |
+| mask | O14 | 0 |
+| snapshot | O14 | 1 |
+| count | O15 | 0 |
+| accumulator | O17 | 0 |
 | unique:0x20:5 | O18 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
-| register:0x0:8 | proven no |
-| register:0x80:8 | may read |
-| register:0x81:2 | proven no |
-| register:0x82:4 | proven no |
-| register:0x88:4 | may read |
-| register:0x90:1 | may read |
-| register:0x98:8 | may read |
-| register:0xa0:8 | may read |
-| register:0x10:8 | must read |
-| register:0x18:2 | may read |
-| register:0x20:4 | may read |
-| register:0x28:4 | must read |
+| return_value | proven no |
+| accumulator | may read |
+| accumulator[1..3] | proven no |
+| accumulator[2..6] | proven no |
+| count | may read |
+| condition | may read |
+| snapshot | may read |
+| mask | may read |
+| initial_accumulator | must read |
+| accumulator[0..2] | may read |
+| replacement | may read |
+| initial_count | must read |
 
 ### Call boundaries
 

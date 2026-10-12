@@ -8,7 +8,7 @@ Input is hand-authored canonical Low P-code plus decoded instruction flow. No de
 
 ## Machine and ABI assumptions
 
-Register and stack identities below are literal address-space, byte-offset, and width tuples. Branch targets come from the fixture's explicit FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; neither register names nor source types imply one.
+Register aliases below are report-only names assigned by each synthetic fixture to exact byte ranges; they do not claim ABI register identities. Branch targets come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels do not imply source types or write behavior.
 
 | Function | Effect profile | Convention established | Partial-register rules |
 |---|---|---|---|
@@ -41,7 +41,7 @@ Entry: ram:0x9000; local graph revision: 3; incomplete CFG: no.
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0x9000 | 0 | COPY | register:0x8:8 | const:0x123400:8 |
+| ram:0x9000 | 0 | COPY | RCX | const:0x123400:8 |
 | ram:0x9001 | 0 | CALL | — | const:0xa000:8 |
 | ram:0x9002 | 0 | RETURN | — | const:0x0:8 |
 
@@ -65,7 +65,7 @@ F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 
 ```mermaid
 flowchart LR
-F0_V1["V1 SSA output\nregister:0x8:8"]
+F0_V1["V1 SSA output\nRCX"]
 F0_V2["V2 constant\nconst:0x123400:8\n0x123400"]
 F0_V3["V3 constant\nconst:0xa000:8\n0xa000"]
 F0_V4["V4 constant\nconst:0x0:8\n0x0"]
@@ -88,7 +88,7 @@ F0_V4 -->|input 0| F0_O3
 
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
-| V1 | SSA output | register:0x8:8 | O1 | — |  | yes |
+| V1 | SSA output | RCX | O1 | — |  | yes |
 | V2 | constant | const:0x123400:8 | — | 0x123400 |  | yes |
 | V3 | constant | const:0xa000:8 | — | 0xa000 |  | yes |
 | V4 | constant | const:0x0:8 | — | 0x0 |  | yes |
@@ -100,7 +100,7 @@ F0_V4 -->|input 0| F0_O3
 
 | Input storage | Local read certainty |
 |---|---|
-| register:0x8:8 | proven no |
+| RCX | proven no |
 
 ### Call boundaries
 
@@ -191,9 +191,9 @@ Entry: ram:0xb000; local graph revision: 1; incomplete CFG: no.
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0xb000 | 0 | INT_ADD | unique:0x20:8 | register:0x8:8, const:0x30:8 |
+| ram:0xb000 | 0 | INT_ADD | unique:0x20:8 | RCX, const:0x30:8 |
 | ram:0xb001 | 0 | LOAD | unique:0x28:4 | const:0x1:8, unique:0x20:8 |
-| ram:0xb002 | 0 | COPY | register:0x0:4 | unique:0x28:4 |
+| ram:0xb002 | 0 | COPY | return_value | unique:0x28:4 |
 | ram:0xb003 | 0 | RETURN | — | const:0x0:8 |
 
 ### CFG and exact incoming-edge slots
@@ -215,8 +215,8 @@ F2_ENTRY -->|entry e1| F2_B1
 flowchart LR
 F2_V1["V1 SSA output\nunique:0x20:8"]
 F2_V2["V2 SSA output\nunique:0x28:4"]
-F2_V3["V3 SSA output\nregister:0x0:4"]
-F2_V4["V4 local entry\nregister:0x8:8"]
+F2_V3["V3 SSA output\nreturn_value"]
+F2_V4["V4 local entry\nRCX"]
 F2_V5["V5 constant\nconst:0x30:8\n0x30"]
 F2_V6["V6 constant\nconst:0x1:8\n0x1"]
 F2_V7["V7 constant\nconst:0x0:8\n0x0"]
@@ -248,8 +248,8 @@ F2_V7 -->|input 0| F2_O4
 |---:|---|---|---:|---:|---|---|
 | V1 | SSA output | unique:0x20:8 | O1 | — |  | yes |
 | V2 | SSA output | unique:0x28:4 | O2 | — |  | yes |
-| V3 | SSA output | register:0x0:4 | O3 | — |  | yes |
-| V4 | local entry | register:0x8:8 | — | — |  | yes |
+| V3 | SSA output | return_value | O3 | — |  | yes |
+| V4 | local entry | RCX | — | — |  | yes |
 | V5 | constant | const:0x30:8 | — | 0x30 |  | yes |
 | V6 | constant | const:0x1:8 | — | 0x1 |  | yes |
 | V7 | constant | const:0x0:8 | — | 0x0 |  | yes |
@@ -258,14 +258,14 @@ F2_V7 -->|input 0| F2_O4
 
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
-| register:0x8:8 | O1 | 0 |
+| RCX | O1 | 0 |
 | unique:0x20:8 | O2 | 1 |
 | unique:0x28:4 | O3 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
-| register:0x0:4 | proven no |
-| register:0x8:8 | must read |
+| return_value | proven no |
+| RCX | must read |
 
 ### Call boundaries
 

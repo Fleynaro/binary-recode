@@ -8,7 +8,7 @@ Input is hand-authored canonical Low P-code plus decoded instruction flow. No de
 
 ## Machine and ABI assumptions
 
-Register and stack identities below are literal address-space, byte-offset, and width tuples. Branch targets come from the fixture's explicit FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; neither register names nor source types imply one.
+Register aliases below are report-only names assigned by each synthetic fixture to exact byte ranges; they do not claim ABI register identities. Branch targets come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels do not imply source types or write behavior.
 
 | Function | Effect profile | Convention established | Partial-register rules |
 |---|---|---|---|
@@ -33,40 +33,40 @@ Entry: ram:0x8000; local graph revision: 1; incomplete CFG: no.
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0x8000 | 0 | COPY | register:0x80:4 | register:0x10:4 |
-| ram:0x8001 | 0 | COPY | register:0x88:4 | register:0x18:4 |
-| ram:0x8002 | 0 | INT_AND | register:0x90:4 | register:0x20:4, const:0x3:4 |
-| ram:0x8003 | 0 | INT_EQUAL | register:0xa0:1 | register:0x90:4, const:0x0:4 |
-| ram:0x8004 | 0 | CBRANCH | — | const:0x8008:8, register:0xa0:1 |
-| ram:0x8005 | 0 | INT_EQUAL | register:0xa0:1 | register:0x90:4, const:0x1:4 |
-| ram:0x8006 | 0 | CBRANCH | — | const:0x8010:8, register:0xa0:1 |
+| ram:0x8000 | 0 | COPY | state | seed |
+| ram:0x8001 | 0 | COPY | left | left_input |
+| ram:0x8002 | 0 | INT_AND | start | selector_input, const:0x3:4 |
+| ram:0x8003 | 0 | INT_EQUAL | condition | start, const:0x0:4 |
+| ram:0x8004 | 0 | CBRANCH | — | const:0x8008:8, condition |
+| ram:0x8005 | 0 | INT_EQUAL | condition | start, const:0x1:4 |
+| ram:0x8006 | 0 | CBRANCH | — | const:0x8010:8, condition |
 | ram:0x8007 | 0 | BRANCH | — | const:0x8018:8 |
-| ram:0x8008 | 0 | INT_EQUAL | register:0xa0:1 | register:0x88:4, const:0x0:4 |
-| ram:0x8009 | 0 | CBRANCH | — | const:0x8021:8, register:0xa0:1 |
-| ram:0x800a | 0 | INT_SUB | register:0x88:4 | register:0x88:4, const:0x1:4 |
-| ram:0x800b | 0 | INT_XOR | register:0x80:4 | register:0x80:4, const:0x1:4 |
-| ram:0x800c | 0 | INT_AND | register:0x98:4 | register:0x80:4, const:0x1:4 |
-| ram:0x800d | 0 | INT_NOTEQUAL | register:0xa0:1 | register:0x98:4, const:0x0:4 |
-| ram:0x800e | 0 | CBRANCH | — | const:0x8010:8, register:0xa0:1 |
+| ram:0x8008 | 0 | INT_EQUAL | condition | left, const:0x0:4 |
+| ram:0x8009 | 0 | CBRANCH | — | const:0x8021:8, condition |
+| ram:0x800a | 0 | INT_SUB | left | left, const:0x1:4 |
+| ram:0x800b | 0 | INT_XOR | state | state, const:0x1:4 |
+| ram:0x800c | 0 | INT_AND | bit | state, const:0x1:4 |
+| ram:0x800d | 0 | INT_NOTEQUAL | condition | bit, const:0x0:4 |
+| ram:0x800e | 0 | CBRANCH | — | const:0x8010:8, condition |
 | ram:0x800f | 0 | BRANCH | — | const:0x8018:8 |
-| ram:0x8010 | 0 | INT_EQUAL | register:0xa0:1 | register:0x88:4, const:0x0:4 |
-| ram:0x8011 | 0 | CBRANCH | — | const:0x8021:8, register:0xa0:1 |
-| ram:0x8012 | 0 | INT_SUB | register:0x88:4 | register:0x88:4, const:0x1:4 |
-| ram:0x8013 | 0 | INT_ADD | register:0x80:4 | register:0x80:4, const:0x3:4 |
-| ram:0x8014 | 0 | INT_AND | register:0x98:4 | register:0x80:4, const:0x3:4 |
-| ram:0x8015 | 0 | INT_EQUAL | register:0xa0:1 | register:0x98:4, const:0x0:4 |
-| ram:0x8016 | 0 | CBRANCH | — | const:0x8018:8, register:0xa0:1 |
+| ram:0x8010 | 0 | INT_EQUAL | condition | left, const:0x0:4 |
+| ram:0x8011 | 0 | CBRANCH | — | const:0x8021:8, condition |
+| ram:0x8012 | 0 | INT_SUB | left | left, const:0x1:4 |
+| ram:0x8013 | 0 | INT_ADD | state | state, const:0x3:4 |
+| ram:0x8014 | 0 | INT_AND | bit | state, const:0x3:4 |
+| ram:0x8015 | 0 | INT_EQUAL | condition | bit, const:0x0:4 |
+| ram:0x8016 | 0 | CBRANCH | — | const:0x8018:8, condition |
 | ram:0x8017 | 0 | BRANCH | — | const:0x8008:8 |
-| ram:0x8018 | 0 | INT_EQUAL | register:0xa0:1 | register:0x88:4, const:0x0:4 |
-| ram:0x8019 | 0 | CBRANCH | — | const:0x8021:8, register:0xa0:1 |
-| ram:0x801a | 0 | INT_SUB | register:0x88:4 | register:0x88:4, const:0x1:4 |
-| ram:0x801b | 0 | INT_MULT | register:0x80:4 | register:0x80:4, const:0x5:4 |
-| ram:0x801c | 0 | INT_ADD | register:0x80:4 | register:0x80:4, const:0x7:4 |
-| ram:0x801d | 0 | INT_AND | register:0x98:4 | register:0x80:4, const:0x80000000:4 |
-| ram:0x801e | 0 | INT_NOTEQUAL | register:0xa0:1 | register:0x98:4, const:0x0:4 |
-| ram:0x801f | 0 | CBRANCH | — | const:0x8008:8, register:0xa0:1 |
+| ram:0x8018 | 0 | INT_EQUAL | condition | left, const:0x0:4 |
+| ram:0x8019 | 0 | CBRANCH | — | const:0x8021:8, condition |
+| ram:0x801a | 0 | INT_SUB | left | left, const:0x1:4 |
+| ram:0x801b | 0 | INT_MULT | state | state, const:0x5:4 |
+| ram:0x801c | 0 | INT_ADD | state | state, const:0x7:4 |
+| ram:0x801d | 0 | INT_AND | bit | state, const:0x80000000:4 |
+| ram:0x801e | 0 | INT_NOTEQUAL | condition | bit, const:0x0:4 |
+| ram:0x801f | 0 | CBRANCH | — | const:0x8008:8, condition |
 | ram:0x8020 | 0 | BRANCH | — | const:0x8010:8 |
-| ram:0x8021 | 0 | COPY | register:0x0:4 | register:0x80:4 |
+| ram:0x8021 | 0 | COPY | return_value | state |
 | ram:0x8022 | 0 | RETURN | — | const:0x0:8 |
 
 ### CFG and exact incoming-edge slots
@@ -113,73 +113,73 @@ F0_B12 -->|e21 unconditional / in-slot 2| F0_B7
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B4 | 0 | taken | register:144:4 == const:0:4 | no |
-| e3 | B1 | 0 | B2 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
-| e4 | B2 | 0 | B7 | 0 | taken | register:144:4 == const:0:4 | no |
-| e5 | B2 | 0 | B3 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
+| e2 | B1 | 0 | B4 | 0 | taken | start == const:0:4 | no |
+| e3 | B1 | 0 | B2 | 0 | fallthrough | !(start == const:0:4) | no |
+| e4 | B2 | 0 | B7 | 0 | taken | start == const:0:4 | no |
+| e5 | B2 | 0 | B3 | 0 | fallthrough | !(start == const:0:4) | no |
 | e6 | B3 | 0 | B10 | 0 | unconditional | true | no |
-| e7 | B4 | 0 | B13 | 0 | taken | register:144:4 == const:0:4 | no |
-| e8 | B4 | 0 | B5 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
-| e9 | B5 | 0 | B7 | 1 | taken | register:144:4 == const:0:4 | no |
-| e10 | B5 | 0 | B6 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
+| e7 | B4 | 0 | B13 | 0 | taken | start == const:0:4 | no |
+| e8 | B4 | 0 | B5 | 0 | fallthrough | !(start == const:0:4) | no |
+| e9 | B5 | 0 | B7 | 1 | taken | start == const:0:4 | no |
+| e10 | B5 | 0 | B6 | 0 | fallthrough | !(start == const:0:4) | no |
 | e11 | B6 | 0 | B10 | 1 | unconditional | true | no |
-| e12 | B7 | 0 | B13 | 1 | taken | register:144:4 == const:0:4 | no |
-| e13 | B7 | 0 | B8 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
-| e14 | B8 | 0 | B10 | 2 | taken | register:144:4 == const:0:4 | no |
-| e15 | B8 | 0 | B9 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
+| e12 | B7 | 0 | B13 | 1 | taken | start == const:0:4 | no |
+| e13 | B7 | 0 | B8 | 0 | fallthrough | !(start == const:0:4) | no |
+| e14 | B8 | 0 | B10 | 2 | taken | start == const:0:4 | no |
+| e15 | B8 | 0 | B9 | 0 | fallthrough | !(start == const:0:4) | no |
 | e16 | B9 | 0 | B4 | 1 | unconditional | true | yes |
-| e17 | B10 | 0 | B13 | 2 | taken | register:144:4 == const:0:4 | no |
-| e18 | B10 | 0 | B11 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
-| e19 | B11 | 0 | B4 | 2 | taken | register:144:4 == const:0:4 | yes |
-| e20 | B11 | 0 | B12 | 0 | fallthrough | !(register:144:4 == const:0:4) | no |
+| e17 | B10 | 0 | B13 | 2 | taken | start == const:0:4 | no |
+| e18 | B10 | 0 | B11 | 0 | fallthrough | !(start == const:0:4) | no |
+| e19 | B11 | 0 | B4 | 2 | taken | start == const:0:4 | yes |
+| e20 | B11 | 0 | B12 | 0 | fallthrough | !(start == const:0:4) | no |
 | e21 | B12 | 0 | B7 | 2 | unconditional | true | yes |
 
 ### Local DFG
 
 ```mermaid
 flowchart LR
-F0_V1["V1 SSA output\nregister:0x80:4"]
-F0_V2["V2 SSA output\nregister:0x88:4"]
-F0_V3["V3 SSA output\nregister:0x90:4"]
-F0_V4["V4 SSA output\nregister:0xa0:1"]
-F0_V5["V5 SSA output\nregister:0xa0:1"]
-F0_V6["V6 SSA output\nregister:0xa0:1"]
-F0_V7["V7 SSA output\nregister:0x88:4"]
-F0_V8["V8 SSA output\nregister:0x80:4"]
-F0_V9["V9 SSA output\nregister:0x98:4"]
-F0_V10["V10 SSA output\nregister:0xa0:1"]
-F0_V11["V11 SSA output\nregister:0xa0:1"]
-F0_V12["V12 SSA output\nregister:0x88:4"]
-F0_V13["V13 SSA output\nregister:0x80:4"]
-F0_V14["V14 SSA output\nregister:0x98:4"]
-F0_V15["V15 SSA output\nregister:0xa0:1"]
-F0_V16["V16 SSA output\nregister:0xa0:1"]
-F0_V17["V17 SSA output\nregister:0x88:4"]
-F0_V18["V18 SSA output\nregister:0x80:4"]
-F0_V19["V19 SSA output\nregister:0x80:4"]
-F0_V20["V20 SSA output\nregister:0x98:4"]
-F0_V21["V21 SSA output\nregister:0xa0:1"]
-F0_V22["V22 SSA output\nregister:0x0:4"]
-F0_V23["V23 local entry\nregister:0x10:4"]
-F0_V24["V24 local entry\nregister:0x18:4"]
-F0_V25["V25 local entry\nregister:0x20:4"]
+F0_V1["V1 SSA output\nstate"]
+F0_V2["V2 SSA output\nleft"]
+F0_V3["V3 SSA output\nstart"]
+F0_V4["V4 SSA output\ncondition"]
+F0_V5["V5 SSA output\ncondition"]
+F0_V6["V6 SSA output\ncondition"]
+F0_V7["V7 SSA output\nleft"]
+F0_V8["V8 SSA output\nstate"]
+F0_V9["V9 SSA output\nbit"]
+F0_V10["V10 SSA output\ncondition"]
+F0_V11["V11 SSA output\ncondition"]
+F0_V12["V12 SSA output\nleft"]
+F0_V13["V13 SSA output\nstate"]
+F0_V14["V14 SSA output\nbit"]
+F0_V15["V15 SSA output\ncondition"]
+F0_V16["V16 SSA output\ncondition"]
+F0_V17["V17 SSA output\nleft"]
+F0_V18["V18 SSA output\nstate"]
+F0_V19["V19 SSA output\nstate"]
+F0_V20["V20 SSA output\nbit"]
+F0_V21["V21 SSA output\ncondition"]
+F0_V22["V22 SSA output\nreturn_value"]
+F0_V23["V23 local entry\nseed"]
+F0_V24["V24 local entry\nleft_input"]
+F0_V25["V25 local entry\nselector_input"]
 F0_V26["V26 constant\nconst:0x3:4\n0x3"]
 F0_V27["V27 constant\nconst:0x0:4\n0x0"]
 F0_V28["V28 constant\nconst:0x8008:8\n0x8008"]
 F0_V29["V29 constant\nconst:0x1:4\n0x1"]
 F0_V30["V30 constant\nconst:0x8010:8\n0x8010"]
 F0_V31["V31 constant\nconst:0x8018:8\n0x8018"]
-F0_V32["V32 PHI\nregister:0x88:4"]
+F0_V32["V32 PHI\nleft"]
 F0_V33["V33 constant\nconst:0x8021:8\n0x8021"]
-F0_V34["V34 PHI\nregister:0x80:4"]
-F0_V35["V35 PHI\nregister:0x88:4"]
-F0_V36["V36 PHI\nregister:0x80:4"]
-F0_V37["V37 PHI\nregister:0x88:4"]
-F0_V38["V38 PHI\nregister:0x80:4"]
+F0_V34["V34 PHI\nstate"]
+F0_V35["V35 PHI\nleft"]
+F0_V36["V36 PHI\nstate"]
+F0_V37["V37 PHI\nleft"]
+F0_V38["V38 PHI\nstate"]
 F0_V39["V39 constant\nconst:0x5:4\n0x5"]
 F0_V40["V40 constant\nconst:0x7:4\n0x7"]
 F0_V41["V41 constant\nconst:0x80000000:4\n0x80000000"]
-F0_V42["V42 PHI\nregister:0x80:4"]
+F0_V42["V42 PHI\nstate"]
 F0_V43["V43 constant\nconst:0x0:8\n0x0"]
 F0_O1["O1 COPY\nB1"]
 F0_V23 -->|input 0| F0_O1
@@ -330,27 +330,27 @@ F0_V38 -->|phi e17 slot 2| F0_V42
 | O3 | B1 | ram:0x8002 + 0 | INT_AND | V25, V26 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x8003 + 0 | INT_EQUAL | V3, V27 | V4 | true | exact under CFG |
 | O5 | B1 | ram:0x8004 + 0 | CBRANCH | V28, V4 | — | true | exact under CFG |
-| O6 | B2 | ram:0x8005 + 0 | INT_EQUAL | V3, V29 | V5 | (true && !(register:144:4 == const:0:4)) | exact under CFG |
-| O7 | B2 | ram:0x8006 + 0 | CBRANCH | V30, V5 | — | (true && !(register:144:4 == const:0:4)) | exact under CFG |
-| O8 | B3 | ram:0x8007 + 0 | BRANCH | V31 | — | ((true && !(register:144:4 == const:0:4)) && !(register:144:4 == const:0:4)) | exact under CFG |
-| O9 | B4 | ram:0x8008 + 0 | INT_EQUAL | V32, V27 | V6 | unknown(widened:(true && register:144:4 == const:0:4)) | incomplete |
-| O10 | B4 | ram:0x8009 + 0 | CBRANCH | V33, V6 | — | unknown(widened:(true && register:144:4 == const:0:4)) | incomplete |
+| O6 | B2 | ram:0x8005 + 0 | INT_EQUAL | V3, V29 | V5 | (true && !(start == const:0:4)) | exact under CFG |
+| O7 | B2 | ram:0x8006 + 0 | CBRANCH | V30, V5 | — | (true && !(start == const:0:4)) | exact under CFG |
+| O8 | B3 | ram:0x8007 + 0 | BRANCH | V31 | — | ((true && !(start == const:0:4)) && !(start == const:0:4)) | exact under CFG |
+| O9 | B4 | ram:0x8008 + 0 | INT_EQUAL | V32, V27 | V6 | unknown(widened:(true && start == const:0:4)) | incomplete |
+| O10 | B4 | ram:0x8009 + 0 | CBRANCH | V33, V6 | — | unknown(widened:(true && start == const:0:4)) | incomplete |
 | O11 | B5 | ram:0x800a + 0 | INT_SUB | V32, V29 | V7 | unknown(cfg_path) | incomplete |
 | O12 | B5 | ram:0x800b + 0 | INT_XOR | V34, V29 | V8 | unknown(cfg_path) | incomplete |
 | O13 | B5 | ram:0x800c + 0 | INT_AND | V8, V29 | V9 | unknown(cfg_path) | incomplete |
 | O14 | B5 | ram:0x800d + 0 | INT_NOTEQUAL | V9, V27 | V10 | unknown(cfg_path) | incomplete |
 | O15 | B5 | ram:0x800e + 0 | CBRANCH | V30, V10 | — | unknown(cfg_path) | incomplete |
 | O16 | B6 | ram:0x800f + 0 | BRANCH | V31 | — | unknown(cfg_path) | incomplete |
-| O17 | B7 | ram:0x8010 + 0 | INT_EQUAL | V35, V27 | V11 | unknown(widened:((true && !(register:144:4 == const:0:4)) && register:144:4 == const:0:4)) | incomplete |
-| O18 | B7 | ram:0x8011 + 0 | CBRANCH | V33, V11 | — | unknown(widened:((true && !(register:144:4 == const:0:4)) && register:144:4 == const:0:4)) | incomplete |
+| O17 | B7 | ram:0x8010 + 0 | INT_EQUAL | V35, V27 | V11 | unknown(widened:((true && !(start == const:0:4)) && start == const:0:4)) | incomplete |
+| O18 | B7 | ram:0x8011 + 0 | CBRANCH | V33, V11 | — | unknown(widened:((true && !(start == const:0:4)) && start == const:0:4)) | incomplete |
 | O19 | B8 | ram:0x8012 + 0 | INT_SUB | V35, V29 | V12 | unknown(cfg_path) | incomplete |
 | O20 | B8 | ram:0x8013 + 0 | INT_ADD | V36, V26 | V13 | unknown(cfg_path) | incomplete |
 | O21 | B8 | ram:0x8014 + 0 | INT_AND | V13, V26 | V14 | unknown(cfg_path) | incomplete |
 | O22 | B8 | ram:0x8015 + 0 | INT_EQUAL | V14, V27 | V15 | unknown(cfg_path) | incomplete |
 | O23 | B8 | ram:0x8016 + 0 | CBRANCH | V31, V15 | — | unknown(cfg_path) | incomplete |
 | O24 | B9 | ram:0x8017 + 0 | BRANCH | V28 | — | unknown(cfg_path) | incomplete |
-| O25 | B10 | ram:0x8018 + 0 | INT_EQUAL | V37, V27 | V16 | unknown(widened:((true && !(register:144:4 == const:0:4)) && !(register:144:4 == const:0:4))) | incomplete |
-| O26 | B10 | ram:0x8019 + 0 | CBRANCH | V33, V16 | — | unknown(widened:((true && !(register:144:4 == const:0:4)) && !(register:144:4 == const:0:4))) | incomplete |
+| O25 | B10 | ram:0x8018 + 0 | INT_EQUAL | V37, V27 | V16 | unknown(widened:((true && !(start == const:0:4)) && !(start == const:0:4))) | incomplete |
+| O26 | B10 | ram:0x8019 + 0 | CBRANCH | V33, V16 | — | unknown(widened:((true && !(start == const:0:4)) && !(start == const:0:4))) | incomplete |
 | O27 | B11 | ram:0x801a + 0 | INT_SUB | V37, V29 | V17 | unknown(cfg_path) | incomplete |
 | O28 | B11 | ram:0x801b + 0 | INT_MULT | V38, V39 | V18 | unknown(cfg_path) | incomplete |
 | O29 | B11 | ram:0x801c + 0 | INT_ADD | V18, V40 | V19 | unknown(cfg_path) | incomplete |
@@ -365,96 +365,96 @@ F0_V38 -->|phi e17 slot 2| F0_V42
 
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
-| V1 | SSA output | register:0x80:4 | O1 | — |  | yes |
-| V2 | SSA output | register:0x88:4 | O2 | — |  | yes |
-| V3 | SSA output | register:0x90:4 | O3 | — |  | yes |
-| V4 | SSA output | register:0xa0:1 | O4 | — |  | yes |
-| V5 | SSA output | register:0xa0:1 | O6 | — |  | yes |
-| V6 | SSA output | register:0xa0:1 | O9 | — |  | yes |
-| V7 | SSA output | register:0x88:4 | O11 | — |  | yes |
-| V8 | SSA output | register:0x80:4 | O12 | — |  | yes |
-| V9 | SSA output | register:0x98:4 | O13 | — |  | yes |
-| V10 | SSA output | register:0xa0:1 | O14 | — |  | yes |
-| V11 | SSA output | register:0xa0:1 | O17 | — |  | yes |
-| V12 | SSA output | register:0x88:4 | O19 | — |  | yes |
-| V13 | SSA output | register:0x80:4 | O20 | — |  | yes |
-| V14 | SSA output | register:0x98:4 | O21 | — |  | yes |
-| V15 | SSA output | register:0xa0:1 | O22 | — |  | yes |
-| V16 | SSA output | register:0xa0:1 | O25 | — |  | yes |
-| V17 | SSA output | register:0x88:4 | O27 | — |  | yes |
-| V18 | SSA output | register:0x80:4 | O28 | — |  | yes |
-| V19 | SSA output | register:0x80:4 | O29 | — |  | yes |
-| V20 | SSA output | register:0x98:4 | O30 | — |  | yes |
-| V21 | SSA output | register:0xa0:1 | O31 | — |  | yes |
-| V22 | SSA output | register:0x0:4 | O34 | — |  | yes |
-| V23 | local entry | register:0x10:4 | — | — |  | yes |
-| V24 | local entry | register:0x18:4 | — | — |  | yes |
-| V25 | local entry | register:0x20:4 | — | — |  | yes |
+| V1 | SSA output | state | O1 | — |  | yes |
+| V2 | SSA output | left | O2 | — |  | yes |
+| V3 | SSA output | start | O3 | — |  | yes |
+| V4 | SSA output | condition | O4 | — |  | yes |
+| V5 | SSA output | condition | O6 | — |  | yes |
+| V6 | SSA output | condition | O9 | — |  | yes |
+| V7 | SSA output | left | O11 | — |  | yes |
+| V8 | SSA output | state | O12 | — |  | yes |
+| V9 | SSA output | bit | O13 | — |  | yes |
+| V10 | SSA output | condition | O14 | — |  | yes |
+| V11 | SSA output | condition | O17 | — |  | yes |
+| V12 | SSA output | left | O19 | — |  | yes |
+| V13 | SSA output | state | O20 | — |  | yes |
+| V14 | SSA output | bit | O21 | — |  | yes |
+| V15 | SSA output | condition | O22 | — |  | yes |
+| V16 | SSA output | condition | O25 | — |  | yes |
+| V17 | SSA output | left | O27 | — |  | yes |
+| V18 | SSA output | state | O28 | — |  | yes |
+| V19 | SSA output | state | O29 | — |  | yes |
+| V20 | SSA output | bit | O30 | — |  | yes |
+| V21 | SSA output | condition | O31 | — |  | yes |
+| V22 | SSA output | return_value | O34 | — |  | yes |
+| V23 | local entry | seed | — | — |  | yes |
+| V24 | local entry | left_input | — | — |  | yes |
+| V25 | local entry | selector_input | — | — |  | yes |
 | V26 | constant | const:0x3:4 | — | 0x3 |  | yes |
 | V27 | constant | const:0x0:4 | — | 0x0 |  | yes |
 | V28 | constant | const:0x8008:8 | — | 0x8008 |  | yes |
 | V29 | constant | const:0x1:4 | — | 0x1 |  | yes |
 | V30 | constant | const:0x8010:8 | — | 0x8010 |  | yes |
 | V31 | constant | const:0x8018:8 | — | 0x8018 |  | yes |
-| V32 | PHI | register:0x88:4 | — | — | V2 via e2[slot 0], V12 via e16[slot 1], V17 via e19[slot 2] | yes |
+| V32 | PHI | left | — | — | V2 via e2[slot 0], V12 via e16[slot 1], V17 via e19[slot 2] | yes |
 | V33 | constant | const:0x8021:8 | — | 0x8021 |  | yes |
-| V34 | PHI | register:0x80:4 | — | — | V1 via e2[slot 0], V13 via e16[slot 1], V19 via e19[slot 2] | yes |
-| V35 | PHI | register:0x88:4 | — | — | V2 via e4[slot 0], V7 via e9[slot 1], V17 via e21[slot 2] | yes |
-| V36 | PHI | register:0x80:4 | — | — | V1 via e4[slot 0], V8 via e9[slot 1], V19 via e21[slot 2] | yes |
-| V37 | PHI | register:0x88:4 | — | — | V2 via e6[slot 0], V7 via e11[slot 1], V12 via e14[slot 2] | yes |
-| V38 | PHI | register:0x80:4 | — | — | V1 via e6[slot 0], V8 via e11[slot 1], V13 via e14[slot 2] | yes |
+| V34 | PHI | state | — | — | V1 via e2[slot 0], V13 via e16[slot 1], V19 via e19[slot 2] | yes |
+| V35 | PHI | left | — | — | V2 via e4[slot 0], V7 via e9[slot 1], V17 via e21[slot 2] | yes |
+| V36 | PHI | state | — | — | V1 via e4[slot 0], V8 via e9[slot 1], V19 via e21[slot 2] | yes |
+| V37 | PHI | left | — | — | V2 via e6[slot 0], V7 via e11[slot 1], V12 via e14[slot 2] | yes |
+| V38 | PHI | state | — | — | V1 via e6[slot 0], V8 via e11[slot 1], V13 via e14[slot 2] | yes |
 | V39 | constant | const:0x5:4 | — | 0x5 |  | yes |
 | V40 | constant | const:0x7:4 | — | 0x7 |  | yes |
 | V41 | constant | const:0x80000000:4 | — | 0x80000000 |  | yes |
-| V42 | PHI | register:0x80:4 | — | — | V34 via e7[slot 0], V36 via e12[slot 1], V38 via e17[slot 2] | yes |
+| V42 | PHI | state | — | — | V34 via e7[slot 0], V36 via e12[slot 1], V38 via e17[slot 2] | yes |
 | V43 | constant | const:0x0:8 | — | 0x0 |  | yes |
 
 ### Actual local input reads
 
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
-| register:0x10:4 | O1 | 0 |
-| register:0x18:4 | O2 | 0 |
-| register:0x20:4 | O3 | 0 |
-| register:0x90:4 | O4 | 0 |
-| register:0xa0:1 | O5 | 1 |
-| register:0x90:4 | O6 | 0 |
-| register:0xa0:1 | O7 | 1 |
-| register:0x88:4 | O9 | 0 |
-| register:0xa0:1 | O10 | 1 |
-| register:0x88:4 | O11 | 0 |
-| register:0x80:4 | O12 | 0 |
-| register:0x80:4 | O13 | 0 |
-| register:0x98:4 | O14 | 0 |
-| register:0xa0:1 | O15 | 1 |
-| register:0x88:4 | O17 | 0 |
-| register:0xa0:1 | O18 | 1 |
-| register:0x88:4 | O19 | 0 |
-| register:0x80:4 | O20 | 0 |
-| register:0x80:4 | O21 | 0 |
-| register:0x98:4 | O22 | 0 |
-| register:0xa0:1 | O23 | 1 |
-| register:0x88:4 | O25 | 0 |
-| register:0xa0:1 | O26 | 1 |
-| register:0x88:4 | O27 | 0 |
-| register:0x80:4 | O28 | 0 |
-| register:0x80:4 | O29 | 0 |
-| register:0x80:4 | O30 | 0 |
-| register:0x98:4 | O31 | 0 |
-| register:0xa0:1 | O32 | 1 |
-| register:0x80:4 | O34 | 0 |
+| seed | O1 | 0 |
+| left_input | O2 | 0 |
+| selector_input | O3 | 0 |
+| start | O4 | 0 |
+| condition | O5 | 1 |
+| start | O6 | 0 |
+| condition | O7 | 1 |
+| left | O9 | 0 |
+| condition | O10 | 1 |
+| left | O11 | 0 |
+| state | O12 | 0 |
+| state | O13 | 0 |
+| bit | O14 | 0 |
+| condition | O15 | 1 |
+| left | O17 | 0 |
+| condition | O18 | 1 |
+| left | O19 | 0 |
+| state | O20 | 0 |
+| state | O21 | 0 |
+| bit | O22 | 0 |
+| condition | O23 | 1 |
+| left | O25 | 0 |
+| condition | O26 | 1 |
+| left | O27 | 0 |
+| state | O28 | 0 |
+| state | O29 | 0 |
+| state | O30 | 0 |
+| bit | O31 | 0 |
+| condition | O32 | 1 |
+| state | O34 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
-| register:0x0:4 | proven no |
-| register:0x80:4 | may read |
-| register:0x88:4 | may read |
-| register:0x90:4 | may read |
-| register:0x98:4 | may read |
-| register:0xa0:1 | may read |
-| register:0x10:4 | must read |
-| register:0x18:4 | must read |
-| register:0x20:4 | must read |
+| return_value | proven no |
+| state | may read |
+| left | may read |
+| start | may read |
+| bit | may read |
+| condition | may read |
+| seed | must read |
+| left_input | must read |
+| selector_input | must read |
 
 ### Call boundaries
 

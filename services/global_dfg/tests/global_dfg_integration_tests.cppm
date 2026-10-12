@@ -270,7 +270,12 @@ TEST(GlobalDfgLowPcodeReports, IrreducibleThreeEntryStateMachine) {
     report::verify_function_report(
         "IrreducibleThreeEntryStateMachine",
         "A three-entry irreducible Low P-code loop updates a wrapping state and exits when its path budget reaches zero.",
-        {{input, *built}},
+        {{input, *built,
+          {{"register:0x0:4", "return_value"}, {"register:0x10:4", "seed"},
+           {"register:0x18:4", "left_input"}, {"register:0x20:4", "selector_input"},
+           {"register:0x80:4", "state"}, {"register:0x88:4", "left"},
+           {"register:0x90:4", "start"}, {"register:0x98:4", "bit"},
+           {"register:0xa0:1", "condition"}}}},
         {"The fixture preserves separate A/B/C branch destinations and cyclic back edges.",
          "Expected invariants: at least seven basic blocks, one INT_MULT operation, loop headers, and edge-indexed PHIs."});
 }
@@ -295,7 +300,13 @@ TEST(GlobalDfgLowPcodeReports, OverlappingSubregisterWritesThroughLoopJoins) {
     report::verify_function_report(
         "OverlappingSubregisterWritesThroughLoopJoins",
         "Two branches write overlapping pieces of an eight-byte register before a loop-carried whole-register read and five-byte SUBPIECE.",
-        {{input, *built}},
+        {{input, *built,
+          {{"register:0x0:8", "return_value"}, {"register:0x10:8", "initial_accumulator"},
+           {"register:0x18:2", "accumulator[0..2]"}, {"register:0x20:4", "replacement"},
+           {"register:0x28:4", "initial_count"}, {"register:0x80:8", "accumulator"},
+           {"register:0x81:2", "accumulator[1..3]"}, {"register:0x82:4", "accumulator[2..6]"},
+           {"register:0x88:4", "count"}, {"register:0x90:1", "condition"},
+           {"register:0x98:8", "snapshot"}, {"register:0xa0:8", "mask"}}}},
         {"The fixture adapts AdvancedOverlappingSubregisterWritesThroughLoopJoins from services/decompiler/tests/decompiler_integration_tests.cppm.",
          "The report applies two explicit preserve-unwritten-bits rules and keeps their alternatives on the join PHI; no other register mapping is inferred."});
 }
@@ -388,7 +399,10 @@ TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
     report::verify_function_report(
         "TransitRegisterAcrossThreeFunctions",
         "A defines RCX, B neither consumes nor writes RCX locally, and C consumes RCX to address a four-byte field load.",
-        {{function_a, *graph_a}, {function_b, *graph_b}, {function_c, *graph_c}},
+        {{function_a, *graph_a, {{"register:0x8:8", "RCX"}}},
+         {function_b, *graph_b, {{"register:0x8:8", "RCX"}}},
+         {function_c, *graph_c,
+          {{"register:0x0:4", "return_value"}, {"register:0x8:8", "RCX"}}}},
         {"A -> B call input RCX resolves to A's COPY output, whose raw Low P-code input is constant 0x123400.",
          "B -> C call input RCX is an implicit B entry; B stores no persistent RCX entry value.",
          "C's real RCX address use materializes one local entry value.",
