@@ -68,23 +68,23 @@ uint64_t partial_register_feedback(uint64_t initial_accumulator, uint32_t initia
 |---|---:|---|---|---|
 | ram:0x8400 | 0 | COPY | accumulator | initial_accumulator |
 | ram:0x8401 | 0 | COPY | count | initial_count |
-| ram:0x8402 | 0 | BRANCH | — | const:0x8403:8 |
-| ram:0x8403 | 0 | INT_EQUAL | condition | count, const:0x0:4 |
-| ram:0x8404 | 0 | CBRANCH | — | const:0x8410:8, condition |
+| ram:0x8402 | 0 | BRANCH | — | 0x8403:8 |
+| ram:0x8403 | 0 | INT_EQUAL | condition | count, 0x0:4 |
+| ram:0x8404 | 0 | CBRANCH | — | 0x8410:8, condition |
 | ram:0x8405 | 0 | COPY | snapshot | accumulator |
-| ram:0x8406 | 0 | INT_AND | mask | count, const:0x1:4 |
-| ram:0x8407 | 0 | INT_NOTEQUAL | condition | mask, const:0x0:4 |
-| ram:0x8408 | 0 | CBRANCH | — | const:0x840b:8, condition |
+| ram:0x8406 | 0 | INT_AND | mask | count, 0x1:4 |
+| ram:0x8407 | 0 | INT_NOTEQUAL | condition | mask, 0x0:4 |
+| ram:0x8408 | 0 | CBRANCH | — | 0x840b:8, condition |
 | ram:0x8409 | 0 | COPY | accumulator bytes 2 through 5 | replacement |
-| ram:0x840a | 0 | BRANCH | — | const:0x840c:8 |
+| ram:0x840a | 0 | BRANCH | — | 0x840c:8 |
 | ram:0x840b | 0 | COPY | accumulator bytes 1 through 2 | accumulator bytes 0 through 1 |
-| ram:0x840c | 0 | INT_RIGHT | mask | accumulator, const:0x1:4 |
+| ram:0x840c | 0 | INT_RIGHT | mask | accumulator, 0x1:4 |
 | ram:0x840d | 0 | INT_XOR | accumulator | mask, snapshot |
-| ram:0x840e | 0 | INT_SUB | count | count, const:0x1:4 |
-| ram:0x840f | 0 | BRANCH | — | const:0x8403:8 |
-| ram:0x8410 | 0 | SUBPIECE | unique:0x20:5 | accumulator, const:0x1:4 |
-| ram:0x8411 | 0 | INT_ZEXT | return_value | unique:0x20:5 |
-| ram:0x8412 | 0 | RETURN | — | const:0x0:8 |
+| ram:0x840e | 0 | INT_SUB | count | count, 0x1:4 |
+| ram:0x840f | 0 | BRANCH | — | 0x8403:8 |
+| ram:0x8410 | 0 | SUBPIECE | u_20:5 | accumulator, 0x1:4 |
+| ram:0x8411 | 0 | INT_ZEXT | return_value | u_20:5 |
+| ram:0x8412 | 0 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
@@ -109,17 +109,21 @@ F0_B5 -->|e8 unconditional / in-slot 1| F0_B6
 F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 ```
 
+<details>
+<summary>CFG edge table</summary>
+
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
-| e3 | B2 | 0 | B7 | 0 | taken | count == const:0:4 | no |
-| e4 | B2 | 0 | B3 | 0 | fallthrough | !(count == const:0:4) | no |
-| e5 | B3 | 0 | B5 | 0 | taken | count == const:0:4 | no |
-| e6 | B3 | 0 | B4 | 0 | fallthrough | !(count == const:0:4) | no |
+| e3 | B2 | 0 | B7 | 0 | taken | count == 0x0:4 | no |
+| e4 | B2 | 0 | B3 | 0 | fallthrough | !(count == 0x0:4) | no |
+| e5 | B3 | 0 | B5 | 0 | taken | count == 0x0:4 | no |
+| e6 | B3 | 0 | B4 | 0 | fallthrough | !(count == 0x0:4) | no |
 | e7 | B4 | 0 | B6 | 0 | unconditional | true | no |
 | e8 | B5 | 0 | B6 | 1 | unconditional | true | no |
 | e9 | B6 | 0 | B2 | 1 | unconditional | true | yes |
+</details>
 
 ### Local DFG
 
@@ -128,19 +132,19 @@ flowchart LR
 F0_V13["V13 SSA output\nreturn_value"]
 F0_V14["V14 local entry\ninitial_accumulator"]
 F0_V15["V15 local entry\ninitial_count"]
-F0_V16["V16 constant\nconst:0x8403:8\n0x8403"]
+F0_V16["V16 constant\n0x8403:8\n0x8403"]
 F0_V17["V17 PHI\ncount"]
-F0_V18["V18 constant\nconst:0x0:4\n0x0"]
-F0_V19["V19 constant\nconst:0x8410:8\n0x8410"]
+F0_V18["V18 constant\n0x0:4\n0x0"]
+F0_V19["V19 constant\n0x8410:8\n0x8410"]
 F0_V20["V20 PHI\naccumulator"]
-F0_V21["V21 constant\nconst:0x1:4\n0x1"]
-F0_V22["V22 constant\nconst:0x840b:8\n0x840b"]
+F0_V21["V21 constant\n0x1:4\n0x1"]
+F0_V22["V22 constant\n0x840b:8\n0x840b"]
 F0_V23["V23 PHI\nreplacement"]
 F0_V24["V24 local entry\nreplacement"]
 F0_V25["V25 PHI\nreplacement"]
 F0_V26["V26 PHI\nreplacement"]
 F0_V27["V27 PHI\nreplacement"]
-F0_V28["V28 constant\nconst:0x840c:8\n0x840c"]
+F0_V28["V28 constant\n0x840c:8\n0x840c"]
 F0_V29["V29 PHI\naccumulator bytes 0 through 1"]
 F0_V30["V30 local entry\naccumulator bytes 0 through 1"]
 F0_V31["V31 PHI\naccumulator bytes 0 through 1"]
@@ -151,7 +155,7 @@ F0_V35["V35 register composition\naccumulator"]
 F0_V36["V36 register composition\naccumulator"]
 F0_V37["V37 PHI\nsnapshot"]
 F0_V38["V38 PHI\ncount"]
-F0_V39["V39 constant\nconst:0x0:8\n0x0"]
+F0_V39["V39 constant\n0x0:8\n0x0"]
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 BRANCH\nB1"]
@@ -197,7 +201,7 @@ F0_V21 -->|input 1| F0_O15
 F0_V16 -->|input 0| F0_O16
 F0_V20 -->|input 0| F0_O17
 F0_V21 -->|input 1| F0_O17
-F0_O17 -->|writes unique:0x20:5 / input 0| F0_O18
+F0_O17 -->|writes u_20:5 / input 0| F0_O18
 F0_O18 -->|writes return_value| F0_V13
 F0_V39 -->|input 0| F0_O19
 F0_O2 -->|writes count / phi e2 slot 0| F0_V17
@@ -224,6 +228,9 @@ F0_V17 -->|phi e7 slot 0| F0_V38
 F0_V17 -->|phi e8 slot 1| F0_V38
 ```
 
+<details>
+<summary>Local DFG operation table</summary>
+
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0x8400 + 0 | COPY | V14 | V1 | true | exact under CFG |
@@ -245,8 +252,12 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | O17 | B7 | ram:0x8410 + 0 | SUBPIECE | V20, V21 | V12 | unknown(cfg_path) | incomplete |
 | O18 | B7 | ram:0x8411 + 0 | INT_ZEXT | V12 | V13 | unknown(cfg_path) | incomplete |
 | O19 | B7 | ram:0x8412 + 0 | RETURN | V39 | — | unknown(cfg_path) | incomplete |
+</details>
 
 ### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
 
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
@@ -261,23 +272,23 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | V9 | SSA output | mask | O13 | — |  | yes |
 | V10 | SSA output | accumulator | O14 | — |  | yes |
 | V11 | SSA output | count | O15 | — |  | yes |
-| V12 | SSA output | unique:0x20:5 | O17 | — |  | yes |
+| V12 | SSA output | u_20:5 | O17 | — |  | yes |
 | V13 | SSA output | return_value | O18 | — |  | yes |
 | V14 | local entry | initial_accumulator | — | — |  | yes |
 | V15 | local entry | initial_count | — | — |  | yes |
-| V16 | constant | const:0x8403:8 | — | 0x8403 |  | yes |
+| V16 | constant | 0x8403:8 | — | 0x8403 |  | yes |
 | V17 | PHI | count | — | — | V2 via e2[slot 0], V11 via e9[slot 1] | yes |
-| V18 | constant | const:0x0:4 | — | 0x0 |  | yes |
-| V19 | constant | const:0x8410:8 | — | 0x8410 |  | yes |
+| V18 | constant | 0x0:4 | — | 0x0 |  | yes |
+| V19 | constant | 0x8410:8 | — | 0x8410 |  | yes |
 | V20 | PHI | accumulator | — | — | V1 via e2[slot 0], V10 via e9[slot 1] | yes |
-| V21 | constant | const:0x1:4 | — | 0x1 |  | yes |
-| V22 | constant | const:0x840b:8 | — | 0x840b |  | yes |
+| V21 | constant | 0x1:4 | — | 0x1 |  | yes |
+| V22 | constant | 0x840b:8 | — | 0x840b |  | yes |
 | V23 | PHI | replacement | — | — | V24 via e2[slot 0], V25 via e9[slot 1] | yes |
 | V24 | local entry | replacement | — | — |  | yes |
 | V25 | PHI | replacement | — | — | V26 via e7[slot 0], V27 via e8[slot 1] | yes |
 | V26 | PHI | replacement | — | — |  | yes |
 | V27 | PHI | replacement | — | — |  | yes |
-| V28 | constant | const:0x840c:8 | — | 0x840c |  | yes |
+| V28 | constant | 0x840c:8 | — | 0x840c |  | yes |
 | V29 | PHI | accumulator bytes 0 through 1 | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
 | V30 | local entry | accumulator bytes 0 through 1 | — | — |  | yes |
 | V31 | PHI | accumulator bytes 0 through 1 | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
@@ -288,7 +299,8 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | V36 | register composition | accumulator | O12 | — | V20, V8; write accumulator bytes 1 through 2; preserve other bits | yes |
 | V37 | PHI | snapshot | — | — | V4 via e7[slot 0], V4 via e8[slot 1] | yes |
 | V38 | PHI | count | — | — | V17 via e7[slot 0], V17 via e8[slot 1] | yes |
-| V39 | constant | const:0x0:8 | — | 0x0 |  | yes |
+| V39 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
 
 ### Actual local input reads
 
@@ -309,7 +321,7 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | snapshot | O14 | 1 |
 | count | O15 | 0 |
 | accumulator | O17 | 0 |
-| unique:0x20:5 | O18 | 0 |
+| u_20:5 | O18 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|

@@ -72,22 +72,80 @@ struct GlobalDfgReportFunction final {
     return address.space.name() + ":0x" + std::format("{:x}", address.offset);
 }
 
-/// Formats a storage slice using its address space, byte offset, and width.
+/// Formats a storage slice using readable conventions for registers, constants, and unique temporaries.
 /// @param storage Machine storage or constant varnode.
 /// @param register_names Optional fixture aliases keyed by exact register-space byte ranges.
 /// @return Stable human-readable byte-slice identity.
 [[nodiscard]] std::string storage_text(const recode::core::StorageLocation& storage,
                                        const std::map<std::string, std::string>& register_names = {}) {
-    const auto identity = storage.space.name() + ":0x" + std::format("{:x}", storage.offset) + ":" +
-                          std::to_string(storage.size);
+    const auto space_name = storage.space.name();
+    const auto offset = std::format("{:x}", storage.offset);
+    const auto width = std::to_string(storage.size);
+    const auto identity = space_name + ":0x" + offset + ":" + width;
     const auto name = register_names.find(identity);
-    return name == register_names.end() ? identity : name->second;
+    if (name != register_names.end())
+        return name->second;
+    // Constants represent literal values, while unique offsets are temporary IDs; their space tags obscure that role.
+    if (space_name == "const")
+        return "0x" + offset + ":" + width;
+    if (space_name == "unique")
+        return "u_" + offset + ":" + width;
+    return identity;
 }
 
-/// Replaces storage identities embedded in service-generated predicate text with fixture aliases.
+/// Normalizes constant and unique storage tokens embedded in service-generated predicate text.
+/// @param expression Guard expression containing tagged storage identities in hexadecimal or decimal form.
+/// @return Guard text with constants and unique temporaries using the same notation as graph and table storage.
+[[nodiscard]] std::string normalize_storage_tokens(std::string expression) {
+    std::size_t search_position = 0;
+    while (search_position < expression.size()) {
+        const auto constant_position = expression.find("const:", search_position);
+        const auto unique_position = expression.find("unique:", search_position);
+        const auto token_position = std::min(constant_position, unique_position);
+        if (token_position == std::string::npos)
+            break;
+
+        const bool is_constant = token_position == constant_position;
+        const auto offset_start = token_position + (is_constant ? 6U : 7U);
+        const auto width_separator = expression.find(':', offset_start);
+        if (width_separator == std::string::npos) {
+            // Leave malformed or unrelated prose untouched instead of consuming the rest of the guard text.
+            search_position = offset_start;
+            continue;
+        }
+        const auto width_end = expression.find_first_not_of("0123456789", width_separator + 1U);
+        const auto token_end = width_end == std::string::npos ? expression.size() : width_end;
+        const auto raw_offset = std::string_view{expression}.substr(offset_start, width_separator - offset_start);
+        const auto raw_width = std::string_view{expression}.substr(width_separator + 1U, token_end - width_separator - 1U);
+        if (raw_offset.empty() || raw_width.empty()) {
+            // Predicate text is diagnostic data; an incomplete token must not make report generation fail.
+            search_position = offset_start;
+            continue;
+        }
+
+        // Guard predicates can serialize offsets as decimal even though report storage identities use hexadecimal.
+        const bool has_hex_prefix = raw_offset.starts_with("0x") || raw_offset.starts_with("0X");
+        const auto digits = has_hex_prefix ? raw_offset.substr(2U) : raw_offset;
+        std::uint64_t offset = 0;
+        const auto [parsed_end, parse_error] =
+            std::from_chars(digits.data(), digits.data() + digits.size(), offset, has_hex_prefix ? 16 : 10);
+        if (parse_error != std::errc{} || parsed_end != digits.data() + digits.size()) {
+            // Only complete numeric storage IDs are rewritten; preserve any malformed token for diagnosis.
+            search_position = offset_start;
+            continue;
+        }
+        const auto replacement = is_constant ? "0x" + std::format("{:x}", offset) + ":" + std::string{raw_width}
+                                             : "u_" + std::format("{:x}", offset) + ":" + std::string{raw_width};
+        expression.replace(token_position, token_end - token_position, replacement);
+        search_position = token_position + replacement.size();
+    }
+    return expression;
+}
+
+/// Replaces storage identities embedded in service-generated predicate text with fixture aliases and normalized forms.
 /// @param expression Guard text whose numeric storage locations should use the report's declared names.
 /// @param register_names Exact register-range aliases declared by the integration fixture.
-/// @return Guard text with matching hexadecimal or decimal register identities replaced by readable names.
+/// @return Guard text with matching register aliases and normalized constants/unique temporaries.
 [[nodiscard]] std::string named_expression(std::string expression,
                                            const std::map<std::string, std::string>& register_names) {
     for (const auto& [identity, name] : register_names) {
@@ -108,7 +166,7 @@ struct GlobalDfgReportFunction final {
         replace_all(identity);
         replace_all(decimal_identity);
     }
-    return expression;
+    return normalize_storage_tokens(std::move(expression));
 }
 
 /// Formats an optional local value identity for graph and operation tables.
@@ -261,6 +319,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
         }
     }
     output << std::string(3, static_cast<char>(96)) << "\n\n";
+    output << "<details>\n<summary>CFG edge table</summary>\n\n";
     output << "| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |\n"
               "|---:|---:|---:|---:|---:|---|---|---|\n";
     for (const auto& edge : graph.cfg_edges) {
@@ -277,6 +336,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                << " | "
                << (edge.is_back_edge ? "yes" : "no") << " |\n";
     }
+    output << "</details>\n";
     output << "\n### Local DFG\n\n";
     output << std::string(3, static_cast<char>(96)) << "mermaid\nflowchart LR\n";
     std::unordered_map<std::uint64_t, const GlobalDfgValue*> values_by_id;
@@ -370,6 +430,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
         }
     }
     output << std::string(3, static_cast<char>(96)) << "\n\n";
+    output << "<details>\n<summary>Local DFG operation table</summary>\n\n";
     output << "| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |\n"
               "|---:|---:|---|---|---|---|---|---|\n";
     for (const auto& operation : graph.operations) {
@@ -392,7 +453,9 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                                                           : (guard->second.complete ? "exact under CFG" : "incomplete"))
                << " |\n";
     }
+    output << "</details>\n";
     output << "\n### SSA values and sparse entries\n\n";
+    output << "<details>\n<summary>SSA values and sparse entries table</summary>\n\n";
     output << "| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |\n"
               "|---:|---|---|---:|---:|---|---|\n";
     for (const auto& value : graph.values) {
@@ -418,6 +481,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                << (value.constant_value ? "0x" + std::format("{:x}", *value.constant_value) : "—") << " | "
                << markdown_cell(inputs) << " | " << (value.persistent ? "yes" : "no") << " |\n";
     }
+    output << "</details>\n";
     output << "\n### Actual local input reads\n\n";
     output << "| Storage | Operation | Input ordinal |\n|---|---:|---:|\n";
     for (const auto& read : graph.local_input_reads)

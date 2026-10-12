@@ -57,9 +57,9 @@ void transit_A(void) {
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0x9000 | 0 | COPY | RCX | const:0x123400:8 |
-| ram:0x9001 | 0 | CALL | — | const:0xa000:8 |
-| ram:0x9002 | 0 | RETURN | — | const:0x0:8 |
+| ram:0x9000 | 0 | COPY | RCX | 0x123400:8 |
+| ram:0x9001 | 0 | CALL | — | 0xa000:8 |
+| ram:0x9002 | 0 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
@@ -72,19 +72,23 @@ F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 ```
 
+<details>
+<summary>CFG edge table</summary>
+
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
+</details>
 
 ### Local DFG
 
 ```mermaid
 flowchart LR
 F0_V1["V1 SSA output\nRCX"]
-F0_V2["V2 constant\nconst:0x123400:8\n0x123400"]
-F0_V3["V3 constant\nconst:0xa000:8\n0xa000"]
-F0_V4["V4 constant\nconst:0x0:8\n0x0"]
+F0_V2["V2 constant\n0x123400:8\n0x123400"]
+F0_V3["V3 constant\n0xa000:8\n0xa000"]
+F0_V4["V4 constant\n0x0:8\n0x0"]
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 CALL\nB1"]
 F0_O3["O3 RETURN\nB2"]
@@ -94,20 +98,28 @@ F0_V3 -->|input 0| F0_O2
 F0_V4 -->|input 0| F0_O3
 ```
 
+<details>
+<summary>Local DFG operation table</summary>
+
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0x9000 + 0 | COPY | V2 | V1 | true | exact under CFG |
 | O2 | B1 | ram:0x9001 + 0 | CALL | V3 | — | true | exact under CFG |
 | O3 | B2 | ram:0x9002 + 0 | RETURN | V4 | — | true | exact under CFG |
+</details>
 
 ### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
 
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
 | V1 | SSA output | RCX | O1 | — |  | yes |
-| V2 | constant | const:0x123400:8 | — | 0x123400 |  | yes |
-| V3 | constant | const:0xa000:8 | — | 0xa000 |  | yes |
-| V4 | constant | const:0x0:8 | — | 0x0 |  | yes |
+| V2 | constant | 0x123400:8 | — | 0x123400 |  | yes |
+| V3 | constant | 0xa000:8 | — | 0xa000 |  | yes |
+| V4 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
 
 ### Actual local input reads
 
@@ -151,8 +163,8 @@ void transit_B(void) {
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0xa000 | 0 | CALL | — | const:0xb000:8 |
-| ram:0xa001 | 0 | RETURN | — | const:0x0:8 |
+| ram:0xa000 | 0 | CALL | — | 0xb000:8 |
+| ram:0xa001 | 0 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
@@ -165,34 +177,46 @@ F1_ENTRY -->|entry e1| F1_B1
 F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
 ```
 
+<details>
+<summary>CFG edge table</summary>
+
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
+</details>
 
 ### Local DFG
 
 ```mermaid
 flowchart LR
-F1_V1["V1 constant\nconst:0xb000:8\n0xb000"]
-F1_V2["V2 constant\nconst:0x0:8\n0x0"]
+F1_V1["V1 constant\n0xb000:8\n0xb000"]
+F1_V2["V2 constant\n0x0:8\n0x0"]
 F1_O1["O1 CALL\nB1"]
 F1_O2["O2 RETURN\nB2"]
 F1_V1 -->|input 0| F1_O1
 F1_V2 -->|input 0| F1_O2
 ```
 
+<details>
+<summary>Local DFG operation table</summary>
+
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0xa000 + 0 | CALL | V1 | — | true | exact under CFG |
 | O2 | B2 | ram:0xa001 + 0 | RETURN | V2 | — | true | exact under CFG |
+</details>
 
 ### SSA values and sparse entries
 
+<details>
+<summary>SSA values and sparse entries table</summary>
+
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
-| V1 | constant | const:0xb000:8 | — | 0xb000 |  | yes |
-| V2 | constant | const:0x0:8 | — | 0x0 |  | yes |
+| V1 | constant | 0xb000:8 | — | 0xb000 |  | yes |
+| V2 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
 
 ### Actual local input reads
 
@@ -238,10 +262,10 @@ uint32_t transit_C(void) {
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0xb000 | 0 | INT_ADD | unique:0x20:8 | RCX, const:0x30:8 |
-| ram:0xb001 | 0 | LOAD | unique:0x28:4 | const:0x1:8, unique:0x20:8 |
-| ram:0xb002 | 0 | COPY | return_value | unique:0x28:4 |
-| ram:0xb003 | 0 | RETURN | — | const:0x0:8 |
+| ram:0xb000 | 0 | INT_ADD | u_20:8 | RCX, 0x30:8 |
+| ram:0xb001 | 0 | LOAD | u_28:4 | 0x1:8, u_20:8 |
+| ram:0xb002 | 0 | COPY | return_value | u_28:4 |
+| ram:0xb003 | 0 | RETURN | — | 0x0:8 |
 
 ### CFG and exact incoming-edge slots
 
@@ -252,9 +276,13 @@ F2_B1["B1\nram:0xb000 … ram:0xb003\nops=4"]
 F2_ENTRY -->|entry e1| F2_B1
 ```
 
+<details>
+<summary>CFG edge table</summary>
+
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+</details>
 
 ### Local DFG
 
@@ -262,9 +290,9 @@ F2_ENTRY -->|entry e1| F2_B1
 flowchart LR
 F2_V3["V3 SSA output\nreturn_value"]
 F2_V4["V4 local entry\nRCX"]
-F2_V5["V5 constant\nconst:0x30:8\n0x30"]
-F2_V6["V6 constant\nconst:0x1:8\n0x1"]
-F2_V7["V7 constant\nconst:0x0:8\n0x0"]
+F2_V5["V5 constant\n0x30:8\n0x30"]
+F2_V6["V6 constant\n0x1:8\n0x1"]
+F2_V7["V7 constant\n0x0:8\n0x0"]
 F2_O1["O1 INT_ADD\nB1"]
 F2_O2["O2 LOAD\nB1"]
 F2_O3["O3 COPY\nB1"]
@@ -272,11 +300,14 @@ F2_O4["O4 RETURN\nB1"]
 F2_V4 -->|input 0| F2_O1
 F2_V5 -->|input 1| F2_O1
 F2_V6 -->|input 0| F2_O2
-F2_O1 -->|writes unique:0x20:8 / input 1| F2_O2
-F2_O2 -->|writes unique:0x28:4 / input 0| F2_O3
+F2_O1 -->|writes u_20:8 / input 1| F2_O2
+F2_O2 -->|writes u_28:4 / input 0| F2_O3
 F2_O3 -->|writes return_value| F2_V3
 F2_V7 -->|input 0| F2_O4
 ```
+
+<details>
+<summary>Local DFG operation table</summary>
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
@@ -284,26 +315,31 @@ F2_V7 -->|input 0| F2_O4
 | O2 | B1 | ram:0xb001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0xb002 + 0 | COPY | V2 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0xb003 + 0 | RETURN | V7 | — | true | exact under CFG |
+</details>
 
 ### SSA values and sparse entries
 
+<details>
+<summary>SSA values and sparse entries table</summary>
+
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
-| V1 | SSA output | unique:0x20:8 | O1 | — |  | yes |
-| V2 | SSA output | unique:0x28:4 | O2 | — |  | yes |
+| V1 | SSA output | u_20:8 | O1 | — |  | yes |
+| V2 | SSA output | u_28:4 | O2 | — |  | yes |
 | V3 | SSA output | return_value | O3 | — |  | yes |
 | V4 | local entry | RCX | — | — |  | yes |
-| V5 | constant | const:0x30:8 | — | 0x30 |  | yes |
-| V6 | constant | const:0x1:8 | — | 0x1 |  | yes |
-| V7 | constant | const:0x0:8 | — | 0x0 |  | yes |
+| V5 | constant | 0x30:8 | — | 0x30 |  | yes |
+| V6 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V7 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
 
 ### Actual local input reads
 
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
 | RCX | O1 | 0 |
-| unique:0x20:8 | O2 | 1 |
-| unique:0x28:4 | O3 | 0 |
+| u_20:8 | O2 | 1 |
+| u_28:4 | O3 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
