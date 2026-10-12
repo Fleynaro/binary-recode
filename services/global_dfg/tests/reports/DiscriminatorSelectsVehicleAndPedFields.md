@@ -295,33 +295,45 @@ F0_V20 -->|input 0| F0_O23
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
 | entity | O1 | 0 |
-| u_20:8 | O2 | 1 |
-| u_28:4 | O3 | 0 |
+| entity | O2 | 1 |
+| entity | O3 | 0 |
 | entity | O4 | 0 |
-| u_38:8 | O5 | 1 |
-| u_40:4 | O6 | 0 |
-| is_vehicle | O7 | 1 |
-| u_40:4 | O8 | 0 |
-| is_ped | O9 | 1 |
+| entity | O5 | 1 |
+| entity | O6 | 0 |
+| entity | O7 | 1 |
+| entity | O8 | 0 |
+| entity | O9 | 1 |
 | entity | O12 | 0 |
-| u_48:8 | O13 | 1 |
+| entity | O13 | 1 |
 | entity | O14 | 0 |
-| u_58:8 | O15 | 1 |
-| u_50:4 | O16 | 0 |
-| u_60:4 | O16 | 1 |
+| entity | O15 | 1 |
+| entity | O16 | 0 |
+| entity | O16 | 1 |
 | entity | O18 | 0 |
-| u_68:8 | O19 | 1 |
+| entity | O19 | 1 |
 | entity | O20 | 0 |
-| u_78:8 | O21 | 1 |
-| u_70:4 | O22 | 0 |
-| u_80:4 | O22 | 1 |
+| entity | O21 | 1 |
+| entity | O22 | 0 |
+| entity | O22 | 1 |
 
 | Input storage | Local read certainty |
 |---|---|
-| is_vehicle | may read |
-| is_ped | may read |
+| register:0xa:1 | must read |
+| register:0xb:1 | must read |
+| register:0xc:1 | must read |
+| register:0xd:1 | must read |
+| is_vehicle | proven no |
+| is_ped | proven no |
+| register:0xe:1 | must read |
+| register:0xf:1 | must read |
+| register:0x100:1 | proven no |
 | return_value | proven no |
+| register:0x101:1 | proven no |
+| register:0x102:1 | proven no |
+| register:0x103:1 | proven no |
+| register:0x8:1 | must read |
 | entity | must read |
+| register:0x9:1 | must read |
 
 ### Call boundaries
 

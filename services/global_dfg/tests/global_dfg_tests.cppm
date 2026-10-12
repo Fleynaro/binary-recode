@@ -52,7 +52,7 @@ namespace telemetry = recode::runtime::telemetry;
     return found == graph.call_boundaries.end() ? nullptr : &*found;
 }
 
-/// Verifies that one local graph materializes actual inputs and post-call effects only on demand.
+/// Verifies sparse entry materialization and conservative Unknown classification across a demanded opaque call effect.
 TEST(GlobalDfgLocalGraph, SparseEntryValuesAndOpaqueCallEffects) {
     const Address entry{AddressSpaceId{"ram"}, 0x1000U};
     const auto rdx = storage("register", 0x10U);
@@ -87,7 +87,7 @@ TEST(GlobalDfgLocalGraph, SparseEntryValuesAndOpaqueCallEffects) {
     }));
     const auto local_read = service.local_may_read_input(input.function.key, rcx);
     ASSERT_TRUE(local_read);
-    EXPECT_EQ(*local_read, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(*local_read, GlobalDfgProofState::unknown);
 }
 
 /// Checks that two conditional edge occurrences from one source retain separate PHI slots.
@@ -692,6 +692,193 @@ TEST(GlobalDfgLocalGraph, ReadAfterWriteVersusReadBeforeWrite) {
     EXPECT_NE(rcx_input_summary->state, GlobalDfgProofState::must);
 }
 
+/// Verifies local input summaries name the original entry slice after values move through other registers.
+/// The destination register is definitely written before its later use, so reporting it as an incoming input would
+/// invent a dependency; both consuming operations must instead retain the source register's entry provenance.
+TEST(GlobalDfgLocalGraph, InputSummaryTracksOriginalEntryThroughDerivedValues) {
+    constexpr std::uint64_t entry = 0x2b40U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto input = function_input(
+        "derived_input_summary", "ram", entry,
+        {one_operation_instruction("derived_input_summary", "ram", entry,
+                                   operation(PcodeOpcode::copy, rcx, {rdx})),
+         one_operation_instruction("derived_input_summary", "ram", entry + 1U,
+                                   operation(PcodeOpcode::copy, rax, {rcx})),
+         one_operation_instruction("derived_input_summary", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+
+    const auto rcx_summary = service.local_may_read_input(input.function.key, rcx);
+    const auto rdx_summary = service.local_may_read_input(input.function.key, rdx);
+    ASSERT_TRUE(rcx_summary);
+    ASSERT_TRUE(rdx_summary);
+    EXPECT_EQ(*rcx_summary, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(*rdx_summary, GlobalDfgProofState::must);
+    EXPECT_FALSE(std::ranges::any_of((*graph)->local_input_reads, [&](const auto& read) {
+        return read.storage == rcx;
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*graph)->local_input_reads, [&](const auto& read) {
+        return read.storage == rdx;
+    }));
+}
+
+/// Verifies a same-operation read/modify/write consumes the incoming value before its output kills that value.
+/// The old transfer incorrectly split this operation into a read state and a separate killed state, weakening Must.
+TEST(GlobalDfgLocalGraph, ReadModifyWriteConsumesIncomingValueBeforeWrite) {
+    constexpr std::uint64_t entry = 0x2b50U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto input = function_input(
+        "read_modify_write_summary", "ram", entry,
+        {one_operation_instruction("read_modify_write_summary", "ram", entry,
+                                   operation(PcodeOpcode::int_add, rcx, {rcx, storage("const", 1U, 8U)})),
+         one_operation_instruction("read_modify_write_summary", "ram", entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(input));
+    const auto summary = service.local_may_read_input(input.function.key, rcx);
+    ASSERT_TRUE(summary);
+    EXPECT_EQ(*summary, GlobalDfgProofState::must);
+}
+
+/// Verifies an eight-byte entry read also answers a query for a contained low four-byte slice.
+/// Input-summary queries use byte-range overlap because callers can request a register alias absent from the graph's
+/// exact raw-operand widths.
+TEST(GlobalDfgLocalGraph, WiderInputReadCoversNarrowerSummaryQuery) {
+    constexpr std::uint64_t entry = 0x2b60U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rcx_low = storage("register", 0x08U, 4U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto input = function_input(
+        "wide_input_summary", "ram", entry,
+        {one_operation_instruction("wide_input_summary", "ram", entry,
+                                   operation(PcodeOpcode::copy, rax, {rcx})),
+         one_operation_instruction("wide_input_summary", "ram", entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(input));
+    const auto summary = service.local_may_read_input(input.function.key, rcx_low);
+    ASSERT_TRUE(summary);
+    EXPECT_EQ(*summary, GlobalDfgProofState::must);
+}
+
+/// Verifies reading only the high half of a register cannot prove a low-half entry query was consumed.
+/// The later full-width overwrite intentionally creates a wider tracked summary, which must not smear high-byte use
+/// into the disjoint low-byte range.
+TEST(GlobalDfgLocalGraph, HighSliceReadDoesNotProveDisjointLowSlice) {
+    constexpr std::uint64_t entry = 0x2b68U;
+    const auto full = storage("register", 0x200U, 8U);
+    const auto low = storage("register", 0x200U, 4U);
+    const auto high = storage("register", 0x204U, 4U);
+    const auto sink = storage("unique", 0x38U, 4U);
+    const auto input = function_input(
+        "disjoint_input_slices", "ram", entry,
+        {one_operation_instruction("disjoint_input_slices", "ram", entry,
+                                   operation(PcodeOpcode::copy, sink, {high})),
+         one_operation_instruction("disjoint_input_slices", "ram", entry + 1U,
+                                   operation(PcodeOpcode::copy, full, {storage("const", 0U, 8U)})),
+         one_operation_instruction("disjoint_input_slices", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(input));
+    const auto summary = service.local_may_read_input(input.function.key, low);
+    ASSERT_TRUE(summary);
+    EXPECT_EQ(*summary, GlobalDfgProofState::proven_no);
+}
+
+/// Verifies an unreachable consumer does not turn an unused entry into a MayReadInput result.
+/// The unconditional branch bypasses the only RAX use, so only reachable data-flow states may contribute to proof.
+TEST(GlobalDfgLocalGraph, UnreachableInputReadDoesNotAffectSummary) {
+    constexpr std::uint64_t entry = 0x2b70U;
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto sink = storage("unique", 0x20U, 8U);
+    auto skip_consumer = branch_flow("ram", entry + 2U);
+    const auto input = function_input(
+        "unreachable_input_summary", "ram", entry,
+        {one_operation_instruction("unreachable_input_summary", "ram", entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", entry + 2U)}), skip_consumer),
+         one_operation_instruction("unreachable_input_summary", "ram", entry + 1U,
+                                   operation(PcodeOpcode::copy, sink, {rax})),
+         one_operation_instruction("unreachable_input_summary", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(input));
+    const auto summary = service.local_may_read_input(input.function.key, rax);
+    ASSERT_TRUE(summary);
+    EXPECT_EQ(*summary, GlobalDfgProofState::proven_no);
+}
+
+/// Verifies a reachable infinite loop that can avoid a later consumer weakens MustReadInput to May.
+/// The branch's fallthrough cycles forever while its taken edge reaches the sole RAX use and return.
+TEST(GlobalDfgLocalGraph, InfiniteUnreadPathPreventsMustInputSummary) {
+    constexpr std::uint64_t entry = 0x2b80U;
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto condition = storage("register", 0x90U, 1U);
+    const auto sink = storage("unique", 0x28U, 8U);
+    auto loop_back = branch_flow("ram", entry);
+    const auto input = function_input(
+        "infinite_input_path", "ram", entry,
+        {one_operation_instruction("infinite_input_path", "ram", entry,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", entry + 2U), condition}),
+                                   conditional_flow("ram", entry + 2U)),
+         one_operation_instruction("infinite_input_path", "ram", entry + 1U,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", entry)}), loop_back),
+         one_operation_instruction("infinite_input_path", "ram", entry + 2U,
+                                   operation(PcodeOpcode::copy, sink, {rax})),
+         one_operation_instruction("infinite_input_path", "ram", entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(input));
+    const auto summary = service.local_may_read_input(input.function.key, rax);
+    ASSERT_TRUE(summary);
+    EXPECT_EQ(*summary, GlobalDfgProofState::may);
+}
+
+/// Verifies an opaque call keeps a demanded entry slice Unknown when the post-call local use has no proven origin.
+/// The call can consume, preserve, or overwrite RCX, so a local summary cannot incorrectly report ProvenNo or Must.
+TEST(GlobalDfgLocalGraph, UnknownCallKeepsInputSummaryUnknown) {
+    constexpr std::uint64_t entry = 0x2b90U;
+    constexpr std::uint64_t unknown_target = 0x9900U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto input = function_input(
+        "opaque_call_input_summary", "ram", entry,
+        {one_operation_instruction("opaque_call_input_summary", "ram", entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", unknown_target)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, unknown_target},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("opaque_call_input_summary", "ram", entry + 1U,
+                                   operation(PcodeOpcode::copy, rax, {rcx})),
+         one_operation_instruction("opaque_call_input_summary", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    EXPECT_TRUE(std::ranges::any_of((*graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rcx;
+    }));
+    const auto local = service.local_may_read_input(input.function.key, rcx);
+    ASSERT_TRUE(local);
+    EXPECT_EQ(*local, GlobalDfgProofState::unknown);
+    const auto effective = service.effective_may_read_input(input.function.key, rcx);
+    ASSERT_TRUE(effective);
+    EXPECT_EQ(*effective, GlobalDfgProofState::unknown);
+}
+
 /// Verifies direct known preserving targets refine an unresolved call barrier in the resolved view only.
 TEST(GlobalDfgCallBoundary, KnownPreservingTargetRefinesCallOutputWithoutRebuilding) {
     constexpr std::uint64_t caller_entry = 0x3000U;
@@ -743,6 +930,20 @@ TEST(GlobalDfgCallBoundary, KnownPreservingTargetRefinesCallOutputWithoutRebuild
     EXPECT_EQ(resolved_copy->low_pcode.opcode, PcodeOpcode::copy);
     EXPECT_EQ(resolved_copy->low_pcode.inputs.front().space.name(), "const");
     EXPECT_EQ(resolved_copy->low_pcode.inputs.front().offset, 100U);
+    const auto use = std::ranges::find_if((*caller_graph)->operations, [&](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{rax};
+    });
+    ASSERT_NE(use, (*caller_graph)->operations.end());
+    const auto reaching_after_call = service.resolve_value_at(
+        caller.function.key, GlobalDfgProgramPoint{use->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(reaching_after_call);
+    ASSERT_FALSE(reaching_after_call->has_unresolved_remainder);
+    ASSERT_EQ(reaching_after_call->alternatives.size(), 1U);
+    EXPECT_TRUE(reaching_after_call->alternatives.front().guard.starts_with("target("));
+    EXPECT_EQ(reaching_after_call->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(reaching_after_call->alternatives.front().value.value_id,
+              std::optional<GlobalDfgId>{resolved_definition->id});
     const auto after = service.get_local_graph(caller.function.key);
     ASSERT_TRUE(after);
     EXPECT_EQ(after->get(), caller_graph->get());
@@ -875,6 +1076,57 @@ TEST(GlobalDfgCallBoundary, UnknownNestedCallCannotClaimPreservation) {
     EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
+    EXPECT_FALSE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{100U};
+    })) << "the caller's old value cannot bypass the unresolved nested call effect";
+}
+
+/// Verifies a known callee write is a hard reaching-state barrier for the caller's pre-call constant.
+/// A writing target must yield its unresolved effect alternative without also returning the impossible old value.
+TEST(GlobalDfgCallBoundary, DefiniteCalleeWriteStopsOlderCallerDefinition) {
+    constexpr std::uint64_t caller_entry = 0x4ff0U;
+    constexpr std::uint64_t callee_entry = 0x4fe0U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto callee = function_input(
+        "definitely_writes_rcx", "ram", callee_entry,
+        {one_operation_instruction("definitely_writes_rcx", "ram", callee_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 200U, 8U)})),
+         one_operation_instruction("definitely_writes_rcx", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller = function_input(
+        "known_call_clobber", "ram", caller_entry,
+        {one_operation_instruction("known_call_clobber", "ram", caller_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 100U, 8U)})),
+         one_operation_instruction("known_call_clobber", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("known_call_clobber", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::copy, rax, {rcx})),
+         one_operation_instruction("known_call_clobber", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto graph = service.build_function(caller);
+    ASSERT_TRUE(graph);
+    const auto use = std::ranges::find_if((*graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{rax};
+    });
+    ASSERT_NE(use, (*graph)->operations.end());
+    const auto output = service.resolve_value_at(
+        caller.function.key, GlobalDfgProgramPoint{use->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(output);
+    ASSERT_TRUE(output->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{100U};
+    })) << "a known callee write replaces the caller's old RCX value on this path";
 }
 
 /// Verifies one indirect call widens before target discovery and narrows when an exhaustive preserving target is added.
@@ -1777,6 +2029,257 @@ TEST(GlobalDfgCallBoundary, StackInputUsesOnlyAnEstablishedFrameTransform) {
     EXPECT_EQ(unknown->incomplete_reason, "unknown_stack_frame_transform");
 }
 
+/// Verifies Win64 fifth and sixth stack arguments resolve through real SP-relative Low P-code STORE addresses.
+/// The callee's corresponding LOAD expressions use entry-SP+0x28/+0x30, while the caller stores at pre-call
+/// SP+0x20/+0x28 after accounting for the normal CALL return-address push.
+TEST(GlobalDfgCallBoundary, Win64StackArgumentsResolveFromRawStores) {
+    constexpr std::uint64_t callee_entry = 0x4710U;
+    constexpr std::uint64_t caller_entry = 0x4610U;
+    const auto stack_pointer = storage("register", 0x18U, 8U);
+    const auto fifth_address = storage("unique", 0x100U, 8U);
+    const auto sixth_address = storage("unique", 0x108U, 8U);
+    const auto fifth_loaded = storage("unique", 0x110U, 8U);
+    const auto sixth_loaded = storage("unique", 0x118U, 8U);
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = "raw_win64_stack_profile";
+    profile.return_address_size = 8U;
+    profile.stack_pointer = stack_pointer;
+    profile.convention_is_established = true;
+    const auto callee = function_input(
+        "raw_stack_callee", "ram", callee_entry,
+        {one_operation_instruction("raw_stack_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::int_add, fifth_address,
+                                             {stack_pointer, storage("const", 0x28U, 8U)})),
+         one_operation_instruction("raw_stack_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::load, fifth_loaded,
+                                             {storage("const", 1U, 8U), fifth_address}, memory_space("ram"))),
+         one_operation_instruction("raw_stack_callee", "ram", callee_entry + 2U,
+                                   operation(PcodeOpcode::int_add, sixth_address,
+                                             {stack_pointer, storage("const", 0x30U, 8U)})),
+         one_operation_instruction("raw_stack_callee", "ram", callee_entry + 3U,
+                                   operation(PcodeOpcode::load, sixth_loaded,
+                                             {storage("const", 1U, 8U), sixth_address}, memory_space("ram"))),
+         one_operation_instruction("raw_stack_callee", "ram", callee_entry + 4U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller = function_input(
+        "raw_stack_caller", "ram", caller_entry,
+        {one_operation_instruction("raw_stack_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::int_add, fifth_address,
+                                             {stack_pointer, storage("const", 0x20U, 8U)})),
+         one_operation_instruction("raw_stack_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U, 8U), fifth_address,
+                                              storage("const", 0x5555U, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("raw_stack_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::int_add, sixth_address,
+                                             {stack_pointer, storage("const", 0x28U, 8U)})),
+         one_operation_instruction("raw_stack_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U, 8U), sixth_address,
+                                              storage("const", 0x6666U, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("raw_stack_caller", "ram", caller_entry + 4U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("raw_stack_caller", "ram", caller_entry + 5U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())},
+        profile);
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    const auto call = find_direct_call(**caller_graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+
+    const auto fifth = service.resolve_call_input(call->id,
+                                                  GlobalDfgLocation{storage("stack", 0x28U, 8U), false, {}});
+    ASSERT_TRUE(fifth);
+    ASSERT_FALSE(fifth->has_unresolved_remainder);
+    ASSERT_EQ(fifth->alternatives.size(), 1U);
+    EXPECT_EQ(fifth->alternatives.front().value.constant_value, 0x5555U);
+    const auto sixth = service.resolve_call_input(call->id,
+                                                  GlobalDfgLocation{storage("stack", 0x30U, 8U), false, {}});
+    ASSERT_TRUE(sixth);
+    ASSERT_FALSE(sixth->has_unresolved_remainder);
+    ASSERT_EQ(sixth->alternatives.size(), 1U);
+    EXPECT_EQ(sixth->alternatives.front().value.constant_value, 0x6666U);
+}
+
+/// Verifies real memory-based stack forwarding composes a local frame adjustment with a LOAD-to-STORE copy.
+/// The callee argument maps to entry-SP+0, matching a STORE at adjusted-SP+0x20 after a 0x20-byte allocation.
+TEST(GlobalDfgCallBoundary, StackFrameAdjustmentWithRawLoadStoreCopy) {
+    constexpr std::uint64_t callee_entry = 0x4730U;
+    constexpr std::uint64_t caller_entry = 0x4720U;
+    const auto stack_pointer = storage("register", 0x18U, 8U);
+    const auto incoming_address = storage("unique", 0x120U, 8U);
+    const auto outgoing_address = storage("unique", 0x128U, 8U);
+    const auto loaded = storage("unique", 0x130U, 8U);
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = "raw_adjusted_stack_profile";
+    profile.return_address_size = 8U;
+    profile.stack_pointer = stack_pointer;
+    profile.convention_is_established = true;
+    const auto callee = function_input(
+        "raw_forwarded_callee", "ram", callee_entry,
+        {one_operation_instruction("raw_forwarded_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::copy, storage("register", 0U, 8U),
+                                             {storage("stack", 0x28U, 8U)})),
+         one_operation_instruction("raw_forwarded_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller = function_input(
+        "raw_forwarding_caller", "ram", caller_entry,
+        {one_operation_instruction("raw_forwarding_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::int_sub, stack_pointer,
+                                             {stack_pointer, storage("const", 0x20U, 8U)})),
+         one_operation_instruction("raw_forwarding_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::int_add, incoming_address,
+                                             {stack_pointer, storage("const", 0x48U, 8U)})),
+         one_operation_instruction("raw_forwarding_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::load, loaded,
+                                             {storage("const", 1U, 8U), incoming_address}, memory_space("ram"))),
+         one_operation_instruction("raw_forwarding_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::int_add, outgoing_address,
+                                             {stack_pointer, storage("const", 0x20U, 8U)})),
+         one_operation_instruction("raw_forwarding_caller", "ram", caller_entry + 4U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U, 8U), outgoing_address, loaded},
+                                             memory_space("ram"))),
+         one_operation_instruction("raw_forwarding_caller", "ram", caller_entry + 5U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("raw_forwarding_caller", "ram", caller_entry + 6U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())},
+        profile);
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto graph = service.build_function(caller);
+    ASSERT_TRUE(graph);
+    const auto call = find_direct_call(**graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+    const auto forwarded = service.resolve_call_input(
+        call->id, GlobalDfgLocation{storage("stack", 0x28U, 8U), false, {}});
+    ASSERT_TRUE(forwarded);
+    ASSERT_FALSE(forwarded->has_unresolved_remainder);
+    ASSERT_EQ(forwarded->alternatives.size(), 1U);
+    EXPECT_EQ(forwarded->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    ASSERT_TRUE(forwarded->alternatives.front().value.value_id);
+    const auto source = std::ranges::find((*graph)->values, *forwarded->alternatives.front().value.value_id,
+                                          &GlobalDfgValue::id);
+    ASSERT_NE(source, (*graph)->values.end());
+    ASSERT_TRUE(source->defining_operation);
+    const auto defining_operation = std::ranges::find((*graph)->operations, *source->defining_operation,
+                                                       &GlobalDfgOperation::id);
+    ASSERT_NE(defining_operation, (*graph)->operations.end());
+    EXPECT_EQ(defining_operation->low_pcode.opcode, PcodeOpcode::load);
+}
+
+/// Verifies an SP-relative local-frame STORE cannot be mistaken for a positive incoming argument slot.
+/// The known negative displacement is disjoint from the requested fifth argument, so it contributes no constant.
+TEST(GlobalDfgCallBoundary, NegativeLocalFrameStoreDoesNotAliasStackArgument) {
+    constexpr std::uint64_t callee_entry = 0x4750U;
+    constexpr std::uint64_t caller_entry = 0x4740U;
+    const auto stack_pointer = storage("register", 0x18U, 8U);
+    const auto local_address = storage("unique", 0x140U, 8U);
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = "negative_local_stack_profile";
+    profile.return_address_size = 8U;
+    profile.stack_pointer = stack_pointer;
+    profile.convention_is_established = true;
+    const auto callee = function_input(
+        "negative_local_callee", "ram", callee_entry,
+        {one_operation_instruction("negative_local_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller = function_input(
+        "negative_local_caller", "ram", caller_entry,
+        {one_operation_instruction("negative_local_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::int_sub, local_address,
+                                             {stack_pointer, storage("const", 8U, 8U)})),
+         one_operation_instruction("negative_local_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U, 8U), local_address,
+                                              storage("const", 0xdeadU, 8U)}, memory_space("ram"))),
+         one_operation_instruction("negative_local_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("negative_local_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())},
+        profile);
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto graph = service.build_function(caller);
+    ASSERT_TRUE(graph);
+    const auto call = find_direct_call(**graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+    const auto input = service.resolve_call_input(
+        call->id, GlobalDfgLocation{storage("stack", 0x28U, 8U), false, {}});
+    ASSERT_TRUE(input);
+    EXPECT_TRUE(input->has_unresolved_remainder);
+    EXPECT_FALSE(std::ranges::any_of(input->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{0xdeadU};
+    }));
+}
+
+/// Verifies an overlapping but non-identical stack STORE remains unresolved instead of returning a whole value.
+/// The byte-range mismatch is explicit so the resolver cannot silently treat a partial slot as a full argument.
+TEST(GlobalDfgCallBoundary, OverlappingRawStackStoreRemainsPartial) {
+    constexpr std::uint64_t callee_entry = 0x4770U;
+    constexpr std::uint64_t caller_entry = 0x4760U;
+    const auto stack_pointer = storage("register", 0x18U, 8U);
+    const auto address = storage("unique", 0x150U, 8U);
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = "overlap_stack_profile";
+    profile.return_address_size = 8U;
+    profile.stack_pointer = stack_pointer;
+    profile.convention_is_established = true;
+    const auto callee = function_input(
+        "overlap_stack_callee", "ram", callee_entry,
+        {one_operation_instruction("overlap_stack_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto caller = function_input(
+        "overlap_stack_caller", "ram", caller_entry,
+        {one_operation_instruction("overlap_stack_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::int_add, address,
+                                             {stack_pointer, storage("const", 0x20U, 8U)})),
+         one_operation_instruction("overlap_stack_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U, 8U), address,
+                                              storage("const", 0xfaceU, 8U)}, memory_space("ram"))),
+         one_operation_instruction("overlap_stack_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("overlap_stack_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())},
+        profile);
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto graph = service.build_function(caller);
+    ASSERT_TRUE(graph);
+    const auto call = find_direct_call(**graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+    const auto input = service.resolve_call_input(
+        call->id, GlobalDfgLocation{storage("stack", 0x28U, 4U), false, {}});
+    ASSERT_TRUE(input);
+    EXPECT_TRUE(input->has_unresolved_remainder);
+    EXPECT_FALSE(std::ranges::any_of(input->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{0xfaceU};
+    }));
+}
+
 /// Verifies a constant stack-pointer adjustment participates in caller-to-callee slot translation.
 /// A 0x20-byte frame allocation moves the caller SP down, so callee entry offset 0x28 maps to caller entry offset 0.
 TEST(GlobalDfgCallBoundary, StackFrameAdjustment) {
@@ -2455,6 +2958,20 @@ TEST(GlobalDfgCallBoundary, UnknownCallCannotLeakOldRegisterValue) {
     EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
+    EXPECT_FALSE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{100U};
+    })) << "the value assigned before the unknown call cannot reach its post-call use";
+    GlobalDfgQueryPolicy exhausted_call_budget;
+    exhausted_call_budget.maximum_call_depth = 0U;
+    const auto limited = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{use->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{rcx, false, {}}, exhausted_call_budget);
+    ASSERT_TRUE(limited);
+    EXPECT_TRUE(limited->has_unresolved_remainder);
+    EXPECT_EQ(limited->incomplete_reason, "call_depth_or_cycle");
+    EXPECT_FALSE(std::ranges::any_of(limited->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{100U};
+    })) << "budget exhaustion stops at the call effect and cannot revive a pre-call value";
 }
 
 /// Verifies a loop-carried input receives a PHI with distinct initial and back-edge identities and resolves finitely.
@@ -2622,9 +3139,9 @@ TEST(GlobalDfgIncremental, SnapshotConsistency) {
     EXPECT_EQ(invalid_results.load(std::memory_order_relaxed), 0U);
 }
 
-/// Verifies mutually recursive direct-call summaries terminate conservatively instead of recursing without bound.
-/// A repeated function on the active summary stack yields Unknown, which remains distinct from ProvenNo.
-TEST(GlobalDfgCallBoundary, MutualRecursionTerminatesWithUnknownSummary) {
+/// Verifies a closed, fully installed recursive call cycle converges to the no-consumer fixed point.
+/// Unknown remains reserved for missing bodies, residual targets, incomplete CFGs, and exhausted query budgets.
+TEST(GlobalDfgCallBoundary, MutualRecursionWithoutConsumersProvesNoInputUse) {
     constexpr std::uint64_t first_entry = 0x5300U;
     constexpr std::uint64_t second_entry = 0x5400U;
     auto first = function_input(
@@ -2654,7 +3171,65 @@ TEST(GlobalDfgCallBoundary, MutualRecursionTerminatesWithUnknownSummary) {
     ASSERT_TRUE(service.build_function(second));
     const auto summary = service.effective_may_read_input(first.function.key, storage("register", 0x10U));
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::unknown);
+    EXPECT_EQ(*summary, GlobalDfgProofState::proven_no);
+}
+
+/// Verifies a recursive branch and an independent base-consumer branch combine into a May input-use summary.
+/// B has no direct RCX read: its recursive edge returns to A, while its alternate edge reaches C, where RCX is consumed.
+TEST(GlobalDfgCallBoundary, MutualRecursionPreservesBaseConsumerSummary) {
+    constexpr std::uint64_t first_entry = 0x5350U;
+    constexpr std::uint64_t second_entry = 0x5450U;
+    constexpr std::uint64_t consumer_entry = 0x5550U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto sink = storage("unique", 0x40U, 8U);
+    const auto condition = storage("register", 0x80U, 1U);
+    const auto first = function_input(
+        "recursive_consumer_A", "ram", first_entry,
+        {one_operation_instruction("recursive_consumer_A", "ram", first_entry,
+                                   operation(PcodeOpcode::call, std::nullopt, {storage("const", second_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, second_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("recursive_consumer_A", "ram", first_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto consumer = function_input(
+        "recursive_consumer_C", "ram", consumer_entry,
+        {one_operation_instruction("recursive_consumer_C", "ram", consumer_entry,
+                                   operation(PcodeOpcode::copy, sink, {rcx})),
+         one_operation_instruction("recursive_consumer_C", "ram", consumer_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto second = function_input(
+        "recursive_consumer_B", "ram", second_entry,
+        {one_operation_instruction("recursive_consumer_B", "ram", second_entry,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", second_entry + 3U), condition}),
+                                   conditional_flow("ram", second_entry + 3U)),
+         one_operation_instruction("recursive_consumer_B", "ram", second_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt, {storage("const", first_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, first_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("recursive_consumer_B", "ram", second_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("recursive_consumer_B", "ram", second_entry + 3U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", consumer_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, consumer_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("recursive_consumer_B", "ram", second_entry + 4U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(first));
+    ASSERT_TRUE(service.build_function(consumer));
+    ASSERT_TRUE(service.build_function(second));
+    const auto local_summary = service.local_may_read_input(second.function.key, rcx);
+    ASSERT_TRUE(local_summary);
+    EXPECT_EQ(*local_summary, GlobalDfgProofState::proven_no);
+    const auto summary = service.effective_may_read_input(first.function.key, rcx);
+    ASSERT_TRUE(summary);
+    EXPECT_EQ(*summary, GlobalDfgProofState::may);
 }
 
 /// Verifies stage-level telemetry and the graph-build span attributes emitted by a completed graph build.

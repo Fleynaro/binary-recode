@@ -875,34 +875,33 @@ private:
         return resolve_block_entry(position.block, storage, active);
     }
 
-    /// Determines whether a value can reach a real operand through PHI and ordinary definition links.
-    /// @param value_id Local value identity to inspect.
-    /// @param visited Value identities already examined on this walk.
-    /// @return True when the value depends on a materialized local entry on at least one path.
-    [[nodiscard]] bool depends_on_entry(GlobalDfgId value_id, std::set<GlobalDfgId>& visited) const {
+    /// Collects the original machine-entry slices that contribute to one linked operand value.
+    /// @param value_id Local value identity whose origin is being traced.
+    /// @param visited Value identities already examined; it also terminates loop-carried PHI walks.
+    /// @param origins Deduplicated entry slices reached through PHI and defining-operation inputs.
+    /// @return No value; appends only actual machine entries, never the derived operand's destination storage.
+    void collect_entry_origins(GlobalDfgId value_id, std::set<GlobalDfgId>& visited,
+                               std::map<std::string, StorageLocation>& origins) const {
         if (!visited.insert(value_id).second)
-            return false;
+            return;
         const auto found = value_indices_.find(value_id);
         if (found == value_indices_.end())
-            return false;
+            return;
         const auto& value = graph_.values[found->second];
-        if (value.kind == GlobalDfgValueKind::local_entry)
-            return true;
+        if (value.kind == GlobalDfgValueKind::local_entry && value.storage && is_machine_storage(*value.storage))
+            origins.emplace(storage_key(*value.storage), *value.storage);
         for (const auto input : value.inputs) {
-            if (depends_on_entry(input, visited))
-                return true;
+            collect_entry_origins(input, visited, origins);
         }
         if (value.kind == GlobalDfgValueKind::operation_output && value.defining_operation) {
             const auto position = operation_positions_.find(*value.defining_operation);
             if (position != operation_positions_.end()) {
                 const auto& definition = graph_.operations[position->second.graph_ordinal];
                 for (const auto input : definition.inputs) {
-                    if (depends_on_entry(input, visited))
-                        return true;
+                    collect_entry_origins(input, visited, origins);
                 }
             }
         }
-        return false;
     }
 
     /// Connects every raw operation operand to sparse local SSA values and records real entry reads.
@@ -932,9 +931,13 @@ private:
                 graph_.values[value_indices_.at(value_id)].uses.push_back(
                     GlobalDfgUseRef{operation.id, static_cast<std::uint32_t>(ordinal)});
                 std::set<GlobalDfgId> visited;
-                if (depends_on_entry(value_id, visited))
+                std::map<std::string, StorageLocation> origins;
+                collect_entry_origins(value_id, visited, origins);
+                for (const auto& [origin_key, origin_storage] : origins) {
+                    static_cast<void>(origin_key);
                     graph_.local_input_reads.push_back(
-                        GlobalDfgLocalInputRead{storage, operation.id, static_cast<std::uint32_t>(ordinal)});
+                        GlobalDfgLocalInputRead{origin_storage, operation.id, static_cast<std::uint32_t>(ordinal)});
+                }
             }
         }
         for (auto& boundary : graph_.call_boundaries) {
@@ -1258,13 +1261,36 @@ private:
             if (operation.low_pcode.output && is_machine_storage(*operation.low_pcode.output))
                 tracked.emplace(storage_key(*operation.low_pcode.output), *operation.low_pcode.output);
         }
+        for (const auto& read : graph_.local_input_reads)
+            tracked.emplace(storage_key(read.storage), read.storage);
+        // One-byte summaries prevent a query for one register alias from inheriting a proof about adjacent bytes.
+        // The bound keeps malformed or unusual giant varnodes from turning a local summary into an unbounded loop.
+        constexpr std::uint32_t maximum_tracked_range_bytes = 256U;
+        std::vector<StorageLocation> tracked_ranges;
+        tracked_ranges.reserve(tracked.size());
         for (const auto& [key, storage] : tracked) {
-            const bool has_entry_read = std::ranges::any_of(graph_.local_input_reads, [&](const auto& read) {
-                return read.storage == storage;
-            });
+            static_cast<void>(key);
+            tracked_ranges.push_back(storage);
+        }
+        for (const auto& storage : tracked_ranges) {
+            if (storage.size == 0U || storage.size > maximum_tracked_range_bytes ||
+                storage.offset + storage.size < storage.offset)
+                continue;
+            for (std::uint32_t byte = 0U; byte < storage.size; ++byte) {
+                const StorageLocation slice{storage.space, storage.offset + byte, 1U};
+                tracked.emplace(storage_key(slice), slice);
+            }
+        }
+        for (const auto& [key, storage] : tracked) {
+            if (storage.size == 0U || storage.size > maximum_tracked_range_bytes ||
+                storage.offset + storage.size < storage.offset) {
+                graph_.input_summaries.push_back(GlobalDfgInputSummary{storage, GlobalDfgProofState::unknown});
+                continue;
+            }
             std::vector<std::set<std::uint8_t>> incoming(graph_.blocks.size());
             std::vector<std::set<std::uint8_t>> outgoing(graph_.blocks.size());
-            incoming.front().insert(1U); // 1 = incoming bits remain live and unread.
+            // State 1 is live/unread, 2 is consumed, 4 is overwritten, and 8 is opaque-call uncertainty.
+            incoming.front().insert(1U);
             bool changed = true;
             std::size_t passes = 0U;
             while (changed && passes <= graph_.blocks.size() * 4U + 4U) {
@@ -1285,28 +1311,39 @@ private:
                         continue;
                     for (const auto operation_id : block.operations) {
                         const auto& operation = graph_.operations[operation_positions_.at(operation_id).graph_ordinal];
-                        const bool reads = std::ranges::any_of(operation.low_pcode.inputs, [&](const auto& input) {
-                            return input == storage;
+                        const bool reads = std::ranges::any_of(graph_.local_input_reads, [&](const auto& read) {
+                            return read.operation == operation_id &&
+                                   storage_slices_overlap(read.storage, storage);
                         });
-                        const bool writes = operation.low_pcode.output && *operation.low_pcode.output == storage;
+                        const bool writes = operation.low_pcode.output &&
+                                            storage_slice_contains(*operation.low_pcode.output, storage);
                         std::set<std::uint8_t> next_states;
                         for (const auto state : states) {
-                            if (state == 1U && reads)
-                                next_states.insert(2U);
-                            else
-                                next_states.insert(state);
-                            if (state == 1U && writes)
-                                next_states.insert(4U);
-                            else if (state == 2U && writes)
-                                next_states.insert(2U);
+                            // Reads happen before writes in one Low P-code operation, so a read/modify/write
+                            // consumes the old entry even though its output replaces the same storage afterward.
+                            const auto after_read = state == 1U && reads ? std::uint8_t{2U} : state;
+                            const auto after_write = after_read == 1U && writes ? std::uint8_t{4U} : after_read;
+                            next_states.insert(after_write);
                         }
-                        if (effect_values_by_operation_.contains(operation_id)) {
-                            if (effect_values_by_operation_.at(operation_id).contains(key)) {
-                                // Copy the finite state set before widening call effects; inserting while iterating
-                                // a std::set would invalidate the range's intended transfer snapshot.
-                                const auto states_before_call = next_states;
-                                for (const auto state : states_before_call)
-                                    next_states.insert(state == 1U ? 4U : state);
+                        const auto call_effects = effect_values_by_operation_.find(operation_id);
+                        const bool call_may_write_slice = call_effects != effect_values_by_operation_.end() &&
+                            std::ranges::any_of(call_effects->second, [&](const auto& effect) {
+                                const auto effect_value = value_indices_.find(effect.second);
+                                return effect_value != value_indices_.end() &&
+                                       graph_.values[effect_value->second].storage &&
+                                       storage_slices_overlap(*graph_.values[effect_value->second].storage, storage);
+                            });
+                        if (call_may_write_slice) {
+                            // Copy the finite state set before widening call effects; inserting while iterating
+                            // a std::set would invalidate the range's intended transfer snapshot. An opaque call
+                            // may consume the entry, preserve it for later use, or overwrite it, so no exact local
+                            // entry-use claim may pass across this barrier.
+                            const auto states_before_call = next_states;
+                            for (const auto state : states_before_call) {
+                                if (state == 1U) {
+                                    next_states.insert(4U);
+                                    next_states.insert(8U);
+                                }
                             }
                         }
                         states = std::move(next_states);
@@ -1328,16 +1365,40 @@ private:
             for (const auto& block : graph_.blocks) {
                 if (!block.successors.empty())
                     continue;
-                saw_exit = true;
                 const auto& states = outgoing[static_cast<std::size_t>(block.id - 1U)];
-                if (states.empty() || states.contains(1U) || states.contains(4U))
+                // Unreachable terminal blocks are not execution exits and must not weaken a reachable proof.
+                if (states.empty())
+                    continue;
+                saw_exit = true;
+                if (states.contains(1U) || states.contains(4U) || states.contains(8U))
                     every_exit_reads = false;
             }
+            bool saw_cycle = false;
+            for (const auto& edge : graph_.cfg_edges) {
+                if (!edge.is_back_edge || edge.source == 0U)
+                    continue;
+                const auto& cycle_states = outgoing[static_cast<std::size_t>(edge.source - 1U)];
+                if (cycle_states.empty())
+                    continue;
+                saw_cycle = true;
+                // A back edge that can carry unread or overwritten entry bits admits an infinite execution that
+                // never consumes them, even when every finite return path does.
+                if (cycle_states.contains(1U) || cycle_states.contains(4U) || cycle_states.contains(8U))
+                    every_exit_reads = false;
+            }
+            const bool has_reachable_read = std::ranges::any_of(outgoing, [](const auto& states) {
+                return states.contains(2U);
+            });
+            const bool has_opaque_call_uncertainty = std::ranges::any_of(outgoing, [](const auto& states) {
+                return states.contains(8U);
+            });
             GlobalDfgProofState state = GlobalDfgProofState::proven_no;
-            if (graph_.cfg_incomplete || !saw_exit)
+            if (graph_.cfg_incomplete || (!saw_exit && !saw_cycle))
                 state = GlobalDfgProofState::unknown;
-            else if (has_entry_read)
+            else if (has_reachable_read)
                 state = every_exit_reads ? GlobalDfgProofState::must : GlobalDfgProofState::may;
+            else if (has_opaque_call_uncertainty)
+                state = GlobalDfgProofState::unknown;
             graph_.input_summaries.push_back(GlobalDfgInputSummary{storage, state});
         }
         span.attribute("recode.global_dfg.input_summary_count",

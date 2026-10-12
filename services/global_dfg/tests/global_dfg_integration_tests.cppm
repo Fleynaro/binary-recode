@@ -586,9 +586,9 @@ TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {
          "The incoming definitions carry constants 0x11 and 0x22 on separate diamond arms."});
 }
 
-/// Verifies six Microsoft x64 fastcall argument locations resolve from one caller to the matching callee-entry bytes.
-/// The second logical argument is a 32-bit float in XMM1; arguments five and six map from callee-entry stack slots
-/// to the caller's outgoing stack area after accounting for the pushed return address.
+/// Verifies six Microsoft x64 fastcall argument locations through raw Low P-code register and memory operations.
+/// The second logical argument is a 32-bit float in XMM1; arguments five and six map from callee-entry stack LOADs
+/// to caller outgoing STOREs after accounting for the pushed return address.
 TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument) {
     constexpr std::uint64_t caller_entry = 0xd000U;
     constexpr std::uint64_t callee_entry = 0xe000U;
@@ -597,10 +597,14 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     const auto r8 = storage("register", 0x40U, 8U);
     const auto r9 = storage("register", 0x48U, 8U);
     const auto xmm0 = storage("register", 0x100U, 4U);
-    const auto caller_argument_five = storage("stack", 0x20U, 8U);
-    const auto caller_argument_six = storage("stack", 0x28U, 8U);
+    const auto caller_fifth_address = storage("unique", 0x80U, 8U);
+    const auto caller_sixth_address = storage("unique", 0x88U, 8U);
     const auto callee_argument_five = storage("stack", 0x28U, 8U);
     const auto callee_argument_six = storage("stack", 0x30U, 8U);
+    const auto callee_fifth_address = storage("unique", 0x90U, 8U);
+    const auto callee_sixth_address = storage("unique", 0x98U, 8U);
+    const auto loaded_fifth = storage("unique", 0xa0U, 8U);
+    const auto loaded_sixth = storage("unique", 0xa8U, 8U);
     constexpr std::uint64_t floating_argument_bits = 0x40200000U; // IEEE-754 single-precision float 2.5.
 
     GlobalDfgMachineEffectProfile profile;
@@ -614,8 +618,16 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     caller.emit(operation(PcodeOpcode::copy, xmm1, {storage("const", floating_argument_bits, 4U)}));
     caller.emit(operation(PcodeOpcode::copy, r8, {storage("const", 0x33U, 8U)}));
     caller.emit(operation(PcodeOpcode::copy, r9, {storage("const", 0x44U, 8U)}));
-    caller.emit(operation(PcodeOpcode::copy, caller_argument_five, {storage("const", 0x55U, 8U)}));
-    caller.emit(operation(PcodeOpcode::copy, caller_argument_six, {storage("const", 0x66U, 8U)}));
+    caller.emit(operation(PcodeOpcode::int_add, caller_fifth_address,
+                         {profile.stack_pointer.value(), storage("const", 0x20U, 8U)}));
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                         {storage("const", 1U, 8U), caller_fifth_address, storage("const", 0x55U, 8U)},
+                         memory_space("ram")));
+    caller.emit(operation(PcodeOpcode::int_add, caller_sixth_address,
+                         {profile.stack_pointer.value(), storage("const", 0x28U, 8U)}));
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                         {storage("const", 1U, 8U), caller_sixth_address, storage("const", 0x66U, 8U)},
+                         memory_space("ram")));
     caller.call(callee_entry);
     caller.return_from_function();
     auto caller_input = caller.finish();
@@ -637,8 +649,16 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     callee.emit(operation(PcodeOpcode::float_add, fp_second_plus_zero, {xmm1, storage("const", 0U, 4U)}));
     callee.emit(operation(PcodeOpcode::float_int_to_float, fp_third, {r8}));
     callee.emit(operation(PcodeOpcode::float_int_to_float, fp_fourth, {r9}));
-    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_fifth, {callee_argument_five}));
-    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_sixth, {callee_argument_six}));
+    callee.emit(operation(PcodeOpcode::int_add, callee_fifth_address,
+                         {profile.stack_pointer.value(), storage("const", 0x28U, 8U)}));
+    callee.emit(operation(PcodeOpcode::load, loaded_fifth,
+                         {storage("const", 1U, 8U), callee_fifth_address}, memory_space("ram")));
+    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_fifth, {loaded_fifth}));
+    callee.emit(operation(PcodeOpcode::int_add, callee_sixth_address,
+                         {profile.stack_pointer.value(), storage("const", 0x30U, 8U)}));
+    callee.emit(operation(PcodeOpcode::load, loaded_sixth,
+                         {storage("const", 1U, 8U), callee_sixth_address}, memory_space("ram")));
+    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_sixth, {loaded_sixth}));
     callee.emit(operation(PcodeOpcode::float_add, fp_sum_one, {fp_second_plus_zero, fp_first}));
     callee.emit(operation(PcodeOpcode::float_add, fp_sum_two, {fp_sum_one, fp_third}));
     callee.emit(operation(PcodeOpcode::float_add, fp_sum_three, {fp_sum_two, fp_fourth}));
@@ -665,8 +685,8 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         std::tuple{xmm1, xmm1, floating_argument_bits},
         std::tuple{r8, r8, std::uint64_t{0x33U}},
         std::tuple{r9, r9, std::uint64_t{0x44U}},
-        std::tuple{callee_argument_five, caller_argument_five, std::uint64_t{0x55U}},
-        std::tuple{callee_argument_six, caller_argument_six, std::uint64_t{0x66U}},
+        std::tuple{callee_argument_five, caller_fifth_address, std::uint64_t{0x55U}},
+        std::tuple{callee_argument_six, caller_sixth_address, std::uint64_t{0x66U}},
     };
     for (const auto& [callee_storage, caller_storage, expected_constant] : expected_arguments) {
         const auto resolved = service.resolve_call_input(call->id, GlobalDfgLocation{callee_storage, false, {}});
@@ -674,6 +694,12 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         EXPECT_FALSE(resolved->has_unresolved_remainder);
         ASSERT_EQ(resolved->alternatives.size(), 1U);
         const auto& source = resolved->alternatives.front().value;
+        if (callee_storage.space.name() == "stack") {
+            // Real stack STORE queries resolve directly to the stored value operand, not a synthetic stack varnode.
+            ASSERT_EQ(source.kind, GlobalDfgValueKind::constant);
+            EXPECT_EQ(source.constant_value, expected_constant);
+            continue;
+        }
         ASSERT_EQ(source.kind, GlobalDfgValueKind::operation_output);
         ASSERT_EQ(source.function, std::optional<FunctionKey>{caller_input.function.key});
         ASSERT_TRUE(source.value_id);
@@ -691,7 +717,7 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
 
     report::verify_function_report(
         "MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument",
-        "A calls B with six Microsoft x64 fastcall arguments: positions zero through three use registers, argument two is a 32-bit float, and positions four and five use stack slots.",
+        "A calls B with six Microsoft x64 fastcall arguments: positions zero through three use registers, argument two is a 32-bit float, and positions four and five use raw SP-relative STORE/LOAD operations.",
         {{caller_input, *caller_graph,
           {{"register:0x8:8", "RCX"}, {"register:0x108:4", "XMM1"}, {"register:0x40:8", "R8"},
            {"register:0x48:8", "R9"}},
@@ -710,7 +736,7 @@ void __fastcall fastcall_A(void) {
     R8 = 0x33U;
     R9 = 0x44U;
 
-    // Positions four and five are written into the caller's outgoing stack area before the call.
+    // Positions four and five are written by stores whose addresses are derived from the pre-call stack pointer.
     uint64_t fifth = 0x55U;
     uint64_t sixth = 0x66U;
     fastcall_B(RCX, XMM1, R8, R9, fifth, sixth);

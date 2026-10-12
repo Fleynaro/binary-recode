@@ -5,6 +5,7 @@ export module recode.service.global_dfg;
 
 import std;
 import recode.core.address;
+import recode.core.address_space;
 import recode.core.diagnostics;
 import recode.core.function;
 import recode.core.pcode;
@@ -17,6 +18,7 @@ import recode.service.global_dfg.builder;
 namespace recode::services::global_dfg::detail {
 
 using recode::core::Address;
+using recode::core::AddressSpaceId;
 using recode::core::DiagnosticCode;
 using recode::core::Error;
 using recode::core::FunctionKey;
@@ -65,6 +67,44 @@ namespace telemetry = recode::runtime::telemetry;
     const auto covering_end = covering.offset + covering.size;
     const auto requested_end = requested.offset + requested.size;
     return covering_end >= covering.offset && requested_end >= requested.offset && covering_end >= requested_end;
+}
+
+/// Combines local input facts for every tracked slice that overlaps a requested machine-storage range.
+/// @param graph Immutable graph carrying deterministic per-storage local input summaries.
+/// @param requested Caller-selected register or stack storage range, which may be narrower or wider than a fixture.
+/// @return Must if an overlapping slice is consumed on every path, May if consumption is possible, Unknown if only
+///         incomplete evidence overlaps, and ProvenNo when complete summaries contain no overlapping consumer.
+[[nodiscard]] GlobalDfgProofState local_input_state(const GlobalDfgLocalGraph& graph,
+                                                    const StorageLocation& requested) {
+    const auto exact = std::ranges::find(graph.input_summaries, requested, &GlobalDfgInputSummary::storage);
+    if (exact != graph.input_summaries.end())
+        return exact->state;
+
+    bool saw_may = false;
+    bool saw_unknown = false;
+    bool saw_byte_slice = false;
+    for (const auto& summary : graph.input_summaries) {
+        if (summary.storage.size != 1U || !storage_overlaps(summary.storage, requested))
+            continue;
+        saw_byte_slice = true;
+        if (summary.state == GlobalDfgProofState::must)
+            return GlobalDfgProofState::must;
+        saw_may = saw_may || summary.state == GlobalDfgProofState::may;
+        saw_unknown = saw_unknown || summary.state == GlobalDfgProofState::unknown;
+    }
+    if (!saw_byte_slice) {
+        // Oversized or overflowed varnodes intentionally keep one Unknown range instead of expanding byte-by-byte.
+        for (const auto& summary : graph.input_summaries) {
+            if (!storage_overlaps(summary.storage, requested))
+                continue;
+            saw_unknown = saw_unknown || summary.state == GlobalDfgProofState::unknown;
+        }
+    }
+    if (saw_may)
+        return GlobalDfgProofState::may;
+    if (saw_unknown || graph.cfg_incomplete)
+        return GlobalDfgProofState::unknown;
+    return GlobalDfgProofState::proven_no;
 }
 
 /// Interprets one Low P-code constant as a signed byte-width bit vector for stack arithmetic.
@@ -494,12 +534,7 @@ public:
             span.fail(error, "local_input_summary");
             return std::unexpected(std::move(error));
         }
-        const auto summary = std::ranges::find(found->second->input_summaries, storage,
-                                               &GlobalDfgInputSummary::storage);
-        const auto state = summary == found->second->input_summaries.end()
-                               ? (found->second->cfg_incomplete ? GlobalDfgProofState::unknown
-                                                                : GlobalDfgProofState::proven_no)
-                               : summary->state;
+        const auto state = local_input_state(*found->second, storage);
         span.attribute("recode.global_dfg.input_proof", proof_name(state));
         span.result("ok");
         return state;
@@ -1263,7 +1298,9 @@ private:
                         result.incomplete_reason = "call_depth_or_cycle";
                         append_alternative(result, unknown_alternative(graph.function, location.storage,
                                                                        "call summary budget or recursion cycle"));
-                        continue;
+                        // A call boundary replaces the reaching state on this path even when its summary budget
+                        // is exhausted; older definitions are not valid post-call alternatives.
+                        goto value_found_on_path;
                     }
                     active_calls.insert(call->id);
                     // The service index supplies the shared owner handle while this graph's call ID stays portable.
@@ -1283,12 +1320,24 @@ private:
                         }
                         result.has_unresolved_remainder =
                             result.has_unresolved_remainder || effect_result->has_unresolved_remainder;
+                        if (result.incomplete_reason.empty() && !effect_result->incomplete_reason.empty())
+                            result.incomplete_reason = effect_result->incomplete_reason;
+                        if (effect_result->visited_states > policy.maximum_visited_states -
+                                                               std::min(result.visited_states,
+                                                                        policy.maximum_visited_states))
+                            result.visited_states = policy.maximum_visited_states;
+                        else
+                            result.visited_states += effect_result->visited_states;
                     } else {
                         result.has_unresolved_remainder = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "call_effect_lookup_unavailable";
                         append_alternative(result, unknown_alternative(graph.function, location.storage,
                                                                        "call effect lookup is unavailable"));
                     }
-                    continue;
+                    // Do not continue to an older caller definition: the effect resolver already represents every
+                    // proven preserving or clobbering branch that can reach this point.
+                    goto value_found_on_path;
                 }
                 if (operation.output) {
                     const auto output = std::ranges::find(graph.values, *operation.output, &GlobalDfgValue::id);
@@ -1468,14 +1517,45 @@ private:
                 // A query backed by register/unique storage is a symbolic pointer expression, not an absolute
                 // address. Matching its register offset to a constant STORE address would confuse two namespaces.
                 const bool absolute_query = location.storage.space.name() == "const";
-                const bool exact_address = absolute_query && address.space.name() == "const" &&
-                                           address.offset == location.storage.offset &&
-                                           write_size == location.storage.size;
+                const bool stack_relative_query = location.storage.space.name() == "stack";
+                std::optional<std::int64_t> stack_write_offset;
+                if (stack_relative_query && graph.effect_profile && graph.effect_profile->stack_pointer &&
+                    operation.inputs.size() > 1U) {
+                    std::set<GlobalDfgId> active_values;
+                    stack_write_offset = stack_expression_delta_locked(
+                        graph, operation.inputs[1], *graph.effect_profile->stack_pointer, active_values);
+                }
+                const bool exact_absolute_address = absolute_query && address.space.name() == "const" &&
+                                                    address.offset == location.storage.offset &&
+                                                    write_size == location.storage.size;
+                const bool exact_stack_address = stack_relative_query && stack_write_offset &&
+                                                 location.storage.offset <= static_cast<std::uint64_t>(
+                                                                                std::numeric_limits<std::int64_t>::max()) &&
+                                                 *stack_write_offset ==
+                                                     static_cast<std::int64_t>(location.storage.offset) &&
+                                                 write_size == location.storage.size;
+                const bool exact_address = exact_absolute_address || exact_stack_address;
                 const StorageLocation write_interval{address.space, address.offset, write_size};
                 const StorageLocation read_interval{address.space, location.storage.offset, location.storage.size};
                 const bool constant_address = address.space.name() == "const";
-                const bool may_overlap = !absolute_query || !constant_address ||
-                                         storage_overlaps(write_interval, read_interval);
+                bool may_overlap = !absolute_query || !constant_address ||
+                                   storage_overlaps(write_interval, read_interval);
+                if (stack_relative_query) {
+                    // Stack locations are frame-relative coordinates. Compare them only after proving the STORE
+                    // address is an affine expression of the caller's entry SP; otherwise retain a may-alias path.
+                    may_overlap = true;
+                    if (stack_write_offset &&
+                        location.storage.offset <= static_cast<std::uint64_t>(
+                                                       std::numeric_limits<std::int64_t>::max())) {
+                        const auto query_start = static_cast<std::int64_t>(location.storage.offset);
+                        const auto write_end = checked_stack_add(*stack_write_offset,
+                                                                 static_cast<std::int64_t>(write_size));
+                        const auto query_end = checked_stack_add(query_start,
+                                                                 static_cast<std::int64_t>(location.storage.size));
+                        if (write_end && query_end)
+                            may_overlap = *stack_write_offset < *query_end && query_start < *write_end;
+                    }
+                }
                 if (exact_address) {
                     const auto value = std::ranges::find(graph.values, operation.inputs[2], &GlobalDfgValue::id);
                     if (value != graph.values.end()) {
@@ -1504,15 +1584,19 @@ private:
                     path_stopped = true;
                     break;
                 }
-                const auto reason = !absolute_query
-                                        ? "symbolic query address cannot be matched to an absolute store"
-                                        : constant_address
-                                              ? "overlapping store writes only part of the requested interval"
-                                              : "store address may alias the requested memory region";
+                const auto reason = absolute_query
+                                        ? (constant_address
+                                               ? "overlapping store writes only part of the requested interval"
+                                               : "store address may alias the requested memory region")
+                                        : stack_relative_query
+                                              ? (stack_write_offset
+                                                     ? "overlapping stack store writes only part of the requested interval"
+                                                     : "store address is not provably based on the entry stack pointer")
+                                              : "symbolic query address cannot be matched to an absolute store";
                 auto unknown = unknown_alternative(graph.function, location.storage, reason);
                 unknown.guard = guarded_by_operation(point.guard, operation);
                 append_alternative(result, std::move(unknown));
-                if (absolute_query && constant_address) {
+                if ((absolute_query && constant_address) || (stack_relative_query && stack_write_offset)) {
                     // A known partial overlap changes some requested bytes; byte composition is not represented by
                     // this memory query result, so older whole-value stores cannot be presented as exact values.
                     path_stopped = true;
@@ -1580,13 +1664,13 @@ private:
         return result;
     }
 
-    /// Resolves a stack-pointer SSA value as a constant offset from the function-entry stack pointer.
+    /// Resolves an SSA stack address or pointer value as an affine offset from the function-entry stack pointer.
     /// @param graph Immutable function graph owning the queried value and operations.
     /// @param value_id SSA identity currently being interpreted.
     /// @param stack_pointer Exact ABI stack-pointer storage slice that defines the expression's base.
     /// @param active_values SSA identities on the recursive evaluation path, used to reject cyclic expressions.
-    /// @return Exact signed byte displacement when all PHI inputs agree, or no result for dynamic/ambiguous values.
-    [[nodiscard]] std::optional<std::int64_t> stack_pointer_delta_locked(
+    /// @return Exact signed byte displacement when the expression has one stack base and all PHI inputs agree.
+    [[nodiscard]] std::optional<std::int64_t> stack_expression_delta_locked(
         const GlobalDfgLocalGraph& graph, GlobalDfgId value_id, const StorageLocation& stack_pointer,
         std::set<GlobalDfgId>& active_values) const {
         if (!active_values.insert(value_id).second)
@@ -1604,7 +1688,7 @@ private:
         if (value->kind == GlobalDfgValueKind::phi) {
             std::optional<std::int64_t> common_delta;
             for (const auto input : value->inputs) {
-                const auto input_delta = stack_pointer_delta_locked(graph, input, stack_pointer, active_values);
+                const auto input_delta = stack_expression_delta_locked(graph, input, stack_pointer, active_values);
                 if (!input_delta || (common_delta && *common_delta != *input_delta)) {
                     active_values.erase(value_id);
                     return std::nullopt;
@@ -1614,8 +1698,7 @@ private:
             active_values.erase(value_id);
             return common_delta;
         }
-        if (value->kind != GlobalDfgValueKind::operation_output || !value->defining_operation ||
-            value->storage != stack_pointer) {
+        if (value->kind != GlobalDfgValueKind::operation_output || !value->defining_operation) {
             active_values.erase(value_id);
             return std::nullopt;
         }
@@ -1625,7 +1708,7 @@ private:
         std::optional<std::int64_t> result;
         if (operation != graph.operations.end() && operation->low_pcode.opcode == PcodeOpcode::copy &&
             operation->inputs.size() == 1U) {
-            result = stack_pointer_delta_locked(graph, operation->inputs.front(), stack_pointer, active_values);
+            result = stack_expression_delta_locked(graph, operation->inputs.front(), stack_pointer, active_values);
         } else if (operation != graph.operations.end() &&
                    (operation->low_pcode.opcode == PcodeOpcode::int_add ||
                     operation->low_pcode.opcode == PcodeOpcode::int_sub) &&
@@ -1636,7 +1719,8 @@ private:
                 const auto left_constant = signed_constant(*left);
                 const auto right_constant = signed_constant(*right);
                 if (right_constant) {
-                    const auto base_delta = stack_pointer_delta_locked(graph, left->id, stack_pointer, active_values);
+                    const auto base_delta = stack_expression_delta_locked(graph, left->id, stack_pointer,
+                                                                          active_values);
                     if (base_delta) {
                         result = operation->low_pcode.opcode == PcodeOpcode::int_add
                                      ? checked_stack_add(*base_delta, *right_constant)
@@ -1644,7 +1728,8 @@ private:
                     }
                 }
                 if (!result && operation->low_pcode.opcode == PcodeOpcode::int_add && left_constant) {
-                    const auto base_delta = stack_pointer_delta_locked(graph, right->id, stack_pointer, active_values);
+                    const auto base_delta = stack_expression_delta_locked(graph, right->id, stack_pointer,
+                                                                           active_values);
                     if (base_delta)
                         result = checked_stack_add(*base_delta, *left_constant);
                 }
@@ -1683,8 +1768,8 @@ private:
                 delta = 0;
             } else if (alternative.value.value_id) {
                 std::set<GlobalDfgId> active_values;
-                delta = stack_pointer_delta_locked(*call.graph, *alternative.value.value_id, stack_pointer,
-                                                   active_values);
+                delta = stack_expression_delta_locked(*call.graph, *alternative.value.value_id, stack_pointer,
+                                                      active_values);
             }
             if (!delta || (common_delta && *common_delta != *delta))
                 return std::nullopt;
@@ -1798,6 +1883,44 @@ private:
                 return unknown;
             }
             mapped.storage.offset = static_cast<std::uint64_t>(entry_relative_offset);
+            if (mapped.storage.space.name() == "stack") {
+                std::set<std::string> observed_memory_spaces;
+                bool has_unqualified_store = false;
+                bool has_store = false;
+                for (const auto& operation : call.graph->operations) {
+                    if (operation.low_pcode.opcode != PcodeOpcode::store)
+                        continue;
+                    has_store = true;
+                    if (!operation.low_pcode.memory_space) {
+                        has_unqualified_store = true;
+                        continue;
+                    }
+                    if (!callee_location.memory_space ||
+                        *callee_location.memory_space == *operation.low_pcode.memory_space)
+                        observed_memory_spaces.insert(operation.low_pcode.memory_space->name());
+                }
+                if (callee_location.memory_contents) {
+                    // Explicit memory-content queries keep the caller-selected address space and use real STOREs.
+                    mapped.memory_contents = true;
+                } else if (callee_location.memory_space) {
+                    // An explicitly selected memory space means the caller asks about bytes, not a normalized slot.
+                    mapped.memory_contents = true;
+                } else if (observed_memory_spaces.size() == 1U && !has_unqualified_store) {
+                    // Raw Low P-code carries stack arguments through STORE addresses, while hand-normalized fixtures
+                    // may still use stack-space COPYs; infer the memory path only when its space is unambiguous.
+                    mapped.memory_contents = true;
+                    if (!mapped.memory_space)
+                        mapped.memory_space = AddressSpaceId{*observed_memory_spaces.begin()};
+                } else if (observed_memory_spaces.size() > 1U || has_unqualified_store || has_store) {
+                    GlobalDfgResolutionResult unknown;
+                    unknown.has_unresolved_remainder = true;
+                    unknown.incomplete_reason = "stack_memory_space_ambiguous";
+                    append_alternative(unknown, unknown_alternative(
+                                                    call.graph->function, mapped.storage,
+                                                    "stack argument STOREs do not identify one memory space"));
+                    return unknown;
+                }
+            }
         }
         auto result = resolve_local_locked(*call.graph,
                                            GlobalDfgProgramPoint{call.boundary->operation,
@@ -1905,6 +2028,16 @@ private:
             target_keys_locked(call.boundary->id, *call.boundary);
         static_cast<void>(target_version);
 
+        /// Adds nested resolver work without allowing a composed call query to exceed its public state budget.
+        /// @param nested_states Visited states reported by one candidate's caller-side preservation lookup.
+        /// @return No value; saturates the aggregate count at the same explicit policy limit.
+        const auto accumulate_nested_cost = [&](std::size_t nested_states) {
+            const auto bounded_total = std::min(result.visited_states, policy.maximum_visited_states);
+            const auto remaining = policy.maximum_visited_states - bounded_total;
+            result.visited_states = nested_states > remaining ? policy.maximum_visited_states
+                                                               : bounded_total + nested_states;
+        };
+
         // Register clobber profiles do not describe Low P-code STORE effects. Reusing them for memory can return
         // an old caller constant after a known callee writes that address, so memory exits stay explicitly unknown
         // until a candidate-specific memory summary proves each reachable write or preservation path.
@@ -1940,8 +2073,11 @@ private:
             if (!input) {
                 every_candidate_preserves = false;
                 result.has_unresolved_remainder = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "preserved_input_lookup_failed";
                 continue;
             }
+            accumulate_nested_cost(input->visited_states);
             for (auto alternative : input->alternatives) {
                 alternative.guard = "target(" + target_key + ") && " + alternative.guard;
                 alternative.provenance.push_back(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
@@ -1949,6 +2085,8 @@ private:
                 append_alternative(result, std::move(alternative));
             }
             result.has_unresolved_remainder = result.has_unresolved_remainder || input->has_unresolved_remainder;
+            if (result.incomplete_reason.empty() && !input->incomplete_reason.empty())
+                result.incomplete_reason = input->incomplete_reason;
         }
         if (residual || target_keys.empty()) {
             result.has_unresolved_remainder = true;
@@ -1961,12 +2099,12 @@ private:
             append_alternative(result, unknown_alternative(call.graph->function, location.storage,
                                                            "call effect summary is unavailable"));
         }
-        if (every_candidate_preserves && !residual)
+        if (every_candidate_preserves && !residual && !result.has_unresolved_remainder)
             result.incomplete_reason.clear();
         return result;
     }
 
-    /// Computes local-plus-transit input consumption through a bounded call-target fixed-point walk.
+    /// Computes local-plus-transit input consumption through a bounded, cycle-safe call-target dependency walk.
     /// @param function Function whose incoming storage is being summarized.
     /// @param storage Exact storage slice whose original bits must reach a consumer.
     /// @param policy State and call-depth budgets.
@@ -1983,13 +2121,12 @@ private:
         if (graph_iterator == functions_.end())
             return GlobalDfgProofState::unknown;
         const auto& graph = *graph_iterator->second;
+        const auto local_state = local_input_state(graph, storage);
         if (!active_functions.insert(key).second)
-            return GlobalDfgProofState::unknown;
-        const auto local_summary = std::ranges::find(graph.input_summaries, storage, &GlobalDfgInputSummary::storage);
-        const auto local_state = local_summary == graph.input_summaries.end()
-                                     ? (graph.cfg_incomplete ? GlobalDfgProofState::unknown
-                                                             : GlobalDfgProofState::proven_no)
-                                     : local_summary->state;
+            // A closed, fully known recursion cycle contributes no new positive input-consumption fact by itself.
+            // Treating the active revisit as the least fixed-point value lets callers continue exploring other SCC
+            // members for base consumers, while missing graphs, residual targets, and depth limits remain Unknown.
+            return local_state == GlobalDfgProofState::must ? GlobalDfgProofState::may : local_state;
         if (local_state == GlobalDfgProofState::may || local_state == GlobalDfgProofState::must) {
             active_functions.erase(key);
             return GlobalDfgProofState::may;

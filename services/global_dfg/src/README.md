@@ -4,10 +4,14 @@ The source modules implement a Low P-code-only function graph builder and a read
 
 - [global_dfg_builder.cppm](global_dfg_builder.cppm) validates and orders the function input, constructs basic blocks
   and exact edge occurrences, snapshots operations, places sparse entries, edge-indexed PHIs and explicitly profiled
-  partial-register compositions lazily, marks demanded call effects, and indexes memory facts and local guards.
+  partial-register compositions lazily, traces local input reads back to original entry slices, marks demanded call
+  effects, and indexes memory facts and local guards.
 - [global_dfg_service.cppm](global_dfg_service.cppm) publishes immutable local graphs, stores versioned call-target
   sets, maintains reverse caller indexes, and implements register, stack, memory, summary, slice, context, and
-  discriminator queries. Global slices preserve storage/call/guard context and return typed guarded dependency edges.
+  discriminator queries. Stack queries can normalize real Low P-code SP-relative LOAD/STORE addresses, while
+  bounded input-summary walks treat closed call-cycle revisits as the no-consumer base state and preserve Unknown for
+  incomplete targets or exhausted budgets. This is not an SCC worklist. Global slices preserve storage/call/guard
+  context and return typed guarded dependency edges.
 - The public value/interface contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.

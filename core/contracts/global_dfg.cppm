@@ -358,19 +358,19 @@ struct GlobalDfgCallBoundary final {
     std::uint64_t target_set_version{};
 };
 
-/// Records a real Low P-code read of storage before local reaching writes are known.
+/// Records which original machine-entry slice reaches a real Low P-code operand use.
 struct GlobalDfgLocalInputRead final {
-    /// Storage slice consumed by the local operation.
+    /// Original local-entry byte slice contributing to the operand after SSA/PHI origin tracing.
     StorageLocation storage;
-    /// Operation performing the read.
+    /// Operation whose operand consumes the traced entry value, even when the raw operand names derived storage.
     GlobalDfgId operation{};
-    /// Ordered input position that consumed the slice.
+    /// Ordered input position carrying this entry-origin dependency.
     std::uint32_t input_ordinal{};
 };
 
-/// Summarizes whether a function can consume incoming bits of one storage slice locally.
+/// Summarizes whether a function can consume incoming bits overlapping one storage slice locally.
 struct GlobalDfgInputSummary final {
-    /// Storage slice whose entry bits are classified.
+    /// Tracked storage interval whose original entry bits are classified.
     StorageLocation storage;
     /// Conservative local May/Must/Unknown classification.
     GlobalDfgProofState state{GlobalDfgProofState::unknown};

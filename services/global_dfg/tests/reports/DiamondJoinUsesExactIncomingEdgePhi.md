@@ -162,12 +162,28 @@ F0_O5 -->|writes u_20:8 / phi e5 slot 1| F0_V11
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
 | selector | O1 | 0 |
-| u_10:1 | O2 | 1 |
+| selector | O2 | 1 |
 
 | Input storage | Local read certainty |
 |---|---|
+| register:0x0:1 | proven no |
 | return_value | proven no |
+| register:0xa:1 | must read |
+| register:0xb:1 | must read |
+| register:0xc:1 | must read |
+| register:0xd:1 | must read |
+| register:0xe:1 | must read |
+| register:0xf:1 | must read |
+| register:0x1:1 | proven no |
+| register:0x2:1 | proven no |
+| register:0x3:1 | proven no |
+| register:0x4:1 | proven no |
+| register:0x5:1 | proven no |
+| register:0x6:1 | proven no |
+| register:0x7:1 | proven no |
+| register:0x8:1 | must read |
 | selector | must read |
+| register:0x9:1 | must read |
 
 ### Call boundaries
 

@@ -155,15 +155,23 @@ F0_V8 -->|input 0| F0_O7
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
 | entity | O1 | 0 |
-| u_10:8 | O2 | 1 |
-| u_18:4 | O3 | 0 |
+| entity | O2 | 1 |
+| entity | O3 | 0 |
 | entity | O4 | 0 |
-| u_20:8 | O5 | 1 |
-| u_28:4 | O6 | 0 |
+| entity | O5 | 1 |
+| entity | O6 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
+| register:0xa:1 | must read |
+| register:0xb:1 | must read |
+| register:0xc:1 | must read |
+| register:0xd:1 | must read |
+| register:0xe:1 | must read |
+| register:0xf:1 | must read |
+| register:0x8:1 | must read |
 | entity | must read |
+| register:0x9:1 | must read |
 
 ### Call boundaries
 
@@ -311,14 +319,22 @@ F1_V9 -->|input 0| F1_O7
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
 | entity | O1 | 0 |
-| u_12010:8 | O2 | 1 |
-| u_12018:4 | O3 | 0 |
-| is_vehicle | O4 | 1 |
+| entity | O2 | 1 |
+| entity | O3 | 0 |
+| entity | O4 | 1 |
 
 | Input storage | Local read certainty |
 |---|---|
-| is_vehicle | may read |
+| register:0xa:1 | must read |
+| register:0xb:1 | must read |
+| register:0xc:1 | must read |
+| register:0xd:1 | must read |
+| is_vehicle | proven no |
+| register:0xe:1 | must read |
+| register:0xf:1 | must read |
+| register:0x8:1 | must read |
 | entity | must read |
+| register:0x9:1 | must read |
 
 ### Call boundaries
 
@@ -466,14 +482,22 @@ F2_V9 -->|input 0| F2_O7
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
 | entity | O1 | 0 |
-| u_13010:8 | O2 | 1 |
-| u_13018:4 | O3 | 0 |
-| is_ped | O4 | 1 |
+| entity | O2 | 1 |
+| entity | O3 | 0 |
+| entity | O4 | 1 |
 
 | Input storage | Local read certainty |
 |---|---|
-| is_ped | may read |
+| register:0xa:1 | must read |
+| register:0xb:1 | must read |
+| register:0xc:1 | must read |
+| register:0xd:1 | must read |
+| is_ped | proven no |
+| register:0xe:1 | must read |
+| register:0xf:1 | must read |
+| register:0x8:1 | must read |
 | entity | must read |
+| register:0x9:1 | must read |
 
 ### Call boundaries
 

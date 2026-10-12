@@ -436,45 +436,77 @@ F0_V38 -->|phi e17 slot 2| F0_V42
 | seed | O1 | 0 |
 | left_input | O2 | 0 |
 | selector_input | O3 | 0 |
-| start | O4 | 0 |
-| condition | O5 | 1 |
-| start | O6 | 0 |
-| condition | O7 | 1 |
-| left | O9 | 0 |
-| condition | O10 | 1 |
-| left | O11 | 0 |
-| state | O12 | 0 |
-| state | O13 | 0 |
-| bit | O14 | 0 |
-| condition | O15 | 1 |
-| left | O17 | 0 |
-| condition | O18 | 1 |
-| left | O19 | 0 |
-| state | O20 | 0 |
-| state | O21 | 0 |
-| bit | O22 | 0 |
-| condition | O23 | 1 |
-| left | O25 | 0 |
-| condition | O26 | 1 |
-| left | O27 | 0 |
-| state | O28 | 0 |
-| state | O29 | 0 |
-| state | O30 | 0 |
-| bit | O31 | 0 |
-| condition | O32 | 1 |
-| state | O34 | 0 |
+| selector_input | O4 | 0 |
+| selector_input | O5 | 1 |
+| selector_input | O6 | 0 |
+| selector_input | O7 | 1 |
+| left_input | O9 | 0 |
+| left_input | O10 | 1 |
+| left_input | O11 | 0 |
+| seed | O12 | 0 |
+| seed | O13 | 0 |
+| seed | O14 | 0 |
+| seed | O15 | 1 |
+| left_input | O17 | 0 |
+| left_input | O18 | 1 |
+| left_input | O19 | 0 |
+| seed | O20 | 0 |
+| seed | O21 | 0 |
+| seed | O22 | 0 |
+| seed | O23 | 1 |
+| left_input | O25 | 0 |
+| left_input | O26 | 1 |
+| left_input | O27 | 0 |
+| seed | O28 | 0 |
+| seed | O29 | 0 |
+| seed | O30 | 0 |
+| seed | O31 | 0 |
+| seed | O32 | 1 |
+| seed | O34 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
+| register:0x0:1 | proven no |
 | return_value | proven no |
-| state | may read |
-| left | may read |
-| start | may read |
-| bit | may read |
-| condition | may read |
+| register:0x80:1 | proven no |
+| state | proven no |
+| register:0x81:1 | proven no |
+| register:0x82:1 | proven no |
+| register:0x83:1 | proven no |
+| register:0x88:1 | proven no |
+| left | proven no |
+| register:0x89:1 | proven no |
+| register:0x8a:1 | proven no |
+| register:0x8b:1 | proven no |
+| register:0x90:1 | proven no |
+| start | proven no |
+| register:0x91:1 | proven no |
+| register:0x92:1 | proven no |
+| register:0x93:1 | proven no |
+| register:0x98:1 | proven no |
+| bit | proven no |
+| register:0x99:1 | proven no |
+| register:0x9a:1 | proven no |
+| register:0x9b:1 | proven no |
+| condition | proven no |
+| register:0x10:1 | must read |
 | seed | must read |
+| register:0x11:1 | must read |
+| register:0x12:1 | must read |
+| register:0x13:1 | must read |
+| register:0x1:1 | proven no |
+| register:0x18:1 | must read |
 | left_input | must read |
+| register:0x19:1 | must read |
+| register:0x1a:1 | must read |
+| register:0x1b:1 | must read |
+| register:0x2:1 | proven no |
+| register:0x20:1 | must read |
 | selector_input | must read |
+| register:0x21:1 | must read |
+| register:0x22:1 | must read |
+| register:0x23:1 | must read |
+| register:0x3:1 | proven no |
 
 ### Call boundaries
 

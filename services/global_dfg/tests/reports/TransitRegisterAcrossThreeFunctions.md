@@ -128,7 +128,15 @@ F0_V4 -->|input 0| F0_O3
 
 | Input storage | Local read certainty |
 |---|---|
+| register:0xa:1 | proven no |
+| register:0xb:1 | proven no |
+| register:0xc:1 | proven no |
+| register:0xd:1 | proven no |
+| register:0xe:1 | proven no |
+| register:0xf:1 | proven no |
+| register:0x8:1 | proven no |
 | RCX | proven no |
+| register:0x9:1 | proven no |
 
 ### Call boundaries
 
@@ -338,13 +346,25 @@ F2_V7 -->|input 0| F2_O4
 | Storage | Operation | Input ordinal |
 |---|---:|---:|
 | RCX | O1 | 0 |
-| u_20:8 | O2 | 1 |
-| u_28:4 | O3 | 0 |
+| RCX | O2 | 1 |
+| RCX | O3 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
+| register:0x0:1 | proven no |
 | return_value | proven no |
+| register:0xa:1 | must read |
+| register:0xb:1 | must read |
+| register:0xc:1 | must read |
+| register:0xd:1 | must read |
+| register:0xe:1 | must read |
+| register:0xf:1 | must read |
+| register:0x1:1 | proven no |
+| register:0x2:1 | proven no |
+| register:0x3:1 | proven no |
+| register:0x8:1 | must read |
 | RCX | must read |
+| register:0x9:1 | must read |
 
 ### Call boundaries
 

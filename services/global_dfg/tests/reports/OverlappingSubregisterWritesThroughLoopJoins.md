@@ -312,35 +312,99 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 |---|---:|---:|
 | initial_accumulator | O1 | 0 |
 | initial_count | O2 | 0 |
-| count | O4 | 0 |
-| condition | O5 | 1 |
-| accumulator | O6 | 0 |
-| count | O7 | 0 |
-| mask | O8 | 0 |
-| condition | O9 | 1 |
+| initial_count | O4 | 0 |
+| initial_count | O5 | 1 |
+| initial_accumulator | O6 | 0 |
+| initial_count | O7 | 0 |
+| initial_count | O8 | 0 |
+| initial_count | O9 | 1 |
 | replacement | O10 | 0 |
 | accumulator bytes 0 through 1 | O12 | 0 |
-| accumulator | O13 | 0 |
-| mask | O14 | 0 |
-| snapshot | O14 | 1 |
-| count | O15 | 0 |
-| accumulator | O17 | 0 |
-| u_20:5 | O18 | 0 |
+| initial_accumulator | O13 | 0 |
+| accumulator bytes 0 through 1 | O13 | 0 |
+| replacement | O13 | 0 |
+| initial_accumulator | O14 | 0 |
+| accumulator bytes 0 through 1 | O14 | 0 |
+| replacement | O14 | 0 |
+| initial_accumulator | O14 | 1 |
+| accumulator bytes 0 through 1 | O14 | 1 |
+| replacement | O14 | 1 |
+| initial_count | O15 | 0 |
+| initial_accumulator | O17 | 0 |
+| accumulator bytes 0 through 1 | O17 | 0 |
+| replacement | O17 | 0 |
+| initial_accumulator | O18 | 0 |
+| accumulator bytes 0 through 1 | O18 | 0 |
+| replacement | O18 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
+| register:0x0:1 | proven no |
 | return_value | proven no |
-| accumulator | may read |
+| register:0x80:1 | proven no |
+| accumulator | proven no |
+| register:0x81:1 | proven no |
 | accumulator bytes 1 through 2 | proven no |
+| register:0x82:1 | proven no |
 | accumulator bytes 2 through 5 | proven no |
-| count | may read |
-| condition | may read |
-| snapshot | may read |
-| mask | may read |
+| register:0x83:1 | proven no |
+| register:0x84:1 | proven no |
+| register:0x85:1 | proven no |
+| register:0x86:1 | proven no |
+| register:0x87:1 | proven no |
+| register:0x88:1 | proven no |
+| count | proven no |
+| register:0x89:1 | proven no |
+| register:0x8a:1 | proven no |
+| register:0x8b:1 | proven no |
+| condition | proven no |
+| register:0x98:1 | proven no |
+| snapshot | proven no |
+| register:0x99:1 | proven no |
+| register:0x9a:1 | proven no |
+| register:0x9b:1 | proven no |
+| register:0x9c:1 | proven no |
+| register:0x9d:1 | proven no |
+| register:0x9e:1 | proven no |
+| register:0x9f:1 | proven no |
+| register:0xa0:1 | proven no |
+| mask | proven no |
+| register:0xa1:1 | proven no |
+| register:0xa2:1 | proven no |
+| register:0xa3:1 | proven no |
+| register:0xa4:1 | proven no |
+| register:0xa5:1 | proven no |
+| register:0xa6:1 | proven no |
+| register:0xa7:1 | proven no |
+| register:0x10:1 | must read |
 | initial_accumulator | must read |
-| accumulator bytes 0 through 1 | may read |
-| replacement | may read |
+| register:0x11:1 | must read |
+| register:0x12:1 | must read |
+| register:0x13:1 | must read |
+| register:0x1:1 | proven no |
+| register:0x14:1 | must read |
+| register:0x15:1 | must read |
+| register:0x16:1 | must read |
+| register:0x17:1 | must read |
+| register:0x18:1 | must read |
+| accumulator bytes 0 through 1 | must read |
+| register:0x19:1 | must read |
+| register:0x2:1 | proven no |
+| register:0x20:1 | must read |
+| replacement | must read |
+| register:0x21:1 | must read |
+| register:0x22:1 | must read |
+| register:0x23:1 | must read |
+| register:0x3:1 | proven no |
+| register:0x28:1 | must read |
 | initial_count | must read |
+| register:0x29:1 | must read |
+| register:0x2a:1 | must read |
+| register:0x2b:1 | must read |
+| register:0x4:1 | proven no |
+| register:0x5:1 | proven no |
+| register:0x6:1 | proven no |
+| register:0x7:1 | proven no |
 
 ### Call boundaries
 

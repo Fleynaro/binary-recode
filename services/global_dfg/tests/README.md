@@ -8,11 +8,12 @@ telemetry, and report output.
   and checked-in report roots.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
   Priority-10 regressions verify body-edit target-overlay invalidation, symbolic pointer/address separation, and
-  conservative memory results across a known callee `STORE`.
+  conservative memory results across a known callee `STORE`. Priority-8 regressions cover original entry-slice
+  tracing and May/Must transfer, SP-relative stack memory, call-effect barriers, and recursive input summaries.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
-  edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument
-  and two outgoing stack arguments. It also reports a local Entity discriminator split into Vehicle and Ped field
+  edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
+  SP-relative caller STOREs, and callee LOADs for its two outgoing stack arguments. It also reports a local Entity discriminator split into Vehicle and Ped field
   reads, plus separate Vehicle/Ped callers guarded by distinct `type` values before calling one shared Entity
   function. The latter deliberately builds and renders only the three local graphs; it does not aggregate caller
   discriminator evidence or infer a class family. Each report test hard-codes a commented C source sketch beside
