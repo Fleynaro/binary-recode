@@ -116,7 +116,7 @@ enum class GlobalDfgValueKind : std::uint8_t {
     call_effect,
     /// Full-width register value composed from an earlier state and a narrower processor-defined write.
     register_composition,
-    /// Memory content result whose supplying stores remain conservatively indexed.
+    /// Memory content result backed by one store or a query-time address-ordered byte composition.
     memory_result,
     /// Explicit top value used when the available machine facts cannot resolve a source.
     unknown,
@@ -190,6 +190,13 @@ enum class GlobalDfgPointPosition : std::uint8_t {
     after,
 };
 
+/// Defines which executions participate in local May/Must input-use classification.
+enum class GlobalDfgExitPolicy : std::uint8_t {
+    /// Include all reachable return, terminal, incomplete, and divergent paths; a value is Must only when every
+    /// modeled execution consumes the incoming bits before any exit or non-terminating cycle preserves them.
+    all_reachable_paths_including_divergence,
+};
+
 /// References an operation or value in exactly one immutable function graph revision.
 struct GlobalDfgNodeRef final {
     /// Function whose local graph owns the node.
@@ -200,6 +207,12 @@ struct GlobalDfgNodeRef final {
     GlobalDfgId id{};
     /// Distinguishes an operation ID from a value ID that may have the same numeric spelling.
     bool is_operation{};
+
+    /// Compares complete immutable node references for stable memory-component identity.
+    /// @param left First owner/revision/node tuple.
+    /// @param right Second owner/revision/node tuple.
+    /// @return True only when both references identify the same graph node and category.
+    friend bool operator==(const GlobalDfgNodeRef&, const GlobalDfgNodeRef&) = default;
 };
 
 /// Records an ordered consumer of one SSA value.
@@ -284,6 +297,18 @@ struct GlobalDfgBlock final {
     bool is_loop_header{};
 };
 
+/// Ties one controlled block to the exact branch edge and condition that can select it.
+struct GlobalDfgControlDependency final {
+    /// Block whose outgoing decision controls the dependent block.
+    GlobalDfgId controller_block{};
+    /// Exact edge occurrence whose destination begins this controlled region.
+    GlobalDfgId controlling_edge{};
+    /// Predicate associated with controlling_edge, kept separate for parallel routes.
+    std::string guard_expression{"unknown"};
+    /// False when missing CFG facts or divergence can hide additional control routes.
+    bool complete{};
+};
+
 /// Stores one exact directed control-flow edge occurrence.
 struct GlobalDfgCfgEdge final {
     /// Stable function-local identity distinct for every edge occurrence.
@@ -324,7 +349,8 @@ struct GlobalDfgMemoryAccess final {
     std::uint32_t size_bytes{};
     /// True when the access changes memory contents.
     bool is_write{};
-    /// Earlier local memory access IDs that may supply or be clobbered by this access.
+    /// Immediate predecessor access IDs in the compact ordered memory chain. Transitive may-reach candidates are
+    /// recovered by following predecessor links, avoiding one stored edge for every earlier access.
     std::vector<GlobalDfgId> may_reach_accesses;
     /// Symbolic base storage and signed offset when simple pointer arithmetic was recognized.
     std::optional<StorageLocation> normalized_base;
@@ -332,6 +358,24 @@ struct GlobalDfgMemoryAccess final {
     std::optional<std::int64_t> normalized_offset;
     /// True when an unknown call or alias set may affect this access.
     bool has_unknown_effect{};
+};
+
+/// Maps a query byte interval to an address-ordered fragment of one Low P-code STORE value.
+struct GlobalDfgMemoryComponent final {
+    /// SSA value written by the STORE that supplies this fragment.
+    GlobalDfgNodeRef source_value;
+    /// First byte position of the fragment in the requested memory result.
+    std::uint32_t destination_byte_offset{};
+    /// First address-ordered byte within the source STORE's value.
+    std::uint32_t source_byte_offset{};
+    /// Number of consecutive bytes supplied by this source value.
+    std::uint32_t size_bytes{};
+
+    /// Compares one component by its source and both byte intervals.
+    /// @param left First source value and byte mapping.
+    /// @param right Second source value and byte mapping.
+    /// @return True when the source reference and destination/source ranges all match.
+    friend bool operator==(const GlobalDfgMemoryComponent&, const GlobalDfgMemoryComponent&) = default;
 };
 
 /// Describes one opaque machine-state boundary even when no callee is known.
@@ -393,7 +437,7 @@ struct GlobalDfgLocalGraph final {
     /// Body revision used to invalidate nodes after a machine-body change.
     std::uint64_t graph_version{};
     /// Stable graph-format version for portable consumers.
-    std::uint32_t schema_version{1U};
+    std::uint32_t schema_version{4U};
     /// Address-ordered immutable local blocks.
     std::vector<GlobalDfgBlock> blocks;
     /// Individually identified CFG edge occurrences.
@@ -416,6 +460,28 @@ struct GlobalDfgLocalGraph final {
     std::unordered_map<GlobalDfgId, GlobalDfgGuardResult> operation_guards;
     /// Stable operation-to-block index.
     std::unordered_map<GlobalDfgId, GlobalDfgId> operation_blocks;
+    /// Graph-vector positions keyed by stable operation IDs for bounded indexed service queries.
+    std::unordered_map<GlobalDfgId, std::size_t> operation_index;
+    /// Per-block operation ordinals keyed by stable operation IDs for constant-time program-point lookup.
+    std::unordered_map<GlobalDfgId, std::size_t> operation_ordinals;
+    /// Graph-vector positions keyed by stable value IDs for bounded indexed service queries.
+    std::unordered_map<GlobalDfgId, std::size_t> value_index;
+    /// Graph-vector positions keyed by stable memory-access IDs for bounded indexed service queries.
+    std::unordered_map<GlobalDfgId, std::size_t> memory_access_index;
+    /// LOAD operation IDs grouped by exact output storage to locate possible pointer-producing definitions.
+    std::unordered_map<std::string, std::vector<GlobalDfgId>> load_operations_by_output_storage;
+    /// Immediate dominator block for each reachable block, excluding the synthetic function-entry node.
+    std::unordered_map<GlobalDfgId, GlobalDfgId> immediate_dominators;
+    /// Blocks in each reachable block's dominance frontier, retaining deterministic block order.
+    std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> dominance_frontiers;
+    /// Immediate post-dominator block for blocks that can reach an explicit modeled exit.
+    std::unordered_map<GlobalDfgId, GlobalDfgId> immediate_post_dominators;
+    /// Edge-specific control dependencies keyed by the block whose execution is controlled.
+    std::unordered_map<GlobalDfgId, std::vector<GlobalDfgControlDependency>> control_dependencies;
+    /// False when some local block is unreachable or the CFG has an unresolved control edge.
+    bool dominance_complete{};
+    /// False when exits are unresolved, blocks diverge, or the CFG has a cycle under the terminating-path model.
+    bool post_dominance_complete{};
     /// Stable call-site-to-boundary index.
     std::unordered_map<GlobalDfgCallSiteId, std::size_t> call_site_index;
     /// True when at least one reachable indirect or out-of-body CFG edge remains unresolved.
@@ -430,17 +496,23 @@ struct GlobalDfgProgramPoint final {
     GlobalDfgId operation{};
     /// Selects whether the operation's own output or effects have been applied.
     GlobalDfgPointPosition position{GlobalDfgPointPosition::before};
+    /// Optional graph revision captured with the operation ID; stale references are rejected when supplied.
+    std::optional<std::uint64_t> graph_version;
 };
 
 /// Selects a storage value or memory-content location for demand-driven resolution.
 struct GlobalDfgLocation final {
     /// Register/stack/unique slice, or absolute `const`-space address when requesting memory contents.
     StorageLocation storage;
-    /// True when storage is an address expression and the query requests memory contents there; only absolute
-    /// `const`-space addresses are currently matched to exact stores, while symbolic addresses remain Unknown.
+    /// True when the query requests contents at an address rather than the value held in the storage slice.
     bool memory_contents{};
     /// Memory address space to use for a content query; this commonly differs from the `const` pseudo-space.
     std::optional<AddressSpaceId> memory_space;
+    /// Symbolic address base for an object/stack field query; when set, memory_offset is required and names bytes
+    /// relative to this exact Low P-code base expression instead of treating storage.offset as an absolute address.
+    std::optional<StorageLocation> memory_base;
+    /// Signed byte displacement from memory_base; the query remains conservative when an address is not proven.
+    std::optional<std::int64_t> memory_offset;
 };
 
 /// Limits a value, path, or call-context query and makes its approximation explicit.
@@ -451,8 +523,16 @@ struct GlobalDfgQueryPolicy final {
     std::size_t maximum_call_depth{8U};
     /// Maximum may-alias candidates retained for one memory query.
     std::size_t maximum_alias_candidates{128U};
+    /// Maximum nested LOAD-produced pointer values followed when resolving a symbolic memory address.
+    std::size_t maximum_pointer_dereference_depth{8U};
     /// Whether unresolved machine effects are retained as explicit alternatives.
     bool include_unknown_remainders{true};
+    /// Optional root-graph revision precondition for queries that name only a function identity.
+    std::optional<std::uint64_t> expected_graph_version;
+    /// Optional coherent call-target snapshot precondition for interprocedural queries.
+    std::optional<std::uint64_t> expected_target_snapshot_version;
+    /// Execution boundary used to interpret local/effective input-use proof states.
+    GlobalDfgExitPolicy exit_policy{GlobalDfgExitPolicy::all_reachable_paths_including_divergence};
 };
 
 /// Describes a local or global symbolic value without requiring graph pointer identity.
@@ -461,6 +541,8 @@ struct GlobalDfgSymbolicValue final {
     GlobalDfgValueKind kind{GlobalDfgValueKind::unknown};
     /// Function whose local graph produced the value, when one exists.
     std::optional<FunctionKey> function;
+    /// Local graph revision owning value_id; required for every persistent graph value.
+    std::optional<std::uint64_t> graph_version;
     /// Local SSA value identity when the result refers to a persistent graph value.
     std::optional<GlobalDfgId> value_id;
     /// Storage slice represented by this result when applicable.
@@ -469,6 +551,10 @@ struct GlobalDfgSymbolicValue final {
     std::optional<std::uint64_t> constant_value;
     /// Bounded explanatory detail such as an implicit entry or unresolved call effect.
     std::string detail;
+    /// Address-ordered byte fragments for query-time memory compositions; scalar endianness is not inferred.
+    std::vector<GlobalDfgMemoryComponent> memory_components;
+    /// True when uncovered bytes in a memory composition reach this function's incoming memory state unchanged.
+    bool memory_reaches_entry{};
 };
 
 /// One guarded value alternative returned by a resolver or slice query.
@@ -491,8 +577,14 @@ struct GlobalDfgResolutionResult final {
     bool has_unresolved_remainder{};
     /// Number of unique states examined by the bounded resolver.
     std::size_t visited_states{};
+    /// Number of call-graph storage-preservation summaries served from the revision-keyed cache.
+    std::size_t summary_cache_hits{};
     /// Stable reason code for an incomplete result, or empty when no budget/remainder was hit.
     std::string incomplete_reason;
+    /// Revision of the root function graph in which the query point was interpreted.
+    std::uint64_t graph_version{};
+    /// Coherent target-link snapshot used by all nested call expansions in this result.
+    std::uint64_t target_snapshot_version{};
 };
 
 /// Identifies one node at which an interprocedural traversal begins.
@@ -503,6 +595,8 @@ struct GlobalDfgSliceOrigin final {
     GlobalDfgId node{};
     /// True when node is an operation; false when it is an SSA value.
     bool is_operation{};
+    /// Optional graph revision captured with node; stale references are rejected when supplied.
+    std::optional<std::uint64_t> graph_version;
 };
 
 /// Exposes one typed dependency discovered while traversing a bounded global slice.
@@ -534,6 +628,8 @@ struct GlobalDfgSliceResult final {
     std::string incomplete_reason;
     /// Number of normalized traversal states examined.
     std::size_t visited_states{};
+    /// Coherent target-link snapshot used by every cross-function edge in the slice.
+    std::uint64_t target_snapshot_version{};
 };
 
 /// Selects how many reverse caller edges and unknown target cases contextual queries follow.
@@ -542,6 +638,16 @@ struct GlobalDfgContextSearchPolicy final {
     GlobalDfgQueryPolicy query;
     /// Maximum number of caller edges included in one contextual result.
     std::size_t maximum_contexts{256U};
+};
+
+/// Classifies whether a caller's object-tag predicates can execute a callee-local guarded access.
+enum class GlobalDfgContextCompatibility : std::uint8_t {
+    /// Shared-object tag constraints do not contradict the local access predicate.
+    compatible,
+    /// At least one shared-object tag field is constrained to contradictory constants.
+    incompatible,
+    /// Available guards do not expose enough same-object tag facts to decide compatibility.
+    unknown,
 };
 
 /// Binds one local access to a caller chain without changing the callee's local guard.
@@ -556,10 +662,34 @@ struct GlobalDfgContextualAccess final {
     std::string caller_guard{"true"};
     /// Callee-local path condition for the selected access.
     GlobalDfgGuardResult local_guard;
+    /// Whether the accumulated caller path permits, contradicts, or cannot classify this local guard.
+    GlobalDfgContextCompatibility compatibility{GlobalDfgContextCompatibility::unknown};
     /// True only when a machine-state binding ties the caller object to the accessed base.
     bool object_binding_proven{};
     /// True when an unresolved target or alias leaves another context possible.
     bool unresolved_context{};
+    /// Graph revision that owns memory_access and its local guard.
+    std::uint64_t graph_version{};
+    /// Target-link snapshot used to discover this caller chain.
+    std::uint64_t target_snapshot_version{};
+};
+
+/// Reports contextual accesses together with explicit completeness and shared-budget accounting.
+struct GlobalDfgContextSearchResult final {
+    /// Caller contexts retained in deterministic traversal order.
+    std::vector<GlobalDfgContextualAccess> contexts;
+    /// Number of fully classified caller paths omitted because their tag constraints contradict local guards.
+    std::size_t filtered_incompatible_contexts{};
+    /// Number of recursive call edges widened to terminate a cyclic caller-context traversal.
+    std::size_t cycle_edges_widened{};
+    /// True when caller, depth, target, or nested-resolution limits omit possible contexts.
+    bool incomplete{};
+    /// Stable explanation for an incomplete caller-context traversal.
+    std::string incomplete_reason;
+    /// Aggregate states examined by the traversal and all nested point resolutions.
+    std::size_t visited_states{};
+    /// Coherent target-link snapshot used by the whole traversal.
+    std::uint64_t target_snapshot_version{};
 };
 
 /// Names a base storage and byte range for a type-free field-access query.
@@ -572,6 +702,8 @@ struct GlobalDfgObjectFamilyCandidate final {
     std::int64_t first_field_offset{};
     /// One-past-last field offset included in the candidate search.
     std::int64_t end_field_offset{};
+    /// Optional graph revision captured with the candidate's function and storage identity.
+    std::optional<std::uint64_t> graph_version;
 };
 
 /// Describes one tag comparison linked to a field access through a local guard.
@@ -624,6 +756,52 @@ struct GlobalDfgDiscriminatorEvidenceResult final {
     std::vector<GlobalDfgSharedLayoutHypothesis> shared_layout_hypotheses;
     /// True when unresolved flow, aliases, or context search may hide further evidence.
     bool incomplete{};
+    /// Stable reason code when candidate analysis was truncated or rejected as stale.
+    std::string incomplete_reason;
+    /// Graph revision of the candidate function interpreted by the query.
+    std::uint64_t graph_version{};
+    /// Coherent target-link snapshot used to collect contextual evidence.
+    std::uint64_t target_snapshot_version{};
+};
+
+/// Returns a local or interprocedural input-use fact with its owning immutable revisions and cost.
+struct GlobalDfgInputSummaryResult final {
+    /// May/Must/ProvenNo/Unknown classification selected by the query engine.
+    GlobalDfgProofState state{GlobalDfgProofState::unknown};
+    /// Root function graph revision used to interpret local input summaries.
+    std::uint64_t graph_version{};
+    /// Target-link snapshot used by effective interprocedural summaries.
+    std::uint64_t target_snapshot_version{};
+    /// Aggregate local and nested call-summary states examined by the query.
+    std::size_t visited_states{};
+    /// Stable reason explaining an incomplete or budget-limited result.
+    std::string incomplete_reason;
+    /// Exit interpretation under which the proof state was computed.
+    GlobalDfgExitPolicy exit_policy{GlobalDfgExitPolicy::all_reachable_paths_including_divergence};
+};
+
+/// Preserves one authoritative call-target overlay without depending on graph-local call-site IDs.
+struct GlobalDfgPortableCallTargetSet final {
+    /// Caller function whose Low P-code operation owns this target relation.
+    FunctionKey caller;
+    /// Machine instruction address that contains the call operation.
+    Address call_instruction;
+    /// Original Low P-code ordinal that identifies the boundary after graph reload.
+    std::uint32_t pcode_ordinal{};
+    /// Candidate callees retained by the target registry.
+    std::vector<FunctionKey> candidates;
+    /// True while an unlisted target/effect alternative remains possible.
+    bool residual_unknown{true};
+};
+
+/// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
+struct GlobalDfgPortableSnapshot final {
+    /// Snapshot schema version used by the deterministic JSON codec.
+    std::uint32_t schema_version{1U};
+    /// Raw function snapshots in canonical function-key order when serialized.
+    std::vector<GlobalDfgFunctionInput> functions;
+    /// Explicit target overlays addressed by caller instruction and Low P-code ordinal.
+    std::vector<GlobalDfgPortableCallTargetSet> call_targets;
 };
 
 /// Provides independent Low P-code graph construction and virtual interprocedural queries.
@@ -645,11 +823,22 @@ public:
     /// @errors Returns not_found when no graph with this exact identity is installed.
     [[nodiscard]] virtual Result<void> remove_function(const FunctionKey& function) = 0;
 
+    /// Encodes portable Low P-code inputs and target overlays for deterministic graph reconstruction.
+    /// @return Versioned JSON snapshot suitable for storage outside this service instance.
+    /// @errors Returns a typed diagnostic if a source input or overlay cannot be encoded.
+    [[nodiscard]] virtual Result<std::string> save_portable_snapshot() const = 0;
+
+    /// Atomically replaces the service state after validating and rebuilding a portable snapshot.
+    /// @param encoded_snapshot Versioned JSON previously returned by save_portable_snapshot.
+    /// @return Success after all function graphs and call-target overlays are published together.
+    /// @errors Returns an input/build diagnostic and preserves the current service state on failure.
+    [[nodiscard]] virtual Result<void> load_portable_snapshot(std::string_view encoded_snapshot) = 0;
+
     /// Returns one immutable local graph by stable function identity.
     /// @param function Stable identity of the graph to find.
     /// @return The immutable graph handle, or a typed not-found diagnostic.
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgLocalGraph>> get_local_graph(
-        const FunctionKey& function) const = 0;
+        const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
     /// Publishes a candidate set for one call without rebuilding its owning local graph.
     /// @param call_site Stable call-boundary identity returned by the local graph.
@@ -684,8 +873,8 @@ public:
     /// @param call_site Stable call boundary whose effects are queried.
     /// @param caller_location Register/stack slice, or an absolute memory-content location requested after the call.
     /// @param policy Explicit state, call-depth, and alias budgets.
-    /// @return Register alternatives from target summaries; memory queries remain explicitly Unknown until callee
-    ///         memory effects have a sound summary. Residual targets also remain explicit.
+    /// @return Register alternatives and bounded address-ordered memory fragments from target summaries; residual
+    ///         targets, unsupported aliases, and unknown writes remain explicit.
     /// @errors Returns not_found when the call boundary or owning graph is absent.
     [[nodiscard]] virtual Result<GlobalDfgResolutionResult> resolve_call_output(
         std::string_view call_site, GlobalDfgLocation caller_location, GlobalDfgQueryPolicy policy = {}) const = 0;
@@ -693,10 +882,12 @@ public:
     /// Queries whether raw local operations consume a function's incoming storage bits.
     /// @param function Function whose local input behavior is summarized.
     /// @param storage Exact storage slice being classified.
+    /// @param expected_graph_version Optional graph revision pinned by the caller's input identity.
     /// @return A conservative local May/Must/Unknown fact independent of call targets.
     /// @errors Returns not_found when the function graph is absent.
-    [[nodiscard]] virtual Result<GlobalDfgProofState> local_may_read_input(
-        const FunctionKey& function, StorageLocation storage) const = 0;
+    [[nodiscard]] virtual Result<GlobalDfgInputSummaryResult> local_may_read_input(
+        const FunctionKey& function, StorageLocation storage,
+        std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
     /// Queries local and transit consumers through the current call-target snapshot.
     /// @param function Function whose effective input behavior is summarized.
@@ -704,16 +895,18 @@ public:
     /// @param policy Explicit call-depth and state budgets.
     /// @return May, proven-no, or unknown without materializing transit-only local entries.
     /// @errors Returns not_found when the function graph is absent.
-    [[nodiscard]] virtual Result<GlobalDfgProofState> effective_may_read_input(
+    [[nodiscard]] virtual Result<GlobalDfgInputSummaryResult> effective_may_read_input(
         const FunctionKey& function, StorageLocation storage, GlobalDfgQueryPolicy policy = {}) const = 0;
 
     /// Returns the local CFG condition for one machine operation.
     /// @param function Function graph containing the operation.
     /// @param operation Stable local operation identity.
+    /// @param expected_graph_version Optional graph revision pinned by the caller's operation identity.
     /// @return A local guard kept separate from every caller-specific path condition.
     /// @errors Returns not_found when the function or operation identity is absent.
     [[nodiscard]] virtual Result<GlobalDfgGuardResult> get_local_guard(
-        const FunctionKey& function, GlobalDfgId operation) const = 0;
+        const FunctionKey& function, GlobalDfgId operation,
+        std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
     /// Traverses local SSA and indexed call links in the backward dependency direction.
     /// @param origin Local node from which dependency origins are requested.
@@ -734,7 +927,7 @@ public:
     /// @param memory_access Stable local memory access identity.
     /// @param policy Context count and call traversal budgets.
     /// @return Context-specific caller conditions and machine-state binding confidence.
-    [[nodiscard]] virtual Result<std::vector<GlobalDfgContextualAccess>> find_contexts_of_access(
+    [[nodiscard]] virtual Result<GlobalDfgContextSearchResult> find_contexts_of_access(
         const FunctionKey& function, GlobalDfgId memory_access, GlobalDfgContextSearchPolicy policy = {}) const = 0;
 
     /// Finds type-free discriminator comparisons associated with candidate object field accesses.

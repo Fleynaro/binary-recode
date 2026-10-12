@@ -25,6 +25,14 @@ struct GlobalDfgReportFunction final {
     std::string c_source;
 };
 
+/// Couples a named integration query to the typed context-search envelope that the service actually returned.
+struct GlobalDfgContextReportObservation final {
+    /// Human-readable query purpose shown above its machine-derived context rows.
+    std::string label;
+    /// Completeness, budget cost, revisions, and context alternatives returned by the service.
+    recode::core::contracts::GlobalDfgContextSearchResult result;
+};
+
 /// Escapes Markdown table syntax while keeping each row on one physical line.
 /// @param value Arbitrary fixture text to place in a Markdown table cell.
 /// @return Escaped one-line cell text.
@@ -524,10 +532,12 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 /// @param description Behavior represented by the input functions.
 /// @param functions Exact input/graph pairs to visualize in order.
 /// @param observations Query traces and expected semantics asserted by the integration case.
+/// @param context_observations Typed context-query envelopes rendered as rows with revisions and completeness.
 /// @return Complete Markdown text with raw input, tables, and visual graph diagrams.
 [[nodiscard]] std::string generate_report(
     std::string_view test_name, std::string_view description,
-    std::span<const GlobalDfgReportFunction> functions, std::span<const std::string> observations) {
+    std::span<const GlobalDfgReportFunction> functions, std::span<const std::string> observations,
+    std::span<const GlobalDfgContextReportObservation> context_observations) {
     using recode::core::contracts::GlobalDfgRegisterWriteMode;
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
@@ -575,11 +585,54 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                << " |\n";
     }
     output << "\n## Query observations\n\n";
-    if (observations.empty())
+    if (observations.empty() && context_observations.empty())
         output << "No interprocedural query was required for this report.\n\n";
-    else
+    else {
         for (const auto& observation : observations)
             output << "- " << observation << "\n";
+        for (const auto& observation : context_observations) {
+            const auto& result = observation.result;
+            output << "\n### " << observation.label << "\n\n";
+            output << "Completeness: **" << (result.incomplete ? "incomplete" : "complete") << "**; "
+                   << "reason: `" << markdown_cell(result.incomplete_reason.empty() ? "none" : result.incomplete_reason)
+                   << "`; visited states: **" << result.visited_states << "**; target snapshot: **"
+                   << result.target_snapshot_version << "**; filtered incompatible contexts: **"
+                   << result.filtered_incompatible_contexts << "**; recursive context edges widened: **"
+                   << result.cycle_edges_widened << "**.\n\n";
+            output << "| Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | "
+                      "Object binding | Context status | "
+                      "Graph revision | Target snapshot |\n"
+                      "|---:|---|---|---|---|---|---|---:|---:|\n";
+            if (result.contexts.empty())
+                output << "| - | No compatible caller context discovered | - | - | - | - | - | - | - |\n";
+            for (std::size_t context_index = 0; context_index < result.contexts.size(); ++context_index) {
+                const auto& context = result.contexts[context_index];
+                const auto compatibility = context.compatibility ==
+                                                   recode::core::contracts::GlobalDfgContextCompatibility::compatible
+                                               ? "compatible"
+                                           : context.compatibility ==
+                                                     recode::core::contracts::GlobalDfgContextCompatibility::incompatible
+                                               ? "incompatible"
+                                               : "unknown";
+                std::string call_chain;
+                for (const auto& call_site : context.call_chain) {
+                    if (!call_chain.empty())
+                        call_chain += "<br/>";
+                    call_chain += markdown_cell(call_site);
+                }
+                output << "| " << context_index + 1U << " | "
+                       << (call_chain.empty() ? "Entry context" : call_chain) << " | "
+                       << markdown_cell(context.caller_guard) << " | "
+                       << markdown_cell(context.local_guard.expression) << " ("
+                       << (context.local_guard.complete ? "complete" : "incomplete") << ") | "
+                       << compatibility << " | "
+                       << (context.object_binding_proven ? "proven" : "unproven") << " | "
+                       << (context.unresolved_context ? "unresolved alternatives remain" : "resolved context") << " | "
+                       << context.graph_version << " | " << context.target_snapshot_version << " |\n";
+            }
+            output << "\n";
+        }
+    }
     output << "\n";
     for (std::size_t index = 0; index < functions.size(); ++index)
         write_function_section(output, functions[index], index);
@@ -622,20 +675,52 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 /// @param functions Exact input/graph pairs and explanatory C source sketches that must appear in the report.
 /// @param observations Selected query traces and expected semantic observations.
 /// @param update_golden Explicit request to replace the checked-in baseline after review.
+/// @param context_observations Typed context results whose complete envelopes are rendered and reviewed.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
 export void verify_function_report(std::string test_name, std::string description,
                                    std::vector<GlobalDfgReportFunction> functions,
-                                   std::vector<std::string> observations = {}, bool update_golden = false) {
+                                   std::vector<std::string> observations = {}, bool update_golden = false,
+                                   std::vector<GlobalDfgContextReportObservation> context_observations = {}) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
         return function.graph != nullptr && !function.c_source.empty();
     }));
-    const auto generated = generate_report(test_name, description, functions, observations);
+    const auto generated = generate_report(test_name, description, functions, observations, context_observations);
     // Intermediate results must be edges, while unconsumed function outputs must remain terminal value vertices.
     using recode::core::contracts::GlobalDfgValueKind;
     for (std::size_t function_index = 0; function_index < functions.size(); ++function_index) {
         const auto& graph = *functions[function_index].graph;
+        // Reports act as the human-readable boundary of the portable graph contract, so reject malformed adjacency
+        // and PHI slot records before a byte-exact golden can make the same defect look stable.
+        for (const auto& block : graph.blocks) {
+            for (std::size_t ordinal = 0; ordinal < block.successors.size(); ++ordinal) {
+                const auto edge = std::ranges::find(graph.cfg_edges, block.successors[ordinal],
+                                                    &recode::core::contracts::GlobalDfgCfgEdge::id);
+                ASSERT_NE(edge, graph.cfg_edges.end()) << "Block successor index must reference a stored CFG edge.";
+                EXPECT_EQ(edge->source, block.id);
+                EXPECT_EQ(edge->outgoing_ordinal, ordinal);
+            }
+        }
+        for (const auto& value : graph.values) {
+            if (value.kind != GlobalDfgValueKind::phi)
+                continue;
+            ASSERT_EQ(value.inputs.size(), value.phi_incoming_edges.size())
+                << "Every PHI input must retain the exact incoming edge that supplies its slot.";
+            for (std::size_t ordinal = 0; ordinal < value.phi_incoming_edges.size(); ++ordinal) {
+                const auto edge = std::ranges::find(graph.cfg_edges, value.phi_incoming_edges[ordinal],
+                                                    &recode::core::contracts::GlobalDfgCfgEdge::id);
+                ASSERT_NE(edge, graph.cfg_edges.end()) << "PHI slot must reference a stored CFG edge.";
+                ASSERT_TRUE(edge->destination.has_value());
+                EXPECT_EQ(edge->incoming_ordinal, ordinal);
+            }
+        }
+        std::set<std::string> declared_aliases;
+        for (const auto& [storage_identity, alias] : functions[function_index].register_names) {
+            static_cast<void>(storage_identity);
+            EXPECT_TRUE(declared_aliases.insert(alias).second)
+                << "One report alias must name exactly one storage slice: " << alias;
+        }
         std::unordered_set<std::uint64_t> consumed_values;
         for (const auto& operation : graph.operations)
             consumed_values.insert(operation.inputs.begin(), operation.inputs.end());

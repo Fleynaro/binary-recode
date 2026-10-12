@@ -16,7 +16,9 @@ target_compile_features(global_dfg_tests PRIVATE cxx_std_23)
 target_compile_definitions(global_dfg_tests PRIVATE
     RECODE_GLOBAL_DFG_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/global_dfg"
     RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/reports"
+    RECODE_GLOBAL_DFG_BUILD_CONFIGURATION="$<CONFIG>"
 )
+target_link_libraries(global_dfg_tests PRIVATE Psapi)
 
 add_test(NAME global_dfg_tests COMMAND global_dfg_tests)
 set_tests_properties(global_dfg_tests PROPERTIES

@@ -85,7 +85,7 @@ F0_B3 -->|e5 unconditional / in-slot 1| F0_B4
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B3 | 0 | taken | selector == 0x0:8 | no |
-| e3 | B1 | 0 | B2 | 0 | fallthrough | !(selector == 0x0:8) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | !(selector == 0x0:8) | no |
 | e4 | B2 | 0 | B4 | 0 | unconditional | true | no |
 | e5 | B3 | 0 | B4 | 1 | unconditional | true | no |
 </details>

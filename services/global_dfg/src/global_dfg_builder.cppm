@@ -140,6 +140,7 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "cfg_build", cfg_result.error());
             return std::unexpected(cfg_result.error());
         }
+        build_dominance_indexes();
         auto operations_result = build_operations();
         if (!operations_result) {
             span.fail(operations_result.error(), "operation_snapshot");
@@ -151,6 +152,7 @@ public:
         build_memory_index();
         build_local_guards();
         build_input_summaries();
+        build_graph_indexes();
 
         span.attribute("recode.global_dfg.block_count", static_cast<std::int64_t>(graph_.blocks.size()));
         span.attribute("recode.global_dfg.cfg_edge_count", static_cast<std::int64_t>(graph_.cfg_edges.size()));
@@ -290,8 +292,13 @@ private:
         } else if (unresolved_exit) {
             graph_.cfg_incomplete = true;
         }
-        if (source != 0U)
-            graph_.blocks[static_cast<std::size_t>(source - 1U)].successors.push_back(edge.id);
+        if (source != 0U) {
+            auto& source_block = graph_.blocks[static_cast<std::size_t>(source - 1U)];
+            // The outgoing ordinal is part of the edge identity contract: parallel branches from one block must
+            // remain distinguishable after serialization and PHI/report consumers must be able to round-trip them.
+            edge.outgoing_ordinal = static_cast<std::uint32_t>(source_block.successors.size());
+            source_block.successors.push_back(edge.id);
+        }
         graph_.cfg_edges.push_back(std::move(edge));
         return next_edge_id_ - 1U;
     }
@@ -472,6 +479,314 @@ private:
         return {};
     }
 
+    /// Computes immediate dominators with Lengauer-Tarjan so long straight-line functions stay linear in storage.
+    /// @param successors Directed adjacency indexed by dense local block position plus one synthetic node.
+    /// @param root Dense index of the synthetic entry or exit node used for the selected traversal direction.
+    /// @return Immediate dominator dense index for reached nodes; the root dominates itself and unreachable nodes are empty.
+    [[nodiscard]] static std::vector<std::optional<std::size_t>> compute_immediate_dominators(
+        const std::vector<std::vector<std::size_t>>& successors, std::size_t root) {
+        const auto node_count = successors.size();
+        std::vector<std::vector<std::size_t>> predecessors(node_count);
+        for (std::size_t source = 0; source < node_count; ++source) {
+            for (const auto destination : successors[source]) {
+                if (destination < node_count)
+                    predecessors[destination].push_back(source);
+            }
+        }
+
+        // Iterative DFS avoids using the native call stack for functions with very deep block chains.
+        std::vector<std::size_t> dfs_number(node_count, 0U);
+        std::vector<std::size_t> vertex(1U, 0U);
+        std::vector<std::size_t> parent(1U, 0U);
+        std::vector<std::pair<std::size_t, std::size_t>> dfs_stack{{root, 0U}};
+        dfs_number[root] = 1U;
+        vertex.push_back(root);
+        parent.push_back(0U);
+        while (!dfs_stack.empty()) {
+            auto& [source, next_successor] = dfs_stack.back();
+            if (next_successor == successors[source].size()) {
+                dfs_stack.pop_back();
+                continue;
+            }
+            const auto destination = successors[source][next_successor++];
+            if (destination >= node_count || dfs_number[destination] != 0U)
+                continue;
+            dfs_number[destination] = vertex.size();
+            vertex.push_back(destination);
+            parent.push_back(dfs_number[source]);
+            dfs_stack.emplace_back(destination, 0U);
+        }
+
+        const auto reached_count = vertex.size() - 1U;
+        std::vector<std::size_t> semi(reached_count + 1U);
+        std::vector<std::size_t> label(reached_count + 1U);
+        std::vector<std::size_t> ancestor(reached_count + 1U, 0U);
+        std::vector<std::size_t> immediate(reached_count + 1U, 0U);
+        std::vector<std::vector<std::size_t>> buckets(reached_count + 1U);
+        for (std::size_t index = 1U; index <= reached_count; ++index) {
+            semi[index] = index;
+            label[index] = index;
+        }
+
+        /// Compresses one link-eval path and returns its minimum-semi representative.
+        /// @param node DFS number whose ancestor path is examined.
+        /// @return DFS number with the minimum semidominator on the compressed path.
+        const auto evaluate = [&](std::size_t node) {
+            std::vector<std::size_t> path;
+            auto current = node;
+            while (ancestor[current] != 0U && ancestor[ancestor[current]] != 0U) {
+                path.push_back(current);
+                current = ancestor[current];
+            }
+            for (auto iterator = path.rbegin(); iterator != path.rend(); ++iterator) {
+                const auto path_node = *iterator;
+                const auto path_ancestor = ancestor[path_node];
+                if (semi[label[path_ancestor]] < semi[label[path_node]])
+                    label[path_node] = label[path_ancestor];
+                ancestor[path_node] = ancestor[path_ancestor];
+            }
+            return label[node];
+        };
+
+        for (std::size_t current = reached_count; current > 1U; --current) {
+            const auto graph_node = vertex[current];
+            for (const auto predecessor : predecessors[graph_node]) {
+                const auto predecessor_dfs = dfs_number[predecessor];
+                if (predecessor_dfs == 0U)
+                    continue;
+                const auto candidate = evaluate(predecessor_dfs);
+                semi[current] = std::min(semi[current], semi[candidate]);
+            }
+            buckets[semi[current]].push_back(current);
+            ancestor[current] = parent[current];
+            for (const auto pending : buckets[parent[current]]) {
+                const auto candidate = evaluate(pending);
+                immediate[pending] = semi[candidate] < semi[pending] ? candidate : parent[current];
+            }
+            buckets[parent[current]].clear();
+        }
+        for (std::size_t current = 2U; current <= reached_count; ++current) {
+            if (immediate[current] != semi[current])
+                immediate[current] = immediate[immediate[current]];
+        }
+
+        std::vector<std::optional<std::size_t>> result(node_count);
+        result[root] = root;
+        for (std::size_t current = 2U; current <= reached_count; ++current)
+            result[vertex[current]] = vertex[immediate[current]];
+        return result;
+    }
+
+    /// Builds forward dominance, terminating-path post-dominance, and edge-specific control-dependence indexes.
+    /// @return No value; stores sparse tree/frontier relations and marks any CFG or divergence limitation.
+    void build_dominance_indexes() {
+        telemetry::Span span{"global_dfg.index_dominance", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        graph_.dominance_complete = true;
+        graph_.post_dominance_complete = true;
+        const auto block_count = graph_.blocks.size();
+        if (block_count == 0U) {
+            graph_.dominance_complete = !graph_.cfg_incomplete;
+            graph_.post_dominance_complete = graph_.dominance_complete;
+            span.result(graph_.dominance_complete ? "ok" : "partial");
+            return;
+        }
+        const auto virtual_node = block_count;
+        std::vector<std::vector<std::size_t>> forward(block_count + 1U);
+        std::vector<std::vector<std::size_t>> reverse(block_count + 1U);
+        std::set<std::size_t> entries;
+        for (const auto& edge : graph_.cfg_edges) {
+            if (edge.source == 0U && edge.destination && *edge.destination > 0U &&
+                *edge.destination <= block_count) {
+                entries.insert(static_cast<std::size_t>(*edge.destination - 1U));
+                forward[virtual_node].push_back(static_cast<std::size_t>(*edge.destination - 1U));
+            } else if (edge.source > 0U && edge.source <= block_count && edge.destination &&
+                       *edge.destination > 0U && *edge.destination <= block_count) {
+                forward[static_cast<std::size_t>(edge.source - 1U)].push_back(
+                    static_cast<std::size_t>(*edge.destination - 1U));
+            }
+        }
+        const bool explicit_entry_edges_found = !entries.empty();
+        if (entries.empty()) {
+            // A malformed or synthetic graph without its explicit entry edge still gets deterministic rooted indexes.
+            entries.insert(0U);
+            forward[virtual_node].push_back(0U);
+            graph_.dominance_complete = false;
+        }
+        for (auto& successors : forward) {
+            std::ranges::sort(successors);
+            successors.erase(std::unique(successors.begin(), successors.end()), successors.end());
+        }
+        const auto immediate_dominators = compute_immediate_dominators(forward, virtual_node);
+        std::size_t reachable_blocks = 0U;
+        for (std::size_t block = 0; block < block_count; ++block) {
+            if (!immediate_dominators[block])
+                continue;
+            ++reachable_blocks;
+            const auto parent = *immediate_dominators[block];
+            if (parent != virtual_node)
+                graph_.immediate_dominators.emplace(graph_.blocks[block].id,
+                                                     graph_.blocks[parent].id);
+        }
+        graph_.dominance_complete = explicit_entry_edges_found && reachable_blocks == block_count &&
+                                    !graph_.cfg_incomplete;
+
+        // The frontier walk follows the immediate-dominator tree and stores only actual frontier members.
+        for (std::size_t block = 0; block < block_count; ++block) {
+            if (!immediate_dominators[block])
+                continue;
+            std::set<std::size_t> distinct_predecessors;
+            for (const auto edge_id : graph_.blocks[block].predecessors) {
+                const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                if (edge.source > 0U && edge.source <= block_count)
+                    distinct_predecessors.insert(static_cast<std::size_t>(edge.source - 1U));
+            }
+            if (distinct_predecessors.size() < 2U)
+                continue;
+            const auto stop = *immediate_dominators[block];
+            for (auto runner : distinct_predecessors) {
+                while (runner != stop && runner != virtual_node) {
+                    graph_.dominance_frontiers[graph_.blocks[runner].id].push_back(graph_.blocks[block].id);
+                    if (!immediate_dominators[runner] || *immediate_dominators[runner] == runner)
+                        break;
+                    runner = *immediate_dominators[runner];
+                }
+            }
+        }
+        for (auto& [block, frontier] : graph_.dominance_frontiers) {
+            static_cast<void>(block);
+            std::ranges::sort(frontier);
+            frontier.erase(std::unique(frontier.begin(), frontier.end()), frontier.end());
+        }
+
+        // Reverse reachability from terminal or explicit external-transfer edges defines the exit model.
+        std::vector<bool> has_successor(block_count, false);
+        std::vector<bool> reaches_exit(block_count, false);
+        std::vector<std::size_t> exit_worklist;
+        for (const auto& edge : graph_.cfg_edges) {
+            if (edge.source == 0U || edge.source > block_count)
+                continue;
+            const auto source = static_cast<std::size_t>(edge.source - 1U);
+            has_successor[source] = true;
+            if (edge.destination && *edge.destination > 0U && *edge.destination <= block_count) {
+                const auto destination = static_cast<std::size_t>(*edge.destination - 1U);
+                reverse[destination].push_back(source);
+            } else {
+                reaches_exit[source] = true;
+                exit_worklist.push_back(source);
+                if (!edge.external_target && graph_.cfg_incomplete)
+                    graph_.post_dominance_complete = false;
+            }
+        }
+        for (std::size_t block = 0; block < block_count; ++block) {
+            if (!has_successor[block]) {
+                reaches_exit[block] = true;
+                exit_worklist.push_back(block);
+            }
+        }
+        while (!exit_worklist.empty()) {
+            const auto block = exit_worklist.back();
+            exit_worklist.pop_back();
+            for (const auto predecessor : reverse[block]) {
+                if (reaches_exit[predecessor])
+                    continue;
+                reaches_exit[predecessor] = true;
+                exit_worklist.push_back(predecessor);
+            }
+        }
+        for (std::size_t block = 0; block < block_count; ++block) {
+            if (!immediate_dominators[block])
+                continue;
+            if (!reaches_exit[block])
+                graph_.post_dominance_complete = false;
+            if (graph_.blocks[block].is_loop_header)
+                graph_.post_dominance_complete = false;
+        }
+        graph_.post_dominance_complete = graph_.post_dominance_complete && graph_.dominance_complete;
+
+        // In the reversed graph, each original exit points to one synthetic root; divergent successors become
+        // explicit virtual exits so their absence cannot make a real block look like a guaranteed post-dominator.
+        std::vector<std::vector<std::size_t>> reverse_exits(block_count + 1U);
+        for (std::size_t block = 0; block < block_count; ++block) {
+            if (!immediate_dominators[block])
+                continue;
+            if (!has_successor[block])
+                reverse_exits[virtual_node].push_back(block);
+            bool has_virtual_exit_route = !has_successor[block];
+            for (const auto edge_id : graph_.blocks[block].successors) {
+                const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                if (!edge.destination) {
+                    reverse_exits[virtual_node].push_back(block);
+                    has_virtual_exit_route = true;
+                } else if (*edge.destination == 0U || *edge.destination > block_count ||
+                           !reaches_exit[static_cast<std::size_t>(*edge.destination - 1U)]) {
+                    reverse_exits[virtual_node].push_back(block);
+                    has_virtual_exit_route = true;
+                    graph_.post_dominance_complete = false;
+                } else {
+                    reverse_exits[static_cast<std::size_t>(*edge.destination - 1U)].push_back(block);
+                }
+            }
+            if (!has_virtual_exit_route && !reaches_exit[block])
+                reverse_exits[virtual_node].push_back(block);
+        }
+        for (auto& predecessors : reverse_exits) {
+            std::ranges::sort(predecessors);
+            predecessors.erase(std::unique(predecessors.begin(), predecessors.end()), predecessors.end());
+        }
+        const auto immediate_post_dominators = compute_immediate_dominators(reverse_exits, virtual_node);
+        for (std::size_t block = 0; block < block_count; ++block) {
+            if (immediate_post_dominators[block] && *immediate_post_dominators[block] != virtual_node)
+                graph_.immediate_post_dominators.emplace(
+                    graph_.blocks[block].id,
+                    graph_.blocks[*immediate_post_dominators[block]].id);
+        }
+
+        // Walk each exact outgoing edge to its post-dominator join, retaining edge identity for parallel predicates.
+        for (std::size_t block = 0; block < block_count; ++block) {
+            const auto& source = graph_.blocks[block];
+            if (!immediate_dominators[block] || source.successors.size() < 2U)
+                continue;
+            const auto immediate_join = immediate_post_dominators[block].value_or(virtual_node);
+            for (const auto edge_id : source.successors) {
+                const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                if (!edge.destination || *edge.destination == 0U || *edge.destination > block_count)
+                    continue;
+                auto runner = static_cast<std::size_t>(*edge.destination - 1U);
+                std::set<std::size_t> visited;
+                while (runner != immediate_join && runner != virtual_node && visited.insert(runner).second) {
+                    graph_.control_dependencies[graph_.blocks[runner].id].push_back(GlobalDfgControlDependency{
+                        source.id, edge.id, edge.guard_expression, graph_.post_dominance_complete});
+                    const auto parent = immediate_post_dominators[runner];
+                    if (!parent || *parent == runner)
+                        break;
+                    runner = *parent;
+                }
+            }
+        }
+        for (auto& [block, dependencies] : graph_.control_dependencies) {
+            static_cast<void>(block);
+            std::ranges::sort(dependencies, [](const auto& left, const auto& right) {
+                if (left.controller_block != right.controller_block)
+                    return left.controller_block < right.controller_block;
+                return left.controlling_edge < right.controlling_edge;
+            });
+        }
+        span.attribute("recode.global_dfg.dominance_block_count",
+                       static_cast<std::int64_t>(graph_.immediate_dominators.size()));
+        span.attribute("recode.global_dfg.control_dependence_count", [&] {
+            std::size_t count = 0U;
+            for (const auto& [block, dependencies] : graph_.control_dependencies) {
+                static_cast<void>(block);
+                count += dependencies.size();
+            }
+            return static_cast<std::int64_t>(count);
+        }());
+        span.attribute("recode.global_dfg.dominance_complete", graph_.dominance_complete);
+        span.attribute("recode.global_dfg.post_dominance_complete", graph_.post_dominance_complete);
+        span.result(graph_.dominance_complete && graph_.post_dominance_complete ? "ok" : "partial");
+    }
+
     /// Flattens block-owned Low P-code while preserving the source ordinal and operation provenance.
     /// @return Success after operation IDs and operation-to-block positions are assigned deterministically.
     /// @errors Returns a diagnostic if the source operation count exceeds the contract identity range.
@@ -545,7 +860,10 @@ private:
             const auto function_prefix = input_.function.key.entity.value() + "@" +
                                          input_.function.key.entry.space.name() + ":" +
                                          std::to_string(input_.function.key.entry.offset);
-            boundary.id = function_prefix + "/call:" + std::to_string(operation.instruction_address.offset) + ":" +
+            // The operation address can survive a body replacement; embedding the immutable graph version keeps
+            // retained call-site handles from silently resolving against the newly published body.
+            boundary.id = function_prefix + "/g:" + std::to_string(graph_.graph_version) + "/call:" +
+                          std::to_string(operation.instruction_address.offset) + ":" +
                           std::to_string(operation.pcode_ordinal);
             if (raw_target && is_constant(*raw_target))
                 boundary.direct_target = raw_target->offset;
@@ -984,7 +1302,7 @@ private:
     void build_memory_index() {
         telemetry::Span span{"global_dfg.index_memory_accesses", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
-        std::vector<GlobalDfgId> preceding_accesses;
+        std::optional<GlobalDfgId> preceding_access;
         bool preceding_unknown_call = false;
         for (auto& operation : graph_.operations) {
             if (std::ranges::any_of(graph_.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
@@ -1016,18 +1334,44 @@ private:
                 access.content_value = operation.inputs[2];
             if (is_load)
                 access.content_value = operation.output;
-            for (const auto prior_id : preceding_accesses) {
-                const auto& prior = graph_.memory_accesses[static_cast<std::size_t>(prior_id - 1U)];
-                if (!access.memory_space || !prior.memory_space || access.memory_space == prior.memory_space)
-                    access.may_reach_accesses.push_back(prior_id);
-            }
+            // A single ordered predecessor preserves the transitive may-reach history in O(M) graph storage.
+            // Alias and address-space filtering happens when a query walks this chain, not while materializing it.
+            if (preceding_access)
+                access.may_reach_accesses.push_back(*preceding_access);
             operation.memory_access = access.id;
-            preceding_accesses.push_back(access.id);
+            preceding_access = access.id;
             graph_.memory_accesses.push_back(std::move(access));
         }
         span.attribute("recode.global_dfg.memory_access_count",
                        static_cast<std::int64_t>(graph_.memory_accesses.size()));
         span.result("ok");
+    }
+
+    /// Builds stable-ID-to-vector-position maps after all graph nodes have been finalized.
+    /// @return No value; read-only service lookups can avoid repeated full-vector scans.
+    void build_graph_indexes() {
+        graph_.operation_index.reserve(graph_.operations.size());
+        for (std::size_t index = 0; index < graph_.operations.size(); ++index)
+            graph_.operation_index.emplace(graph_.operations[index].id, index);
+        graph_.operation_ordinals.reserve(graph_.operations.size());
+        for (const auto& block : graph_.blocks) {
+            for (std::size_t ordinal = 0; ordinal < block.operations.size(); ++ordinal)
+                graph_.operation_ordinals.emplace(block.operations[ordinal], ordinal);
+        }
+        graph_.value_index.reserve(graph_.values.size());
+        for (std::size_t index = 0; index < graph_.values.size(); ++index)
+            graph_.value_index.emplace(graph_.values[index].id, index);
+        graph_.memory_access_index.reserve(graph_.memory_accesses.size());
+        for (std::size_t index = 0; index < graph_.memory_accesses.size(); ++index)
+            graph_.memory_access_index.emplace(graph_.memory_accesses[index].id, index);
+        for (const auto& operation : graph_.operations) {
+            if (operation.low_pcode.opcode != PcodeOpcode::load || !operation.low_pcode.output)
+                continue;
+            const auto& output = *operation.low_pcode.output;
+            const auto output_key = output.space.name() + ":" + std::to_string(output.offset) + ":" +
+                                    std::to_string(output.size);
+            graph_.load_operations_by_output_storage[output_key].push_back(operation.id);
+        }
     }
 
     /// Renders a predicate from the branch's linked SSA condition rather than a same-named earlier varnode.

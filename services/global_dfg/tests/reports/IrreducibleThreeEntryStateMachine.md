@@ -167,24 +167,24 @@ F0_B12 -->|e21 unconditional / in-slot 2| F0_B7
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B4 | 0 | taken | start == 0x0:4 | no |
-| e3 | B1 | 0 | B2 | 0 | fallthrough | !(start == 0x0:4) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | !(start == 0x0:4) | no |
 | e4 | B2 | 0 | B7 | 0 | taken | start == 0x1:4 | no |
-| e5 | B2 | 0 | B3 | 0 | fallthrough | !(start == 0x1:4) | no |
+| e5 | B2 | 1 | B3 | 0 | fallthrough | !(start == 0x1:4) | no |
 | e6 | B3 | 0 | B10 | 0 | unconditional | true | no |
 | e7 | B4 | 0 | B13 | 0 | taken | left == 0x0:4 | no |
-| e8 | B4 | 0 | B5 | 0 | fallthrough | !(left == 0x0:4) | no |
+| e8 | B4 | 1 | B5 | 0 | fallthrough | !(left == 0x0:4) | no |
 | e9 | B5 | 0 | B7 | 1 | taken | bit != 0x0:4 | no |
-| e10 | B5 | 0 | B6 | 0 | fallthrough | !(bit != 0x0:4) | no |
+| e10 | B5 | 1 | B6 | 0 | fallthrough | !(bit != 0x0:4) | no |
 | e11 | B6 | 0 | B10 | 1 | unconditional | true | no |
 | e12 | B7 | 0 | B13 | 1 | taken | left == 0x0:4 | no |
-| e13 | B7 | 0 | B8 | 0 | fallthrough | !(left == 0x0:4) | no |
+| e13 | B7 | 1 | B8 | 0 | fallthrough | !(left == 0x0:4) | no |
 | e14 | B8 | 0 | B10 | 2 | taken | bit == 0x0:4 | no |
-| e15 | B8 | 0 | B9 | 0 | fallthrough | !(bit == 0x0:4) | no |
+| e15 | B8 | 1 | B9 | 0 | fallthrough | !(bit == 0x0:4) | no |
 | e16 | B9 | 0 | B4 | 1 | unconditional | true | yes |
 | e17 | B10 | 0 | B13 | 2 | taken | left == 0x0:4 | no |
-| e18 | B10 | 0 | B11 | 0 | fallthrough | !(left == 0x0:4) | no |
+| e18 | B10 | 1 | B11 | 0 | fallthrough | !(left == 0x0:4) | no |
 | e19 | B11 | 0 | B4 | 2 | taken | bit != 0x0:4 | yes |
-| e20 | B11 | 0 | B12 | 0 | fallthrough | !(bit != 0x0:4) | no |
+| e20 | B11 | 1 | B12 | 0 | fallthrough | !(bit != 0x0:4) | no |
 | e21 | B12 | 0 | B7 | 2 | unconditional | true | yes |
 </details>
 

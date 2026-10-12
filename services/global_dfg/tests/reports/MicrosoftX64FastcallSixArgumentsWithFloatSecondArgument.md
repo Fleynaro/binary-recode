@@ -249,7 +249,7 @@ F0_V18 -->|input 0| F0_O10
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| fastcall_A@ram:53248/call:53256:0 | 0 | O9 | V17 | 0xe000 | virtual target/effect relation resolved at query time |
+| fastcall_A@ram:53248/g:2/call:53256:0 | 0 | O9 | V17 | 0xe000 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 

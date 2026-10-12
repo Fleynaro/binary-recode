@@ -10,12 +10,15 @@ source.
 - [src/README.md](src/README.md) documents the graph builder and service implementation modules.
 - [tests/README.md](tests/README.md) documents unit, integration, telemetry, and report verification.
 - [CMakeLists.txt](CMakeLists.txt) builds ReCode::GlobalDfg from the C++ module interface files.
+- [src/global_dfg_snapshot_codec.cppm](src/global_dfg_snapshot_codec.cppm) implements the versioned, deterministic
+  portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.
 - [../../core/contracts/global_dfg.cppm](../../core/contracts/global_dfg.cppm) defines portable input, graph,
   resolver, context, evidence, and service-interface values.
 - [../../todo/global-dfg/RECODE_GLOBAL_ISOLATED_DFG_DESIGN.md](../../todo/global-dfg/RECODE_GLOBAL_ISOLATED_DFG_DESIGN.md)
   is the design basis and acceptance matrix.
-- The service depends on ReCode::Core, ReCode::RuntimeTelemetry, and ReCode::Std; no external library is added.
+- The service depends on ReCode::Core, ReCode::RuntimeTelemetry, ReCode::Std, and the existing vcpkg
+  `nlohmann-json` package for portable snapshot JSON.
 
 ## Behavior and boundaries
 
@@ -29,19 +32,45 @@ Forward and backward slices retain storage, accumulated guards, and matched call
 Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and
 call effects, alongside guarded alternatives and an explicit incomplete reason when a relation cannot be modeled.
 
+Effective input-use summaries visit the installed call graph with a finite monotone worklist. A revisited function
+does not create a new existential may-use fact, while missing bodies, residual targets, incomplete CFGs, and budgets
+remain `Unknown`. Register-preservation summaries use a finite descending worklist over reachable call targets, so
+recursive components without a clobber converge to preservation while one clobber invalidates its callers; completed
+facts use a bounded cache keyed by the transitive graph and target revision closure. Value-specific return and memory
+effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice.
+Context searches map object storage through each caller, conjoin path guards,
+filter definite same-field equality/inequality contradictions, and retain `Unknown` when predicates or bindings are
+unsupported. This tag matcher currently recognizes rendered constant `==` and `!=` comparisons on one normalized
+object field; unsupported disjunctions and compound negations remain Unknown instead of being split into independent
+facts. It does not implement a general predicate DAG or SMT solving.
+
 Replacing a function graph invalidates every explicit target overlay owned by its previous call boundaries before
-publishing the replacement. The call ID can remain stable across a body edit, but target evidence is tied to the old
-machine snapshot and must be revalidated against the replacement; direct targets are derived again from the new body.
+publishing the replacement. Call-site IDs include their owning graph revision, so stale call handles are rejected
+after a body edit; direct targets are derived again from the new body.
 
 The implementation uses exact storage-slice equality for register definitions and conservative unknown results for
-partial overlaps. Memory resolution follows predecessor paths and retains guarded exact-store candidates, while dynamic
-aliases, partial-byte composition, and unknown calls remain explicit uncertainty. Normal calls account for the
-configured return-address width when mapping a stack slot; tail transfers do not add another return address. Local
-guards, caller contexts, and discriminator evidence preserve uncertainty instead of presenting guesses as exact facts.
+partial overlaps. Memory resolution follows compact per-access predecessor links, retains guarded store candidates,
+resolves constant pointer chains, and can represent byte-addressed fragments from overlapping local or known-callee
+writes. Fragment composition is restricted to bounded straight-line stores with exact absolute addresses; dynamic
+aliases, path-dependent writes, endian-ambiguous scalar reconstruction, and unknown calls remain explicit uncertainty.
+Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add
+another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
+presenting guesses as exact facts.
+
+The local graph also contains indexed dominators, terminating-path post-dominators, dominance frontiers, and
+edge-specific control dependencies. A loop or incomplete CFG marks post-dominance incomplete rather than treating
+diverging paths as normal exits. The scale test builds more than one million combined operation/value nodes in one
+function, then installs a second 128-function/127-call chain and measures an indexed effective-input query across it.
+Machine-dependent timings, state counts, and memory measurements stay in the build tree outside deterministic goldens.
+
+`save_portable_snapshot` and `load_portable_snapshot` serialize the canonical function inputs and call-target overlays
+as schema-versioned JSON. Loading validates and rebuilds into temporary state, then atomically replaces service
+indexes; malformed input leaves the published service state intact. The codec is a standalone persistence boundary,
+not runtime storage integration.
 
 ## Current precision limits
 
-This service is a standalone first implementation of the design, and several design acceptance gates remain open:
+This service implements the scoped acceptance gates below; broader binary-lifting requirements remain open:
 
 - Partial-register reads are conservative unknowns unless the machine-effect profile supplies an exact write-slice
   rule. The service models explicit preserve-unwritten-bits and zero-extend-high-bits rules, but no architecture
@@ -49,23 +78,24 @@ This service is a standalone first implementation of the design, and several des
 - Stack mapping applies the established call return-address shift and follows exact constant `COPY`, `INT_ADD`, and
   `INT_SUB` SP expressions when incoming `PHI` alternatives agree. It does not interpret arbitrary stack-pointer
   arithmetic, path-dependent SP values, stack realignment, or dynamic-SP expressions.
-- Memory queries retain exact and guarded whole-value store candidates, but do not implement general points-to alias
-  analysis, pointer chasing, or overlapping byte-level memory composition. Exact store matching currently requires an
-  absolute `const`-space query address; register/unique pointer expressions remain Unknown until their address SSA
-  relation is resolved. Call-output memory queries also remain Unknown because register-preservation profiles do not
-  summarize callee `STORE` effects. This can be refined when sound per-callee memory summaries are available.
-- Interprocedural summaries are bounded recursive queries, not an SCC fixed-point engine. Return continuations are not
-  paired into a context-sensitive cross-return graph.
-- Contextual discriminator evidence covers direct caller guards and object bindings, but not complete nested-context
-  guard translation, context-specific internal branch filtering, or cyclic-context fixed points. Dominator/post-dominator
-  and general control-dependence indexes are also not built.
-- Call-target updates publish immutable target revisions under the service lock. Persistent serialization, targeted
-  cache invalidation, and a measured million-node benchmark are not included.
+- Memory queries do not implement general points-to/alias analysis, symbolic range disambiguation, or arbitrary
+  interprocedural MemorySSA. Exact pointer chasing follows a bounded, acyclic subset of constant `COPY`/integer
+  arithmetic; overlapping byte fragments do not reconstruct an endian-sensitive scalar value.
+- Effective input-use and register-preservation summaries have finite worklists and revision-keyed caches. A shared
+  SCC domain for value-specific register outputs and MemorySSA is still absent, so recursive value/effect queries
+  return explicit Unknown at their depth/cycle boundary. Backward and forward slices pair call frames, but this is not
+  a universal matched-return engine for every query family.
+- Context search traverses nested caller chains and filters the tested equality/inequality tag cases. It does not solve
+  general Boolean formulas, prove arbitrary memory stability, or compute cyclic contexts to a symbolic fixed point.
+- Snapshot reload and a one-million combined-node query benchmark are covered. The benchmark also exercises a
+  128-function/127-call chain, but it remains a synthetic focused fixture rather than a broad binary corpus; concurrent
+  publication throughput is not measured.
 - The report integration cases preserve two demanding fixture shapes from the decompiler suite, but they are portable
   hand-authored Low P-code snapshots rather than compiler-generated binary regressions.
 
 These limits are reflected in `Unknown`/residual query results and in the task execution report. Runtime registration,
-RPC endpoints, persistence, and worker scheduling remain outside this standalone service task.
+RPC endpoints, architecture adapters, compiled-binary corpora, and worker scheduling remain outside this standalone
+service task.
 
 ## Build and tests
 

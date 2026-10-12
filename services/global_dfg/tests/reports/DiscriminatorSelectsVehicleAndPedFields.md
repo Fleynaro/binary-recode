@@ -50,6 +50,7 @@ typedef struct Vehicle {
 
 typedef struct Ped {
     Entity common;
+    uint32_t reserved[2]; // Explicit padding keeps the following fields at byte offsets 16 and 20.
     float health;  // Ped-only field at byte offset 16.
     float stamina; // Ped-only field at byte offset 20.
 } Ped;
@@ -124,9 +125,9 @@ F0_B2 -->|e5 fallthrough / in-slot 0| F0_B3
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B4 | 0 | taken | u_40:4 == 0x1:4 | no |
-| e3 | B1 | 0 | B2 | 0 | fallthrough | !(u_40:4 == 0x1:4) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_40:4 == 0x1:4) | no |
 | e4 | B2 | 0 | B5 | 0 | taken | u_40:4 == 0x2:4 | no |
-| e5 | B2 | 0 | B3 | 0 | fallthrough | !(u_40:4 == 0x2:4) | no |
+| e5 | B2 | 1 | B3 | 0 | fallthrough | !(u_40:4 == 0x2:4) | no |
 </details>
 
 ### Local DFG
@@ -346,8 +347,8 @@ F0_V20 -->|input 0| F0_O23
 |---:|---:|---|---:|---:|---:|---|---|
 | M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
 | M2 | O5 | LOAD | V4 | V5 | 4 | M1 | no |
-| M3 | O13 | LOAD | V9 | V10 | 4 | M1, M2 | no |
-| M4 | O15 | LOAD | V11 | V12 | 4 | M1, M2, M3 | no |
-| M5 | O19 | LOAD | V14 | V15 | 4 | M1, M2, M3, M4 | no |
-| M6 | O21 | LOAD | V16 | V17 | 4 | M1, M2, M3, M4, M5 | no |
+| M3 | O13 | LOAD | V9 | V10 | 4 | M2 | no |
+| M4 | O15 | LOAD | V11 | V12 | 4 | M3 | no |
+| M5 | O19 | LOAD | V14 | V15 | 4 | M4 | no |
+| M6 | O21 | LOAD | V16 | V17 | 4 | M5 | no |
 

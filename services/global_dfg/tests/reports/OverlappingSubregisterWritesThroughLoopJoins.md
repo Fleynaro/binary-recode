@@ -43,7 +43,8 @@ uint64_t partial_register_feedback(uint64_t initial_accumulator, uint32_t initia
     while (count != 0U) {
         uint64_t snapshot = accumulator;
         if ((count & 1U) != 0U) {
-            // Model the two-byte write at byte offset one while preserving every other accumulator byte.
+            // This input supplies the two bytes written at accumulator offset one; its register alias is kept
+            // separate from the destination subregister so the report does not imply storage identity.
             const uint64_t mask = UINT64_C(0xffff) << 8U;
             accumulator = (accumulator & ~mask) | ((uint64_t)narrow_replacement << 8U);
         } else {
@@ -75,9 +76,9 @@ uint64_t partial_register_feedback(uint64_t initial_accumulator, uint32_t initia
 | ram:0x8406 | 0 | INT_AND | mask | count, 0x1:4 |
 | ram:0x8407 | 0 | INT_NOTEQUAL | condition | mask, 0x0:4 |
 | ram:0x8408 | 0 | CBRANCH | — | 0x840b:8, condition |
-| ram:0x8409 | 0 | COPY | accumulator bytes 2 through 5 | replacement |
+| ram:0x8409 | 0 | COPY | accumulator bytes 2 through 5 | wide_replacement |
 | ram:0x840a | 0 | BRANCH | — | 0x840c:8 |
-| ram:0x840b | 0 | COPY | accumulator bytes 1 through 2 | accumulator bytes 0 through 1 |
+| ram:0x840b | 0 | COPY | accumulator bytes 1 through 2 | narrow_replacement |
 | ram:0x840c | 0 | INT_RIGHT | mask | accumulator, 0x1:4 |
 | ram:0x840d | 0 | INT_XOR | accumulator | mask, snapshot |
 | ram:0x840e | 0 | INT_SUB | count | count, 0x1:4 |
@@ -117,9 +118,9 @@ F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
 | e3 | B2 | 0 | B7 | 0 | taken | count == 0x0:4 | no |
-| e4 | B2 | 0 | B3 | 0 | fallthrough | !(count == 0x0:4) | no |
+| e4 | B2 | 1 | B3 | 0 | fallthrough | !(count == 0x0:4) | no |
 | e5 | B3 | 0 | B5 | 0 | taken | mask != 0x0:4 | no |
-| e6 | B3 | 0 | B4 | 0 | fallthrough | !(mask != 0x0:4) | no |
+| e6 | B3 | 1 | B4 | 0 | fallthrough | !(mask != 0x0:4) | no |
 | e7 | B4 | 0 | B6 | 0 | unconditional | true | no |
 | e8 | B5 | 0 | B6 | 1 | unconditional | true | no |
 | e9 | B6 | 0 | B2 | 1 | unconditional | true | yes |
@@ -139,17 +140,17 @@ F0_V19["V19 constant\n0x8410:8\n0x8410"]
 F0_V20["V20 PHI\naccumulator"]
 F0_V21["V21 constant\n0x1:4\n0x1"]
 F0_V22["V22 constant\n0x840b:8\n0x840b"]
-F0_V23["V23 PHI\nreplacement"]
-F0_V24["V24 local entry\nreplacement"]
-F0_V25["V25 PHI\nreplacement"]
-F0_V26["V26 PHI\nreplacement"]
-F0_V27["V27 PHI\nreplacement"]
+F0_V23["V23 PHI\nwide_replacement"]
+F0_V24["V24 local entry\nwide_replacement"]
+F0_V25["V25 PHI\nwide_replacement"]
+F0_V26["V26 PHI\nwide_replacement"]
+F0_V27["V27 PHI\nwide_replacement"]
 F0_V28["V28 constant\n0x840c:8\n0x840c"]
-F0_V29["V29 PHI\naccumulator bytes 0 through 1"]
-F0_V30["V30 local entry\naccumulator bytes 0 through 1"]
-F0_V31["V31 PHI\naccumulator bytes 0 through 1"]
-F0_V32["V32 PHI\naccumulator bytes 0 through 1"]
-F0_V33["V33 PHI\naccumulator bytes 0 through 1"]
+F0_V29["V29 PHI\nnarrow_replacement"]
+F0_V30["V30 local entry\nnarrow_replacement"]
+F0_V31["V31 PHI\nnarrow_replacement"]
+F0_V32["V32 PHI\nnarrow_replacement"]
+F0_V33["V33 PHI\nnarrow_replacement"]
 F0_V34["V34 PHI\naccumulator"]
 F0_V35["V35 register composition\naccumulator"]
 F0_V36["V36 register composition\naccumulator"]
@@ -287,17 +288,17 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | V20 | PHI | accumulator | — | — | V1 via e2[slot 0], V10 via e9[slot 1] | yes |
 | V21 | constant | 0x1:4 | — | 0x1 |  | yes |
 | V22 | constant | 0x840b:8 | — | 0x840b |  | yes |
-| V23 | PHI | replacement | — | — | V24 via e2[slot 0], V25 via e9[slot 1] | yes |
-| V24 | local entry | replacement | — | — |  | yes |
-| V25 | PHI | replacement | — | — | V26 via e7[slot 0], V27 via e8[slot 1] | yes |
-| V26 | PHI | replacement | — | — | V27 via e6[slot 0] | yes |
-| V27 | PHI | replacement | — | — | V23 via e4[slot 0] | yes |
+| V23 | PHI | wide_replacement | — | — | V24 via e2[slot 0], V25 via e9[slot 1] | yes |
+| V24 | local entry | wide_replacement | — | — |  | yes |
+| V25 | PHI | wide_replacement | — | — | V26 via e7[slot 0], V27 via e8[slot 1] | yes |
+| V26 | PHI | wide_replacement | — | — | V27 via e6[slot 0] | yes |
+| V27 | PHI | wide_replacement | — | — | V23 via e4[slot 0] | yes |
 | V28 | constant | 0x840c:8 | — | 0x840c |  | yes |
-| V29 | PHI | accumulator bytes 0 through 1 | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
-| V30 | local entry | accumulator bytes 0 through 1 | — | — |  | yes |
-| V31 | PHI | accumulator bytes 0 through 1 | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
-| V32 | PHI | accumulator bytes 0 through 1 | — | — | V29 via e4[slot 0] | yes |
-| V33 | PHI | accumulator bytes 0 through 1 | — | — | V32 via e5[slot 0] | yes |
+| V29 | PHI | narrow_replacement | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
+| V30 | local entry | narrow_replacement | — | — |  | yes |
+| V31 | PHI | narrow_replacement | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
+| V32 | PHI | narrow_replacement | — | — | V29 via e4[slot 0] | yes |
+| V33 | PHI | narrow_replacement | — | — | V32 via e5[slot 0] | yes |
 | V34 | PHI | accumulator | — | — | V35 via e7[slot 0], V36 via e8[slot 1] | yes |
 | V35 | register composition | accumulator | O10 | — | V20, V7; write accumulator bytes 2 through 5; preserve other bits | yes |
 | V36 | register composition | accumulator | O12 | — | V20, V8; write accumulator bytes 1 through 2; preserve other bits | yes |
@@ -318,24 +319,24 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | initial_count | O7 | 0 |
 | initial_count | O8 | 0 |
 | initial_count | O9 | 1 |
-| replacement | O10 | 0 |
-| accumulator bytes 0 through 1 | O12 | 0 |
+| wide_replacement | O10 | 0 |
+| narrow_replacement | O12 | 0 |
 | initial_accumulator | O13 | 0 |
-| accumulator bytes 0 through 1 | O13 | 0 |
-| replacement | O13 | 0 |
+| narrow_replacement | O13 | 0 |
+| wide_replacement | O13 | 0 |
 | initial_accumulator | O14 | 0 |
-| accumulator bytes 0 through 1 | O14 | 0 |
-| replacement | O14 | 0 |
+| narrow_replacement | O14 | 0 |
+| wide_replacement | O14 | 0 |
 | initial_accumulator | O14 | 1 |
-| accumulator bytes 0 through 1 | O14 | 1 |
-| replacement | O14 | 1 |
+| narrow_replacement | O14 | 1 |
+| wide_replacement | O14 | 1 |
 | initial_count | O15 | 0 |
 | initial_accumulator | O17 | 0 |
-| accumulator bytes 0 through 1 | O17 | 0 |
-| replacement | O17 | 0 |
+| narrow_replacement | O17 | 0 |
+| wide_replacement | O17 | 0 |
 | initial_accumulator | O18 | 0 |
-| accumulator bytes 0 through 1 | O18 | 0 |
-| replacement | O18 | 0 |
+| narrow_replacement | O18 | 0 |
+| wide_replacement | O18 | 0 |
 
 | Input storage | Local read certainty |
 |---|---|
@@ -387,11 +388,11 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | register:0x16:1 | must read |
 | register:0x17:1 | must read |
 | register:0x18:1 | must read |
-| accumulator bytes 0 through 1 | must read |
+| narrow_replacement | must read |
 | register:0x19:1 | must read |
 | register:0x2:1 | proven no |
 | register:0x20:1 | must read |
-| replacement | must read |
+| wide_replacement | must read |
 | register:0x21:1 | must read |
 | register:0x22:1 | must read |
 | register:0x23:1 | must read |

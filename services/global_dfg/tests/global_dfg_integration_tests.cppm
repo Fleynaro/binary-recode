@@ -346,7 +346,7 @@ TEST(GlobalDfgLowPcodeReports, OverlappingSubregisterWritesThroughLoopJoins) {
         "Two branches write overlapping pieces of an eight-byte register before a loop-carried whole-register read and five-byte SUBPIECE.",
         {{input, *built,
           {{"register:0x0:8", "return_value"}, {"register:0x10:8", "initial_accumulator"},
-           {"register:0x18:2", "accumulator bytes 0 through 1"}, {"register:0x20:4", "replacement"},
+           {"register:0x18:2", "narrow_replacement"}, {"register:0x20:4", "wide_replacement"},
            {"register:0x28:4", "initial_count"}, {"register:0x80:8", "accumulator"},
            {"register:0x81:2", "accumulator bytes 1 through 2"}, {"register:0x82:4", "accumulator bytes 2 through 5"},
            {"register:0x88:4", "count"}, {"register:0x90:1", "condition"},
@@ -360,7 +360,8 @@ TEST(GlobalDfgLowPcodeReports, OverlappingSubregisterWritesThroughLoopJoins) {
     while (count != 0U) {
         uint64_t snapshot = accumulator;
         if ((count & 1U) != 0U) {
-            // Model the two-byte write at byte offset one while preserving every other accumulator byte.
+            // This input supplies the two bytes written at accumulator offset one; its register alias is kept
+            // separate from the destination subregister so the report does not imply storage identity.
             const uint64_t mask = UINT64_C(0xffff) << 8U;
             accumulator = (accumulator & ~mask) | ((uint64_t)narrow_replacement << 8U);
         } else {
@@ -426,7 +427,7 @@ TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
 
     const auto b_local_read = service.local_may_read_input(function_b.function.key, rcx);
     ASSERT_TRUE(b_local_read);
-    EXPECT_EQ(*b_local_read, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(b_local_read->state, GlobalDfgProofState::proven_no);
     EXPECT_FALSE(std::ranges::any_of((*graph_b)->values, [&](const auto& value) {
         return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
     }));
@@ -436,7 +437,7 @@ TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
     ASSERT_NE(c_local_entry, (*graph_c)->values.end());
     const auto b_effective_read = service.effective_may_read_input(function_b.function.key, rcx);
     ASSERT_TRUE(b_effective_read);
-    EXPECT_EQ(*b_effective_read, GlobalDfgProofState::may);
+    EXPECT_EQ(b_effective_read->state, GlobalDfgProofState::may);
 
     const auto incoming_at_b = service.resolve_call_input(call_a_b->id, GlobalDfgLocation{rcx, false, {}});
     ASSERT_TRUE(incoming_at_b);
@@ -827,6 +828,28 @@ TEST(GlobalDfgLowPcodeReports, DiscriminatorSelectsVehicleAndPedFields) {
     }
     EXPECT_EQ(loaded_offsets, (std::set<std::int64_t>{0, 4, 8, 12, 16, 20}));
 
+    // The report's field offsets are meaningful only if the CFG guard table keeps each subtype read on its own arm.
+    for (const auto& access : graph.memory_accesses) {
+        if (access.is_write || !access.normalized_offset || *access.normalized_offset < 8)
+            continue;
+        const auto guard = graph.operation_guards.find(access.operation);
+        ASSERT_NE(guard, graph.operation_guards.end());
+        ASSERT_TRUE(guard->second.complete);
+        if (*access.normalized_offset == 8 || *access.normalized_offset == 12) {
+            EXPECT_NE(guard->second.expression.find("const:1:4"), std::string::npos)
+                << "Vehicle field at byte offset " << *access.normalized_offset << " lost its type == 1 guard: "
+                << guard->second.expression;
+            EXPECT_EQ(guard->second.expression.find("const:2:4"), std::string::npos)
+                << "Vehicle field inherited the ped-only predicate";
+        } else {
+            EXPECT_NE(guard->second.expression.find("const:2:4"), std::string::npos)
+                << "Ped field at byte offset " << *access.normalized_offset << " lost its type == 2 guard: "
+                << guard->second.expression;
+            EXPECT_NE(guard->second.expression.find("!("), std::string::npos)
+                << "Ped field must retain the false edge of the prior vehicle comparison";
+        }
+    }
+
     report::verify_function_report(
         "DiscriminatorSelectsVehicleAndPedFields",
         "One entity function reads common id/type fields, then follows separate vehicle and ped discriminator guards to subtype-only data.",
@@ -848,6 +871,7 @@ typedef struct Vehicle {
 
 typedef struct Ped {
     Entity common;
+    uint32_t reserved[2]; // Explicit padding keeps the following fields at byte offsets 16 and 20.
     float health;  // Ped-only field at byte offset 16.
     float stamina; // Ped-only field at byte offset 20.
 } Ped;
@@ -873,8 +897,8 @@ float inspect_entity(Entity *entity) {
          "Ped reads at offsets 16 and 20 occur only on the type == 2 control-flow arm."});
 }
 
-/// Verifies independent caller guards and a shared callee graph without running discriminator-context aggregation.
-/// X reads common Entity fields; Y and Z each call X only from their own matching discriminator branch.
+/// Verifies a shared callee graph keeps its local access unguarded while preserving Y/Z caller predicates.
+/// The context remains predicate-Unknown because X does not locally constrain the discriminator before its id LOAD.
 TEST(GlobalDfgLowPcodeReports, GuardedVehicleAndPedCallersRemainSeparate) {
     constexpr std::uint64_t entity_inspect_entry = 0x11000U;
     constexpr std::uint64_t handle_vehicle_entry = 0x12000U;
@@ -882,8 +906,8 @@ TEST(GlobalDfgLowPcodeReports, GuardedVehicleAndPedCallersRemainSeparate) {
     const auto entity = storage("register", 0x08U, 8U);
     const auto ram_space = storage("const", 1U);
 
-    // X is deliberately built as a standalone local graph: callers are shown in the report, but their guards are
-    // not propagated into or combined with X by a context/discriminator analysis query.
+    // X is built as a standalone local graph. The context query below keeps Y/Z guards attached to their own call
+    // sites instead of writing those caller predicates into X's immutable local access guard.
     const auto id_address = storage("unique", 0x10U, 8U);
     const auto id = storage("unique", 0x18U, 4U);
     const auto type_address = storage("unique", 0x20U, 8U);
@@ -958,9 +982,32 @@ TEST(GlobalDfgLowPcodeReports, GuardedVehicleAndPedCallersRemainSeparate) {
     expect_guarded_call(**handle_vehicle_graph, 1U);
     expect_guarded_call(**handle_ped_graph, 2U);
 
+    const auto id_access = std::ranges::find_if((*entity_inspect_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0;
+    });
+    ASSERT_NE(id_access, (*entity_inspect_graph)->memory_accesses.end());
+    const auto contexts = service.find_contexts_of_access(entity_inspect_input.function.key, id_access->id);
+    ASSERT_TRUE(contexts);
+    ASSERT_EQ(contexts->contexts.size(), 2U);
+    EXPECT_FALSE(contexts->incomplete) << contexts->incomplete_reason;
+    EXPECT_TRUE(std::ranges::all_of(contexts->contexts, [](const auto& context) {
+        return context.object_binding_proven && !context.unresolved_context &&
+               context.local_guard.expression == "true" && context.call_chain.size() == 1U &&
+               context.compatibility == GlobalDfgContextCompatibility::unknown;
+    }));
+    EXPECT_EQ(contexts->filtered_incompatible_contexts, 0U);
+    EXPECT_TRUE(std::ranges::any_of(contexts->contexts, [](const auto& context) {
+        return context.call_chain.front().find("handle_vehicle") != std::string::npos &&
+               context.caller_guard.find("const:1:4") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(contexts->contexts, [](const auto& context) {
+        return context.call_chain.front().find("handle_ped") != std::string::npos &&
+               context.caller_guard.find("const:2:4") != std::string::npos;
+    }));
+
     report::verify_function_report(
         "GuardedVehicleAndPedCallersRemainSeparate",
-        "Two callers check different Entity.type values before invoking one common function; each local graph is reported without combining caller contexts.",
+        "Two callers check different Entity.type values before invoking one common function; the report keeps the callee's local guard separate from both caller-specific contexts and marks predicate compatibility unknown because X has no local tag guard.",
         {{entity_inspect_input, *entity_inspect_graph,
           {{"register:0x8:8", "entity"}},
           R"c(typedef unsigned int uint32_t;
@@ -1016,7 +1063,193 @@ void handle_ped(Entity *entity) {
         {"entity_inspect is built and rendered as its own local graph, without an incoming caller context.",
          "handle_vehicle has a local type == 1 guard on its direct call to entity_inspect.",
          "handle_ped has a local type == 2 guard on its direct call to entity_inspect.",
-         "No cross-caller discriminator aggregation or class-family inference is run by this integration case."});
+         "The id LOAD has no callee-local discriminator guard, so predicate compatibility remains unknown even though both caller guards and object bindings are retained.",
+         "Context completeness, object binding, call-site provenance, and local-versus-caller guards come from the service result below."},
+        false,
+        {{"Incoming contexts for entity_inspect's id LOAD", *contexts}});
+}
+
+/// Reports how two tag-constrained callers select distinct field groups inside one shared nested discriminator graph.
+/// Each local graph stays immutable; typed context results show both compatible guards and the filtered alternative.
+TEST(GlobalDfgLowPcodeReports, NestedTagContextsSelectDistinctFieldGroups) {
+    constexpr std::uint64_t target_entry = 0x15000U;
+    constexpr std::uint64_t first_caller_entry = 0x16000U;
+    constexpr std::uint64_t second_caller_entry = 0x17000U;
+    const auto entity = storage("register", 0x08U, 8U);
+    const auto ram_space = storage("const", 1U);
+
+    // X first separates the object type, then reads flags and a field only under that type's nested branch.
+    const auto type_address = storage("unique", target_entry + 0x10U, 8U);
+    const auto type_value = storage("unique", target_entry + 0x18U, 4U);
+    const auto type_condition = storage("register", 0x90U, 1U);
+    const auto flags_address = storage("unique", target_entry + 0x20U, 8U);
+    const auto flags_value = storage("unique", target_entry + 0x28U, 4U);
+    const auto flags_condition = storage("register", 0x91U, 1U);
+    const auto first_field_address = storage("unique", target_entry + 0x30U, 8U);
+    const auto first_field_value = storage("unique", target_entry + 0x38U, 4U);
+    const auto second_field_address = storage("unique", target_entry + 0x40U, 8U);
+    const auto second_field_value = storage("unique", target_entry + 0x48U, 4U);
+    LowPcodeFixture target{"nested_entity_access", target_entry};
+    target.emit(operation(PcodeOpcode::int_add, type_address, {entity, storage("const", 4U, 8U)}));
+    target.emit(operation(PcodeOpcode::load, type_value, {ram_space, type_address}, memory_space("ram")));
+    target.emit(operation(PcodeOpcode::int_equal, type_condition, {type_value, storage("const", 1U, 4U)}));
+    target.cbranch("type_one", type_condition);
+    target.emit(operation(PcodeOpcode::int_equal, type_condition, {type_value, storage("const", 2U, 4U)}));
+    target.cbranch("type_two", type_condition);
+    target.return_from_function();
+    target.label("type_one");
+    target.emit(operation(PcodeOpcode::int_add, flags_address, {entity, storage("const", 8U, 8U)}));
+    target.emit(operation(PcodeOpcode::load, flags_value, {ram_space, flags_address}, memory_space("ram")));
+    target.emit(operation(PcodeOpcode::int_equal, flags_condition, {flags_value, storage("const", 3U, 4U)}));
+    target.cbranch("first_field", flags_condition);
+    target.return_from_function();
+    target.label("first_field");
+    target.emit(operation(PcodeOpcode::int_add, first_field_address,
+                          {entity, storage("const", 0x50U, 8U)}));
+    target.emit(operation(PcodeOpcode::load, first_field_value, {ram_space, first_field_address}, memory_space("ram")));
+    target.return_from_function();
+    target.label("type_two");
+    target.emit(operation(PcodeOpcode::int_add, flags_address, {entity, storage("const", 8U, 8U)}));
+    target.emit(operation(PcodeOpcode::load, flags_value, {ram_space, flags_address}, memory_space("ram")));
+    target.emit(operation(PcodeOpcode::int_equal, flags_condition, {flags_value, storage("const", 4U, 4U)}));
+    target.cbranch("second_field", flags_condition);
+    target.return_from_function();
+    target.label("second_field");
+    target.emit(operation(PcodeOpcode::int_add, second_field_address,
+                          {entity, storage("const", 0x60U, 8U)}));
+    target.emit(operation(PcodeOpcode::load, second_field_value,
+                         {ram_space, second_field_address}, memory_space("ram")));
+    target.return_from_function();
+    const auto target_input = target.finish();
+
+    /// Creates one caller that checks the same two object fields before calling the shared target.
+    /// @param name Stable function identity used for graph and report row provenance.
+    /// @param entry Disjoint code entry assigned to this caller graph.
+    /// @param type Required object type value.
+    /// @param flags Required object flags value.
+    /// @return Portable caller snapshot with a two-level guarded direct call.
+    const auto build_caller = [&](std::string name, std::uint64_t entry, std::uint64_t type,
+                                  std::uint64_t flags) {
+        const auto caller_type_address = storage("unique", entry + 0x10U, 8U);
+        const auto caller_type_value = storage("unique", entry + 0x18U, 4U);
+        const auto caller_type_condition = storage("register", 0x90U, 1U);
+        const auto caller_flags_address = storage("unique", entry + 0x20U, 8U);
+        const auto caller_flags_value = storage("unique", entry + 0x28U, 4U);
+        const auto caller_flags_condition = storage("register", 0x91U, 1U);
+        LowPcodeFixture caller{name, entry};
+        caller.emit(operation(PcodeOpcode::int_add, caller_type_address,
+                              {entity, storage("const", 4U, 8U)}));
+        caller.emit(operation(PcodeOpcode::load, caller_type_value,
+                              {ram_space, caller_type_address}, memory_space("ram")));
+        caller.emit(operation(PcodeOpcode::int_equal, caller_type_condition,
+                              {caller_type_value, storage("const", type, 4U)}));
+        caller.cbranch("check_flags", caller_type_condition);
+        caller.return_from_function();
+        caller.label("check_flags");
+        caller.emit(operation(PcodeOpcode::int_add, caller_flags_address,
+                              {entity, storage("const", 8U, 8U)}));
+        caller.emit(operation(PcodeOpcode::load, caller_flags_value,
+                              {ram_space, caller_flags_address}, memory_space("ram")));
+        caller.emit(operation(PcodeOpcode::int_equal, caller_flags_condition,
+                              {caller_flags_value, storage("const", flags, 4U)}));
+        caller.cbranch("invoke", caller_flags_condition);
+        caller.return_from_function();
+        caller.label("invoke");
+        caller.call(target_entry);
+        caller.return_from_function();
+        return caller.finish();
+    };
+    const auto first_caller_input = build_caller("nested_vehicle_handler", first_caller_entry, 1U, 3U);
+    const auto second_caller_input = build_caller("nested_ped_handler", second_caller_entry, 2U, 4U);
+
+    GlobalDataFlowService service;
+    const auto target_graph = service.build_function(target_input);
+    ASSERT_TRUE(target_graph);
+    const auto first_caller_graph = service.build_function(first_caller_input);
+    ASSERT_TRUE(first_caller_graph);
+    const auto second_caller_graph = service.build_function(second_caller_input);
+    ASSERT_TRUE(second_caller_graph);
+    const auto first_access = std::ranges::find_if((*target_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x50;
+    });
+    const auto second_access = std::ranges::find_if((*target_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x60;
+    });
+    ASSERT_NE(first_access, (*target_graph)->memory_accesses.end());
+    ASSERT_NE(second_access, (*target_graph)->memory_accesses.end());
+    const auto first_contexts = service.find_contexts_of_access(target_input.function.key, first_access->id);
+    const auto second_contexts = service.find_contexts_of_access(target_input.function.key, second_access->id);
+    ASSERT_TRUE(first_contexts);
+    ASSERT_TRUE(second_contexts);
+    ASSERT_EQ(first_contexts->contexts.size(), 1U);
+    ASSERT_EQ(second_contexts->contexts.size(), 1U);
+    EXPECT_FALSE(first_contexts->incomplete) << first_contexts->incomplete_reason;
+    EXPECT_FALSE(second_contexts->incomplete) << second_contexts->incomplete_reason;
+    EXPECT_EQ(first_contexts->filtered_incompatible_contexts, 1U);
+    EXPECT_EQ(second_contexts->filtered_incompatible_contexts, 1U);
+    EXPECT_EQ(first_contexts->contexts.front().compatibility, GlobalDfgContextCompatibility::compatible);
+    EXPECT_EQ(second_contexts->contexts.front().compatibility, GlobalDfgContextCompatibility::compatible);
+    EXPECT_EQ(first_contexts->contexts.front().call_chain.size(), 1U);
+    EXPECT_EQ(second_contexts->contexts.front().call_chain.size(), 1U);
+    EXPECT_NE((*target_graph)->operation_guards.at(first_access->operation).expression.find("const:1:4"),
+              std::string::npos);
+    EXPECT_NE((*target_graph)->operation_guards.at(second_access->operation).expression.find("const:2:4"),
+              std::string::npos);
+
+    report::verify_function_report(
+        "NestedTagContextsSelectDistinctFieldGroups",
+        "One shared function branches on Entity.type and then Entity.flags; callers constrained to (1, 3) and (2, 4) retain only their compatible field group.",
+        {{target_input, *target_graph, {{"register:0x8:8", "entity"}},
+          R"c(typedef unsigned int uint32_t;
+typedef unsigned char uint8_t;
+
+typedef struct Entity {
+    uint32_t id;
+    uint32_t type;
+    uint32_t flags;
+    uint8_t reserved_0c[0x44];
+    uint32_t vehicle_payload;
+    uint8_t reserved_54[0x0c];
+    uint32_t ped_payload;
+} Entity;
+
+void nested_entity_access(Entity *entity) {
+    if (entity->type == 1U && entity->flags == 3U) {
+        volatile uint32_t observed = entity->vehicle_payload; // Offset 0x50.
+        (void)observed;
+    }
+    if (entity->type == 2U && entity->flags == 4U) {
+        volatile uint32_t observed = entity->ped_payload; // Offset 0x60.
+        (void)observed;
+    }
+})c"},
+         {first_caller_input, *first_caller_graph, {{"register:0x8:8", "entity"}},
+          R"c(typedef unsigned int uint32_t;
+typedef struct Entity Entity;
+void nested_entity_access(Entity *entity);
+
+void nested_vehicle_handler(Entity *entity) {
+    if (entity->type == 1U && entity->flags == 3U) {
+        nested_entity_access(entity);
+    }
+})c"},
+         {second_caller_input, *second_caller_graph, {{"register:0x8:8", "entity"}},
+          R"c(typedef unsigned int uint32_t;
+typedef struct Entity Entity;
+void nested_entity_access(Entity *entity);
+
+void nested_ped_handler(Entity *entity) {
+    if (entity->type == 2U && entity->flags == 4U) {
+        nested_entity_access(entity);
+    }
+})c"}},
+        {"The callee's local graph retains both field groups and their own nested tag guards.",
+         "The (type=1, flags=3) caller is compatible with offset 0x50 and filtered from offset 0x60.",
+         "The (type=2, flags=4) caller is compatible with offset 0x60 and filtered from offset 0x50.",
+         "No local graph is cloned or rewritten when caller contexts are queried."},
+        false,
+        {{"Incoming contexts for the Entity.vehicle_payload LOAD", *first_contexts},
+         {"Incoming contexts for the Entity.ped_payload LOAD", *second_contexts}});
 }
 
 } // namespace recode::services::global_dfg::tests

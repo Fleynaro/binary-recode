@@ -3,6 +3,11 @@
 module;
 
 #include <gtest/gtest.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
 
 export module global_dfg.tests;
 
@@ -27,6 +32,17 @@ namespace recode::services::global_dfg::tests {
 using namespace recode::core;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
+
+/// Reads process private-byte usage so the scale artifact can report a comparable before/after memory delta.
+/// @return Current committed private bytes, or no value when Windows process accounting is unavailable.
+[[nodiscard]] static std::optional<std::size_t> process_private_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    auto* const counters_base = reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), counters_base, sizeof(counters)) == 0)
+        return std::nullopt;
+    return static_cast<std::size_t>(counters.PrivateUsage);
+}
 
 /// Finds one exact storage value and category without relying on the report printer.
 /// @param graph Immutable function graph returned by the service.
@@ -87,7 +103,7 @@ TEST(GlobalDfgLocalGraph, SparseEntryValuesAndOpaqueCallEffects) {
     }));
     const auto local_read = service.local_may_read_input(input.function.key, rcx);
     ASSERT_TRUE(local_read);
-    EXPECT_EQ(*local_read, GlobalDfgProofState::unknown);
+    EXPECT_EQ(local_read->state, GlobalDfgProofState::unknown);
 }
 
 /// Checks that two conditional edge occurrences from one source retain separate PHI slots.
@@ -119,6 +135,15 @@ TEST(GlobalDfgLocalGraph, ParallelCfgEdgesKeepDistinctPhiIncomingSlots) {
     const auto& merge = graph.blocks[1];
     ASSERT_EQ(merge.predecessors.size(), 2U);
     EXPECT_NE(merge.predecessors[0], merge.predecessors[1]);
+    const auto& source = graph.blocks.front();
+    ASSERT_EQ(source.successors.size(), 2U);
+    for (std::size_t ordinal = 0; ordinal < source.successors.size(); ++ordinal) {
+        const auto edge = std::ranges::find(graph.cfg_edges, source.successors[ordinal],
+                                            &GlobalDfgCfgEdge::id);
+        ASSERT_NE(edge, graph.cfg_edges.end());
+        EXPECT_EQ(edge->source, source.id);
+        EXPECT_EQ(edge->outgoing_ordinal, ordinal);
+    }
     const auto phi = std::ranges::find_if(graph.values, [](const GlobalDfgValue& value) {
         return value.kind == GlobalDfgValueKind::phi;
     });
@@ -130,6 +155,132 @@ TEST(GlobalDfgLocalGraph, ParallelCfgEdgesKeepDistinctPhiIncomingSlots) {
     EXPECT_EQ(phi->inputs[0], phi->inputs[1]);
     EXPECT_NE(find_value(graph, GlobalDfgValueKind::local_entry, rcx), nullptr);
     static_cast<void>(code_space);
+}
+
+/// Verifies Lengauer-Tarjan dominators, terminating-path post-dominators, frontiers, and edge-specific control dependence.
+/// The diamond's two arm blocks must be controlled by different branch edges and join at one immediate post-dominator.
+TEST(GlobalDfgLocalGraph, DominanceAndControlDependenceDescribeDiamond) {
+    constexpr std::uint64_t entry = 0x2100U;
+    const auto condition = storage("register", 0x80U, 1U);
+    auto input = function_input(
+        "cfg_dominance_diamond", "ram", entry,
+        {one_operation_instruction("cfg_dominance_diamond", "ram", entry,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", entry + 2U), condition}),
+                                   conditional_flow("ram", entry + 2U)),
+         one_operation_instruction("cfg_dominance_diamond", "ram", entry + 1U,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", entry + 3U)}),
+                                   branch_flow("ram", entry + 3U)),
+         one_operation_instruction("cfg_dominance_diamond", "ram", entry + 2U,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", entry + 3U)}),
+                                   branch_flow("ram", entry + 3U)),
+         one_operation_instruction("cfg_dominance_diamond", "ram", entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    ASSERT_EQ((*graph)->blocks.size(), 4U);
+    EXPECT_TRUE((*graph)->dominance_complete);
+    EXPECT_TRUE((*graph)->post_dominance_complete);
+
+    /// Finds the unique block that owns one decoded instruction address in this diamond fixture.
+    /// @param address_offset Instruction offset whose block identity is needed for tree assertions.
+    /// @return Stable local block ID, or zero when the CFG omitted that instruction.
+    const auto block_at = [&](std::uint64_t address_offset) {
+        const auto block = std::ranges::find_if((*graph)->blocks, [&](const auto& candidate) {
+            return std::ranges::any_of(candidate.instructions, [&](const Address& address) {
+                return address.offset == address_offset;
+            });
+        });
+        return block == (*graph)->blocks.end() ? GlobalDfgId{} : block->id;
+    };
+    const auto branch_block = block_at(entry);
+    const auto fallthrough_block = block_at(entry + 1U);
+    const auto taken_block = block_at(entry + 2U);
+    const auto join_block = block_at(entry + 3U);
+    ASSERT_NE(branch_block, 0U);
+    ASSERT_NE(fallthrough_block, 0U);
+    ASSERT_NE(taken_block, 0U);
+    ASSERT_NE(join_block, 0U);
+    EXPECT_EQ((*graph)->immediate_dominators.at(fallthrough_block), branch_block);
+    EXPECT_EQ((*graph)->immediate_dominators.at(taken_block), branch_block);
+    EXPECT_EQ((*graph)->immediate_dominators.at(join_block), branch_block);
+    EXPECT_EQ((*graph)->immediate_post_dominators.at(branch_block), join_block);
+    EXPECT_EQ((*graph)->immediate_post_dominators.at(fallthrough_block), join_block);
+    EXPECT_EQ((*graph)->immediate_post_dominators.at(taken_block), join_block);
+
+    for (const auto arm : {fallthrough_block, taken_block}) {
+        const auto frontier = (*graph)->dominance_frontiers.find(arm);
+        ASSERT_NE(frontier, (*graph)->dominance_frontiers.end());
+        EXPECT_TRUE(std::ranges::contains(frontier->second, join_block));
+        const auto dependencies = (*graph)->control_dependencies.find(arm);
+        ASSERT_NE(dependencies, (*graph)->control_dependencies.end());
+        EXPECT_TRUE(std::ranges::any_of(dependencies->second, [&](const auto& dependency) {
+            return dependency.controller_block == branch_block && dependency.complete &&
+                   dependency.guard_expression != "true";
+        }));
+    }
+}
+
+/// Verifies graph and target revisions reject stale client references after immutable snapshot publication.
+/// The old graph handle remains readable, but service queries must never reinterpret its local IDs in a new graph.
+TEST(GlobalDfgContracts, StaleGraphAndTargetReferencesAreRejected) {
+    constexpr std::uint64_t entry = 0x2180U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    auto input = function_input(
+        "revision_pinned_query", "ram", entry,
+        {one_operation_instruction("revision_pinned_query", "ram", entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 7U, 8U)})),
+         one_operation_instruction("revision_pinned_query", "ram", entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt, {storage("const", 0x9900U)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, 0x9900U},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("revision_pinned_query", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto first = service.build_function(input);
+    ASSERT_TRUE(first);
+    const auto& original = **first;
+    const auto selected = original.operations.back();
+    const auto call = original.call_boundaries.front();
+    const GlobalDfgProgramPoint original_point{selected.id, GlobalDfgPointPosition::before,
+                                               original.graph_version};
+    const auto initial = service.resolve_value_at(input.function.key, original_point,
+                                                  GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(initial);
+    EXPECT_EQ(initial->graph_version, original.graph_version);
+    EXPECT_GT(initial->target_snapshot_version, 0U);
+
+    GlobalDfgQueryPolicy target_pinned;
+    target_pinned.expected_target_snapshot_version = initial->target_snapshot_version;
+    ASSERT_TRUE(service.update_call_targets(call.id, {}, true));
+    const auto stale_target = service.resolve_value_at(
+        input.function.key, original_point, GlobalDfgLocation{rcx, false, {}}, target_pinned);
+    ASSERT_FALSE(stale_target);
+    EXPECT_NE(stale_target.error().message.find("stale target snapshot"), std::string::npos);
+
+    input.body_revision = 2U;
+    input.instructions[0].pcode.operations.front().inputs.front() = storage("const", 9U, 8U);
+    const auto replacement = service.build_function(input);
+    ASSERT_TRUE(replacement);
+    EXPECT_NE((*replacement)->graph_version, original.graph_version);
+    const auto stale_graph = service.get_local_graph(input.function.key, original.graph_version);
+    ASSERT_FALSE(stale_graph);
+    EXPECT_NE(stale_graph.error().message.find("stale graph revision"), std::string::npos);
+    const auto stale_point = service.resolve_value_at(input.function.key, original_point,
+                                                      GlobalDfgLocation{rcx, false, {}});
+    ASSERT_FALSE(stale_point);
+    EXPECT_NE(stale_point.error().message.find("stale graph revision"), std::string::npos);
+    const auto stale_summary = service.local_may_read_input(input.function.key, rcx, original.graph_version);
+    ASSERT_FALSE(stale_summary);
+    EXPECT_NE(stale_summary.error().message.find("stale graph revision"), std::string::npos);
+    const auto stale_call = service.update_call_targets(call.id, {}, true);
+    ASSERT_FALSE(stale_call);
 }
 
 /// Verifies conflicting recovered names and signatures do not participate in canonical graph construction.
@@ -641,7 +792,7 @@ TEST(GlobalDfgLocalGraph, EaxZeroExtends) {
     EXPECT_EQ(find_value(**graph, GlobalDfgValueKind::local_entry, rax), nullptr);
     const auto summary = service.local_may_read_input(input.function.key, rax);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::proven_no);
 }
 
 /// Verifies MayReadInput distinguishes a CFG path that consumes an incoming register from one that overwrites it.
@@ -684,8 +835,8 @@ TEST(GlobalDfgLocalGraph, ReadAfterWriteVersusReadBeforeWrite) {
     const auto rdx_summary = service.local_may_read_input(input.function.key, rdx);
     ASSERT_TRUE(rcx_summary);
     ASSERT_TRUE(rdx_summary);
-    EXPECT_EQ(*rcx_summary, GlobalDfgProofState::may);
-    EXPECT_EQ(*rdx_summary, GlobalDfgProofState::must);
+    EXPECT_EQ(rcx_summary->state, GlobalDfgProofState::may);
+    EXPECT_EQ(rdx_summary->state, GlobalDfgProofState::must);
     const auto rcx_input_summary = std::ranges::find((*built)->input_summaries, rcx,
                                                       &GlobalDfgInputSummary::storage);
     ASSERT_NE(rcx_input_summary, (*built)->input_summaries.end());
@@ -717,8 +868,8 @@ TEST(GlobalDfgLocalGraph, InputSummaryTracksOriginalEntryThroughDerivedValues) {
     const auto rdx_summary = service.local_may_read_input(input.function.key, rdx);
     ASSERT_TRUE(rcx_summary);
     ASSERT_TRUE(rdx_summary);
-    EXPECT_EQ(*rcx_summary, GlobalDfgProofState::proven_no);
-    EXPECT_EQ(*rdx_summary, GlobalDfgProofState::must);
+    EXPECT_EQ(rcx_summary->state, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(rdx_summary->state, GlobalDfgProofState::must);
     EXPECT_FALSE(std::ranges::any_of((*graph)->local_input_reads, [&](const auto& read) {
         return read.storage == rcx;
     }));
@@ -743,7 +894,7 @@ TEST(GlobalDfgLocalGraph, ReadModifyWriteConsumesIncomingValueBeforeWrite) {
     ASSERT_TRUE(service.build_function(input));
     const auto summary = service.local_may_read_input(input.function.key, rcx);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::must);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::must);
 }
 
 /// Verifies an eight-byte entry read also answers a query for a contained low four-byte slice.
@@ -765,7 +916,7 @@ TEST(GlobalDfgLocalGraph, WiderInputReadCoversNarrowerSummaryQuery) {
     ASSERT_TRUE(service.build_function(input));
     const auto summary = service.local_may_read_input(input.function.key, rcx_low);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::must);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::must);
 }
 
 /// Verifies reading only the high half of a register cannot prove a low-half entry query was consumed.
@@ -790,7 +941,7 @@ TEST(GlobalDfgLocalGraph, HighSliceReadDoesNotProveDisjointLowSlice) {
     ASSERT_TRUE(service.build_function(input));
     const auto summary = service.local_may_read_input(input.function.key, low);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::proven_no);
 }
 
 /// Verifies an unreachable consumer does not turn an unused entry into a MayReadInput result.
@@ -814,7 +965,7 @@ TEST(GlobalDfgLocalGraph, UnreachableInputReadDoesNotAffectSummary) {
     ASSERT_TRUE(service.build_function(input));
     const auto summary = service.local_may_read_input(input.function.key, rax);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::proven_no);
 }
 
 /// Verifies a reachable infinite loop that can avoid a later consumer weakens MustReadInput to May.
@@ -843,7 +994,7 @@ TEST(GlobalDfgLocalGraph, InfiniteUnreadPathPreventsMustInputSummary) {
     ASSERT_TRUE(service.build_function(input));
     const auto summary = service.local_may_read_input(input.function.key, rax);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::may);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::may);
 }
 
 /// Verifies an opaque call keeps a demanded entry slice Unknown when the post-call local use has no proven origin.
@@ -873,10 +1024,10 @@ TEST(GlobalDfgLocalGraph, UnknownCallKeepsInputSummaryUnknown) {
     }));
     const auto local = service.local_may_read_input(input.function.key, rcx);
     ASSERT_TRUE(local);
-    EXPECT_EQ(*local, GlobalDfgProofState::unknown);
+    EXPECT_EQ(local->state, GlobalDfgProofState::unknown);
     const auto effective = service.effective_may_read_input(input.function.key, rcx);
     ASSERT_TRUE(effective);
-    EXPECT_EQ(*effective, GlobalDfgProofState::unknown);
+    EXPECT_EQ(effective->state, GlobalDfgProofState::unknown);
 }
 
 /// Verifies direct known preserving targets refine an unresolved call barrier in the resolved view only.
@@ -951,7 +1102,7 @@ TEST(GlobalDfgCallBoundary, KnownPreservingTargetRefinesCallOutputWithoutRebuild
 }
 
 /// Verifies rebuilding a caller cannot keep target knowledge from the prior call instruction's machine semantics.
-/// The call-site ID intentionally stays stable so this catches overlays that are keyed only by caller and ordinal.
+/// Revision-bearing call-site IDs reject the old handle and force the new boundary to use its current target.
 TEST(GlobalDfgCallBoundary, BodyMutationInvalidatesCallTargetOverlay) {
     constexpr std::uint64_t caller_entry = 0x3a00U;
     constexpr std::uint64_t preserving_entry = 0x3b00U;
@@ -1000,7 +1151,7 @@ TEST(GlobalDfgCallBoundary, BodyMutationInvalidatesCallTargetOverlay) {
     ASSERT_EQ(before->alternatives.size(), 1U);
     ASSERT_EQ(before->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
 
-    // Keep the call operation's identity while changing the raw target and decoded flow to the clobbering callee.
+    // Rebuild with a new machine target; the graph revision must also create a new call-site identity.
     caller.body_revision = 2U;
     caller.instructions[1].pcode.operations.front().inputs.front() = storage("const", writing_entry);
     caller.instructions[1].flow =
@@ -1009,10 +1160,12 @@ TEST(GlobalDfgCallBoundary, BodyMutationInvalidatesCallTargetOverlay) {
     ASSERT_TRUE(replacement);
     const auto* replacement_call = find_direct_call(**replacement, writing_entry);
     ASSERT_NE(replacement_call, nullptr);
-    EXPECT_EQ(replacement_call->id, stable_call_id);
+    EXPECT_NE(replacement_call->id, stable_call_id);
     EXPECT_EQ(replacement_call->direct_target, writing_entry);
 
-    const auto after = service.resolve_call_output(stable_call_id, GlobalDfgLocation{rcx, false, {}});
+    const auto stale = service.resolve_call_output(stable_call_id, GlobalDfgLocation{rcx, false, {}});
+    EXPECT_FALSE(stale) << "A call-site handle from the previous graph revision must not be reinterpreted";
+    const auto after = service.resolve_call_output(replacement_call->id, GlobalDfgLocation{rcx, false, {}});
     ASSERT_TRUE(after);
     EXPECT_TRUE(after->has_unresolved_remainder);
     EXPECT_EQ(after->incomplete_reason, "candidate_may_modify_storage");
@@ -1074,6 +1227,16 @@ TEST(GlobalDfgCallBoundary, UnknownNestedCallCannotClaimPreservation) {
     EXPECT_TRUE(output->has_unresolved_remainder);
     EXPECT_EQ(output->incomplete_reason, "candidate_may_modify_storage");
     EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    auto omit_unknown_policy = GlobalDfgQueryPolicy{};
+    omit_unknown_policy.include_unknown_remainders = false;
+    const auto omitted_unknown = service.resolve_call_output(
+        call->id, GlobalDfgLocation{rcx, false, {}}, omit_unknown_policy);
+    ASSERT_TRUE(omitted_unknown);
+    EXPECT_TRUE(omitted_unknown->has_unresolved_remainder);
+    EXPECT_EQ(omitted_unknown->incomplete_reason, "candidate_may_modify_storage");
+    EXPECT_TRUE(std::ranges::none_of(omitted_unknown->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
     EXPECT_FALSE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
@@ -1321,8 +1484,8 @@ TEST(GlobalDfgCallBoundary, MixedTransitAndTransformAcrossThreeFunctions) {
     const auto effective_rdx = service.effective_may_read_input(function_b.function.key, rdx);
     ASSERT_TRUE(effective_rcx);
     ASSERT_TRUE(effective_rdx);
-    EXPECT_EQ(*effective_rcx, GlobalDfgProofState::may);
-    EXPECT_EQ(*effective_rdx, GlobalDfgProofState::may);
+    EXPECT_EQ(effective_rcx->state, GlobalDfgProofState::may);
+    EXPECT_EQ(effective_rdx->state, GlobalDfgProofState::may);
 
     const auto entry_c_rdx = std::ranges::find_if((*graph_c)->values, [&](const auto& value) {
         return value.kind == GlobalDfgValueKind::local_entry && value.storage == rdx;
@@ -1511,6 +1674,137 @@ TEST(GlobalDfgCallBoundary, SlicesMatchCalleeOutputToCallerContinuation) {
     }));
 }
 
+/// Verifies shared callee output contexts return to their own guarded caller continuations.
+/// The flattened result must preserve each caller guard and never pair Y's continuation with Z's discriminator path.
+TEST(GlobalDfgCallBoundary, CrossReturnContextsKeepCallerGuardsMatched) {
+    constexpr std::uint64_t callee_entry = 0x6950U;
+    constexpr std::uint64_t first_entry = 0x6970U;
+    constexpr std::uint64_t second_entry = 0x6990U;
+    const auto object = storage("register", 0x08U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0U, 8U);
+    const auto callee = function_input(
+        "cross_return_shared_callee", "ram", callee_entry,
+        {one_operation_instruction("cross_return_shared_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 0x99U, 8U)})),
+         one_operation_instruction("cross_return_shared_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    /// Builds one caller whose tag value guards the shared call and resulting RCX continuation.
+    /// @param name Stable function label used by its Low P-code instruction identities.
+    /// @param entry Caller entry separating its graph from the other call context.
+    /// @param tag Discriminator value required to reach this caller's call continuation.
+    /// @return Low P-code snapshot containing a tag LOAD, guarded CALL, and post-call RCX consumer.
+    const auto make_caller = [&](std::string name, std::uint64_t entry, std::uint64_t tag) {
+        const auto caller_tag_address = storage("unique", entry + 0x10U, 8U);
+        const auto caller_tag_value = storage("unique", entry + 0x18U, 4U);
+        const auto caller_condition = storage("unique", entry + 0x20U, 1U);
+        FlowInfo branch_flow;
+        branch_flow.kind = FlowKind::conditional_branch;
+        branch_flow.target = Address{AddressSpaceId{"ram"}, entry + 5U};
+        branch_flow.has_fallthrough = true;
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+        call_flow.has_fallthrough = true;
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::int_add, caller_tag_address,
+                                                 {object, storage("const", 4U, 8U)})),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::load, caller_tag_value,
+                                                 {storage("const", 1U), caller_tag_address}, memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::int_equal, caller_condition,
+                                                 {caller_tag_value, storage("const", tag, 4U)})),
+             one_operation_instruction(name, "ram", entry + 3U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 5U), caller_condition}), branch_flow),
+             one_operation_instruction(name, "ram", entry + 4U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow()),
+             one_operation_instruction(name, "ram", entry + 5U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", callee_entry)}), call_flow),
+             one_operation_instruction(name, "ram", entry + 6U,
+                                       operation(PcodeOpcode::copy, rax, {rcx})),
+             one_operation_instruction(name, "ram", entry + 7U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow())});
+    };
+    const auto first_caller = make_caller("cross_return_vehicle", first_entry, 1U);
+    const auto second_caller = make_caller("cross_return_ped", second_entry, 2U);
+
+    GlobalDataFlowService service;
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph);
+    const auto first_graph = service.build_function(first_caller);
+    ASSERT_TRUE(first_graph);
+    const auto second_graph = service.build_function(second_caller);
+    ASSERT_TRUE(second_graph);
+    const auto callee_definition = std::ranges::find_if((*callee_graph)->operations, [&](const auto& op) {
+        return op.low_pcode.output == std::optional<StorageLocation>{rcx};
+    });
+    const auto first_continuation = std::ranges::find_if((*first_graph)->operations, [&](const auto& op) {
+        return op.low_pcode.output == std::optional<StorageLocation>{rax};
+    });
+    const auto second_continuation = std::ranges::find_if((*second_graph)->operations, [&](const auto& op) {
+        return op.low_pcode.output == std::optional<StorageLocation>{rax};
+    });
+    ASSERT_FALSE((*first_graph)->call_boundaries.empty());
+    ASSERT_FALSE((*second_graph)->call_boundaries.empty());
+    const auto find_returned_call_value = [&](const GlobalDfgLocalGraph& graph) {
+        return std::ranges::find_if(graph.values, [&](const auto& value) {
+            return value.kind == GlobalDfgValueKind::call_effect && value.storage == rcx &&
+                   value.call_site == graph.call_boundaries.front().id;
+        });
+    };
+    const auto first_returned = find_returned_call_value(**first_graph);
+    const auto second_returned = find_returned_call_value(**second_graph);
+    ASSERT_NE(callee_definition, (*callee_graph)->operations.end());
+    ASSERT_TRUE(callee_definition->output);
+    ASSERT_NE(first_continuation, (*first_graph)->operations.end());
+    ASSERT_NE(second_continuation, (*second_graph)->operations.end());
+    ASSERT_NE(first_returned, (*first_graph)->values.end());
+    ASSERT_NE(second_returned, (*second_graph)->values.end());
+
+    const auto forward = service.forward_slice(
+        GlobalDfgSliceOrigin{callee.function.key, *callee_definition->output, false});
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
+    /// Checks each call-effect result is linked to its own caller and carries that caller's guard.
+    /// @param caller_function Function that owns the matched call-site result.
+    /// @param returned_value Stable call-effect value ID materialized for that exact caller call site.
+    /// @param continuation Stable operation ID that consumes the call-effect value after the return.
+    /// @param expected_tag Guard fragment that must identify the caller's own branch.
+    /// @param forbidden_tag Guard fragment that would indicate cross-return context pairing.
+    /// @return No value; assertions validate value ownership, local use, and caller-specific guard ownership.
+    const auto matching_return_guard = [&](const FunctionKey& caller_function, GlobalDfgId returned_value,
+                                           GlobalDfgId continuation,
+                                           std::string_view expected_tag, std::string_view forbidden_tag) {
+        std::vector<std::string> guards;
+        for (const auto& edge : forward.edges) {
+            if (edge.kind == GlobalDfgEdgeKind::call_effect && edge.dependent.function == caller_function &&
+                !edge.dependent.is_operation && edge.dependent.id == returned_value)
+                guards.push_back(edge.guard);
+        }
+        EXPECT_FALSE(guards.empty()) << "The callee output must reach the matching call-site result";
+        const auto caller_graph = caller_function == first_caller.function.key ? *first_graph : *second_graph;
+        const auto returned = std::ranges::find(caller_graph->values, returned_value, &GlobalDfgValue::id);
+        ASSERT_NE(returned, caller_graph->values.end());
+        EXPECT_TRUE(std::ranges::any_of(returned->uses, [&](const GlobalDfgUseRef& use) {
+            return !use.consumer_is_value && use.consumer == continuation;
+        })) << "The call-site result must feed only its own caller's continuation graph";
+        EXPECT_TRUE(std::ranges::all_of(guards, [&](const std::string& guard) {
+            return guard.find(expected_tag) != std::string::npos && guard.find(forbidden_tag) == std::string::npos;
+        })) << "A return edge was paired with a different caller's tag path";
+    };
+    matching_return_guard(first_caller.function.key, first_returned->id, first_continuation->id,
+                          "const:1:4", "const:2:4");
+    matching_return_guard(second_caller.function.key, second_returned->id, second_continuation->id,
+                          "const:2:4", "const:1:4");
+}
+
 /// Verifies a definition entering one side of a diamond reaches the join PHI and its consumer in a forward slice.
 /// The PHI use index must mirror its ordered incoming-value list for bidirectional traversal to agree.
 TEST(GlobalDfgSlice, ForwardSliceTraversesPhiInputs) {
@@ -1660,6 +1954,175 @@ TEST(GlobalDfgMemory, ExactDominatingStoreResolvesLoadContents) {
     EXPECT_EQ(contents->alternatives.front().value.constant_value, 0x42U);
 }
 
+/// Verifies overlapping unconditional STOREs compose an exact byte interval without inventing scalar endianness.
+/// The result retains the older outer bytes and the newer two-byte middle write as typed source fragments.
+TEST(GlobalDfgMemory, OverlappingFieldStoresComposeAddressOrderedBytes) {
+    constexpr std::uint64_t entry = 0x4a10U;
+    constexpr std::uint64_t memory_address = 0x5200U;
+    const auto first_store = operation(PcodeOpcode::store, std::nullopt,
+                                       {storage("const", 1U), storage("const", memory_address),
+                                        storage("const", 0x11223344U, 4U)},
+                                       memory_space("ram"));
+    const auto second_store = operation(PcodeOpcode::store, std::nullopt,
+                                        {storage("const", 1U), storage("const", memory_address + 1U),
+                                         storage("const", 0xaabbU, 2U)},
+                                        memory_space("ram"));
+    auto input = function_input(
+        "overlapping_memory_bytes", "ram", entry,
+        {one_operation_instruction("overlapping_memory_bytes", "ram", entry, first_store),
+         one_operation_instruction("overlapping_memory_bytes", "ram", entry + 1U, second_store),
+         one_operation_instruction("overlapping_memory_bytes", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    const auto later_store = std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == entry + 1U &&
+               candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    ASSERT_NE(later_store, (*graph)->operations.end());
+
+    const auto contents = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{later_store->id, GlobalDfgPointPosition::after},
+        GlobalDfgLocation{storage("const", memory_address, 4U), true, memory_space("ram")});
+    ASSERT_TRUE(contents);
+    ASSERT_FALSE(contents->has_unresolved_remainder);
+    ASSERT_EQ(contents->alternatives.size(), 1U);
+    const auto& composed = contents->alternatives.front();
+    EXPECT_EQ(composed.value.kind, GlobalDfgValueKind::memory_result);
+    EXPECT_EQ(composed.certainty, GlobalDfgProofState::must);
+    EXPECT_EQ(composed.value.detail,
+              "address_ordered_byte_fragments; scalar endianness is not inferred");
+    ASSERT_EQ(composed.value.memory_components.size(), 3U);
+    EXPECT_EQ(composed.value.memory_components[0].destination_byte_offset, 0U);
+    EXPECT_EQ(composed.value.memory_components[0].source_byte_offset, 0U);
+    EXPECT_EQ(composed.value.memory_components[0].size_bytes, 1U);
+    EXPECT_EQ(composed.value.memory_components[1].destination_byte_offset, 1U);
+    EXPECT_EQ(composed.value.memory_components[1].source_byte_offset, 0U);
+    EXPECT_EQ(composed.value.memory_components[1].size_bytes, 2U);
+    EXPECT_EQ(composed.value.memory_components[2].destination_byte_offset, 3U);
+    EXPECT_EQ(composed.value.memory_components[2].source_byte_offset, 3U);
+    EXPECT_EQ(composed.value.memory_components[2].size_bytes, 1U);
+    EXPECT_EQ(composed.value.memory_components[0].source_value.id, (*graph)->operations.front().inputs[2]);
+    EXPECT_EQ(composed.value.memory_components[1].source_value.id, later_store->inputs[2]);
+    EXPECT_EQ(composed.value.memory_components[0].source_value.graph_version, (*graph)->graph_version);
+    EXPECT_FALSE(composed.value.memory_components[0].source_value.is_operation);
+}
+
+/// Verifies a callee's partial STORE replaces only its bytes while untouched memory remains from the caller.
+/// The joined result carries source graph revisions across the call boundary and excludes the callee-entry Unknown.
+TEST(GlobalDfgMemory, OverlappingCalleeStoresComposeCallerMemoryBytes) {
+    constexpr std::uint64_t caller_entry = 0x4a18U;
+    constexpr std::uint64_t callee_entry = 0x4a28U;
+    constexpr std::uint64_t memory_address = 0x5300U;
+    const auto memory_location = GlobalDfgLocation{storage("const", memory_address, 4U), true,
+                                                   memory_space("ram")};
+    const auto callee = function_input(
+        "partial_memory_callee", "ram", callee_entry,
+        {one_operation_instruction("partial_memory_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address + 1U),
+                                              storage("const", 0xaabbU, 2U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("partial_memory_callee", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+    call_flow.has_fallthrough = true;
+    const auto caller = function_input(
+        "partial_memory_caller", "ram", caller_entry,
+        {one_operation_instruction("partial_memory_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address),
+                                              storage("const", 0x11223344U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("partial_memory_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry)}), call_flow),
+         one_operation_instruction("partial_memory_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::load, storage("unique", 0x60U, 4U),
+                                             {storage("const", 1U), storage("const", memory_address)},
+                                             memory_space("ram"))),
+         one_operation_instruction("partial_memory_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    const auto* call = find_direct_call(**caller_graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+    const auto direct_output = service.resolve_call_output(call->id, memory_location);
+    ASSERT_TRUE(direct_output);
+    ASSERT_FALSE(direct_output->has_unresolved_remainder) << direct_output->incomplete_reason;
+    ASSERT_EQ(direct_output->alternatives.size(), 1U);
+    ASSERT_EQ(direct_output->alternatives.front().value.memory_components.size(), 3U);
+    EXPECT_EQ(direct_output->alternatives.front().value.memory_components[0].source_value.function.entity.value(),
+              caller.function.key.entity.value());
+    EXPECT_EQ(direct_output->alternatives.front().value.memory_components[1].source_value.function.entity.value(),
+              callee.function.key.entity.value());
+    EXPECT_EQ(direct_output->alternatives.front().value.memory_components[2].source_value.function.entity.value(),
+              caller.function.key.entity.value());
+
+    const auto load = std::ranges::find_if((*caller_graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*caller_graph)->operations.end());
+    const auto after_call = service.resolve_value_at(
+        caller.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before}, memory_location);
+    ASSERT_TRUE(after_call);
+    ASSERT_FALSE(after_call->has_unresolved_remainder) << after_call->incomplete_reason;
+    ASSERT_EQ(after_call->alternatives.size(), 1U);
+    EXPECT_EQ(after_call->alternatives.front().value.memory_components,
+              direct_output->alternatives.front().value.memory_components);
+}
+
+/// Verifies graph memory metadata remains linear in access count instead of retaining every prior access per row.
+/// The ID-position index and one-predecessor chain are the compact representation used by larger function graphs.
+TEST(GlobalDfgMemory, MemoryIndexStoresLinearPredecessorLinks) {
+    constexpr std::uint64_t entry = 0x4a20U;
+    constexpr std::size_t access_count = 4096U;
+    std::vector<Instruction> instructions;
+    instructions.reserve(access_count + 1U);
+    for (std::size_t index = 0; index < access_count; ++index) {
+        const auto address = 0x100000U + static_cast<std::uint64_t>(index * 8U);
+        instructions.push_back(one_operation_instruction(
+            "linear_memory_index", "ram", entry + index,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U), storage("const", address),
+                       storage("const", static_cast<std::uint64_t>(index))},
+                      memory_space("ram"))));
+    }
+    instructions.push_back(one_operation_instruction("linear_memory_index", "ram", entry + access_count,
+                                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                                 {storage("const", 0U)}),
+                                                       return_flow()));
+    auto input = function_input("linear_memory_index", "ram", entry, std::move(instructions));
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    ASSERT_EQ((*graph)->memory_accesses.size(), access_count);
+    ASSERT_EQ((*graph)->memory_access_index.size(), access_count);
+
+    std::size_t predecessor_edges = 0U;
+    for (std::size_t index = 0; index < (*graph)->memory_accesses.size(); ++index) {
+        const auto& access = (*graph)->memory_accesses[index];
+        EXPECT_LE(access.may_reach_accesses.size(), 1U);
+        predecessor_edges += access.may_reach_accesses.size();
+        if (index == 0U) {
+            EXPECT_TRUE(access.may_reach_accesses.empty());
+        } else {
+            ASSERT_EQ(access.may_reach_accesses.size(), 1U);
+            EXPECT_EQ(access.may_reach_accesses.front(), (*graph)->memory_accesses[index - 1U].id);
+        }
+    }
+    EXPECT_EQ(predecessor_edges, access_count - 1U);
+}
+
 /// Verifies a backward slice from a LOAD operation includes an earlier same-address STORE as a memory origin.
 /// Without explicit memory dependencies, only the LOAD address expression is followed and the stored value vanishes.
 TEST(GlobalDfgMemory, BackwardSliceFollowsReachingStore) {
@@ -1740,8 +2203,95 @@ TEST(GlobalDfgMemory, SymbolicPointerDoesNotMatchAbsoluteStoreOffset) {
     }));
 }
 
+/// Verifies two-level pointer-field resolution keeps the pointer-field address distinct from the pointee field.
+/// The first LOAD reads `base + 0x20`; its pointer result is then advanced by eight bytes before the second LOAD.
+TEST(GlobalDfgMemory, PointerChaseResolvesPointerFieldAndPointeeField) {
+    constexpr std::uint64_t entry = 0x4a50U;
+    constexpr std::uint64_t object_base = 0x1000U;
+    constexpr std::uint64_t pointee_base = 0x2000U;
+    const auto base = storage("register", 0x08U, 8U);
+    const auto pointer_field_address = storage("unique", 0x20U, 8U);
+    const auto loaded_pointer = storage("unique", 0x28U, 8U);
+    const auto pointee_field_address = storage("unique", 0x30U, 8U);
+    const auto loaded_field = storage("unique", 0x38U, 4U);
+    auto input = function_input(
+        "pointer_chase", "ram", entry,
+        {one_operation_instruction("pointer_chase", "ram", entry,
+                                   operation(PcodeOpcode::copy, base, {storage("const", object_base, 8U)})),
+         one_operation_instruction("pointer_chase", "ram", entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", object_base + 0x20U, 8U),
+                                              storage("const", pointee_base, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("pointer_chase", "ram", entry + 2U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", pointee_base + 8U, 8U),
+                                              storage("const", 0x66U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("pointer_chase", "ram", entry + 3U,
+                                   operation(PcodeOpcode::int_add, pointer_field_address,
+                                             {base, storage("const", 0x20U, 8U)})),
+         one_operation_instruction("pointer_chase", "ram", entry + 4U,
+                                   operation(PcodeOpcode::load, loaded_pointer,
+                                             {storage("const", 1U), pointer_field_address}, memory_space("ram"))),
+         one_operation_instruction("pointer_chase", "ram", entry + 5U,
+                                   operation(PcodeOpcode::int_add, pointee_field_address,
+                                             {loaded_pointer, storage("const", 8U, 8U)})),
+         one_operation_instruction("pointer_chase", "ram", entry + 6U,
+                                   operation(PcodeOpcode::load, loaded_field,
+                                             {storage("const", 1U), pointee_field_address}, memory_space("ram"))),
+         one_operation_instruction("pointer_chase", "ram", entry + 7U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    const auto second_load = std::ranges::find_if((*graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load && operation.low_pcode.output == loaded_field;
+    });
+    ASSERT_NE(second_load, (*graph)->operations.end());
+    const auto first_load = std::ranges::find_if((*graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load && operation.low_pcode.output == loaded_pointer;
+    });
+    ASSERT_NE(first_load, (*graph)->operations.end());
+
+    GlobalDfgLocation pointer_slot{storage("unique", 0x48U, 8U), true, AddressSpaceId{"ram"}};
+    pointer_slot.memory_base = base;
+    pointer_slot.memory_offset = 0x20;
+    const auto pointer_value = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{first_load->id, GlobalDfgPointPosition::before},
+        pointer_slot, GlobalDfgQueryPolicy{.maximum_pointer_dereference_depth = 4U});
+    ASSERT_TRUE(pointer_value);
+    EXPECT_FALSE(pointer_value->has_unresolved_remainder) << pointer_value->incomplete_reason;
+    ASSERT_EQ(pointer_value->alternatives.size(), 1U);
+    EXPECT_EQ(pointer_value->alternatives.front().value.constant_value, pointee_base);
+
+    GlobalDfgLocation pointer_field{storage("unique", 0x40U, 4U), true, AddressSpaceId{"ram"}};
+    pointer_field.memory_base = loaded_pointer;
+    pointer_field.memory_offset = 8;
+    GlobalDfgQueryPolicy policy;
+    policy.maximum_pointer_dereference_depth = 4U;
+    const auto field_value = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{second_load->id, GlobalDfgPointPosition::before},
+        pointer_field, policy);
+    ASSERT_TRUE(field_value);
+    EXPECT_FALSE(field_value->has_unresolved_remainder) << field_value->incomplete_reason;
+    for (const auto& alternative : field_value->alternatives) {
+        EXPECT_NE(alternative.value.kind, GlobalDfgValueKind::unknown)
+            << "detail=" << alternative.value.detail << ", guard=" << alternative.guard;
+    }
+    ASSERT_EQ(field_value->alternatives.size(), 1U);
+    EXPECT_EQ(field_value->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(field_value->alternatives.front().value.constant_value, 0x66U);
+    EXPECT_TRUE(std::ranges::any_of(field_value->alternatives.front().provenance,
+                                   [&](const GlobalDfgNodeRef& reference) {
+                                       return reference.function == input.function.key &&
+                                              reference.id == first_load->id;
+                                   })) << "The pointer-producing LOAD must remain visible in the explanation";
+}
+
 /// Verifies call-output memory queries do not reuse caller bytes when a known callee performs a STORE.
-/// Until callee memory summaries exist, both direct call-output and caller-after-call queries must stay unknown.
+/// A complete callee store summary replaces prior caller bytes at both the call boundary and a later caller load.
 TEST(GlobalDfgMemory, KnownCalleeStoreInvalidatesCallerMemoryValue) {
     constexpr std::uint64_t caller_entry = 0x4a60U;
     constexpr std::uint64_t callee_entry = 0x4a70U;
@@ -1786,10 +2336,10 @@ TEST(GlobalDfgMemory, KnownCalleeStoreInvalidatesCallerMemoryValue) {
 
     const auto call_output = service.resolve_call_output(call->id, memory_contents);
     ASSERT_TRUE(call_output);
-    EXPECT_TRUE(call_output->has_unresolved_remainder);
-    EXPECT_EQ(call_output->incomplete_reason, "memory_effect_summary_unavailable");
+    EXPECT_FALSE(call_output->has_unresolved_remainder);
     EXPECT_TRUE(std::ranges::any_of(call_output->alternatives, [](const auto& alternative) {
-        return alternative.value.kind == GlobalDfgValueKind::unknown;
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == 0x43U;
     }));
     EXPECT_FALSE(std::ranges::any_of(call_output->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::constant &&
@@ -1803,10 +2353,10 @@ TEST(GlobalDfgMemory, KnownCalleeStoreInvalidatesCallerMemoryValue) {
     const auto after_call = service.resolve_value_at(
         caller.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before}, memory_contents);
     ASSERT_TRUE(after_call);
-    EXPECT_TRUE(after_call->has_unresolved_remainder);
-    EXPECT_FALSE(std::ranges::any_of(after_call->alternatives, [](const auto& alternative) {
+    EXPECT_FALSE(after_call->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(after_call->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::constant &&
-               alternative.value.constant_value == 0x42U;
+               alternative.value.constant_value == 0x43U;
     }));
 }
 
@@ -1964,7 +2514,7 @@ TEST(GlobalDfgLocalGraph, UnknownNeverBecomesProvenNo) {
     ASSERT_TRUE(graph);
     const auto summary = service.local_may_read_input(input.function.key, storage("register", 0x18U));
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::unknown);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::unknown);
 }
 
 /// Verifies the caller's established return-address size maps a callee stack input to the matching pre-call bytes.
@@ -2833,21 +3383,23 @@ TEST(GlobalDfgDiscriminator, XZTwoCallerGuardsKeepObjectContextsSeparate) {
     ASSERT_NE(field_access, (*target_graph)->memory_accesses.end());
     const auto contexts = service.find_contexts_of_access(target_function.function.key, field_access->id);
     ASSERT_TRUE(contexts);
-    ASSERT_EQ(contexts->size(), 4U);
-    EXPECT_EQ(std::ranges::count_if(*contexts, [](const auto& context) {
+    ASSERT_EQ(contexts->contexts.size(), 4U);
+    EXPECT_FALSE(contexts->incomplete) << contexts->incomplete_reason;
+    EXPECT_GT(contexts->visited_states, contexts->contexts.size());
+    EXPECT_EQ(std::ranges::count_if(contexts->contexts, [](const auto& context) {
                   return context.object_binding_proven && !context.unresolved_context;
               }),
               2U);
-    EXPECT_TRUE(std::ranges::any_of(*contexts, [](const auto& context) {
+    EXPECT_TRUE(std::ranges::any_of(contexts->contexts, [](const auto& context) {
         return !context.object_binding_proven && !context.unresolved_context;
     }));
-    EXPECT_TRUE(std::ranges::any_of(*contexts, [](const auto& context) {
+    EXPECT_TRUE(std::ranges::any_of(contexts->contexts, [](const auto& context) {
         return context.object_binding_proven && context.unresolved_context;
     }));
-    EXPECT_TRUE(std::ranges::any_of(*contexts, [](const auto& context) {
+    EXPECT_TRUE(std::ranges::any_of(contexts->contexts, [](const auto& context) {
         return context.caller_guard.find("const:1:4") != std::string::npos;
     }));
-    EXPECT_TRUE(std::ranges::any_of(*contexts, [](const auto& context) {
+    EXPECT_TRUE(std::ranges::any_of(contexts->contexts, [](const auto& context) {
         return context.caller_guard.find("const:2:4") != std::string::npos;
     }));
     EXPECT_EQ((*target_graph)->operation_guards.at(field_access->operation).expression, "true");
@@ -2871,6 +3423,486 @@ TEST(GlobalDfgDiscriminator, XZTwoCallerGuardsKeepObjectContextsSeparate) {
     EXPECT_EQ(evidence.shared_layout_hypotheses.front().discriminator_values,
               (std::vector<std::uint64_t>{1U, 2U}));
     EXPECT_FALSE(evidence.shared_layout_hypotheses.front().proves_inheritance);
+
+    // Each policy limit is reflected in the result envelope even if a budget stop happens on the last queued item.
+    GlobalDfgContextSearchPolicy one_context;
+    one_context.maximum_contexts = 1U;
+    const auto truncated_contexts = service.find_contexts_of_access(target_function.function.key,
+                                                                     field_access->id, one_context);
+    ASSERT_TRUE(truncated_contexts);
+    ASSERT_EQ(truncated_contexts->contexts.size(), 1U);
+    EXPECT_TRUE(truncated_contexts->incomplete);
+    EXPECT_EQ(truncated_contexts->incomplete_reason, "context_count_budget");
+    GlobalDfgContextSearchPolicy no_contexts;
+    no_contexts.maximum_contexts = 0U;
+    const auto zero_contexts = service.find_contexts_of_access(target_function.function.key,
+                                                                field_access->id, no_contexts);
+    ASSERT_TRUE(zero_contexts);
+    EXPECT_TRUE(zero_contexts->contexts.empty());
+    EXPECT_TRUE(zero_contexts->incomplete);
+    EXPECT_EQ(zero_contexts->incomplete_reason, "context_count_budget");
+    GlobalDfgContextSearchPolicy no_depth;
+    no_depth.query.maximum_call_depth = 0U;
+    const auto depth_limited_contexts = service.find_contexts_of_access(
+        target_function.function.key, field_access->id, no_depth);
+    ASSERT_TRUE(depth_limited_contexts);
+    EXPECT_TRUE(depth_limited_contexts->contexts.empty());
+    EXPECT_TRUE(depth_limited_contexts->incomplete);
+    EXPECT_EQ(depth_limited_contexts->incomplete_reason, "context_call_depth_budget");
+    GlobalDfgContextSearchPolicy no_states;
+    no_states.query.maximum_visited_states = 1U;
+    const auto state_limited_contexts = service.find_contexts_of_access(
+        target_function.function.key, field_access->id, no_states);
+    ASSERT_TRUE(state_limited_contexts);
+    EXPECT_TRUE(state_limited_contexts->incomplete);
+    EXPECT_EQ(state_limited_contexts->incomplete_reason, "context_visited_state_budget");
+    EXPECT_LE(state_limited_contexts->visited_states, no_states.query.maximum_visited_states);
+}
+
+/// Verifies caller tag values filter incompatible internal field branches without mutating the shared callee graph.
+/// X keeps both local guards; a type-1 caller sees only its type-1 field, and a type-2 caller sees the other field.
+TEST(GlobalDfgDiscriminator, ContextSpecificXFields) {
+    constexpr std::uint64_t target_entry = 0x6600U;
+    constexpr std::uint64_t first_caller_entry = 0x6700U;
+    constexpr std::uint64_t second_caller_entry = 0x6800U;
+    const auto object = storage("register", 0x08U);
+    const auto tag_address = storage("unique", 0x20U, 8U);
+    const auto tag_value = storage("unique", 0x28U, 4U);
+    const auto first_condition = storage("unique", 0x30U, 1U);
+    const auto second_condition = storage("unique", 0x31U, 1U);
+    const auto first_field_address = storage("unique", 0x38U, 8U);
+    const auto first_field_value = storage("unique", 0x40U, 4U);
+    const auto second_field_address = storage("unique", 0x48U, 8U);
+    const auto second_field_value = storage("unique", 0x50U, 4U);
+    const auto target = function_input(
+        "context_specific_x", "ram", target_entry,
+        {one_operation_instruction("context_specific_x", "ram", target_entry,
+                                   operation(PcodeOpcode::int_add, tag_address,
+                                             {object, storage("const", 4U)})),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 1U,
+                                   operation(PcodeOpcode::load, tag_value,
+                                             {storage("const", 1U), tag_address}, memory_space("ram"))),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 2U,
+                                   operation(PcodeOpcode::int_equal, first_condition,
+                                             {tag_value, storage("const", 1U, 4U)})),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 3U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", target_entry + 8U), first_condition}),
+                                   conditional_flow("ram", target_entry + 8U)),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 4U,
+                                   operation(PcodeOpcode::int_equal, second_condition,
+                                             {tag_value, storage("const", 2U, 4U)})),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 5U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", target_entry + 12U), second_condition}),
+                                   conditional_flow("ram", target_entry + 12U)),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 6U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 8U,
+                                   operation(PcodeOpcode::int_add, first_field_address,
+                                             {object, storage("const", 0x30U)})),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 9U,
+                                   operation(PcodeOpcode::load, first_field_value,
+                                             {storage("const", 1U), first_field_address}, memory_space("ram"))),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 10U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 12U,
+                                   operation(PcodeOpcode::int_add, second_field_address,
+                                             {object, storage("const", 0x40U)})),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 13U,
+                                   operation(PcodeOpcode::load, second_field_value,
+                                             {storage("const", 1U), second_field_address}, memory_space("ram"))),
+         one_operation_instruction("context_specific_x", "ram", target_entry + 14U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    /// Creates one caller that checks the same object tag before entering X under one concrete value.
+    /// @param name Stable function label used by fixture instruction identities.
+    /// @param entry Caller entry address.
+    /// @param tag Tag value required at the call site.
+    /// @return Low P-code caller with a guarded direct call to X.
+    const auto make_caller = [&](std::string name, std::uint64_t entry, std::uint64_t tag) {
+        const auto caller_tag_address = storage("unique", 0x60U, 8U);
+        const auto caller_tag_value = storage("unique", 0x68U, 4U);
+        const auto caller_condition = storage("unique", 0x70U, 1U);
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, target_entry};
+        call_flow.has_fallthrough = true;
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::int_add, caller_tag_address,
+                                                 {object, storage("const", 4U)})),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::load, caller_tag_value,
+                                                 {storage("const", 1U), caller_tag_address}, memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::int_equal, caller_condition,
+                                                 {caller_tag_value, storage("const", tag, 4U)})),
+             one_operation_instruction(name, "ram", entry + 3U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 5U), caller_condition}),
+                                       conditional_flow("ram", entry + 5U)),
+             one_operation_instruction(name, "ram", entry + 4U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                       return_flow()),
+             one_operation_instruction(name, "ram", entry + 5U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", target_entry)}), call_flow),
+             one_operation_instruction(name, "ram", entry + 6U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                       return_flow())});
+    };
+    const auto first_caller = make_caller("context_specific_y", first_caller_entry, 1U);
+    const auto second_caller = make_caller("context_specific_z", second_caller_entry, 2U);
+
+    GlobalDataFlowService service;
+    const auto target_graph = service.build_function(target);
+    ASSERT_TRUE(target_graph);
+    const auto first_caller_graph = service.build_function(first_caller);
+    const auto second_caller_graph = service.build_function(second_caller);
+    ASSERT_TRUE(first_caller_graph);
+    ASSERT_TRUE(second_caller_graph);
+    const auto first_access = std::ranges::find_if((*target_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x30;
+    });
+    const auto second_access = std::ranges::find_if((*target_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x40;
+    });
+    ASSERT_NE(first_access, (*target_graph)->memory_accesses.end());
+    ASSERT_NE(second_access, (*target_graph)->memory_accesses.end());
+    const auto first_contexts = service.find_contexts_of_access(target.function.key, first_access->id);
+    const auto second_contexts = service.find_contexts_of_access(target.function.key, second_access->id);
+    ASSERT_TRUE(first_contexts);
+    ASSERT_TRUE(second_contexts);
+    ASSERT_EQ(first_contexts->contexts.size(), 1U);
+    ASSERT_EQ(second_contexts->contexts.size(), 1U)
+        << "target_guard=" << (*target_graph)->operation_guards.at(second_access->operation).expression
+        << "; caller_guard="
+        << (*second_caller_graph)->operation_guards.at((*second_caller_graph)->call_boundaries.front().operation).expression
+        << "; filtered=" << second_contexts->filtered_incompatible_contexts;
+    EXPECT_EQ(first_contexts->filtered_incompatible_contexts, 1U);
+    EXPECT_EQ(second_contexts->filtered_incompatible_contexts, 1U);
+    EXPECT_EQ(first_contexts->contexts.front().compatibility, GlobalDfgContextCompatibility::compatible);
+    EXPECT_EQ(second_contexts->contexts.front().compatibility, GlobalDfgContextCompatibility::compatible);
+    EXPECT_TRUE(first_contexts->contexts.front().caller_guard.find("const:1:4") != std::string::npos);
+    EXPECT_TRUE(second_contexts->contexts.front().caller_guard.find("const:2:4") != std::string::npos);
+    EXPECT_NE((*target_graph)->operation_guards.at(first_access->operation).expression.find("const:1:4"),
+              std::string::npos);
+    EXPECT_NE((*target_graph)->operation_guards.at(second_access->operation).expression.find("const:2:4"),
+              std::string::npos);
+}
+
+/// Verifies a disjunctive caller predicate cannot be treated as if each comparison were independently required.
+/// The target needs type == 1; the caller can satisfy type == 2 || flags == 3 through flags, so this context is Unknown.
+TEST(GlobalDfgDiscriminator, DisjunctionGuardRemainsUnknownForContextFiltering) {
+    constexpr std::uint64_t target_entry = 0x6c00U;
+    constexpr std::uint64_t caller_entry = 0x6c80U;
+    const auto object = storage("register", 0x08U, 8U);
+    const auto target_type_address = storage("unique", 0x20U, 8U);
+    const auto target_type_value = storage("unique", 0x28U, 4U);
+    const auto target_type_condition = storage("unique", 0x30U, 1U);
+    const auto field_address = storage("unique", 0x38U, 8U);
+    const auto field_value = storage("unique", 0x40U, 4U);
+    auto target = function_input(
+        "disjunction_context_target", "ram", target_entry,
+        {one_operation_instruction("disjunction_context_target", "ram", target_entry,
+                                   operation(PcodeOpcode::int_add, target_type_address,
+                                             {object, storage("const", 4U)})),
+         one_operation_instruction("disjunction_context_target", "ram", target_entry + 1U,
+                                   operation(PcodeOpcode::load, target_type_value,
+                                             {storage("const", 1U), target_type_address}, memory_space("ram"))),
+         one_operation_instruction("disjunction_context_target", "ram", target_entry + 2U,
+                                   operation(PcodeOpcode::int_equal, target_type_condition,
+                                             {target_type_value, storage("const", 1U, 4U)})),
+         one_operation_instruction("disjunction_context_target", "ram", target_entry + 3U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", target_entry + 6U), target_type_condition}),
+                                   conditional_flow("ram", target_entry + 6U)),
+         one_operation_instruction("disjunction_context_target", "ram", target_entry + 4U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("disjunction_context_target", "ram", target_entry + 6U,
+                                   operation(PcodeOpcode::int_add, field_address,
+                                             {object, storage("const", 0x30U)})),
+         one_operation_instruction("disjunction_context_target", "ram", target_entry + 7U,
+                                   operation(PcodeOpcode::load, field_value,
+                                             {storage("const", 1U), field_address}, memory_space("ram"))),
+         one_operation_instruction("disjunction_context_target", "ram", target_entry + 8U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    const auto caller_type_address = storage("unique", 0x50U, 8U);
+    const auto caller_type_value = storage("unique", 0x58U, 4U);
+    const auto caller_type_condition = storage("unique", 0x60U, 1U);
+    const auto caller_flags_address = storage("unique", 0x68U, 8U);
+    const auto caller_flags_value = storage("unique", 0x70U, 4U);
+    const auto caller_flags_condition = storage("unique", 0x78U, 1U);
+    const auto caller_disjunction = storage("unique", 0x80U, 1U);
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, target_entry};
+    call_flow.has_fallthrough = true;
+    auto caller = function_input(
+        "disjunction_context_caller", "ram", caller_entry,
+        {one_operation_instruction("disjunction_context_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::int_add, caller_type_address,
+                                             {object, storage("const", 4U)})),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::load, caller_type_value,
+                                             {storage("const", 1U), caller_type_address}, memory_space("ram"))),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::int_equal, caller_type_condition,
+                                             {caller_type_value, storage("const", 2U, 4U)})),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::int_add, caller_flags_address,
+                                             {object, storage("const", 8U)})),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 4U,
+                                   operation(PcodeOpcode::load, caller_flags_value,
+                                             {storage("const", 1U), caller_flags_address}, memory_space("ram"))),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 5U,
+                                   operation(PcodeOpcode::int_equal, caller_flags_condition,
+                                             {caller_flags_value, storage("const", 3U, 4U)})),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 6U,
+                                   operation(PcodeOpcode::bool_or, caller_disjunction,
+                                             {caller_type_condition, caller_flags_condition})),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 7U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", caller_entry + 9U), caller_disjunction}),
+                                   conditional_flow("ram", caller_entry + 9U)),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 8U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 9U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", target_entry)}), call_flow),
+         one_operation_instruction("disjunction_context_caller", "ram", caller_entry + 10U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto target_graph = service.build_function(target);
+    ASSERT_TRUE(target_graph);
+    ASSERT_TRUE(service.build_function(caller));
+    const auto field_access = std::ranges::find_if((*target_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x30;
+    });
+    ASSERT_NE(field_access, (*target_graph)->memory_accesses.end());
+
+    // The disjunction can be true through flags even when type is not two, so it cannot contradict type == 1.
+    const auto contexts = service.find_contexts_of_access(target.function.key, field_access->id);
+    ASSERT_TRUE(contexts);
+    ASSERT_EQ(contexts->contexts.size(), 1U);
+    EXPECT_TRUE(contexts->filtered_incompatible_contexts == 0U);
+    EXPECT_EQ(contexts->contexts.front().compatibility, GlobalDfgContextCompatibility::unknown);
+    EXPECT_NE(contexts->contexts.front().caller_guard.find("||"), std::string::npos);
+}
+
+/// Verifies nested type and flag tags preserve only matching caller contexts for distinct field groups.
+/// Each caller and local access must agree on both object-relative tag offsets before compatibility is reported.
+TEST(GlobalDfgDiscriminator, NestedTagHierarchy) {
+    constexpr std::uint64_t target_entry = 0x6900U;
+    constexpr std::uint64_t first_caller_entry = 0x6a00U;
+    constexpr std::uint64_t second_caller_entry = 0x6b00U;
+    const auto object = storage("register", 0x08U);
+    const auto type_address = storage("unique", 0x20U, 8U);
+    const auto type_value = storage("unique", 0x28U, 4U);
+    const auto type_condition = storage("unique", 0x30U, 1U);
+    const auto flags_address = storage("unique", 0x38U, 8U);
+    const auto flags_value = storage("unique", 0x40U, 4U);
+    const auto flags_condition = storage("unique", 0x48U, 1U);
+    const auto first_field_address = storage("unique", 0x50U, 8U);
+    const auto first_field_value = storage("unique", 0x58U, 4U);
+    const auto second_field_address = storage("unique", 0x60U, 8U);
+    const auto second_field_value = storage("unique", 0x68U, 4U);
+    const auto target = function_input(
+        "nested_context_target", "ram", target_entry,
+        {one_operation_instruction("nested_context_target", "ram", target_entry,
+                                   operation(PcodeOpcode::int_add, type_address,
+                                             {object, storage("const", 4U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 1U,
+                                   operation(PcodeOpcode::load, type_value,
+                                             {storage("const", 1U), type_address}, memory_space("ram"))),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 2U,
+                                   operation(PcodeOpcode::int_equal, type_condition,
+                                             {type_value, storage("const", 1U, 4U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 3U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", target_entry + 8U), type_condition}),
+                                   conditional_flow("ram", target_entry + 8U)),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 4U,
+                                   operation(PcodeOpcode::int_equal, type_condition,
+                                             {type_value, storage("const", 2U, 4U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 5U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", target_entry + 20U), type_condition}),
+                                   conditional_flow("ram", target_entry + 20U)),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 6U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 8U,
+                                   operation(PcodeOpcode::int_add, flags_address,
+                                             {object, storage("const", 8U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 9U,
+                                   operation(PcodeOpcode::load, flags_value,
+                                             {storage("const", 1U), flags_address}, memory_space("ram"))),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 10U,
+                                   operation(PcodeOpcode::int_equal, flags_condition,
+                                             {flags_value, storage("const", 3U, 4U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 11U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", target_entry + 16U), flags_condition}),
+                                   conditional_flow("ram", target_entry + 16U)),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 12U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 16U,
+                                   operation(PcodeOpcode::int_add, first_field_address,
+                                             {object, storage("const", 0x50U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 17U,
+                                   operation(PcodeOpcode::load, first_field_value,
+                                             {storage("const", 1U), first_field_address}, memory_space("ram"))),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 18U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 20U,
+                                   operation(PcodeOpcode::int_add, flags_address,
+                                             {object, storage("const", 8U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 21U,
+                                   operation(PcodeOpcode::load, flags_value,
+                                             {storage("const", 1U), flags_address}, memory_space("ram"))),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 22U,
+                                   operation(PcodeOpcode::int_equal, flags_condition,
+                                             {flags_value, storage("const", 4U, 4U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 23U,
+                                   operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", target_entry + 28U), flags_condition}),
+                                   conditional_flow("ram", target_entry + 28U)),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 24U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow()),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 28U,
+                                   operation(PcodeOpcode::int_add, second_field_address,
+                                             {object, storage("const", 0x60U)})),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 29U,
+                                   operation(PcodeOpcode::load, second_field_value,
+                                             {storage("const", 1U), second_field_address}, memory_space("ram"))),
+         one_operation_instruction("nested_context_target", "ram", target_entry + 30U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    /// Creates one caller that constrains both nested fields of the same object before calling the target.
+    /// @param name Stable function label used by fixture instruction identities.
+    /// @param entry Caller entry address.
+    /// @param type Tag value required by the outer branch.
+    /// @param flags Tag value required by the nested branch.
+    /// @return Low P-code caller with two positive tag facts and a compound negation around the same facts.
+    const auto make_nested_caller = [&](std::string name, std::uint64_t entry, std::uint64_t type,
+                                        std::uint64_t flags) {
+        const auto caller_type_address = storage("unique", 0x70U, 8U);
+        const auto caller_type_value = storage("unique", 0x78U, 4U);
+        const auto caller_type_condition = storage("unique", 0x80U, 1U);
+        const auto caller_flags_address = storage("unique", 0x88U, 8U);
+        const auto caller_flags_value = storage("unique", 0x90U, 4U);
+        const auto caller_flags_condition = storage("unique", 0x98U, 1U);
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, target_entry};
+        call_flow.has_fallthrough = true;
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::int_add, caller_type_address,
+                                                 {object, storage("const", 4U)})),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::load, caller_type_value,
+                                                 {storage("const", 1U), caller_type_address}, memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::int_equal, caller_type_condition,
+                                                 {caller_type_value, storage("const", type, 4U)})),
+             one_operation_instruction(name, "ram", entry + 3U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 8U), caller_type_condition}),
+                                       conditional_flow("ram", entry + 8U)),
+             one_operation_instruction(name, "ram", entry + 4U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                       return_flow()),
+             one_operation_instruction(name, "ram", entry + 8U,
+                                       operation(PcodeOpcode::int_add, caller_flags_address,
+                                                 {object, storage("const", 8U)})),
+             one_operation_instruction(name, "ram", entry + 9U,
+                                       operation(PcodeOpcode::load, caller_flags_value,
+                                                 {storage("const", 1U), caller_flags_address}, memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 10U,
+                                       operation(PcodeOpcode::int_equal, caller_flags_condition,
+                                                 {caller_flags_value, storage("const", flags, 4U)})),
+             one_operation_instruction(name, "ram", entry + 11U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 15U), caller_flags_condition}),
+                                       conditional_flow("ram", entry + 15U)),
+             one_operation_instruction(name, "ram", entry + 12U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                       return_flow()),
+             one_operation_instruction(name, "ram", entry + 15U,
+                                       operation(PcodeOpcode::bool_and, storage("unique", 0xa0U, 1U),
+                                                 {caller_type_condition, caller_flags_condition})),
+             one_operation_instruction(name, "ram", entry + 16U,
+                                       operation(PcodeOpcode::bool_negate, storage("unique", 0xa8U, 1U),
+                                                 {storage("unique", 0xa0U, 1U)})),
+             one_operation_instruction(name, "ram", entry + 17U,
+                                       operation(PcodeOpcode::cbranch, std::nullopt,
+                                                 {storage("const", entry + 21U, 8U), storage("unique", 0xa8U, 1U)}),
+                                       conditional_flow("ram", entry + 21U)),
+             // The call remains reachable when both earlier tag tests are true; the false branch goes to a return.
+             one_operation_instruction(name, "ram", entry + 18U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", target_entry)}), call_flow),
+             one_operation_instruction(name, "ram", entry + 19U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                       return_flow()),
+             one_operation_instruction(name, "ram", entry + 21U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                       return_flow())});
+    };
+    const auto first_caller = make_nested_caller("nested_context_y", first_caller_entry, 1U, 3U);
+    const auto second_caller = make_nested_caller("nested_context_z", second_caller_entry, 2U, 4U);
+
+    GlobalDataFlowService service;
+    const auto target_graph = service.build_function(target);
+    ASSERT_TRUE(target_graph);
+    const auto first_caller_graph = service.build_function(first_caller);
+    const auto second_caller_graph = service.build_function(second_caller);
+    ASSERT_TRUE(first_caller_graph);
+    ASSERT_TRUE(second_caller_graph);
+    const auto first_access = std::ranges::find_if((*target_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x50;
+    });
+    const auto second_access = std::ranges::find_if((*target_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x60;
+    });
+    ASSERT_NE(first_access, (*target_graph)->memory_accesses.end());
+    ASSERT_NE(second_access, (*target_graph)->memory_accesses.end());
+    const auto first_contexts = service.find_contexts_of_access(target.function.key, first_access->id);
+    const auto second_contexts = service.find_contexts_of_access(target.function.key, second_access->id);
+    ASSERT_TRUE(first_contexts);
+    ASSERT_TRUE(second_contexts);
+    ASSERT_EQ(first_contexts->contexts.size(), 1U);
+    ASSERT_EQ(second_contexts->contexts.size(), 1U)
+        << "target_guard=" << (*target_graph)->operation_guards.at(second_access->operation).expression
+        << "; caller_guard="
+        << (*second_caller_graph)->operation_guards.at((*second_caller_graph)->call_boundaries.front().operation).expression
+        << "; filtered=" << second_contexts->filtered_incompatible_contexts;
+    EXPECT_EQ(first_contexts->filtered_incompatible_contexts, 1U);
+    EXPECT_EQ(second_contexts->filtered_incompatible_contexts, 1U);
+    EXPECT_EQ(first_contexts->contexts.front().compatibility, GlobalDfgContextCompatibility::compatible);
+    EXPECT_EQ(second_contexts->contexts.front().compatibility, GlobalDfgContextCompatibility::compatible);
+    EXPECT_TRUE(first_contexts->contexts.front().caller_guard.find("const:1:4") != std::string::npos);
+    EXPECT_TRUE(first_contexts->contexts.front().caller_guard.find("const:3:4") != std::string::npos);
+    EXPECT_TRUE(second_contexts->contexts.front().caller_guard.find("const:2:4") != std::string::npos);
+    EXPECT_TRUE(second_contexts->contexts.front().caller_guard.find("const:4:4") != std::string::npos);
 }
 
 /// Verifies a prototype return register does not become an input to an unmodified raw RETURN operation.
@@ -2913,7 +3945,7 @@ TEST(GlobalDfgLocalGraph, UnknownAbiStillReportsMachineInput) {
     ASSERT_TRUE(graph);
     const auto summary = service.local_may_read_input(input.function.key, unusual_register);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::must);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::must);
     EXPECT_NE(std::ranges::find((*graph)->local_input_reads, unusual_register,
                                 &GlobalDfgLocalInputRead::storage),
               (*graph)->local_input_reads.end());
@@ -3011,6 +4043,9 @@ TEST(GlobalDfgLocalGraph, LoopPhiRetainsBackEdgeAndTerminates) {
     GlobalDataFlowService service;
     const auto graph = service.build_function(input);
     ASSERT_TRUE(graph);
+    EXPECT_TRUE((*graph)->dominance_complete);
+    EXPECT_FALSE((*graph)->post_dominance_complete)
+        << "A loop can diverge, so terminating-path post-dominators carry an incomplete marker";
     const auto phi = std::ranges::find_if((*graph)->values, [&](const auto& value) {
         return value.kind == GlobalDfgValueKind::phi && value.storage == rcx;
     });
@@ -3139,6 +4174,315 @@ TEST(GlobalDfgIncremental, SnapshotConsistency) {
     EXPECT_EQ(invalid_results.load(std::memory_order_relaxed), 0U);
 }
 
+/// Verifies portable snapshots deterministically rebuild graphs and call overlays with transactional failure behavior.
+/// The round trip must preserve interprocedural answers, while malformed data must leave the destination service live.
+TEST(GlobalDfgPersistence, PersistenceReload) {
+    constexpr std::uint64_t caller_entry = 0x6d00U;
+    constexpr std::uint64_t callee_entry = 0x6e00U;
+    const auto rcx = storage("register", 0x08U);
+    const auto rax = storage("register", 0x00U);
+    const auto target_value = storage("unique", 0x48U);
+    FlowInfo indirect_call;
+    indirect_call.kind = FlowKind::indirect_call;
+    indirect_call.indirect_target = target_value;
+    const auto caller = function_input(
+        "portable_caller", "ram", caller_entry,
+        {one_operation_instruction("portable_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 0x77U)})),
+         one_operation_instruction("portable_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call_ind, std::nullopt, {target_value}), indirect_call),
+         one_operation_instruction("portable_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::copy, rax, {rcx})),
+         one_operation_instruction("portable_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto callee = function_input(
+        "portable_callee", "ram", callee_entry,
+        {one_operation_instruction("portable_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService original;
+    ASSERT_TRUE(original.build_function(callee));
+    const auto original_caller = original.build_function(caller);
+    ASSERT_TRUE(original_caller);
+    const auto original_call = std::ranges::find_if((*original_caller)->call_boundaries, [](const auto& boundary) {
+        return boundary.kind == GlobalDfgCallKind::indirect;
+    });
+    ASSERT_NE(original_call, (*original_caller)->call_boundaries.end());
+    ASSERT_TRUE(original.update_call_targets(original_call->id, {callee.function.key}, false));
+    const auto encoded = original.save_portable_snapshot();
+    ASSERT_TRUE(encoded);
+    const auto repeated_encoding = original.save_portable_snapshot();
+    ASSERT_TRUE(repeated_encoding);
+    EXPECT_EQ(*repeated_encoding, *encoded);
+
+    GlobalDataFlowService restored;
+    ASSERT_TRUE(restored.load_portable_snapshot(*encoded));
+    const auto restored_caller = restored.get_local_graph(caller.function.key);
+    ASSERT_TRUE(restored_caller);
+    const auto restored_call = std::ranges::find_if((*restored_caller)->call_boundaries, [](const auto& boundary) {
+        return boundary.kind == GlobalDfgCallKind::indirect;
+    });
+    ASSERT_NE(restored_call, (*restored_caller)->call_boundaries.end());
+    const auto original_output = original.resolve_call_output(original_call->id, GlobalDfgLocation{rcx, false, {}});
+    const auto restored_output = restored.resolve_call_output(restored_call->id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(original_output);
+    ASSERT_TRUE(restored_output);
+    EXPECT_FALSE(restored_output->has_unresolved_remainder);
+    ASSERT_EQ(restored_output->alternatives.size(), 1U);
+    EXPECT_EQ(restored_output->alternatives.front().value.kind,
+              original_output->alternatives.front().value.kind);
+    EXPECT_EQ(restored_output->alternatives.front().value.value_id,
+              original_output->alternatives.front().value.value_id);
+
+    const auto before_rejected_load = restored.resolve_call_output(
+        restored_call->id, GlobalDfgLocation{rcx, false, {}});
+    const auto rejected = restored.load_portable_snapshot("{\"schemaVersion\":99}");
+    EXPECT_FALSE(rejected);
+    const auto after_rejected_load = restored.resolve_call_output(
+        restored_call->id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(before_rejected_load);
+    ASSERT_TRUE(after_rejected_load);
+    EXPECT_EQ(after_rejected_load->alternatives.size(), before_rejected_load->alternatives.size());
+    EXPECT_EQ(after_rejected_load->alternatives.front().value.value_id,
+              before_rejected_load->alternatives.front().value.value_id);
+}
+
+/// Measures indexed queries on a million-node local graph and a separate 128-function/127-call chain.
+/// Cold/warm cache behavior, shared call-graph traversal, and process memory are recorded outside golden reports.
+TEST(GlobalDfgScale, MillionNodeIndexedQueries) {
+    constexpr std::uint64_t entry = 0x700000U;
+    constexpr std::size_t operation_count = 500000U;
+    constexpr std::size_t warm_query_count = 1000U;
+    constexpr std::size_t call_graph_function_count = 128U;
+    constexpr std::size_t call_graph_operations_per_function = 64U;
+    const auto accumulator = storage("register", 0x08U);
+    const auto constant = storage("const", 0x55U);
+
+    // One large machine instruction keeps the stress fixture's metadata small while each Low P-code op still gets
+    // its own operation and SSA output identity in the immutable graph.
+    std::vector<PcodeOp> low_operations(operation_count,
+                                        operation(PcodeOpcode::copy, accumulator, {constant}));
+    auto machine_instruction = instruction(
+        "million_node_indexed_query", Address{AddressSpaceId{"ram"}, entry}, std::move(low_operations));
+    auto input = function_input("million_node_indexed_query", "ram", entry, {std::move(machine_instruction)});
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+
+    const auto private_bytes_before = process_private_bytes();
+    const auto build_started = std::chrono::steady_clock::now();
+    const auto built = service.build_function(input);
+    const auto build_elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - build_started).count();
+    ASSERT_TRUE(built);
+    const auto graph_node_count = (*built)->operations.size() + (*built)->values.size();
+    ASSERT_GE(graph_node_count, 1000000U);
+    ASSERT_EQ((*built)->operations.size(), operation_count);
+    const GlobalDfgProgramPoint point{(*built)->operations.back().id, GlobalDfgPointPosition::after,
+                                      (*built)->graph_version};
+    const GlobalDfgLocation location{accumulator, false, {}};
+
+    const auto cold_started = std::chrono::steady_clock::now();
+    const auto cold_result = service.resolve_value_at(input.function.key, point, location);
+    const auto cold_elapsed = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - cold_started).count();
+    ASSERT_TRUE(cold_result);
+    ASSERT_FALSE(cold_result->has_unresolved_remainder);
+    ASSERT_EQ(cold_result->alternatives.size(), 1U);
+    ASSERT_TRUE(cold_result->alternatives.front().value.value_id);
+
+    const auto warm_started = std::chrono::steady_clock::now();
+    for (std::size_t index = 0; index < warm_query_count; ++index) {
+        const auto result = service.resolve_value_at(input.function.key, point, location);
+        ASSERT_TRUE(result);
+        ASSERT_FALSE(result->has_unresolved_remainder);
+        ASSERT_EQ(result->alternatives.size(), 1U);
+        EXPECT_EQ(result->alternatives.front().value.value_id,
+                  cold_result->alternatives.front().value.value_id);
+    }
+    const auto warm_elapsed = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - warm_started).count();
+
+    std::vector<bool> cache_hits;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.query.resolve_value_at")
+            continue;
+        const auto attribute = std::ranges::find(span.attributes, "recode.global_dfg.query_cache_hit",
+                                                 &telemetry::Field::key);
+        ASSERT_NE(attribute, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(attribute->value));
+        cache_hits.push_back(std::get<bool>(attribute->value));
+    }
+    ASSERT_EQ(cache_hits.size(), warm_query_count + 1U);
+    EXPECT_FALSE(cache_hits.front());
+    EXPECT_TRUE(std::ranges::all_of(cache_hits | std::views::drop(1U), std::identity{}));
+
+    // Keep a second, many-function graph installed beside the large local graph so the query must use call indexes
+    // and a bounded worklist across real function/call boundaries, not one oversized node vector alone.
+    GlobalDataFlowService call_graph_service;
+    std::optional<FunctionKey> call_graph_root;
+    const auto call_graph_build_started = std::chrono::steady_clock::now();
+    for (std::size_t function_index = 0; function_index < call_graph_function_count; ++function_index) {
+        const auto function_entry = entry + 0x100000U + function_index * 0x100U;
+        const auto function_name = "indexed_call_graph_" + std::to_string(function_index);
+        std::vector<Instruction> instructions;
+        instructions.reserve(call_graph_operations_per_function + 2U);
+        for (std::size_t operation_index = 0; operation_index < call_graph_operations_per_function;
+             ++operation_index) {
+            instructions.push_back(one_operation_instruction(
+                function_name, "ram", function_entry + operation_index,
+                operation(PcodeOpcode::copy, storage("unique", 0x100U), {storage("const", 0x34U)})));
+        }
+        // Every nonterminal graph has one direct edge to its successor; the terminal graph anchors the chain.
+        if (function_index + 1U < call_graph_function_count) {
+            const auto next_entry = function_entry + 0x100U;
+            instructions.push_back(one_operation_instruction(
+                function_name, "ram", function_entry + call_graph_operations_per_function,
+                operation(PcodeOpcode::call, std::nullopt, {storage("const", next_entry)}),
+                FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, next_entry}, std::nullopt, true, false}));
+            instructions.push_back(one_operation_instruction(
+                function_name, "ram", function_entry + call_graph_operations_per_function + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow()));
+        } else {
+            instructions.push_back(one_operation_instruction(
+                function_name, "ram", function_entry + call_graph_operations_per_function,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow()));
+        }
+        auto function = function_input(function_name, "ram", function_entry, std::move(instructions));
+        if (function_index == 0U)
+            call_graph_root = function.function.key;
+        ASSERT_TRUE(call_graph_service.build_function(function));
+    }
+    const auto call_graph_build_elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - call_graph_build_started).count();
+    ASSERT_TRUE(call_graph_root);
+    GlobalDfgQueryPolicy call_graph_policy;
+    call_graph_policy.maximum_call_depth = call_graph_function_count + 1U;
+    call_graph_policy.maximum_visited_states = call_graph_function_count * 4U;
+    const auto call_graph_query_started = std::chrono::steady_clock::now();
+    const auto call_graph_result = call_graph_service.effective_may_read_input(
+        *call_graph_root, storage("register", 0x08U), call_graph_policy);
+    const auto call_graph_query_elapsed = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - call_graph_query_started).count();
+    ASSERT_TRUE(call_graph_result);
+    EXPECT_EQ(call_graph_result->state, GlobalDfgProofState::proven_no);
+    EXPECT_TRUE(call_graph_result->incomplete_reason.empty());
+    EXPECT_GE(call_graph_result->visited_states, call_graph_function_count);
+    EXPECT_LE(call_graph_result->visited_states, call_graph_policy.maximum_visited_states);
+
+    // Include both the one-function node stress case and installed call graph in the measured process footprint.
+    const auto private_bytes_after = process_private_bytes();
+    const auto private_byte_delta = private_bytes_before && private_bytes_after
+                                        ? std::optional<std::int64_t>{
+                                              static_cast<std::int64_t>(*private_bytes_after) -
+                                              static_cast<std::int64_t>(*private_bytes_before)}
+                                        : std::nullopt;
+    if (private_byte_delta && *private_byte_delta > 0)
+        EXPECT_LT(static_cast<std::uint64_t>(*private_byte_delta), 1024ULL * 1024ULL * 1024ULL)
+            << "The million-node fixture exceeded its one-gibibyte incremental private-memory budget";
+
+    // Keep noisy timing data in the build tree so repeated runs never rewrite semantic Markdown goldens.
+    const std::filesystem::path report_directory{RECODE_GLOBAL_DFG_REPORT_PATH};
+    std::filesystem::create_directories(report_directory);
+    const auto report_path = report_directory / "MillionNodeIndexedQueries.performance.md";
+    std::ofstream report{report_path, std::ios::binary | std::ios::trunc};
+    ASSERT_TRUE(report.good());
+    report << "# Million-node indexed query measurement\n\n"
+           << "This generated artifact records one focused run; timing and process-memory values are not golden.\n\n"
+           << "| Environment / measurement | Result |\n|---|---:|\n"
+           << "| Operating system | Windows |\n"
+           << "| Compiler | MSVC " << _MSC_VER << " |\n"
+           << "| Build configuration | " << RECODE_GLOBAL_DFG_BUILD_CONFIGURATION << " |\n"
+           << "| Repetitions | 1 |\n"
+           << "| Graph operation/value nodes | " << graph_node_count << " |\n"
+           << "| Low P-code operations | " << (*built)->operations.size() << " |\n"
+           << "| Build time (ms) | " << build_elapsed << " |\n"
+           << "| Cold indexed query (us) | " << cold_elapsed << " |\n"
+           << "| Warm cached queries | " << warm_query_count << " |\n"
+           << "| Warm cached queries total (us) | " << warm_elapsed << " |\n"
+           << "| Cache misses / hits | 1 / " << warm_query_count << " |\n"
+           << "| Cold query visited states | " << cold_result->visited_states << " |\n"
+           << "| Additional call-graph functions / calls | " << call_graph_function_count << " / "
+           << call_graph_function_count - 1U << " |\n"
+           << "| Call-graph Low P-code operations | "
+           << call_graph_function_count * call_graph_operations_per_function << " |\n"
+           << "| Call-graph build time (ms) | " << call_graph_build_elapsed << " |\n"
+           << "| Effective input result | proven no / " << call_graph_result->visited_states
+           << " visited states |\n"
+           << "| Effective input query (us) | " << call_graph_query_elapsed << " |\n"
+           << "| Private bytes before build | "
+           << (private_bytes_before ? std::to_string(*private_bytes_before) : "unavailable") << " |\n"
+           << "| Private bytes after warm and call-graph queries | "
+           << (private_bytes_after ? std::to_string(*private_bytes_after) : "unavailable") << " |\n"
+           << "| Private-byte delta | "
+           << (private_byte_delta ? std::to_string(*private_byte_delta) : "unavailable") << " |\n"
+           << "| Allowed positive private-byte delta | less than 1073741824 |\n"
+           << "| Hardware concurrency hint | " << std::thread::hardware_concurrency() << " |\n";
+    report.flush();
+    ASSERT_TRUE(report.good());
+}
+
+/// Verifies a recursive caller graph returns a finite context prefix and reports the recursive edge widening.
+/// The same call site eventually reappears while walking callers outward, so the result must not claim completeness.
+TEST(GlobalDfgDiscriminator, CallContextCyclesAreBoundedAndReported) {
+    constexpr std::uint64_t first_entry = 0x6d00U;
+    constexpr std::uint64_t second_entry = 0x6e00U;
+    const auto object = storage("register", 0x08U);
+    const auto field_address = storage("unique", 0x10U, 8U);
+    const auto field_value = storage("unique", 0x18U, 4U);
+    FlowInfo first_to_second;
+    first_to_second.kind = FlowKind::call;
+    first_to_second.target = Address{AddressSpaceId{"ram"}, second_entry};
+    first_to_second.has_fallthrough = true;
+    FlowInfo second_to_first;
+    second_to_first.kind = FlowKind::call;
+    second_to_first.target = Address{AddressSpaceId{"ram"}, first_entry};
+    second_to_first.has_fallthrough = true;
+    const auto first = function_input(
+        "context_cycle_first", "ram", first_entry,
+        {one_operation_instruction("context_cycle_first", "ram", first_entry,
+                                   operation(PcodeOpcode::int_add, field_address,
+                                             {object, storage("const", 4U)})),
+         one_operation_instruction("context_cycle_first", "ram", first_entry + 1U,
+                                   operation(PcodeOpcode::load, field_value,
+                                             {storage("const", 1U), field_address}, memory_space("ram"))),
+         one_operation_instruction("context_cycle_first", "ram", first_entry + 2U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", second_entry)}), first_to_second),
+         one_operation_instruction("context_cycle_first", "ram", first_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    const auto second = function_input(
+        "context_cycle_second", "ram", second_entry,
+        {one_operation_instruction("context_cycle_second", "ram", second_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", first_entry)}), second_to_first),
+         one_operation_instruction("context_cycle_second", "ram", second_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+
+    GlobalDataFlowService service;
+    const auto first_graph = service.build_function(first);
+    ASSERT_TRUE(first_graph);
+    ASSERT_TRUE(service.build_function(second));
+    const auto access = std::ranges::find_if((*first_graph)->memory_accesses, [](const auto& candidate) {
+        return !candidate.is_write && candidate.normalized_offset == 4;
+    });
+    ASSERT_NE(access, (*first_graph)->memory_accesses.end());
+    GlobalDfgContextSearchPolicy policy;
+    policy.maximum_contexts = 8U;
+    policy.query.maximum_call_depth = 8U;
+    policy.query.maximum_visited_states = 64U;
+    const auto contexts = service.find_contexts_of_access(first.function.key, access->id, policy);
+    ASSERT_TRUE(contexts);
+    EXPECT_TRUE(contexts->incomplete);
+    EXPECT_EQ(contexts->incomplete_reason, "context_cycle_widened");
+    EXPECT_EQ(contexts->cycle_edges_widened, 1U);
+    EXPECT_LE(contexts->visited_states, policy.query.maximum_visited_states);
+    EXPECT_LT(contexts->contexts.size(), policy.maximum_contexts);
+}
+
 /// Verifies a closed, fully installed recursive call cycle converges to the no-consumer fixed point.
 /// Unknown remains reserved for missing bodies, residual targets, incomplete CFGs, and exhausted query budgets.
 TEST(GlobalDfgCallBoundary, MutualRecursionWithoutConsumersProvesNoInputUse) {
@@ -3171,7 +4515,7 @@ TEST(GlobalDfgCallBoundary, MutualRecursionWithoutConsumersProvesNoInputUse) {
     ASSERT_TRUE(service.build_function(second));
     const auto summary = service.effective_may_read_input(first.function.key, storage("register", 0x10U));
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::proven_no);
 }
 
 /// Verifies a recursive branch and an independent base-consumer branch combine into a May input-use summary.
@@ -3226,10 +4570,155 @@ TEST(GlobalDfgCallBoundary, MutualRecursionPreservesBaseConsumerSummary) {
     ASSERT_TRUE(service.build_function(second));
     const auto local_summary = service.local_may_read_input(second.function.key, rcx);
     ASSERT_TRUE(local_summary);
-    EXPECT_EQ(*local_summary, GlobalDfgProofState::proven_no);
+    EXPECT_EQ(local_summary->state, GlobalDfgProofState::proven_no);
     const auto summary = service.effective_may_read_input(first.function.key, rcx);
     ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary, GlobalDfgProofState::may);
+    EXPECT_EQ(summary->state, GlobalDfgProofState::may);
+
+    // A single shared state budget cannot be reset independently at each recursive call boundary.
+    GlobalDfgQueryPolicy bounded;
+    bounded.maximum_visited_states = 1U;
+    const auto exhausted = service.effective_may_read_input(first.function.key, rcx, bounded);
+    ASSERT_TRUE(exhausted);
+    EXPECT_EQ(exhausted->state, GlobalDfgProofState::unknown);
+    EXPECT_EQ(exhausted->incomplete_reason, "visited_state_budget");
+    EXPECT_EQ(exhausted->visited_states, 1U);
+}
+
+/// Verifies cyclic register-preservation summaries reach a fixed point and invalidate when one SCC member writes.
+/// The first SCC is a pure preserving cycle; the second contains one RCX writer whose effect must reach its caller.
+TEST(GlobalDfgCallBoundary, RecursiveStorageSummaryConvergesAndInvalidatesOnTargetChange) {
+    constexpr std::uint64_t preserving_first_entry = 0x7200U;
+    constexpr std::uint64_t preserving_second_entry = 0x7210U;
+    constexpr std::uint64_t writing_first_entry = 0x7220U;
+    constexpr std::uint64_t writing_second_entry = 0x7230U;
+    constexpr std::uint64_t root_entry = 0x7240U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0U, 8U);
+
+    /// Builds one recursive member with an explicit ABI preservation claim and an optional local clobber.
+    /// @param name Stable function label used by Low P-code instruction identities.
+    /// @param entry Function entry address separating this SCC member from its peer.
+    /// @param target Entry address of the peer in the same recursive component.
+    /// @param writes_register True when this member's local body overwrites RCX before its recursive call.
+    /// @return Function snapshot with a normal call, return, and explicit preserved-register contract.
+    const auto make_recursive_member = [&](std::string name, std::uint64_t entry, std::uint64_t target,
+                                           bool writes_register) {
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, target};
+        call_flow.has_fallthrough = true;
+        std::vector<Instruction> instructions;
+        if (writes_register) {
+            instructions.push_back(one_operation_instruction(
+                name, "ram", entry,
+                operation(PcodeOpcode::copy, rcx, {storage("const", 0x99U, 8U)})));
+        }
+        const auto call_address = entry + (writes_register ? 1U : 0U);
+        instructions.push_back(one_operation_instruction(
+            name, "ram", call_address,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", target)}), call_flow));
+        instructions.push_back(one_operation_instruction(
+            name, "ram", call_address + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow()));
+        auto input = function_input(name, "ram", entry, std::move(instructions));
+        GlobalDfgMachineEffectProfile profile;
+        profile.id = "recursive-preservation-profile";
+        profile.return_address_size = 8U;
+        profile.preserved_storage.push_back(rcx);
+        profile.convention_is_established = true;
+        input.effect_profile = std::move(profile);
+        return input;
+    };
+    /// Builds one caller that seeds RCX, calls the selected SCC, and materializes the returned value in RAX.
+    /// @param name Stable function label for the caller graph.
+    /// @param target Entry address used as the initial exhaustive call target.
+    /// @return Portable caller snapshot with a direct call and post-call RCX consumer.
+    const auto make_root = [&](std::string name, std::uint64_t target) {
+        return function_input(
+            name, "ram", root_entry,
+            {one_operation_instruction(name, "ram", root_entry,
+                                       operation(PcodeOpcode::copy, rcx, {storage("const", 0x77U, 8U)})),
+             one_operation_instruction(name, "ram", root_entry + 1U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", target)}),
+                                       FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, target},
+                                                std::nullopt, true, false}),
+             one_operation_instruction(name, "ram", root_entry + 2U,
+                                       operation(PcodeOpcode::copy, rax, {rcx})),
+             one_operation_instruction(name, "ram", root_entry + 3U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow())});
+    };
+
+    const auto preserving_first = make_recursive_member("preserving_cycle_first", preserving_first_entry,
+                                                        preserving_second_entry, false);
+    const auto preserving_second = make_recursive_member("preserving_cycle_second", preserving_second_entry,
+                                                         preserving_first_entry, false);
+    const auto writing_first = make_recursive_member("writing_cycle_first", writing_first_entry,
+                                                     writing_second_entry, false);
+    const auto writing_second = make_recursive_member("writing_cycle_second", writing_second_entry,
+                                                      writing_first_entry, true);
+    const auto root_input = make_root("recursive_summary_root", preserving_first_entry);
+
+    GlobalDataFlowService service;
+    telemetry::SpanCaptureScope spans;
+    ASSERT_TRUE(service.build_function(preserving_second));
+    ASSERT_TRUE(service.build_function(preserving_first));
+    ASSERT_TRUE(service.build_function(writing_second));
+    ASSERT_TRUE(service.build_function(writing_first));
+    const auto root_graph = service.build_function(root_input);
+    ASSERT_TRUE(root_graph);
+    ASSERT_FALSE((*root_graph)->call_boundaries.empty());
+    const auto call_site = (*root_graph)->call_boundaries.front().id;
+    const GlobalDfgLocation location{rcx, false, {}};
+
+    const auto first_preserving = service.resolve_call_output(call_site, location);
+    ASSERT_TRUE(first_preserving);
+    EXPECT_FALSE(first_preserving->has_unresolved_remainder) << first_preserving->incomplete_reason;
+    ASSERT_EQ(first_preserving->alternatives.size(), 1U);
+    EXPECT_EQ(first_preserving->summary_cache_hits, 0U);
+    const auto cached_preserving = service.resolve_call_output(call_site, location);
+    ASSERT_TRUE(cached_preserving);
+    EXPECT_FALSE(cached_preserving->has_unresolved_remainder) << cached_preserving->incomplete_reason;
+    EXPECT_EQ(cached_preserving->summary_cache_hits, 1U);
+    EXPECT_LT(cached_preserving->visited_states, first_preserving->visited_states)
+        << "A completed SCC preservation fact should be reused from its revision-keyed cache";
+    GlobalDfgQueryPolicy one_state;
+    one_state.maximum_visited_states = 1U;
+    const auto budgeted_preservation = service.resolve_call_output(call_site, location, one_state);
+    ASSERT_TRUE(budgeted_preservation);
+    EXPECT_TRUE(budgeted_preservation->has_unresolved_remainder);
+    EXPECT_EQ(budgeted_preservation->incomplete_reason, "visited_state_budget");
+    EXPECT_EQ(budgeted_preservation->visited_states, 1U);
+    EXPECT_EQ(budgeted_preservation->summary_cache_hits, 1U);
+
+    // Replacing the target overlay changes the reachable dependency signature; the old preserving fixed point must
+    // not survive when the new SCC contains a real RCX write.
+    ASSERT_TRUE(service.update_call_targets(call_site, {writing_first.function.key}, false));
+    const auto after_target_change = service.resolve_call_output(call_site, location);
+    ASSERT_TRUE(after_target_change);
+    EXPECT_TRUE(after_target_change->has_unresolved_remainder);
+    EXPECT_EQ(after_target_change->incomplete_reason, "candidate_may_modify_storage");
+    EXPECT_EQ(after_target_change->summary_cache_hits, 0U);
+    EXPECT_TRUE(std::ranges::any_of(after_target_change->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    const auto cached_clobber = service.resolve_call_output(call_site, location);
+    ASSERT_TRUE(cached_clobber);
+    EXPECT_TRUE(cached_clobber->has_unresolved_remainder);
+    EXPECT_EQ(cached_clobber->summary_cache_hits, 1U);
+    std::vector<std::int64_t> observed_cache_hits;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.query.resolve_call_output")
+            continue;
+        const auto hit = std::ranges::find(span.attributes, "recode.global_dfg.summary_cache_hits",
+                                           &telemetry::Field::key);
+        ASSERT_NE(hit, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(hit->value));
+        observed_cache_hits.push_back(std::get<std::int64_t>(hit->value));
+    }
+    EXPECT_EQ(observed_cache_hits, (std::vector<std::int64_t>{0, 1, 1, 0, 1}));
 }
 
 /// Verifies stage-level telemetry and the graph-build span attributes emitted by a completed graph build.
@@ -3255,6 +4744,195 @@ TEST(GlobalDfgTelemetry, BuildEmitsStageSpansAndCounts) {
     ASSERT_NE(service_span, spans.spans().end());
     EXPECT_EQ(service_span->outcome, "ok");
     EXPECT_GT(service_span->duration_ms, 0.0);
+}
+
+/// Verifies repeated point queries reuse only the result cached for the same graph and target snapshot.
+/// Captured hit/miss attributes let this test catch missing instrumentation and stale-snapshot cache behavior.
+TEST(GlobalDfgTelemetry, PointResolutionReportsRevisionedCacheHit) {
+    telemetry::SpanCaptureScope spans;
+    const auto function = function_input(
+        "query_cache_fixture", "ram", 0x5f00U,
+        {one_operation_instruction("query_cache_fixture", "ram", 0x5f00U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(function);
+    ASSERT_TRUE(graph);
+    const GlobalDfgProgramPoint point{(*graph)->operations.front().id, GlobalDfgPointPosition::before};
+    const GlobalDfgLocation location{storage("register", 0x08U), false, {}};
+
+    ASSERT_TRUE(service.resolve_value_at(function.function.key, point, location));
+    ASSERT_TRUE(service.resolve_value_at(function.function.key, point, location));
+
+    std::vector<bool> cache_hits;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.query.resolve_value_at")
+            continue;
+        const auto cache_attribute = std::ranges::find(span.attributes, "recode.global_dfg.query_cache_hit",
+                                                       &telemetry::Field::key);
+        ASSERT_NE(cache_attribute, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(cache_attribute->value));
+        cache_hits.push_back(std::get<bool>(cache_attribute->value));
+        EXPECT_NE(std::ranges::find(span.attributes, "recode.global_dfg.graph_version",
+                                    &telemetry::Field::key),
+                  span.attributes.end());
+        EXPECT_NE(std::ranges::find(span.attributes, "recode.global_dfg.target_snapshot_version",
+                                    &telemetry::Field::key),
+                  span.attributes.end());
+    }
+    ASSERT_EQ(cache_hits.size(), 2U);
+    EXPECT_FALSE(cache_hits.front());
+    EXPECT_TRUE(cache_hits.back());
+}
+
+/// Verifies cache dependencies follow only the queried caller's transitive call closure.
+/// Resolving that caller's target must invalidate its entry, while edits in a disconnected component keep it reusable.
+TEST(GlobalDfgTelemetry, PointResolutionCacheTracksOnlyReachableTargetRevisions) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t root_entry = 0x5f20U;
+    constexpr std::uint64_t callee_entry = 0x5f30U;
+    constexpr std::uint64_t unrelated_caller_entry = 0x5f40U;
+    constexpr std::uint64_t unrelated_callee_entry = 0x5f50U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto root_target = storage("unique", 0x20U, 8U);
+    const auto unrelated_target = storage("unique", 0x28U, 8U);
+    FlowInfo root_flow;
+    root_flow.kind = FlowKind::indirect_call;
+    root_flow.indirect_target = root_target;
+    FlowInfo unrelated_flow;
+    unrelated_flow.kind = FlowKind::indirect_call;
+    unrelated_flow.indirect_target = unrelated_target;
+    auto root = function_input(
+        "cache_dependency_root", "ram", root_entry,
+        {one_operation_instruction("cache_dependency_root", "ram", root_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 0x77U, 8U)})),
+         one_operation_instruction("cache_dependency_root", "ram", root_entry + 1U,
+                                   operation(PcodeOpcode::call_ind, std::nullopt, {root_target}), root_flow),
+         one_operation_instruction("cache_dependency_root", "ram", root_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto callee = function_input(
+        "cache_dependency_callee", "ram", callee_entry,
+        {one_operation_instruction("cache_dependency_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto unrelated_callee = function_input(
+        "cache_unrelated_callee", "ram", unrelated_callee_entry,
+        {one_operation_instruction("cache_unrelated_callee", "ram", unrelated_callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto unrelated_caller = function_input(
+        "cache_unrelated_caller", "ram", unrelated_caller_entry,
+        {one_operation_instruction("cache_unrelated_caller", "ram", unrelated_caller_entry,
+                                   operation(PcodeOpcode::call_ind, std::nullopt, {unrelated_target}),
+                                   unrelated_flow),
+         one_operation_instruction("cache_unrelated_caller", "ram", unrelated_caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto root_graph = service.build_function(root);
+    ASSERT_TRUE(root_graph);
+    const auto root_call = std::ranges::find_if((*root_graph)->call_boundaries, [](const auto& call) {
+        return call.kind == GlobalDfgCallKind::indirect;
+    });
+    ASSERT_NE(root_call, (*root_graph)->call_boundaries.end());
+    const GlobalDfgProgramPoint point{root_call->operation, GlobalDfgPointPosition::after,
+                                      (*root_graph)->graph_version};
+    const GlobalDfgLocation location{rcx, false, {}};
+    ASSERT_TRUE(service.resolve_value_at(root.function.key, point, location));
+    ASSERT_TRUE(service.resolve_value_at(root.function.key, point, location));
+
+    ASSERT_TRUE(service.build_function(callee));
+    ASSERT_TRUE(service.update_call_targets(root_call->id, {callee.function.key}, false));
+    ASSERT_TRUE(service.resolve_value_at(root.function.key, point, location));
+    ASSERT_TRUE(service.resolve_value_at(root.function.key, point, location));
+
+    const auto unrelated_target_graph = service.build_function(unrelated_callee);
+    ASSERT_TRUE(unrelated_target_graph);
+    const auto unrelated_caller_graph = service.build_function(unrelated_caller);
+    ASSERT_TRUE(unrelated_caller_graph);
+    const auto unrelated_call = std::ranges::find_if((*unrelated_caller_graph)->call_boundaries,
+                                                     [](const auto& call) {
+                                                         return call.kind == GlobalDfgCallKind::indirect;
+                                                     });
+    ASSERT_NE(unrelated_call, (*unrelated_caller_graph)->call_boundaries.end());
+    ASSERT_TRUE(service.update_call_targets(unrelated_call->id, {unrelated_callee.function.key}, false));
+    ASSERT_TRUE(service.resolve_value_at(root.function.key, point, location));
+
+    std::vector<bool> cache_hits;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.query.resolve_value_at")
+            continue;
+        const auto hit = std::ranges::find(span.attributes, "recode.global_dfg.query_cache_hit",
+                                           &telemetry::Field::key);
+        ASSERT_NE(hit, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(hit->value));
+        cache_hits.push_back(std::get<bool>(hit->value));
+    }
+    ASSERT_EQ(cache_hits.size(), 5U);
+    EXPECT_FALSE(cache_hits[0]);
+    EXPECT_TRUE(cache_hits[1]);
+    EXPECT_FALSE(cache_hits[2]);
+    EXPECT_TRUE(cache_hits[3]);
+    EXPECT_TRUE(cache_hits[4]);
+}
+
+/// Verifies a failed public query carries the owning function, graph revision, and logical operation into spans/logs.
+/// The failure is deliberate: a stale or unknown local node must produce a correlated diagnostic rather than look
+/// like an empty successful answer to a standalone service consumer.
+TEST(GlobalDfgTelemetry, FailedPointQueryEmitsCorrelatedIdentityAndDiagnostic) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope diagnostics;
+    telemetry::ContextScope operation_context{
+        telemetry::capture_context(OperationId{"global-dfg-query-failure-contract"})};
+    const auto input = function_input(
+        "telemetry_query_failure", "ram", 0x5f00U,
+        {one_operation_instruction("telemetry_query_failure", "ram", 0x5f00U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    const auto failed = service.resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{std::numeric_limits<GlobalDfgId>::max(), GlobalDfgPointPosition::before,
+                              (*graph)->graph_version},
+        GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    ASSERT_FALSE(failed);
+
+    const auto query_span = std::ranges::find(spans.spans(), "global_dfg.query.resolve_value_at",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(query_span, spans.spans().end());
+    EXPECT_EQ(query_span->outcome, "error");
+    const auto function_identity = std::ranges::find(query_span->attributes,
+                                                     "recode.global_dfg.function_identity",
+                                                     &telemetry::Field::key);
+    ASSERT_NE(function_identity, query_span->attributes.end());
+    EXPECT_TRUE(std::holds_alternative<std::string>(function_identity->value));
+    EXPECT_FALSE(std::get<std::string>(function_identity->value).empty());
+    const auto graph_revision = std::ranges::find(query_span->attributes, "recode.global_dfg.graph_version",
+                                                  &telemetry::Field::key);
+    ASSERT_NE(graph_revision, query_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(graph_revision->value));
+    EXPECT_EQ(std::get<std::int64_t>(graph_revision->value),
+              static_cast<std::int64_t>((*graph)->graph_version));
+    const auto operation_id = std::ranges::find(query_span->attributes, "recode.global_dfg.operation_id",
+                                                &telemetry::Field::key);
+    ASSERT_NE(operation_id, query_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(operation_id->value));
+    EXPECT_EQ(std::get<std::string>(operation_id->value), "global-dfg-query-failure-contract");
+
+    const auto query_log = std::ranges::find_if(diagnostics.logs(), [](const auto& record) {
+        return record.component == "global_dfg" &&
+               record.message == "Global DFG value query could not resolve its reference";
+    });
+    ASSERT_NE(query_log, diagnostics.logs().end());
+    const auto logged_operation = std::ranges::find(query_log->fields, "recode.global_dfg.operation_id",
+                                                    &telemetry::Field::key);
+    ASSERT_NE(logged_operation, query_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(logged_operation->value));
+    EXPECT_EQ(std::get<std::string>(logged_operation->value), "global-dfg-query-failure-contract");
 }
 
 /// Verifies unknown indirect targets stay conservative and late publication leaves canonical graph IDs unchanged.
@@ -3292,6 +4970,7 @@ TEST(GlobalDfgCallTargets, LateIndirectTargetUpdatePreservesLocalGraphIdentity) 
                                    operation(PcodeOpcode::return_op, std::nullopt,
                                              {storage("const", 0U)}),
                                    return_flow())});
+    telemetry::SpanCaptureScope spans;
     GlobalDataFlowService service;
     const auto caller_graph = service.build_function(caller);
     ASSERT_TRUE(caller_graph);
@@ -3305,6 +4984,15 @@ TEST(GlobalDfgCallTargets, LateIndirectTargetUpdatePreservesLocalGraphIdentity) 
                                                        (*caller_graph)->operations.back().id};
     const auto revision = service.update_call_targets(call->id, {callee.function.key}, false);
     ASSERT_TRUE(revision);
+    const auto update_span = std::ranges::find(spans.spans(), "global_dfg.service.update_call_targets",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(update_span, spans.spans().end());
+    const auto reverse_delta = std::ranges::find(update_span->attributes,
+                                                "recode.global_dfg.reverse_call_link_delta",
+                                                &telemetry::Field::key);
+    ASSERT_NE(reverse_delta, update_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(reverse_delta->value));
+    EXPECT_EQ(std::get<std::int64_t>(reverse_delta->value), 1);
     const auto after = service.get_local_graph(caller.function.key);
     ASSERT_TRUE(after);
     EXPECT_EQ(after->get(), caller_graph->get());
@@ -3314,9 +5002,9 @@ TEST(GlobalDfgCallTargets, LateIndirectTargetUpdatePreservesLocalGraphIdentity) 
     const auto contexts = service.find_contexts_of_access(callee.function.key,
                                                           (*callee_graph)->memory_accesses.front().id);
     ASSERT_TRUE(contexts);
-    ASSERT_EQ(contexts->size(), 1U);
-    EXPECT_EQ(contexts->front().call_chain.front(), call->id);
-    EXPECT_FALSE(contexts->front().object_binding_proven);
+    ASSERT_EQ(contexts->contexts.size(), 1U);
+    EXPECT_EQ(contexts->contexts.front().call_chain.front(), call->id);
+    EXPECT_FALSE(contexts->contexts.front().object_binding_proven);
 }
 
 } // namespace recode::services::global_dfg::tests

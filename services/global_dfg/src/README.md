@@ -9,14 +9,21 @@ The source modules implement a Low P-code-only function graph builder and a read
 - [global_dfg_service.cppm](global_dfg_service.cppm) publishes immutable local graphs, stores versioned call-target
   sets, maintains reverse caller indexes, and implements register, stack, memory, summary, slice, context, and
   discriminator queries. Stack queries can normalize real Low P-code SP-relative LOAD/STORE addresses, while
-  bounded input-summary walks treat closed call-cycle revisits as the no-consumer base state and preserve Unknown for
-  incomplete targets or exhausted budgets. This is not an SCC worklist. Global slices preserve storage/call/guard
-  context and return typed guarded dependency edges.
+  finite input-summary worklists treat closed call-cycle revisits as the no-consumer base state and preserve Unknown
+  for incomplete targets or exhausted budgets. Register-preservation summaries use a descending worklist over the
+  reachable call graph, with bounded cache entries keyed by transitive graph and target revisions; recursive cycles
+  converge unless a member writes the queried storage. Value-specific output and MemorySSA still use bounded
+  recursive queries. Global slices preserve storage/call/guard context and return typed dependency edges. Nested
+  context queries carry object bindings and supported tag predicates across caller edges without cloning local
+  graphs.
+- [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
+  for portable source snapshots and call-target overlays; it deliberately serializes canonical Low P-code inputs and
+  rebuilds derived graph IDs on load.
 - The public value/interface contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.
-- Dependencies are the core domain/contracts, runtime telemetry API, and the project standard module target. No direct
-  decompiler link, Ghidra native pointer, or external package is used.
+- Dependencies are the core domain/contracts, runtime telemetry API, project standard module target, and the existing
+  vcpkg `nlohmann-json` package. The service has no direct decompiler link or Ghidra native pointer dependency.
 - Focused tests and report generation are in [../tests/README.md](../tests/README.md).
 
 Both modules begin with an in-file purpose comment and keep their public and private declarations documented near the

@@ -1,15 +1,19 @@
 # Global DFG Tests
 
 This directory contains contract tests for sparse local graphs, CFG edge identity, SSA values, conservative effects,
-late target links, profile-driven partial-register composition, stack-boundary conservatism, memory candidates,
-telemetry, and report output.
+late target links, profile-driven partial-register composition, stack-boundary conservatism, byte-addressed memory
+fragments, contextual tag filtering, persistence, scale, telemetry, and report output.
 
 - [CMakeLists.txt](CMakeLists.txt) creates global_dfg_tests, links the service and GoogleTest, and supplies generated
   and checked-in report roots.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
-  Priority-10 regressions verify body-edit target-overlay invalidation, symbolic pointer/address separation, and
-  conservative memory results across a known callee `STORE`. Priority-8 regressions cover original entry-slice
-  tracing and May/Must transfer, SP-relative stack memory, call-effect barriers, and recursive input summaries.
+  Focused cases cover body-edit target-overlay invalidation, pointer chasing, caller/callee overlap fragments, input
+  May/Must transfer, SP-relative stack memory, call-effect barriers, recursive input and preservation-summary
+  convergence, nested and compound-negation tag compatibility, dominance/control dependence, and malformed
+  persistence rollback. Context cases retain Unknown for disjunctions and compound negations the tag matcher cannot
+  solve. The scale case builds more than one million combined operation/value nodes, then queries
+  across a separate 128-function/127-call chain; it writes nondeterministic timing/counter data to
+  `build/test-reports/global_dfg/MillionNodeIndexedQueries.performance.md`.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
@@ -22,9 +26,11 @@ telemetry, and report output.
   type metadata.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
-  Mermaid CFG/DFG views, inputs, call boundaries, guards, and selected resolution traces. Local DFG diagrams collapse
-  ordinary operation-output storage vertices into direct, destination-labeled edges while retaining explicit PHI and
-  register-composition vertices.
+  Mermaid CFG/DFG views, inputs, call boundaries, guards, and selected resolution traces. Typed contextual query
+  envelopes show call chains, accumulated caller predicates, local callee guards, definite incompatibility counts,
+  object-binding certainty, and graph/target revisions. Local DFG diagrams collapse ordinary operation-output
+  storage vertices into direct, destination-labeled edges while retaining explicit PHI and register-composition
+  vertices.
 - [reports/](reports/) stores deterministic Markdown goldens; generated copies are written below the build directory.
 - Parent build and module registration are in [../CMakeLists.txt](../CMakeLists.txt). Tests use the existing
   ReCode::Core, ReCode::RuntimeTelemetry, GoogleTest, and ReCode::GlobalDfg dependencies.

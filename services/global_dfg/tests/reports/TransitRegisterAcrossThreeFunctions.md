@@ -142,7 +142,7 @@ F0_V4 -->|input 0| F0_O3
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| transit_A@ram:36864/call:36865:0 | 0 | O2 | V3 | 0xa000 | virtual target/effect relation resolved at query time |
+| transit_A@ram:36864/g:3/call:36865:0 | 0 | O2 | V3 | 0xa000 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 
@@ -238,7 +238,7 @@ F1_V2 -->|input 0| F1_O2
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| transit_B@ram:40960/call:40960:0 | 0 | O1 | V1 | 0xb000 | virtual target/effect relation resolved at query time |
+| transit_B@ram:40960/g:2/call:40960:0 | 0 | O1 | V1 | 0xb000 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 

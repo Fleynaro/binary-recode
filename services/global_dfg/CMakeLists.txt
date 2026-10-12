@@ -1,3 +1,5 @@
+find_package(nlohmann_json CONFIG REQUIRED)
+
 add_library(recode_global_dfg STATIC)
 add_library(ReCode::GlobalDfg ALIAS recode_global_dfg)
 target_sources(recode_global_dfg
@@ -6,10 +8,12 @@ target_sources(recode_global_dfg
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/src
         FILES
             src/global_dfg_builder.cppm
+            src/global_dfg_snapshot_codec.cppm
             src/global_dfg_service.cppm
 )
 target_compile_features(recode_global_dfg PUBLIC cxx_std_23)
-target_link_libraries(recode_global_dfg PUBLIC ReCode::Core ReCode::RuntimeTelemetry ReCode::Std)
+target_link_libraries(recode_global_dfg PUBLIC ReCode::Core ReCode::RuntimeTelemetry ReCode::Std
+                                              nlohmann_json::nlohmann_json)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

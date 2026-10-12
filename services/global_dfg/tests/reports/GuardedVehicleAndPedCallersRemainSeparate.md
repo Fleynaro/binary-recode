@@ -1,6 +1,6 @@
 # Global DFG Integration Report: GuardedVehicleAndPedCallersRemainSeparate
 
-Two callers check different Entity.type values before invoking one common function; each local graph is reported without combining caller contexts.
+Two callers check different Entity.type values before invoking one common function; the report keeps the callee's local guard separate from both caller-specific contexts and marks predicate compatibility unknown because X has no local tag guard.
 
 ## Analysis boundary
 
@@ -29,7 +29,18 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 - entity_inspect is built and rendered as its own local graph, without an incoming caller context.
 - handle_vehicle has a local type == 1 guard on its direct call to entity_inspect.
 - handle_ped has a local type == 2 guard on its direct call to entity_inspect.
-- No cross-caller discriminator aggregation or class-family inference is run by this integration case.
+- The id LOAD has no callee-local discriminator guard, so predicate compatibility remains unknown even though both caller guards and object bindings are retained.
+- Context completeness, object binding, call-site provenance, and local-versus-caller guards come from the service result below.
+
+### Incoming contexts for entity_inspect's id LOAD
+
+Completeness: **complete**; reason: `none`; visited states: **9**; target snapshot: **3**; filtered incompatible contexts: **0**; recursive context edges widened: **0**.
+
+| Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
+|---:|---|---|---|---|---|---|---:|---:|
+| 1 | handle_ped@ram:77824/g:3/call:77829:0 | (true && unique:77848:4 == const:2:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
+| 2 | handle_vehicle@ram:73728/g:2/call:73733:0 | (true && unique:73752:4 == const:1:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
+
 
 ## Function entity_inspect
 
@@ -246,7 +257,7 @@ F1_B3 -->|e4 unconditional / in-slot 0| F1_B4
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B3 | 0 | taken | u_12018:4 == 0x1:4 | no |
-| e3 | B1 | 0 | B2 | 0 | fallthrough | !(u_12018:4 == 0x1:4) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_12018:4 == 0x1:4) | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -340,7 +351,7 @@ F1_V9 -->|input 0| F1_O7
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| handle_vehicle@ram:73728/call:73733:0 | 0 | O6 | V10 | 0x11000 | virtual target/effect relation resolved at query time |
+| handle_vehicle@ram:73728/g:2/call:73733:0 | 0 | O6 | V10 | 0x11000 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 
@@ -409,7 +420,7 @@ F2_B3 -->|e4 unconditional / in-slot 0| F2_B4
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B3 | 0 | taken | u_13018:4 == 0x2:4 | no |
-| e3 | B1 | 0 | B2 | 0 | fallthrough | !(u_13018:4 == 0x2:4) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_13018:4 == 0x2:4) | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -503,7 +514,7 @@ F2_V9 -->|input 0| F2_O7
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| handle_ped@ram:77824/call:77829:0 | 0 | O6 | V10 | 0x11000 | virtual target/effect relation resolved at query time |
+| handle_ped@ram:77824/g:3/call:77829:0 | 0 | O6 | V10 | 0x11000 | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 

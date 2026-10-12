@@ -1258,8 +1258,11 @@ struct SpanState {
 void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
     if (!span.capture_enabled || active_span_capture_state == nullptr)
         return;
+    // Standalone Global DFG query tests use the same bounded capture seam as decompiler tests to verify costs and
+    // completeness without retaining arbitrary provider attributes or payload-bearing fields.
     if (!(field.key.starts_with("recode.decompiler.") || field.key.starts_with("recode.function.") ||
-          field.key.starts_with("recode.result") || field.key.starts_with("recode.error.")))
+          field.key.starts_with("recode.global_dfg.") || field.key.starts_with("recode.result") ||
+          field.key.starts_with("recode.error.")))
         return;
     try {
         if (auto* value = std::get_if<std::string>(&field.value))
