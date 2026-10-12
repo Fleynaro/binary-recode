@@ -69,9 +69,9 @@ void __fastcall fastcall_A(void) {
 | ram:0xd001 | 0 | COPY | XMM1 | 0x40200000:4 |
 | ram:0xd002 | 0 | COPY | R8 | 0x33:8 |
 | ram:0xd003 | 0 | COPY | R9 | 0x44:8 |
-| ram:0xd004 | 0 | INT_ADD | u_80:8 | register:0x20:8, 0x20:8 |
+| ram:0xd004 | 0 | INT_ADD | u_80:8 | RSP, 0x20:8 |
 | ram:0xd005 | 0 | STORE | — | 0x1:8, u_80:8, 0x55:8 |
-| ram:0xd006 | 0 | INT_ADD | u_88:8 | register:0x20:8, 0x28:8 |
+| ram:0xd006 | 0 | INT_ADD | u_88:8 | RSP, 0x28:8 |
 | ram:0xd007 | 0 | STORE | — | 0x1:8, u_88:8, 0x66:8 |
 | ram:0xd008 | 0 | CALL | — | 0xe000:8 |
 | ram:0xd009 | 0 | RETURN | — | 0x0:8 |
@@ -108,7 +108,7 @@ F0_V7["V7 constant\n0x11:8\n0x11"]
 F0_V8["V8 constant\n0x40200000:4\n0x40200000"]
 F0_V9["V9 constant\n0x33:8\n0x33"]
 F0_V10["V10 constant\n0x44:8\n0x44"]
-F0_V11["V11 local entry\nregister:0x20:8"]
+F0_V11["V11 local entry\nRSP"]
 F0_V12["V12 constant\n0x20:8\n0x20"]
 F0_V13["V13 constant\n0x1:8\n0x1"]
 F0_V14["V14 constant\n0x55:8\n0x55"]
@@ -182,7 +182,7 @@ F0_V18 -->|input 0| F0_O10
 | V8 | constant | 0x40200000:4 | — | 0x40200000 |  | yes |
 | V9 | constant | 0x33:8 | — | 0x33 |  | yes |
 | V10 | constant | 0x44:8 | — | 0x44 |  | yes |
-| V11 | local entry | register:0x20:8 | — | — |  | yes |
+| V11 | local entry | RSP | — | — |  | yes |
 | V12 | constant | 0x20:8 | — | 0x20 |  | yes |
 | V13 | constant | 0x1:8 | — | 0x1 |  | yes |
 | V14 | constant | 0x55:8 | — | 0x55 |  | yes |
@@ -194,56 +194,28 @@ F0_V18 -->|input 0| F0_O10
 
 ### Actual local input reads
 
-| Storage | Operation | Input ordinal |
-|---|---:|---:|
-| register:0x20:8 | O5 | 0 |
-| register:0x20:8 | O6 | 1 |
-| register:0x20:8 | O7 | 0 |
-| register:0x20:8 | O8 | 1 |
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
 
-| Input storage | Local read certainty |
-|---|---|
-| register:0xa:1 | proven no |
-| register:0xb:1 | proven no |
-| register:0xc:1 | proven no |
-| register:0xd:1 | proven no |
-| register:0xe:1 | proven no |
-| register:0xf:1 | proven no |
-| register:0x108:1 | proven no |
-| XMM1 | proven no |
-| register:0x109:1 | proven no |
-| register:0x10a:1 | proven no |
-| register:0x10b:1 | proven no |
-| register:0x20:1 | must read |
-| register:0x20:8 | must read |
-| register:0x21:1 | must read |
-| register:0x22:1 | must read |
-| register:0x23:1 | must read |
-| register:0x24:1 | must read |
-| register:0x25:1 | must read |
-| register:0x26:1 | must read |
-| register:0x27:1 | must read |
-| register:0x40:1 | proven no |
-| R8 | proven no |
-| register:0x41:1 | proven no |
-| register:0x42:1 | proven no |
-| register:0x43:1 | proven no |
-| register:0x44:1 | proven no |
-| register:0x45:1 | proven no |
-| register:0x46:1 | proven no |
-| register:0x47:1 | proven no |
-| register:0x48:1 | proven no |
-| R9 | proven no |
-| register:0x49:1 | proven no |
-| register:0x4a:1 | proven no |
-| register:0x4b:1 | proven no |
-| register:0x4c:1 | proven no |
-| register:0x4d:1 | proven no |
-| register:0x4e:1 | proven no |
-| register:0x4f:1 | proven no |
-| register:0x8:1 | proven no |
-| RCX | proven no |
-| register:0x9:1 | proven no |
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| RSP (register offset 0x20, 8 bytes) | O5 INT_ADD input[0] | V11 | RSP (register offset 0x20, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O6 STORE input[1] | V5 | u_80:8 |
+| RSP (register offset 0x20, 8 bytes) | O7 INT_ADD input[0] | V11 | RSP (register offset 0x20, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O8 STORE input[1] | V6 | u_88:8 |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RCX (register offset 0x8, 8 bytes) | proven no | Exact range and 8 byte facts agree |
+| RSP (register offset 0x20, 8 bytes) | must read | Exact range and 8 byte facts agree |
+| R8 (register offset 0x40, 8 bytes) | proven no | Exact range and 8 byte facts agree |
+| R9 (register offset 0x48, 8 bytes) | proven no | Exact range and 8 byte facts agree |
+| XMM1 (register offset 0x108, 4 bytes) | proven no | Exact range and 4 byte facts agree |
 
 ### Call boundaries
 
@@ -283,10 +255,10 @@ float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
 | ram:0xe001 | 0 | FLOAT_ADD | u_38:4 | XMM1, 0x0:4 |
 | ram:0xe002 | 0 | INT2FLOAT | u_18:4 | R8 |
 | ram:0xe003 | 0 | INT2FLOAT | u_20:4 | R9 |
-| ram:0xe004 | 0 | INT_ADD | u_90:8 | register:0x20:8, 0x28:8 |
+| ram:0xe004 | 0 | INT_ADD | u_90:8 | RSP, 0x28:8 |
 | ram:0xe005 | 0 | LOAD | u_a0:8 | 0x1:8, u_90:8 |
 | ram:0xe006 | 0 | INT2FLOAT | u_28:4 | u_a0:8 |
-| ram:0xe007 | 0 | INT_ADD | u_98:8 | register:0x20:8, 0x30:8 |
+| ram:0xe007 | 0 | INT_ADD | u_98:8 | RSP, 0x30:8 |
 | ram:0xe008 | 0 | LOAD | u_a8:8 | 0x1:8, u_98:8 |
 | ram:0xe009 | 0 | INT2FLOAT | u_30:4 | u_a8:8 |
 | ram:0xe00a | 0 | FLOAT_ADD | u_40:4 | u_38:4, u_10:4 |
@@ -324,7 +296,7 @@ F1_V18["V18 local entry\nXMM1"]
 F1_V19["V19 constant\n0x0:4\n0x0"]
 F1_V20["V20 local entry\nR8"]
 F1_V21["V21 local entry\nR9"]
-F1_V22["V22 local entry\nregister:0x20:8"]
+F1_V22["V22 local entry\nRSP"]
 F1_V23["V23 constant\n0x28:8\n0x28"]
 F1_V24["V24 constant\n0x1:8\n0x1"]
 F1_V25["V25 constant\n0x30:8\n0x30"]
@@ -428,7 +400,7 @@ F1_V26 -->|input 0| F1_O17
 | V19 | constant | 0x0:4 | — | 0x0 |  | yes |
 | V20 | local entry | R8 | — | — |  | yes |
 | V21 | local entry | R9 | — | — |  | yes |
-| V22 | local entry | register:0x20:8 | — | — |  | yes |
+| V22 | local entry | RSP | — | — |  | yes |
 | V23 | constant | 0x28:8 | — | 0x28 |  | yes |
 | V24 | constant | 0x1:8 | — | 0x1 |  | yes |
 | V25 | constant | 0x30:8 | — | 0x30 |  | yes |
@@ -437,92 +409,60 @@ F1_V26 -->|input 0| F1_O17
 
 ### Actual local input reads
 
-| Storage | Operation | Input ordinal |
-|---|---:|---:|
-| RCX | O1 | 0 |
-| XMM1 | O2 | 0 |
-| R8 | O3 | 0 |
-| R9 | O4 | 0 |
-| register:0x20:8 | O5 | 0 |
-| register:0x20:8 | O6 | 1 |
-| register:0x20:8 | O7 | 0 |
-| register:0x20:8 | O8 | 0 |
-| register:0x20:8 | O9 | 1 |
-| register:0x20:8 | O10 | 0 |
-| XMM1 | O11 | 0 |
-| RCX | O11 | 1 |
-| XMM1 | O12 | 0 |
-| RCX | O12 | 0 |
-| R8 | O12 | 1 |
-| XMM1 | O13 | 0 |
-| R8 | O13 | 0 |
-| RCX | O13 | 0 |
-| R9 | O13 | 1 |
-| XMM1 | O14 | 0 |
-| R8 | O14 | 0 |
-| R9 | O14 | 0 |
-| RCX | O14 | 0 |
-| register:0x20:8 | O14 | 1 |
-| XMM1 | O15 | 0 |
-| register:0x20:8 | O15 | 0 |
-| R8 | O15 | 0 |
-| R9 | O15 | 0 |
-| RCX | O15 | 0 |
-| register:0x20:8 | O15 | 1 |
-| XMM1 | O16 | 0 |
-| register:0x20:8 | O16 | 0 |
-| R8 | O16 | 0 |
-| R9 | O16 | 0 |
-| RCX | O16 | 0 |
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
 
-| Input storage | Local read certainty |
-|---|---|
-| register:0xa:1 | must read |
-| register:0xb:1 | must read |
-| register:0xc:1 | must read |
-| register:0xd:1 | must read |
-| register:0xe:1 | must read |
-| register:0xf:1 | must read |
-| register:0x100:1 | proven no |
-| XMM0 | proven no |
-| register:0x101:1 | proven no |
-| register:0x102:1 | proven no |
-| register:0x103:1 | proven no |
-| register:0x108:1 | must read |
-| XMM1 | must read |
-| register:0x109:1 | must read |
-| register:0x10a:1 | must read |
-| register:0x10b:1 | must read |
-| register:0x20:1 | must read |
-| register:0x20:8 | must read |
-| register:0x21:1 | must read |
-| register:0x22:1 | must read |
-| register:0x23:1 | must read |
-| register:0x24:1 | must read |
-| register:0x25:1 | must read |
-| register:0x26:1 | must read |
-| register:0x27:1 | must read |
-| register:0x40:1 | must read |
-| R8 | must read |
-| register:0x41:1 | must read |
-| register:0x42:1 | must read |
-| register:0x43:1 | must read |
-| register:0x44:1 | must read |
-| register:0x45:1 | must read |
-| register:0x46:1 | must read |
-| register:0x47:1 | must read |
-| register:0x48:1 | must read |
-| R9 | must read |
-| register:0x49:1 | must read |
-| register:0x4a:1 | must read |
-| register:0x4b:1 | must read |
-| register:0x4c:1 | must read |
-| register:0x4d:1 | must read |
-| register:0x4e:1 | must read |
-| register:0x4f:1 | must read |
-| register:0x8:1 | must read |
-| RCX | must read |
-| register:0x9:1 | must read |
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| RCX (register offset 0x8, 8 bytes) | O1 INT2FLOAT input[0] | V17 | RCX (register offset 0x8, 8 bytes) |
+| XMM1 (register offset 0x108, 4 bytes) | O2 FLOAT_ADD input[0] | V18 | XMM1 (register offset 0x108, 4 bytes) |
+| R8 (register offset 0x40, 8 bytes) | O3 INT2FLOAT input[0] | V20 | R8 (register offset 0x40, 8 bytes) |
+| R9 (register offset 0x48, 8 bytes) | O4 INT2FLOAT input[0] | V21 | R9 (register offset 0x48, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O5 INT_ADD input[0] | V22 | RSP (register offset 0x20, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O6 LOAD input[1] | V5 | u_90:8 |
+| RSP (register offset 0x20, 8 bytes) | O7 INT2FLOAT input[0] | V6 | u_a0:8 |
+| RSP (register offset 0x20, 8 bytes) | O8 INT_ADD input[0] | V22 | RSP (register offset 0x20, 8 bytes) |
+| RSP (register offset 0x20, 8 bytes) | O9 LOAD input[1] | V8 | u_98:8 |
+| RSP (register offset 0x20, 8 bytes) | O10 INT2FLOAT input[0] | V9 | u_a8:8 |
+| XMM1 (register offset 0x108, 4 bytes) | O11 FLOAT_ADD input[0] | V2 | u_38:4 |
+| RCX (register offset 0x8, 8 bytes) | O11 FLOAT_ADD input[1] | V1 | u_10:4 |
+| XMM1 (register offset 0x108, 4 bytes) | O12 FLOAT_ADD input[0] | V11 | u_40:4 |
+| RCX (register offset 0x8, 8 bytes) | O12 FLOAT_ADD input[0] | V11 | u_40:4 |
+| R8 (register offset 0x40, 8 bytes) | O12 FLOAT_ADD input[1] | V3 | u_18:4 |
+| XMM1 (register offset 0x108, 4 bytes) | O13 FLOAT_ADD input[0] | V12 | u_48:4 |
+| R8 (register offset 0x40, 8 bytes) | O13 FLOAT_ADD input[0] | V12 | u_48:4 |
+| RCX (register offset 0x8, 8 bytes) | O13 FLOAT_ADD input[0] | V12 | u_48:4 |
+| R9 (register offset 0x48, 8 bytes) | O13 FLOAT_ADD input[1] | V4 | u_20:4 |
+| XMM1 (register offset 0x108, 4 bytes) | O14 FLOAT_ADD input[0] | V13 | u_50:4 |
+| R8 (register offset 0x40, 8 bytes) | O14 FLOAT_ADD input[0] | V13 | u_50:4 |
+| R9 (register offset 0x48, 8 bytes) | O14 FLOAT_ADD input[0] | V13 | u_50:4 |
+| RCX (register offset 0x8, 8 bytes) | O14 FLOAT_ADD input[0] | V13 | u_50:4 |
+| RSP (register offset 0x20, 8 bytes) | O14 FLOAT_ADD input[1] | V7 | u_28:4 |
+| XMM1 (register offset 0x108, 4 bytes) | O15 FLOAT_ADD input[0] | V14 | u_58:4 |
+| RSP (register offset 0x20, 8 bytes) | O15 FLOAT_ADD input[0] | V14 | u_58:4 |
+| R8 (register offset 0x40, 8 bytes) | O15 FLOAT_ADD input[0] | V14 | u_58:4 |
+| R9 (register offset 0x48, 8 bytes) | O15 FLOAT_ADD input[0] | V14 | u_58:4 |
+| RCX (register offset 0x8, 8 bytes) | O15 FLOAT_ADD input[0] | V14 | u_58:4 |
+| RSP (register offset 0x20, 8 bytes) | O15 FLOAT_ADD input[1] | V10 | u_30:4 |
+| XMM1 (register offset 0x108, 4 bytes) | O16 COPY input[0] | V15 | u_60:4 |
+| RSP (register offset 0x20, 8 bytes) | O16 COPY input[0] | V15 | u_60:4 |
+| R8 (register offset 0x40, 8 bytes) | O16 COPY input[0] | V15 | u_60:4 |
+| R9 (register offset 0x48, 8 bytes) | O16 COPY input[0] | V15 | u_60:4 |
+| RCX (register offset 0x8, 8 bytes) | O16 COPY input[0] | V15 | u_60:4 |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RCX (register offset 0x8, 8 bytes) | must read | Exact range and 8 byte facts agree |
+| RSP (register offset 0x20, 8 bytes) | must read | Exact range and 8 byte facts agree |
+| R8 (register offset 0x40, 8 bytes) | must read | Exact range and 8 byte facts agree |
+| R9 (register offset 0x48, 8 bytes) | must read | Exact range and 8 byte facts agree |
+| XMM0 (register offset 0x100, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| XMM1 (register offset 0x108, 4 bytes) | must read | Exact range and 4 byte facts agree |
 
 ### Call boundaries
 

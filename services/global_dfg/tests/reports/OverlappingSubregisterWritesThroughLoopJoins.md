@@ -309,103 +309,62 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 
 ### Actual local input reads
 
-| Storage | Operation | Input ordinal |
-|---|---:|---:|
-| initial_accumulator | O1 | 0 |
-| initial_count | O2 | 0 |
-| initial_count | O4 | 0 |
-| initial_count | O5 | 1 |
-| initial_accumulator | O6 | 0 |
-| initial_count | O7 | 0 |
-| initial_count | O8 | 0 |
-| initial_count | O9 | 1 |
-| wide_replacement | O10 | 0 |
-| narrow_replacement | O12 | 0 |
-| initial_accumulator | O13 | 0 |
-| narrow_replacement | O13 | 0 |
-| wide_replacement | O13 | 0 |
-| initial_accumulator | O14 | 0 |
-| narrow_replacement | O14 | 0 |
-| wide_replacement | O14 | 0 |
-| initial_accumulator | O14 | 1 |
-| narrow_replacement | O14 | 1 |
-| wide_replacement | O14 | 1 |
-| initial_count | O15 | 0 |
-| initial_accumulator | O17 | 0 |
-| narrow_replacement | O17 | 0 |
-| wide_replacement | O17 | 0 |
-| initial_accumulator | O18 | 0 |
-| narrow_replacement | O18 | 0 |
-| wide_replacement | O18 | 0 |
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
 
-| Input storage | Local read certainty |
-|---|---|
-| register:0x0:1 | proven no |
-| return_value | proven no |
-| register:0x80:1 | proven no |
-| accumulator | proven no |
-| register:0x81:1 | proven no |
-| accumulator bytes 1 through 2 | proven no |
-| register:0x82:1 | proven no |
-| accumulator bytes 2 through 5 | proven no |
-| register:0x83:1 | proven no |
-| register:0x84:1 | proven no |
-| register:0x85:1 | proven no |
-| register:0x86:1 | proven no |
-| register:0x87:1 | proven no |
-| register:0x88:1 | proven no |
-| count | proven no |
-| register:0x89:1 | proven no |
-| register:0x8a:1 | proven no |
-| register:0x8b:1 | proven no |
-| condition | proven no |
-| register:0x98:1 | proven no |
-| snapshot | proven no |
-| register:0x99:1 | proven no |
-| register:0x9a:1 | proven no |
-| register:0x9b:1 | proven no |
-| register:0x9c:1 | proven no |
-| register:0x9d:1 | proven no |
-| register:0x9e:1 | proven no |
-| register:0x9f:1 | proven no |
-| register:0xa0:1 | proven no |
-| mask | proven no |
-| register:0xa1:1 | proven no |
-| register:0xa2:1 | proven no |
-| register:0xa3:1 | proven no |
-| register:0xa4:1 | proven no |
-| register:0xa5:1 | proven no |
-| register:0xa6:1 | proven no |
-| register:0xa7:1 | proven no |
-| register:0x10:1 | must read |
-| initial_accumulator | must read |
-| register:0x11:1 | must read |
-| register:0x12:1 | must read |
-| register:0x13:1 | must read |
-| register:0x1:1 | proven no |
-| register:0x14:1 | must read |
-| register:0x15:1 | must read |
-| register:0x16:1 | must read |
-| register:0x17:1 | must read |
-| register:0x18:1 | must read |
-| narrow_replacement | must read |
-| register:0x19:1 | must read |
-| register:0x2:1 | proven no |
-| register:0x20:1 | must read |
-| wide_replacement | must read |
-| register:0x21:1 | must read |
-| register:0x22:1 | must read |
-| register:0x23:1 | must read |
-| register:0x3:1 | proven no |
-| register:0x28:1 | must read |
-| initial_count | must read |
-| register:0x29:1 | must read |
-| register:0x2a:1 | must read |
-| register:0x2b:1 | must read |
-| register:0x4:1 | proven no |
-| register:0x5:1 | proven no |
-| register:0x6:1 | proven no |
-| register:0x7:1 | proven no |
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| initial_accumulator (register offset 0x10, 8 bytes) | O1 COPY input[0] | V14 | initial_accumulator (register offset 0x10, 8 bytes) |
+| initial_count (register offset 0x28, 4 bytes) | O2 COPY input[0] | V15 | initial_count (register offset 0x28, 4 bytes) |
+| initial_count (register offset 0x28, 4 bytes) | O4 INT_EQUAL input[0] | V17 | count (register offset 0x88, 4 bytes) |
+| initial_count (register offset 0x28, 4 bytes) | O5 CBRANCH input[1] | V3 | condition (register offset 0x90, 1 byte) |
+| initial_accumulator (register offset 0x10, 8 bytes) | O6 COPY input[0] | V20 | accumulator (register offset 0x80, 8 bytes) |
+| initial_count (register offset 0x28, 4 bytes) | O7 INT_AND input[0] | V17 | count (register offset 0x88, 4 bytes) |
+| initial_count (register offset 0x28, 4 bytes) | O8 INT_NOTEQUAL input[0] | V5 | mask (register offset 0xa0, 8 bytes) |
+| initial_count (register offset 0x28, 4 bytes) | O9 CBRANCH input[1] | V6 | condition (register offset 0x90, 1 byte) |
+| wide_replacement (register offset 0x20, 4 bytes) | O10 COPY input[0] | V26 | wide_replacement (register offset 0x20, 4 bytes) |
+| narrow_replacement (register offset 0x18, 2 bytes) | O12 COPY input[0] | V33 | narrow_replacement (register offset 0x18, 2 bytes) |
+| initial_accumulator (register offset 0x10, 8 bytes) | O13 INT_RIGHT input[0] | V34 | accumulator (register offset 0x80, 8 bytes) |
+| narrow_replacement (register offset 0x18, 2 bytes) | O13 INT_RIGHT input[0] | V34 | accumulator (register offset 0x80, 8 bytes) |
+| wide_replacement (register offset 0x20, 4 bytes) | O13 INT_RIGHT input[0] | V34 | accumulator (register offset 0x80, 8 bytes) |
+| initial_accumulator (register offset 0x10, 8 bytes) | O14 INT_XOR input[0] | V9 | mask (register offset 0xa0, 8 bytes) |
+| narrow_replacement (register offset 0x18, 2 bytes) | O14 INT_XOR input[0] | V9 | mask (register offset 0xa0, 8 bytes) |
+| wide_replacement (register offset 0x20, 4 bytes) | O14 INT_XOR input[0] | V9 | mask (register offset 0xa0, 8 bytes) |
+| initial_accumulator (register offset 0x10, 8 bytes) | O14 INT_XOR input[1] | V37 | snapshot (register offset 0x98, 8 bytes) |
+| narrow_replacement (register offset 0x18, 2 bytes) | O14 INT_XOR input[1] | V37 | snapshot (register offset 0x98, 8 bytes) |
+| wide_replacement (register offset 0x20, 4 bytes) | O14 INT_XOR input[1] | V37 | snapshot (register offset 0x98, 8 bytes) |
+| initial_count (register offset 0x28, 4 bytes) | O15 INT_SUB input[0] | V38 | count (register offset 0x88, 4 bytes) |
+| initial_accumulator (register offset 0x10, 8 bytes) | O17 SUBPIECE input[0] | V20 | accumulator (register offset 0x80, 8 bytes) |
+| narrow_replacement (register offset 0x18, 2 bytes) | O17 SUBPIECE input[0] | V20 | accumulator (register offset 0x80, 8 bytes) |
+| wide_replacement (register offset 0x20, 4 bytes) | O17 SUBPIECE input[0] | V20 | accumulator (register offset 0x80, 8 bytes) |
+| initial_accumulator (register offset 0x10, 8 bytes) | O18 INT_ZEXT input[0] | V12 | u_20:5 |
+| narrow_replacement (register offset 0x18, 2 bytes) | O18 INT_ZEXT input[0] | V12 | u_20:5 |
+| wide_replacement (register offset 0x20, 4 bytes) | O18 INT_ZEXT input[0] | V12 | u_20:5 |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| return_value (register offset 0x0, 8 bytes) | proven no | Exact range and 8 byte facts agree |
+| initial_accumulator (register offset 0x10, 8 bytes) | must read | Exact range and 8 byte facts agree |
+| narrow_replacement (register offset 0x18, 2 bytes) | must read | Exact range and 2 byte facts agree |
+| wide_replacement (register offset 0x20, 4 bytes) | must read | Exact range and 4 byte facts agree |
+| initial_count (register offset 0x28, 4 bytes) | must read | Exact range and 4 byte facts agree |
+| accumulator slice at byte +0 (register offset 0x80, 1 byte) | proven no | Single byte-level fact |
+| accumulator (register offset 0x80, 8 bytes) | proven no | Exact tracked range |
+| accumulator bytes 1 through 2 slice at byte +0 (register offset 0x81, 1 byte) | proven no | Single byte-level fact |
+| accumulator bytes 1 through 2 (register offset 0x81, 2 bytes) | proven no | Exact tracked range |
+| accumulator bytes 1 through 2 slice at byte +1 (register offset 0x82, 1 byte) | proven no | Single byte-level fact |
+| accumulator bytes 2 through 5 (register offset 0x82, 4 bytes) | proven no | Exact tracked range |
+| accumulator bytes 2 through 5 slice at byte +1 (register offset 0x83, 3 bytes) | proven no | 3 adjacent byte-level facts |
+| accumulator slice at byte +6 (register offset 0x86, 2 bytes) | proven no | 2 adjacent byte-level facts |
+| count (register offset 0x88, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| condition (register offset 0x90, 1 byte) | proven no | Single byte-level fact |
+| snapshot (register offset 0x98, 8 bytes) | proven no | Exact range and 8 byte facts agree |
+| mask (register offset 0xa0, 8 bytes) | proven no | Exact range and 8 byte facts agree |
 
 ### Call boundaries
 

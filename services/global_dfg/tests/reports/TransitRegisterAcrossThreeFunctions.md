@@ -123,20 +123,20 @@ F0_V4 -->|input 0| F0_O3
 
 ### Actual local input reads
 
-| Storage | Operation | Input ordinal |
-|---|---:|---:|
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
 
-| Input storage | Local read certainty |
-|---|---|
-| register:0xa:1 | proven no |
-| register:0xb:1 | proven no |
-| register:0xc:1 | proven no |
-| register:0xd:1 | proven no |
-| register:0xe:1 | proven no |
-| register:0xf:1 | proven no |
-| register:0x8:1 | proven no |
-| RCX | proven no |
-| register:0x9:1 | proven no |
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RCX (register offset 0x8, 8 bytes) | proven no | Exact range and 8 byte facts agree |
 
 ### Call boundaries
 
@@ -228,11 +228,19 @@ F1_V2 -->|input 0| F1_O2
 
 ### Actual local input reads
 
-| Storage | Operation | Input ordinal |
-|---|---:|---:|
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
 
-| Input storage | Local read certainty |
-|---|---|
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
 
 ### Call boundaries
 
@@ -343,28 +351,24 @@ F2_V7 -->|input 0| F2_O4
 
 ### Actual local input reads
 
-| Storage | Operation | Input ordinal |
-|---|---:|---:|
-| RCX | O1 | 0 |
-| RCX | O2 | 1 |
-| RCX | O3 | 0 |
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
 
-| Input storage | Local read certainty |
-|---|---|
-| register:0x0:1 | proven no |
-| return_value | proven no |
-| register:0xa:1 | must read |
-| register:0xb:1 | must read |
-| register:0xc:1 | must read |
-| register:0xd:1 | must read |
-| register:0xe:1 | must read |
-| register:0xf:1 | must read |
-| register:0x1:1 | proven no |
-| register:0x2:1 | proven no |
-| register:0x3:1 | proven no |
-| register:0x8:1 | must read |
-| RCX | must read |
-| register:0x9:1 | must read |
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| RCX (register offset 0x8, 8 bytes) | O1 INT_ADD input[0] | V4 | RCX (register offset 0x8, 8 bytes) |
+| RCX (register offset 0x8, 8 bytes) | O2 LOAD input[1] | V1 | u_20:8 |
+| RCX (register offset 0x8, 8 bytes) | O3 COPY input[0] | V2 | u_28:4 |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| return_value (register offset 0x0, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| RCX (register offset 0x8, 8 bytes) | must read | Exact range and 8 byte facts agree |
 
 ### Call boundaries
 

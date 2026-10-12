@@ -716,12 +716,13 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         EXPECT_EQ(write->low_pcode.inputs.front().offset, expected_constant);
     }
 
+    // This fixture explicitly selects register:0x20:8 as its stack pointer, so the report can safely name it RSP.
     report::verify_function_report(
         "MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument",
         "A calls B with six Microsoft x64 fastcall arguments: positions zero through three use registers, argument two is a 32-bit float, and positions four and five use raw SP-relative STORE/LOAD operations.",
         {{caller_input, *caller_graph,
-          {{"register:0x8:8", "RCX"}, {"register:0x108:4", "XMM1"}, {"register:0x40:8", "R8"},
-           {"register:0x48:8", "R9"}},
+          {{"register:0x8:8", "RCX"}, {"register:0x20:8", "RSP"}, {"register:0x108:4", "XMM1"},
+           {"register:0x40:8", "R8"}, {"register:0x48:8", "R9"}},
           R"c(float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
                                 uint64_t fourth, uint64_t fifth, uint64_t sixth);
 
@@ -744,8 +745,8 @@ void __fastcall fastcall_A(void) {
     return;
 })c"},
          {callee_input, *callee_graph,
-          {{"register:0x8:8", "RCX"}, {"register:0x40:8", "R8"}, {"register:0x48:8", "R9"},
-           {"register:0x100:4", "XMM0"}, {"register:0x108:4", "XMM1"}},
+          {{"register:0x8:8", "RCX"}, {"register:0x20:8", "RSP"}, {"register:0x40:8", "R8"},
+           {"register:0x48:8", "R9"}, {"register:0x100:4", "XMM0"}, {"register:0x108:4", "XMM1"}},
           R"c(float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
                                 uint64_t fourth, uint64_t fifth, uint64_t sixth) {
     // The second position arrives as a 32-bit float in XMM1; integer positions are converted only to show their flow.

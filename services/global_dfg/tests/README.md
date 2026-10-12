@@ -26,8 +26,11 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   type metadata.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
-  Mermaid CFG/DFG views, inputs, call boundaries, guards, and selected resolution traces. Typed contextual query
-  envelopes show call chains, accumulated caller predicates, local callee guards, definite incompatibility counts,
+  Mermaid CFG/DFG views, call boundaries, guards, and selected resolution traces. Its input-read table links
+  entry-origin byte slices to the consuming operation, SSA value, and raw Low P-code operand; its certainty table
+  shows fixture aliases with exact byte coordinates and groups adjacent byte facts only when their proof states agree.
+  Typed contextual query envelopes show call chains, accumulated caller predicates, local callee guards, definite
+  incompatibility counts,
   object-binding certainty, and graph/target revisions. Local DFG diagrams collapse ordinary operation-output
   storage vertices into direct, destination-labeled edges while retaining explicit PHI and register-composition
   vertices.

@@ -1,6 +1,8 @@
 // Module purpose: This module renders complete, deterministic Markdown evidence for Global DFG integration tests.
 // It presents raw Low P-code beside stable local DFG/CFG records, per-edge PHIs, local entry facts, call boundaries,
 // memory effects, guards, and query observations so graph behavior can be reviewed without relying on printer text.
+// Its read tables retain byte-accurate provenance while translating provider-relative register offsets into readable
+// fixture aliases where possible, making partial-register behavior auditable without guessing an ABI register map.
 module;
 
 #include <gtest/gtest.h>
@@ -99,6 +101,83 @@ struct GlobalDfgContextReportObservation final {
     if (space_name == "unique")
         return "u_" + offset + ":" + width;
     return identity;
+}
+
+/// Parses a fixture alias key into its register-space byte offset and width.
+/// @param identity Alias key using the stable `register:0x<offset>:<byte-width>` report spelling.
+/// @return Offset and byte width when the entire key is well formed; otherwise no range.
+[[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint32_t>> register_alias_range(
+    std::string_view identity) {
+    constexpr std::string_view prefix = "register:0x";
+    if (!identity.starts_with(prefix))
+        return std::nullopt;
+    const auto width_separator = identity.find(':', prefix.size());
+    if (width_separator == std::string_view::npos || width_separator + 1U == identity.size())
+        return std::nullopt;
+    const auto offset_text = identity.substr(prefix.size(), width_separator - prefix.size());
+    const auto width_text = identity.substr(width_separator + 1U);
+    std::uint64_t offset = 0U;
+    std::uint32_t width = 0U;
+    const auto [offset_end, offset_error] =
+        std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset, 16);
+    const auto [width_end, width_error] =
+        std::from_chars(width_text.data(), width_text.data() + width_text.size(), width, 10);
+    if (offset_error != std::errc{} || offset_end != offset_text.data() + offset_text.size() ||
+        width_error != std::errc{} || width_end != width_text.data() + width_text.size() || width == 0U)
+        return std::nullopt;
+    return std::pair{offset, width};
+}
+
+/// Describes a register range with its exact provider coordinate and any enclosing fixture alias.
+/// @param storage Register byte slice to identify in an integration report.
+/// @param register_names Fixture-declared aliases; these names are labels, not a service-inferred ABI map.
+/// @return A readable alias-relative byte slice or an explicit unnamed register coordinate and width.
+[[nodiscard]] std::string register_slice_text(
+    const recode::core::StorageLocation& storage,
+    const std::map<std::string, std::string>& register_names) {
+    const auto width_text = std::to_string(storage.size) + (storage.size == 1U ? " byte" : " bytes");
+    const auto location = "register offset 0x" + std::format("{:x}", storage.offset) + ", " + width_text;
+    if (storage.size == 0U || storage.offset > std::numeric_limits<std::uint64_t>::max() - storage.size)
+        return "unnamed register slice (" + location + ")";
+
+    std::string_view enclosing_alias;
+    std::uint64_t enclosing_offset = 0U;
+    std::uint32_t enclosing_width = std::numeric_limits<std::uint32_t>::max();
+    for (const auto& [identity, alias] : register_names) {
+        const auto range = register_alias_range(identity);
+        if (!range)
+            continue;
+        const auto [alias_offset, alias_width] = *range;
+        if (alias_offset > std::numeric_limits<std::uint64_t>::max() - alias_width ||
+            storage.offset < alias_offset || storage.offset + storage.size > alias_offset + alias_width)
+            continue;
+        // Prefer the narrowest declared range so an alias for a subregister wins over a broader containing alias.
+        if (alias_width < enclosing_width) {
+            enclosing_alias = alias;
+            enclosing_offset = alias_offset;
+            enclosing_width = alias_width;
+        }
+    }
+
+    if (enclosing_alias.empty())
+        return "unnamed register slice (" + location + ")";
+    if (storage.offset == enclosing_offset && storage.size == enclosing_width)
+        return std::string{enclosing_alias} + " (" + location + ")";
+    // Keep the provider byte displacement visible without guessing architecture-specific names such as AL or AH.
+    return std::string{enclosing_alias} + " slice at byte +" +
+           std::to_string(storage.offset - enclosing_offset) + " (" + location + ")";
+}
+
+/// Formats a storage slice for read-evidence tables without hiding register widths or provider coordinates.
+/// @param storage Machine storage or literal/temporary varnode listed by a read or summary fact.
+/// @param register_names Fixture aliases available for this function's exact or enclosing register ranges.
+/// @return Detailed register identification, or the existing readable spelling for other storage spaces.
+[[nodiscard]] std::string read_storage_text(
+    const recode::core::StorageLocation& storage,
+    const std::map<std::string, std::string>& register_names) {
+    if (storage.space.name() == "register")
+        return register_slice_text(storage, register_names);
+    return storage_text(storage, register_names);
 }
 
 /// Normalizes constant and unique storage tokens embedded in service-generated predicate text.
@@ -251,6 +330,109 @@ struct GlobalDfgContextReportObservation final {
             return "unknown";
     }
     return "unknown";
+}
+
+/// Writes compact, numerically ordered local-entry read facts while retaining exact-range distinctions.
+/// @param output Markdown stream receiving the per-function read-certainty table.
+/// @param graph Function-local graph with exact-range and byte-slice summaries.
+/// @param register_names Fixture aliases used to make register coordinates understandable.
+/// @return No value; adjacent byte facts are grouped only when every byte has the same proof state.
+void write_input_summary_table(
+    std::ostream& output, const recode::core::contracts::GlobalDfgLocalGraph& graph,
+    const std::map<std::string, std::string>& register_names) {
+    using recode::core::contracts::GlobalDfgInputSummary;
+    using recode::core::contracts::GlobalDfgProofState;
+    std::vector<GlobalDfgInputSummary> byte_summaries;
+    std::vector<std::pair<GlobalDfgInputSummary, std::string>> display_rows;
+    for (const auto& summary : graph.input_summaries) {
+        if (summary.storage.size == 1U) {
+            byte_summaries.push_back(summary);
+            continue;
+        }
+        // Wider facts remain visible because a whole-range query can have a different certainty than its bytes.
+        display_rows.emplace_back(summary, "Exact tracked range");
+    }
+    const auto storage_order = [](const GlobalDfgInputSummary& left, const GlobalDfgInputSummary& right) {
+        const auto left_space = left.storage.space.name();
+        const auto right_space = right.storage.space.name();
+        if (left_space != right_space)
+            return left_space < right_space;
+        if (left.storage.offset != right.storage.offset)
+            return left.storage.offset < right.storage.offset;
+        if (left.storage.size != right.storage.size)
+            return left.storage.size < right.storage.size;
+        return static_cast<std::uint8_t>(left.state) < static_cast<std::uint8_t>(right.state);
+    };
+    std::ranges::sort(byte_summaries, storage_order);
+    const auto starts_alias_boundary = [&](const recode::core::StorageLocation& candidate) {
+        if (candidate.space.name() != "register")
+            return false;
+        for (const auto& [identity, alias] : register_names) {
+            static_cast<void>(alias);
+            const auto range = register_alias_range(identity);
+            if (!range)
+                continue;
+            const auto [alias_offset, alias_width] = *range;
+            if (alias_offset > std::numeric_limits<std::uint64_t>::max() - alias_width)
+                continue;
+            // Keep adjacent architectural aliases such as R8 and R9 separate even when their proof states match.
+            if (candidate.offset == alias_offset || candidate.offset == alias_offset + alias_width)
+                return true;
+        }
+        return false;
+    };
+
+    // Coalesce only adjacent one-byte facts with equal states; the alias-boundary check preserves recognizable names.
+    for (std::size_t first = 0U; first < byte_summaries.size();) {
+        auto merged = byte_summaries[first];
+        std::size_t next = first + 1U;
+        std::uint32_t byte_count = 1U;
+        while (next < byte_summaries.size()) {
+            const auto& candidate = byte_summaries[next];
+            const bool same_space = candidate.storage.space == merged.storage.space;
+            const bool same_state = candidate.state == merged.state;
+            const bool adjacent = merged.storage.offset <= std::numeric_limits<std::uint64_t>::max() - byte_count &&
+                                  candidate.storage.offset == merged.storage.offset + byte_count;
+            if (!same_space || !same_state || !adjacent || starts_alias_boundary(candidate.storage) ||
+                candidate.storage.size != 1U ||
+                byte_count == std::numeric_limits<std::uint32_t>::max())
+                break;
+            ++byte_count;
+            ++next;
+        }
+        merged.storage.size = byte_count;
+
+        auto exact_range = std::ranges::find_if(display_rows, [&](const auto& row) {
+            return row.first.storage == merged.storage;
+        });
+        if (exact_range != display_rows.end() && exact_range->first.state == merged.state) {
+            // Avoid duplicate rows only when both the full range and every constituent byte say the same thing.
+            exact_range->second = "Exact range and " + std::to_string(byte_count) +
+                                  (byte_count == 1U ? " byte fact agree" : " byte facts agree");
+        } else {
+            // A same-sized row with a different state is useful evidence of precision loss, so keep both results.
+            const auto count_text = std::to_string(byte_count);
+            std::string evidence = byte_count == 1U ? "Single byte-level fact" : count_text + " adjacent byte-level facts";
+            if (exact_range != display_rows.end())
+                evidence += "; every byte is " + std::string{proof_state_text(merged.state)};
+            display_rows.emplace_back(merged, std::move(evidence));
+        }
+        first = next;
+    }
+
+    std::ranges::sort(display_rows, [&](const auto& left, const auto& right) {
+        if (storage_order(left.first, right.first))
+            return true;
+        if (storage_order(right.first, left.first))
+            return false;
+        return left.second < right.second;
+    });
+    output << "### Local entry-read certainty by storage range\n\n";
+    output << "| Entry storage range | Local entry-read certainty | Evidence granularity |\n"
+              "|---|---|---|\n";
+    for (const auto& [summary, evidence] : display_rows)
+        output << "| " << markdown_cell(read_storage_text(summary.storage, register_names)) << " | "
+               << proof_state_text(summary.state) << " | " << markdown_cell(evidence) << " |\n";
 }
 
 /// Writes one complete function section with input facts, graph tables, and Mermaid DFG/CFG views.
@@ -491,15 +673,44 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     }
     output << "</details>\n";
     output << "\n### Actual local input reads\n\n";
-    output << "| Storage | Operation | Input ordinal |\n|---|---:|---:|\n";
-    for (const auto& read : graph.local_input_reads)
-        output << "| " << markdown_cell(storage_text(read.storage, register_names)) << " | O" << read.operation
-               << " | "
-               << read.input_ordinal << " |\n";
-    output << "\n| Input storage | Local read certainty |\n|---|---|\n";
-    for (const auto& summary : graph.input_summaries)
-        output << "| " << markdown_cell(storage_text(summary.storage, register_names)) << " | "
-               << proof_state_text(summary.state) << " |\n";
+    output << "Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` "
+              "means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those "
+              "parts. Names come only from aliases declared by this integration fixture. An `unnamed register "
+              "slice` therefore has a real storage offset and width, but the fixture supplies no portable register "
+              "name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical "
+              "register.\n\n";
+    output << "Each row traces original function-entry bytes to a real Low P-code operand use after following local "
+              "SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand "
+              "columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY "
+              "or PHI, that varnode can differ from the entry-origin slice.\n\n";
+    output << "| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |\n"
+              "|---|---|---:|---|\n";
+    for (const auto& read : graph.local_input_reads) {
+        const auto operation = std::ranges::find(graph.operations, read.operation, &GlobalDfgOperation::id);
+        std::string consumer = "O" + std::to_string(read.operation) + " (operation unavailable)";
+        std::string ssa_operand = "unavailable";
+        std::string raw_operand = "unavailable";
+        if (operation != graph.operations.end()) {
+            consumer = "O" + std::to_string(operation->id) + " " +
+                       std::string{recode::core::pcode_opcode_name(operation->low_pcode.opcode)} + " input[" +
+                       std::to_string(read.input_ordinal) + "]";
+            if (read.input_ordinal < operation->inputs.size())
+                ssa_operand = value_id_text(operation->inputs[read.input_ordinal]);
+            if (read.input_ordinal < operation->low_pcode.inputs.size())
+                raw_operand = read_storage_text(operation->low_pcode.inputs[read.input_ordinal], register_names);
+        }
+        output << "| " << markdown_cell(read_storage_text(read.storage, register_names)) << " | "
+               << markdown_cell(consumer) << " | " << ssa_operand << " | " << markdown_cell(raw_operand) << " |\n";
+    }
+    output << "\nLocal entry-read certainty asks whether the original value in each tracked function-entry storage range "
+              "is consumed within this function before it is overwritten. `must read` means modeled exits require "
+              "consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists "
+              "but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; "
+              "`unknown` means missing CFG or call-effect facts prevent a sound answer. These "
+              "are local facts and do not describe a later callee's use. Byte-level facts are grouped only when "
+              "adjacent bytes have identical certainty; an exact wider-range result remains separate when its "
+              "certainty differs from the constituent bytes.\n\n";
+    write_input_summary_table(output, graph, register_names);
     output << "\n### Call boundaries\n\n";
     output << "| Call site | Kind | Operation | Target value | Direct target | Effect contract |\n"
               "|---|---|---:|---:|---|---|\n";
@@ -687,6 +898,31 @@ export void verify_function_report(std::string test_name, std::string descriptio
         return function.graph != nullptr && !function.c_source.empty();
     }));
     const auto generated = generate_report(test_name, description, functions, observations, context_observations);
+    // Read tables are a public test artifact: protect their explanations and the link from provenance back to a
+    // concrete Low P-code operand so a report cannot regress to opaque storage IDs without failing its owner test.
+    EXPECT_NE(generated.find("Entry-origin storage read"), std::string::npos);
+    EXPECT_NE(generated.find("Raw Low P-code operand"), std::string::npos);
+    EXPECT_NE(generated.find("Local entry-read certainty by storage range"), std::string::npos);
+    EXPECT_NE(generated.find("provider-relative byte offsets"), std::string::npos);
+    for (const auto& function : functions) {
+        for (const auto& read : function.graph->local_input_reads) {
+            const auto operation = std::ranges::find(function.graph->operations, read.operation,
+                                                     &recode::core::contracts::GlobalDfgOperation::id);
+            ASSERT_NE(operation, function.graph->operations.end())
+                << "An actual input-read row must resolve to its consuming operation.";
+            ASSERT_LT(read.input_ordinal, operation->inputs.size())
+                << "An actual input-read row must resolve to an SSA operand value.";
+            ASSERT_LT(read.input_ordinal, operation->low_pcode.inputs.size())
+                << "An actual input-read row must resolve to its raw Low P-code operand.";
+        }
+        // Exact aliases in these fixtures must appear with their coordinates and widths, not as unexplained names.
+        for (const auto& [identity, alias] : function.register_names) {
+            if (!identity.starts_with("register:"))
+                continue;
+            EXPECT_NE(generated.find(alias + " (register offset "), std::string::npos)
+                << "Read evidence must keep the byte range visible for fixture alias " << alias;
+        }
+    }
     // Intermediate results must be edges, while unconsumed function outputs must remain terminal value vertices.
     using recode::core::contracts::GlobalDfgValueKind;
     for (std::size_t function_index = 0; function_index < functions.size(); ++function_index) {

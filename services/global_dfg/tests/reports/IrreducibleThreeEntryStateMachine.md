@@ -431,82 +431,58 @@ F0_V38 -->|phi e17 slot 2| F0_V42
 
 ### Actual local input reads
 
-| Storage | Operation | Input ordinal |
-|---|---:|---:|
-| seed | O1 | 0 |
-| left_input | O2 | 0 |
-| selector_input | O3 | 0 |
-| selector_input | O4 | 0 |
-| selector_input | O5 | 1 |
-| selector_input | O6 | 0 |
-| selector_input | O7 | 1 |
-| left_input | O9 | 0 |
-| left_input | O10 | 1 |
-| left_input | O11 | 0 |
-| seed | O12 | 0 |
-| seed | O13 | 0 |
-| seed | O14 | 0 |
-| seed | O15 | 1 |
-| left_input | O17 | 0 |
-| left_input | O18 | 1 |
-| left_input | O19 | 0 |
-| seed | O20 | 0 |
-| seed | O21 | 0 |
-| seed | O22 | 0 |
-| seed | O23 | 1 |
-| left_input | O25 | 0 |
-| left_input | O26 | 1 |
-| left_input | O27 | 0 |
-| seed | O28 | 0 |
-| seed | O29 | 0 |
-| seed | O30 | 0 |
-| seed | O31 | 0 |
-| seed | O32 | 1 |
-| seed | O34 | 0 |
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
 
-| Input storage | Local read certainty |
-|---|---|
-| register:0x0:1 | proven no |
-| return_value | proven no |
-| register:0x80:1 | proven no |
-| state | proven no |
-| register:0x81:1 | proven no |
-| register:0x82:1 | proven no |
-| register:0x83:1 | proven no |
-| register:0x88:1 | proven no |
-| left | proven no |
-| register:0x89:1 | proven no |
-| register:0x8a:1 | proven no |
-| register:0x8b:1 | proven no |
-| register:0x90:1 | proven no |
-| start | proven no |
-| register:0x91:1 | proven no |
-| register:0x92:1 | proven no |
-| register:0x93:1 | proven no |
-| register:0x98:1 | proven no |
-| bit | proven no |
-| register:0x99:1 | proven no |
-| register:0x9a:1 | proven no |
-| register:0x9b:1 | proven no |
-| condition | proven no |
-| register:0x10:1 | must read |
-| seed | must read |
-| register:0x11:1 | must read |
-| register:0x12:1 | must read |
-| register:0x13:1 | must read |
-| register:0x1:1 | proven no |
-| register:0x18:1 | must read |
-| left_input | must read |
-| register:0x19:1 | must read |
-| register:0x1a:1 | must read |
-| register:0x1b:1 | must read |
-| register:0x2:1 | proven no |
-| register:0x20:1 | must read |
-| selector_input | must read |
-| register:0x21:1 | must read |
-| register:0x22:1 | must read |
-| register:0x23:1 | must read |
-| register:0x3:1 | proven no |
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| seed (register offset 0x10, 4 bytes) | O1 COPY input[0] | V23 | seed (register offset 0x10, 4 bytes) |
+| left_input (register offset 0x18, 4 bytes) | O2 COPY input[0] | V24 | left_input (register offset 0x18, 4 bytes) |
+| selector_input (register offset 0x20, 4 bytes) | O3 INT_AND input[0] | V25 | selector_input (register offset 0x20, 4 bytes) |
+| selector_input (register offset 0x20, 4 bytes) | O4 INT_EQUAL input[0] | V3 | start (register offset 0x90, 4 bytes) |
+| selector_input (register offset 0x20, 4 bytes) | O5 CBRANCH input[1] | V4 | condition (register offset 0xa0, 1 byte) |
+| selector_input (register offset 0x20, 4 bytes) | O6 INT_EQUAL input[0] | V3 | start (register offset 0x90, 4 bytes) |
+| selector_input (register offset 0x20, 4 bytes) | O7 CBRANCH input[1] | V5 | condition (register offset 0xa0, 1 byte) |
+| left_input (register offset 0x18, 4 bytes) | O9 INT_EQUAL input[0] | V32 | left (register offset 0x88, 4 bytes) |
+| left_input (register offset 0x18, 4 bytes) | O10 CBRANCH input[1] | V6 | condition (register offset 0xa0, 1 byte) |
+| left_input (register offset 0x18, 4 bytes) | O11 INT_SUB input[0] | V32 | left (register offset 0x88, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O12 INT_XOR input[0] | V34 | state (register offset 0x80, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O13 INT_AND input[0] | V8 | state (register offset 0x80, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O14 INT_NOTEQUAL input[0] | V9 | bit (register offset 0x98, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O15 CBRANCH input[1] | V10 | condition (register offset 0xa0, 1 byte) |
+| left_input (register offset 0x18, 4 bytes) | O17 INT_EQUAL input[0] | V35 | left (register offset 0x88, 4 bytes) |
+| left_input (register offset 0x18, 4 bytes) | O18 CBRANCH input[1] | V11 | condition (register offset 0xa0, 1 byte) |
+| left_input (register offset 0x18, 4 bytes) | O19 INT_SUB input[0] | V35 | left (register offset 0x88, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O20 INT_ADD input[0] | V36 | state (register offset 0x80, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O21 INT_AND input[0] | V13 | state (register offset 0x80, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O22 INT_EQUAL input[0] | V14 | bit (register offset 0x98, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O23 CBRANCH input[1] | V15 | condition (register offset 0xa0, 1 byte) |
+| left_input (register offset 0x18, 4 bytes) | O25 INT_EQUAL input[0] | V37 | left (register offset 0x88, 4 bytes) |
+| left_input (register offset 0x18, 4 bytes) | O26 CBRANCH input[1] | V16 | condition (register offset 0xa0, 1 byte) |
+| left_input (register offset 0x18, 4 bytes) | O27 INT_SUB input[0] | V37 | left (register offset 0x88, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O28 INT_MULT input[0] | V38 | state (register offset 0x80, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O29 INT_ADD input[0] | V18 | state (register offset 0x80, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O30 INT_AND input[0] | V19 | state (register offset 0x80, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O31 INT_NOTEQUAL input[0] | V20 | bit (register offset 0x98, 4 bytes) |
+| seed (register offset 0x10, 4 bytes) | O32 CBRANCH input[1] | V21 | condition (register offset 0xa0, 1 byte) |
+| seed (register offset 0x10, 4 bytes) | O34 COPY input[0] | V42 | state (register offset 0x80, 4 bytes) |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| return_value (register offset 0x0, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| seed (register offset 0x10, 4 bytes) | must read | Exact range and 4 byte facts agree |
+| left_input (register offset 0x18, 4 bytes) | must read | Exact range and 4 byte facts agree |
+| selector_input (register offset 0x20, 4 bytes) | must read | Exact range and 4 byte facts agree |
+| state (register offset 0x80, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| left (register offset 0x88, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| start (register offset 0x90, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| bit (register offset 0x98, 4 bytes) | proven no | Exact range and 4 byte facts agree |
+| condition (register offset 0xa0, 1 byte) | proven no | Single byte-level fact |
 
 ### Call boundaries
 
