@@ -1,6 +1,7 @@
-// Module purpose: This module exercises the Global DFG service on demanding hand-authored Low P-code bodies and a
-// three-function call chain. The fixtures adapt control-flow and partial-register shapes from the decompiler's
-// integration suite while keeping graph construction independent of decompiler state and recovered types.
+// Module purpose: This module exercises the Global DFG service on demanding hand-authored Low P-code bodies,
+// including edge-indexed joins, partial-register writes, and interprocedural register/stack argument flow. The
+// fixtures adapt selected shapes from the decompiler integration suite while keeping graph construction independent
+// of decompiler state and recovered types.
 module;
 
 #include <gtest/gtest.h>
@@ -504,6 +505,230 @@ uint32_t transit_C(void) {
          "B's effective MayReadInput(RCX) is may because C consumes the transit value.",
          "Backward slicing from C's local RCX entry crosses both call boundaries and reaches function transit_A.",
          "The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store."});
+}
+
+/// Verifies a two-arm diamond joins distinct definitions through a PHI indexed by both incoming CFG edges.
+/// The report keeps the edge slots visible so the merge can be checked against the true and false predecessor paths.
+TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {
+    constexpr std::uint64_t entry = 0xc000U;
+    const auto selector = storage("register", 0x08U, 8U);
+    const auto condition = storage("unique", 0x10U, 1U);
+    const auto merged = storage("unique", 0x20U, 8U);
+    const auto return_value = storage("register", 0U, 8U);
+
+    LowPcodeFixture fixture{"diamond_phi", entry};
+    fixture.emit(operation(PcodeOpcode::int_equal, condition, {selector, storage("const", 0U, 8U)}));
+    fixture.cbranch("then_arm", condition);
+    fixture.emit(operation(PcodeOpcode::copy, merged, {storage("const", 0x22U, 8U)}));
+    fixture.branch("join");
+    fixture.label("then_arm");
+    fixture.emit(operation(PcodeOpcode::copy, merged, {storage("const", 0x11U, 8U)}));
+    fixture.label("join");
+    fixture.emit(operation(PcodeOpcode::copy, return_value, {merged}));
+    fixture.return_from_function();
+    const auto input = fixture.finish();
+
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built);
+    const auto& graph = **built;
+    const auto phi = std::ranges::find_if(graph.values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::phi && value.storage == merged;
+    });
+    ASSERT_NE(phi, graph.values.end());
+    ASSERT_EQ(phi->inputs.size(), 2U);
+    ASSERT_EQ(phi->phi_incoming_edges.size(), 2U);
+
+    const auto join_use = std::ranges::find_if(graph.operations, [&](const auto& operation) {
+        return std::ranges::find(operation.inputs, phi->id) != operation.inputs.end();
+    });
+    ASSERT_NE(join_use, graph.operations.end());
+    std::set<GlobalDfgId> incoming_predecessors;
+    std::set<std::uint64_t> incoming_constants;
+    for (std::size_t slot = 0; slot < phi->inputs.size(); ++slot) {
+        const auto edge = std::ranges::find(graph.cfg_edges, phi->phi_incoming_edges[slot], &GlobalDfgCfgEdge::id);
+        ASSERT_NE(edge, graph.cfg_edges.end());
+        ASSERT_EQ(edge->destination, join_use->parent_block);
+        incoming_predecessors.insert(edge->source);
+
+        const auto source = std::ranges::find(graph.values, phi->inputs[slot], &GlobalDfgValue::id);
+        ASSERT_NE(source, graph.values.end());
+        ASSERT_TRUE(source->defining_operation);
+        const auto definition = std::ranges::find(graph.operations, *source->defining_operation,
+                                                  &GlobalDfgOperation::id);
+        ASSERT_NE(definition, graph.operations.end());
+        ASSERT_EQ(definition->low_pcode.inputs.size(), 1U);
+        incoming_constants.insert(definition->low_pcode.inputs.front().offset);
+    }
+    EXPECT_EQ(incoming_predecessors.size(), 2U);
+    EXPECT_EQ(incoming_constants, (std::set<std::uint64_t>{0x11U, 0x22U}));
+
+    report::verify_function_report(
+        "DiamondJoinUsesExactIncomingEdgePhi",
+        "A conditional diamond assigns different values to one temporary and consumes the merged value after the join.",
+        {{input, *built,
+          {{"register:0x0:8", "return_value"}, {"register:0x8:8", "selector"}},
+          R"c(uint64_t diamond_phi(uint64_t selector) {
+    uint64_t merged;
+
+    // The two arms intentionally define the same machine temporary with different values.
+    if (selector == 0U) {
+        merged = 0x11U;
+    } else {
+        merged = 0x22U;
+    }
+
+    // The value read here must be the PHI whose slots correspond to both predecessor edges.
+    return merged;
+})c"}},
+        {"The join PHI retains exactly two inputs and two distinct incoming-edge identities.",
+         "Both PHI edges target the block that consumes the merged temporary.",
+         "The incoming definitions carry constants 0x11 and 0x22 on separate diamond arms."});
+}
+
+/// Verifies six Microsoft x64 fastcall argument locations resolve from one caller to the matching callee-entry bytes.
+/// The second logical argument is a 32-bit float in XMM1; arguments five and six map from callee-entry stack slots
+/// to the caller's outgoing stack area after accounting for the pushed return address.
+TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument) {
+    constexpr std::uint64_t caller_entry = 0xd000U;
+    constexpr std::uint64_t callee_entry = 0xe000U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto xmm1 = storage("register", 0x108U, 4U);
+    const auto r8 = storage("register", 0x40U, 8U);
+    const auto r9 = storage("register", 0x48U, 8U);
+    const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto caller_argument_five = storage("stack", 0x20U, 8U);
+    const auto caller_argument_six = storage("stack", 0x28U, 8U);
+    const auto callee_argument_five = storage("stack", 0x28U, 8U);
+    const auto callee_argument_six = storage("stack", 0x30U, 8U);
+    constexpr std::uint64_t floating_argument_bits = 0x40200000U; // IEEE-754 single-precision float 2.5.
+
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = "microsoft-x64-fastcall-argument-map";
+    profile.return_address_size = 8U;
+    profile.stack_pointer = storage("register", 0x20U, 8U);
+    profile.convention_is_established = true;
+
+    LowPcodeFixture caller{"fastcall_A", caller_entry};
+    caller.emit(operation(PcodeOpcode::copy, rcx, {storage("const", 0x11U, 8U)}));
+    caller.emit(operation(PcodeOpcode::copy, xmm1, {storage("const", floating_argument_bits, 4U)}));
+    caller.emit(operation(PcodeOpcode::copy, r8, {storage("const", 0x33U, 8U)}));
+    caller.emit(operation(PcodeOpcode::copy, r9, {storage("const", 0x44U, 8U)}));
+    caller.emit(operation(PcodeOpcode::copy, caller_argument_five, {storage("const", 0x55U, 8U)}));
+    caller.emit(operation(PcodeOpcode::copy, caller_argument_six, {storage("const", 0x66U, 8U)}));
+    caller.call(callee_entry);
+    caller.return_from_function();
+    auto caller_input = caller.finish();
+    caller_input.effect_profile = profile;
+
+    const auto fp_first = storage("unique", 0x10U, 4U);
+    const auto fp_third = storage("unique", 0x18U, 4U);
+    const auto fp_fourth = storage("unique", 0x20U, 4U);
+    const auto fp_fifth = storage("unique", 0x28U, 4U);
+    const auto fp_sixth = storage("unique", 0x30U, 4U);
+    const auto fp_second_plus_zero = storage("unique", 0x38U, 4U);
+    const auto fp_sum_one = storage("unique", 0x40U, 4U);
+    const auto fp_sum_two = storage("unique", 0x48U, 4U);
+    const auto fp_sum_three = storage("unique", 0x50U, 4U);
+    const auto fp_sum_four = storage("unique", 0x58U, 4U);
+    const auto fp_sum_five = storage("unique", 0x60U, 4U);
+    LowPcodeFixture callee{"fastcall_B", callee_entry};
+    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_first, {rcx}));
+    callee.emit(operation(PcodeOpcode::float_add, fp_second_plus_zero, {xmm1, storage("const", 0U, 4U)}));
+    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_third, {r8}));
+    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_fourth, {r9}));
+    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_fifth, {callee_argument_five}));
+    callee.emit(operation(PcodeOpcode::float_int_to_float, fp_sixth, {callee_argument_six}));
+    callee.emit(operation(PcodeOpcode::float_add, fp_sum_one, {fp_second_plus_zero, fp_first}));
+    callee.emit(operation(PcodeOpcode::float_add, fp_sum_two, {fp_sum_one, fp_third}));
+    callee.emit(operation(PcodeOpcode::float_add, fp_sum_three, {fp_sum_two, fp_fourth}));
+    callee.emit(operation(PcodeOpcode::float_add, fp_sum_four, {fp_sum_three, fp_fifth}));
+    callee.emit(operation(PcodeOpcode::float_add, fp_sum_five, {fp_sum_four, fp_sixth}));
+    callee.emit(operation(PcodeOpcode::copy, xmm0, {fp_sum_five}));
+    callee.return_from_function();
+    const auto callee_input = callee.finish();
+
+    GlobalDataFlowService service;
+    const auto callee_graph = service.build_function(callee_input);
+    ASSERT_TRUE(callee_graph);
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph);
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == callee_entry;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+
+    // These pairs spell out the positional Microsoft x64 map: the first four logical arguments use their
+    // position-specific registers, and callee stack offsets include the call-pushed return address.
+    const std::array expected_arguments{
+        std::tuple{rcx, rcx, std::uint64_t{0x11U}},
+        std::tuple{xmm1, xmm1, floating_argument_bits},
+        std::tuple{r8, r8, std::uint64_t{0x33U}},
+        std::tuple{r9, r9, std::uint64_t{0x44U}},
+        std::tuple{callee_argument_five, caller_argument_five, std::uint64_t{0x55U}},
+        std::tuple{callee_argument_six, caller_argument_six, std::uint64_t{0x66U}},
+    };
+    for (const auto& [callee_storage, caller_storage, expected_constant] : expected_arguments) {
+        const auto resolved = service.resolve_call_input(call->id, GlobalDfgLocation{callee_storage, false, {}});
+        ASSERT_TRUE(resolved);
+        EXPECT_FALSE(resolved->has_unresolved_remainder);
+        ASSERT_EQ(resolved->alternatives.size(), 1U);
+        const auto& source = resolved->alternatives.front().value;
+        ASSERT_EQ(source.kind, GlobalDfgValueKind::operation_output);
+        ASSERT_EQ(source.function, std::optional<FunctionKey>{caller_input.function.key});
+        ASSERT_TRUE(source.value_id);
+        const auto definition = std::ranges::find((*caller_graph)->values, *source.value_id, &GlobalDfgValue::id);
+        ASSERT_NE(definition, (*caller_graph)->values.end());
+        ASSERT_TRUE(definition->defining_operation);
+        const auto write = std::ranges::find((*caller_graph)->operations, *definition->defining_operation,
+                                             &GlobalDfgOperation::id);
+        ASSERT_NE(write, (*caller_graph)->operations.end());
+        EXPECT_EQ(write->low_pcode.output, std::optional<StorageLocation>{caller_storage});
+        ASSERT_EQ(write->low_pcode.inputs.size(), 1U);
+        EXPECT_EQ(write->low_pcode.inputs.front().space.name(), "const");
+        EXPECT_EQ(write->low_pcode.inputs.front().offset, expected_constant);
+    }
+
+    report::verify_function_report(
+        "MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument",
+        "A calls B with six Microsoft x64 fastcall arguments: positions zero through three use registers, argument two is a 32-bit float, and positions four and five use stack slots.",
+        {{caller_input, *caller_graph,
+          {{"register:0x8:8", "RCX"}, {"register:0x108:4", "XMM1"}, {"register:0x40:8", "R8"},
+           {"register:0x48:8", "R9"}},
+          R"c(float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
+                                uint64_t fourth, uint64_t fifth, uint64_t sixth);
+
+extern uint64_t RCX;
+extern float XMM1;
+extern uint64_t R8;
+extern uint64_t R9;
+
+void __fastcall fastcall_A(void) {
+    // Low P-code places logical positions zero through three into RCX, XMM1, R8, and R9.
+    RCX = 0x11U;
+    XMM1 = 2.5f;
+    R8 = 0x33U;
+    R9 = 0x44U;
+
+    // Positions four and five are written into the caller's outgoing stack area before the call.
+    uint64_t fifth = 0x55U;
+    uint64_t sixth = 0x66U;
+    fastcall_B(RCX, XMM1, R8, R9, fifth, sixth);
+    return;
+})c"},
+         {callee_input, *callee_graph,
+          {{"register:0x8:8", "RCX"}, {"register:0x40:8", "R8"}, {"register:0x48:8", "R9"},
+           {"register:0x100:4", "XMM0"}, {"register:0x108:4", "XMM1"}},
+          R"c(float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
+                                uint64_t fourth, uint64_t fifth, uint64_t sixth) {
+    // The second position arrives as a 32-bit float in XMM1; integer positions are converted only to show their flow.
+    // At callee entry, the pushed return address places fifth and sixth at [RSP + 0x28] and [RSP + 0x30].
+    return (float)first + second + (float)third + (float)fourth + (float)fifth + (float)sixth;
+})c"}},
+        {"The four register argument slots resolve to the caller's pre-call writes: RCX, XMM1, R8, and R9.",
+         "Callee stack:0x28 resolves to the caller's outgoing stack:0x20 write after subtracting the 8-byte return address.",
+         "Callee stack:0x30 resolves to the caller's outgoing stack:0x28 write after subtracting the 8-byte return address.",
+         "Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5."});
 }
 
 } // namespace recode::services::global_dfg::tests

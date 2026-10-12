@@ -8,7 +8,7 @@ Input is hand-authored canonical Low P-code plus decoded instruction flow. The c
 
 ## Machine and ABI assumptions
 
-Register aliases below are report-only names assigned by each synthetic fixture to exact byte ranges; they do not claim ABI register identities. Branch targets come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels do not imply source types or write behavior.
+Register aliases below are fixture labels for exact byte ranges; calling-convention assumptions come from the fixture's explicit machine profile and assertions, not from source sketches. Branch targets come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels do not imply source types or write behavior.
 
 | Function | Effect profile | Convention established | Partial-register rules |
 |---|---|---|---|

@@ -537,10 +537,10 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
               "High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are "
               "rendered separately; call relations remain query-time links.\n\n";
     output << "## Machine and ABI assumptions\n\n";
-    output << "Register aliases below are report-only names assigned by each synthetic fixture to exact byte ranges; "
-              "they do not claim ABI register identities. Branch targets come from explicit fixture FlowInfo. "
-              "Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels "
-              "do not imply source types or write behavior.\n\n";
+    output << "Register aliases below are fixture labels for exact byte ranges; calling-convention assumptions come "
+              "from the fixture's explicit machine profile and assertions, not from source sketches. Branch targets "
+              "come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input "
+              "supplies an exact write-slice rule; labels do not imply source types or write behavior.\n\n";
     output << "| Function | Effect profile | Convention established | Partial-register rules |\n"
               "|---|---|---|---|\n";
     for (const auto& record : functions) {

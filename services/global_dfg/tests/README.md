@@ -8,10 +8,11 @@ telemetry, and report output.
   and checked-in report roots.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
-  subregister Low P-code fixtures from the decompiler integration suite and adds a separate three-function transit
-  case. Each test hard-codes a commented C source sketch beside its Low P-code fixture so reports can explain the
-  behavior in familiar terms. These sketches are explanatory only; graph inputs are rebuilt as portable service
-  fixtures and do not depend on decompiler state or recovered type metadata.
+  subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
+  edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument
+  and two outgoing stack arguments. Each report test hard-codes a commented C source sketch beside its Low P-code
+  fixture so reports can explain the behavior in familiar terms. These sketches are explanatory only; graph inputs
+  are rebuilt as portable service fixtures and do not depend on decompiler state or recovered type metadata.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
   Mermaid CFG/DFG views, inputs, call boundaries, guards, and selected resolution traces. Local DFG diagrams collapse
@@ -22,5 +23,5 @@ telemetry, and report output.
   ReCode::Core, ReCode::RuntimeTelemetry, GoogleTest, and ReCode::GlobalDfg dependencies.
 
 Each test and helper documents the contract it verifies and why its assertions protect the graph or query semantics.
-The focused suite verifies checked-in reports byte-for-byte. Its current tests do not yet cover every mandatory case in
-the design matrix; known acceptance gaps are listed in the service README and task execution report.
+The focused suite verifies checked-in reports byte-for-byte. The integration cases extend coverage for multi-edge PHI
+identity and cross-function argument provenance; they do not claim to exhaust every ABI or control-flow shape.
