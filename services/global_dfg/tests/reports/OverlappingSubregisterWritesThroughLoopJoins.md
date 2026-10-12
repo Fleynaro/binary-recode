@@ -125,18 +125,6 @@ F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 
 ```mermaid
 flowchart LR
-F0_V1["V1 SSA output\naccumulator"]
-F0_V2["V2 SSA output\ncount"]
-F0_V3["V3 SSA output\ncondition"]
-F0_V4["V4 SSA output\nsnapshot"]
-F0_V5["V5 SSA output\nmask"]
-F0_V6["V6 SSA output\ncondition"]
-F0_V7["V7 SSA output\naccumulator bytes 2 through 5"]
-F0_V8["V8 SSA output\naccumulator bytes 1 through 2"]
-F0_V9["V9 SSA output\nmask"]
-F0_V10["V10 SSA output\naccumulator"]
-F0_V11["V11 SSA output\ncount"]
-F0_V12["V12 SSA output\nunique:0x20:5"]
 F0_V13["V13 SSA output\nreturn_value"]
 F0_V14["V14 local entry\ninitial_accumulator"]
 F0_V15["V15 local entry\ninitial_count"]
@@ -165,69 +153,57 @@ F0_V37["V37 PHI\nsnapshot"]
 F0_V38["V38 PHI\ncount"]
 F0_V39["V39 constant\nconst:0x0:8\n0x0"]
 F0_O1["O1 COPY\nB1"]
-F0_V14 -->|input 0| F0_O1
-F0_O1 --> F0_V1
 F0_O2["O2 COPY\nB1"]
-F0_V15 -->|input 0| F0_O2
-F0_O2 --> F0_V2
 F0_O3["O3 BRANCH\nB1"]
-F0_V16 -->|input 0| F0_O3
 F0_O4["O4 INT_EQUAL\nB2"]
+F0_O5["O5 CBRANCH\nB2"]
+F0_O6["O6 COPY\nB3"]
+F0_O7["O7 INT_AND\nB3"]
+F0_O8["O8 INT_NOTEQUAL\nB3"]
+F0_O9["O9 CBRANCH\nB3"]
+F0_O10["O10 COPY\nB4"]
+F0_O11["O11 BRANCH\nB4"]
+F0_O12["O12 COPY\nB5"]
+F0_O13["O13 INT_RIGHT\nB6"]
+F0_O14["O14 INT_XOR\nB6"]
+F0_O15["O15 INT_SUB\nB6"]
+F0_O16["O16 BRANCH\nB6"]
+F0_O17["O17 SUBPIECE\nB7"]
+F0_O18["O18 INT_ZEXT\nB7"]
+F0_O19["O19 RETURN\nB7"]
+F0_V14 -->|input 0| F0_O1
+F0_V15 -->|input 0| F0_O2
+F0_V16 -->|input 0| F0_O3
 F0_V17 -->|input 0| F0_O4
 F0_V18 -->|input 1| F0_O4
-F0_O4 --> F0_V3
-F0_O5["O5 CBRANCH\nB2"]
 F0_V19 -->|input 0| F0_O5
-F0_V3 -->|input 1| F0_O5
-F0_O6["O6 COPY\nB3"]
+F0_O4 -->|writes condition / input 1| F0_O5
 F0_V20 -->|input 0| F0_O6
-F0_O6 --> F0_V4
-F0_O7["O7 INT_AND\nB3"]
 F0_V17 -->|input 0| F0_O7
 F0_V21 -->|input 1| F0_O7
-F0_O7 --> F0_V5
-F0_O8["O8 INT_NOTEQUAL\nB3"]
-F0_V5 -->|input 0| F0_O8
+F0_O7 -->|writes mask / input 0| F0_O8
 F0_V18 -->|input 1| F0_O8
-F0_O8 --> F0_V6
-F0_O9["O9 CBRANCH\nB3"]
 F0_V22 -->|input 0| F0_O9
-F0_V6 -->|input 1| F0_O9
-F0_O10["O10 COPY\nB4"]
+F0_O8 -->|writes condition / input 1| F0_O9
 F0_V23 -->|input 0| F0_O10
-F0_O10 --> F0_V7
-F0_O11["O11 BRANCH\nB4"]
 F0_V28 -->|input 0| F0_O11
-F0_O12["O12 COPY\nB5"]
 F0_V29 -->|input 0| F0_O12
-F0_O12 --> F0_V8
-F0_O13["O13 INT_RIGHT\nB6"]
 F0_V34 -->|input 0| F0_O13
 F0_V21 -->|input 1| F0_O13
-F0_O13 --> F0_V9
-F0_O14["O14 INT_XOR\nB6"]
-F0_V9 -->|input 0| F0_O14
+F0_O13 -->|writes mask / input 0| F0_O14
 F0_V37 -->|input 1| F0_O14
-F0_O14 --> F0_V10
-F0_O15["O15 INT_SUB\nB6"]
 F0_V38 -->|input 0| F0_O15
 F0_V21 -->|input 1| F0_O15
-F0_O15 --> F0_V11
-F0_O16["O16 BRANCH\nB6"]
 F0_V16 -->|input 0| F0_O16
-F0_O17["O17 SUBPIECE\nB7"]
 F0_V20 -->|input 0| F0_O17
 F0_V21 -->|input 1| F0_O17
-F0_O17 --> F0_V12
-F0_O18["O18 INT_ZEXT\nB7"]
-F0_V12 -->|input 0| F0_O18
-F0_O18 --> F0_V13
-F0_O19["O19 RETURN\nB7"]
+F0_O17 -->|writes unique:0x20:5 / input 0| F0_O18
+F0_O18 -->|writes return_value| F0_V13
 F0_V39 -->|input 0| F0_O19
-F0_V2 -->|phi e2 slot 0| F0_V17
-F0_V11 -->|phi e9 slot 1| F0_V17
-F0_V1 -->|phi e2 slot 0| F0_V20
-F0_V10 -->|phi e9 slot 1| F0_V20
+F0_O2 -->|writes count / phi e2 slot 0| F0_V17
+F0_O15 -->|writes count / phi e9 slot 1| F0_V17
+F0_O1 -->|writes accumulator / phi e2 slot 0| F0_V20
+F0_O14 -->|writes accumulator / phi e9 slot 1| F0_V20
 F0_V24 -->|phi e2 slot 0| F0_V23
 F0_V25 -->|phi e9 slot 1| F0_V23
 F0_V26 -->|phi e7 slot 0| F0_V25
@@ -238,14 +214,14 @@ F0_V32 -->|phi e7 slot 0| F0_V31
 F0_V33 -->|phi e8 slot 1| F0_V31
 F0_V35 -->|phi e7 slot 0| F0_V34
 F0_V36 -->|phi e8 slot 1| F0_V34
-F0_V4 -->|phi e7 slot 0| F0_V37
-F0_V4 -->|phi e8 slot 1| F0_V37
+F0_V20 -->|preserved prior bits| F0_V35
+F0_O10 -->|writes accumulator bytes 2 through 5 / newly written bits| F0_V35
+F0_V20 -->|preserved prior bits| F0_V36
+F0_O12 -->|writes accumulator bytes 1 through 2 / newly written bits| F0_V36
+F0_O6 -->|writes snapshot / phi e7 slot 0| F0_V37
+F0_O6 -->|writes snapshot / phi e8 slot 1| F0_V37
 F0_V17 -->|phi e7 slot 0| F0_V38
 F0_V17 -->|phi e8 slot 1| F0_V38
-F0_V20 -->|preserved prior bits| F0_V35
-F0_V7 -->|written accumulator bytes 2 through 5| F0_V35
-F0_V20 -->|preserved prior bits| F0_V36
-F0_V8 -->|written accumulator bytes 1 through 2| F0_V36
 ```
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |

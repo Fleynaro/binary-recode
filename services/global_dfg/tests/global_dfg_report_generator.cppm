@@ -279,7 +279,33 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     }
     output << "\n### Local DFG\n\n";
     output << std::string(3, static_cast<char>(96)) << "mermaid\nflowchart LR\n";
+    std::unordered_map<std::uint64_t, const GlobalDfgValue*> values_by_id;
+    values_by_id.reserve(graph.values.size());
     for (const auto& value : graph.values) {
+        values_by_id.emplace(value.id, &value);
+    }
+    std::unordered_set<std::uint64_t> consumed_values;
+    for (const auto& operation : graph.operations)
+        consumed_values.insert(operation.inputs.begin(), operation.inputs.end());
+    for (const auto& value : graph.values)
+        consumed_values.insert(value.inputs.begin(), value.inputs.end());
+    // Only intermediate outputs with consumers can be replaced by edges; sink outputs remain visible as graph leaves.
+    const auto is_collapsed_storage_value = [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage && value.defining_operation &&
+               consumed_values.contains(value.id);
+    };
+    // Every dependency keeps the operation/value ID while attaching a collapsed result's machine destination.
+    const auto source_endpoint = [&](std::uint64_t value_id) {
+        const auto& value = *values_by_id.at(value_id);
+        if (is_collapsed_storage_value(value))
+            return std::pair{"F" + std::to_string(function_index) + "_O" +
+                                 std::to_string(*value.defining_operation),
+                             "writes " + storage_text(*value.storage, register_names)};
+        return std::pair{"F" + std::to_string(function_index) + "_V" + std::to_string(value.id), std::string{}};
+    };
+    for (const auto& value : graph.values) {
+        if (is_collapsed_storage_value(value))
+            continue;
         std::string label = "V" + std::to_string(value.id) + " " + std::string{value_kind_text(value.kind)};
         if (value.storage)
             label += "\\n" + storage_text(*value.storage, register_names);
@@ -293,38 +319,54 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                                      "\\nB" + std::to_string(operation.parent_block);
         output << "F" << function_index << "_O" << operation.id << "[\"" << mermaid_label(operation_label)
                << "\"]\n";
+    }
+    for (const auto& operation : graph.operations) {
         for (std::size_t input_index = 0; input_index < operation.inputs.size(); ++input_index) {
-            const auto value = operation.inputs[input_index];
-            std::string edge_label = "input " + std::to_string(input_index);
-            output << "F" << function_index << "_V" << value << " -->|" << edge_label << "| F" << function_index
-                   << "_O" << operation.id << "\n";
+            const auto [source, result_label] = source_endpoint(operation.inputs[input_index]);
+            std::string edge_label = result_label;
+            if (!edge_label.empty())
+                edge_label += " / ";
+            edge_label += "input " + std::to_string(input_index);
+            output << source << " -->|" << edge_label << "| F" << function_index << "_O" << operation.id << "\n";
         }
-        if (operation.output)
-            output << "F" << function_index << "_O" << operation.id << " --> F" << function_index << "_V"
-                   << *operation.output << "\n";
+        if (operation.output) {
+            const auto& result = *values_by_id.at(*operation.output);
+            if (!is_collapsed_storage_value(result)) {
+                const auto result_label = result.storage ? "writes " + storage_text(*result.storage, register_names)
+                                                         : "result";
+                output << "F" << function_index << "_O" << operation.id << " -->|" << result_label << "| F"
+                       << function_index << "_V" << result.id << "\n";
+            }
+        }
     }
     for (const auto& value : graph.values) {
-        if (value.kind != GlobalDfgValueKind::phi)
-            continue;
         for (std::size_t slot = 0; slot < value.inputs.size(); ++slot) {
-            const auto incoming_edge = slot < value.phi_incoming_edges.size()
-                                           ? value.phi_incoming_edges[slot]
-                                           : 0U;
-            output << "F" << function_index << "_V" << value.inputs[slot] << " -->|phi e" << incoming_edge
-                   << " slot " << slot << "| F" << function_index << "_V" << value.id << "\n";
-        }
-    }
-    for (const auto& value : graph.values) {
-        if (value.kind != GlobalDfgValueKind::register_composition || !value.register_composition)
-            continue;
-        for (std::size_t index = 0; index < value.inputs.size(); ++index) {
-            const auto label = index == 0U && value.register_composition->mode ==
-                                                   GlobalDfgRegisterWriteMode::preserve_unwritten_bits
-                                   ? "preserved prior bits"
-                                   : "written " + storage_text(value.register_composition->written_storage,
-                                                               register_names);
-            output << "F" << function_index << "_V" << value.inputs[index] << " -->|" << label << "| F"
-                   << function_index << "_V" << value.id << "\n";
+            const auto [source, result_label] = source_endpoint(value.inputs[slot]);
+            std::string relation;
+            // A PHI edge is identified by its predecessor edge and slot, so keep both when bypassing storage values.
+            if (value.kind == GlobalDfgValueKind::phi) {
+                const auto incoming_edge = slot < value.phi_incoming_edges.size()
+                                               ? value.phi_incoming_edges[slot]
+                                               : 0U;
+                relation = "phi e" + std::to_string(incoming_edge) + " slot " + std::to_string(slot);
+            } else if (value.kind == GlobalDfgValueKind::register_composition && value.register_composition) {
+                // Preserve the old full-width bits separately from the operation that supplies the new slice.
+                if (slot == 0U && value.register_composition->mode ==
+                                      GlobalDfgRegisterWriteMode::preserve_unwritten_bits)
+                    relation = "preserved prior bits";
+                else
+                    relation = result_label.empty()
+                                   ? "written " + storage_text(value.register_composition->written_storage,
+                                                               register_names)
+                                   : "newly written bits";
+            } else {
+                relation = "input " + std::to_string(slot);
+            }
+            std::string edge_label = result_label;
+            if (!edge_label.empty())
+                edge_label += " / ";
+            edge_label += relation;
+            output << source << " -->|" << edge_label << "| F" << function_index << "_V" << value.id << "\n";
         }
     }
     output << std::string(3, static_cast<char>(96)) << "\n\n";
@@ -526,6 +568,30 @@ export void verify_function_report(std::string test_name, std::string descriptio
         return function.graph != nullptr && !function.c_source.empty();
     }));
     const auto generated = generate_report(test_name, description, functions, observations);
+    // Intermediate results must be edges, while unconsumed function outputs must remain terminal value vertices.
+    using recode::core::contracts::GlobalDfgValueKind;
+    for (std::size_t function_index = 0; function_index < functions.size(); ++function_index) {
+        const auto& graph = *functions[function_index].graph;
+        std::unordered_set<std::uint64_t> consumed_values;
+        for (const auto& operation : graph.operations)
+            consumed_values.insert(operation.inputs.begin(), operation.inputs.end());
+        for (const auto& value : graph.values)
+            consumed_values.insert(value.inputs.begin(), value.inputs.end());
+        for (const auto& value : graph.values) {
+            if (value.kind != GlobalDfgValueKind::operation_output || !value.storage || !value.defining_operation)
+                continue;
+            const auto vertex = "F" + std::to_string(function_index) + "_V" + std::to_string(value.id) +
+                                "[\"V" + std::to_string(value.id) + " SSA output\\n";
+            if (consumed_values.contains(value.id))
+                EXPECT_EQ(generated.find(vertex), std::string::npos)
+                    << "Intermediate SSA storage must be folded into labeled edges.";
+            else
+                EXPECT_NE(generated.find(vertex), std::string::npos)
+                    << "Terminal SSA storage must remain visible as a result vertex.";
+        }
+    }
+    ASSERT_NE(generated.find("-->|writes "), std::string::npos)
+        << "At least one operation result must expose its destination on a DFG edge.";
     const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / (test_name + ".md");
     const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / (test_name + ".md");
     const auto generated_write = write_report(generated_path, generated);

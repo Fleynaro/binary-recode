@@ -86,11 +86,11 @@ F0_V2["V2 constant\nconst:0x123400:8\n0x123400"]
 F0_V3["V3 constant\nconst:0xa000:8\n0xa000"]
 F0_V4["V4 constant\nconst:0x0:8\n0x0"]
 F0_O1["O1 COPY\nB1"]
-F0_V2 -->|input 0| F0_O1
-F0_O1 --> F0_V1
 F0_O2["O2 CALL\nB1"]
-F0_V3 -->|input 0| F0_O2
 F0_O3["O3 RETURN\nB2"]
+F0_V2 -->|input 0| F0_O1
+F0_O1 -->|writes RCX| F0_V1
+F0_V3 -->|input 0| F0_O2
 F0_V4 -->|input 0| F0_O3
 ```
 
@@ -177,8 +177,8 @@ flowchart LR
 F1_V1["V1 constant\nconst:0xb000:8\n0xb000"]
 F1_V2["V2 constant\nconst:0x0:8\n0x0"]
 F1_O1["O1 CALL\nB1"]
-F1_V1 -->|input 0| F1_O1
 F1_O2["O2 RETURN\nB2"]
+F1_V1 -->|input 0| F1_O1
 F1_V2 -->|input 0| F1_O2
 ```
 
@@ -260,25 +260,21 @@ F2_ENTRY -->|entry e1| F2_B1
 
 ```mermaid
 flowchart LR
-F2_V1["V1 SSA output\nunique:0x20:8"]
-F2_V2["V2 SSA output\nunique:0x28:4"]
 F2_V3["V3 SSA output\nreturn_value"]
 F2_V4["V4 local entry\nRCX"]
 F2_V5["V5 constant\nconst:0x30:8\n0x30"]
 F2_V6["V6 constant\nconst:0x1:8\n0x1"]
 F2_V7["V7 constant\nconst:0x0:8\n0x0"]
 F2_O1["O1 INT_ADD\nB1"]
+F2_O2["O2 LOAD\nB1"]
+F2_O3["O3 COPY\nB1"]
+F2_O4["O4 RETURN\nB1"]
 F2_V4 -->|input 0| F2_O1
 F2_V5 -->|input 1| F2_O1
-F2_O1 --> F2_V1
-F2_O2["O2 LOAD\nB1"]
 F2_V6 -->|input 0| F2_O2
-F2_V1 -->|input 1| F2_O2
-F2_O2 --> F2_V2
-F2_O3["O3 COPY\nB1"]
-F2_V2 -->|input 0| F2_O3
-F2_O3 --> F2_V3
-F2_O4["O4 RETURN\nB1"]
+F2_O1 -->|writes unique:0x20:8 / input 1| F2_O2
+F2_O2 -->|writes unique:0x28:4 / input 0| F2_O3
+F2_O3 -->|writes return_value| F2_V3
 F2_V7 -->|input 0| F2_O4
 ```
 

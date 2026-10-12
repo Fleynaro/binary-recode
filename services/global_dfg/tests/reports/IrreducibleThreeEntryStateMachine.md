@@ -188,27 +188,6 @@ F0_B12 -->|e21 unconditional / in-slot 2| F0_B7
 
 ```mermaid
 flowchart LR
-F0_V1["V1 SSA output\nstate"]
-F0_V2["V2 SSA output\nleft"]
-F0_V3["V3 SSA output\nstart"]
-F0_V4["V4 SSA output\ncondition"]
-F0_V5["V5 SSA output\ncondition"]
-F0_V6["V6 SSA output\ncondition"]
-F0_V7["V7 SSA output\nleft"]
-F0_V8["V8 SSA output\nstate"]
-F0_V9["V9 SSA output\nbit"]
-F0_V10["V10 SSA output\ncondition"]
-F0_V11["V11 SSA output\ncondition"]
-F0_V12["V12 SSA output\nleft"]
-F0_V13["V13 SSA output\nstate"]
-F0_V14["V14 SSA output\nbit"]
-F0_V15["V15 SSA output\ncondition"]
-F0_V16["V16 SSA output\ncondition"]
-F0_V17["V17 SSA output\nleft"]
-F0_V18["V18 SSA output\nstate"]
-F0_V19["V19 SSA output\nstate"]
-F0_V20["V20 SSA output\nbit"]
-F0_V21["V21 SSA output\ncondition"]
 F0_V22["V22 SSA output\nreturn_value"]
 F0_V23["V23 local entry\nseed"]
 F0_V24["V24 local entry\nleft_input"]
@@ -232,142 +211,121 @@ F0_V41["V41 constant\nconst:0x80000000:4\n0x80000000"]
 F0_V42["V42 PHI\nstate"]
 F0_V43["V43 constant\nconst:0x0:8\n0x0"]
 F0_O1["O1 COPY\nB1"]
-F0_V23 -->|input 0| F0_O1
-F0_O1 --> F0_V1
 F0_O2["O2 COPY\nB1"]
-F0_V24 -->|input 0| F0_O2
-F0_O2 --> F0_V2
 F0_O3["O3 INT_AND\nB1"]
+F0_O4["O4 INT_EQUAL\nB1"]
+F0_O5["O5 CBRANCH\nB1"]
+F0_O6["O6 INT_EQUAL\nB2"]
+F0_O7["O7 CBRANCH\nB2"]
+F0_O8["O8 BRANCH\nB3"]
+F0_O9["O9 INT_EQUAL\nB4"]
+F0_O10["O10 CBRANCH\nB4"]
+F0_O11["O11 INT_SUB\nB5"]
+F0_O12["O12 INT_XOR\nB5"]
+F0_O13["O13 INT_AND\nB5"]
+F0_O14["O14 INT_NOTEQUAL\nB5"]
+F0_O15["O15 CBRANCH\nB5"]
+F0_O16["O16 BRANCH\nB6"]
+F0_O17["O17 INT_EQUAL\nB7"]
+F0_O18["O18 CBRANCH\nB7"]
+F0_O19["O19 INT_SUB\nB8"]
+F0_O20["O20 INT_ADD\nB8"]
+F0_O21["O21 INT_AND\nB8"]
+F0_O22["O22 INT_EQUAL\nB8"]
+F0_O23["O23 CBRANCH\nB8"]
+F0_O24["O24 BRANCH\nB9"]
+F0_O25["O25 INT_EQUAL\nB10"]
+F0_O26["O26 CBRANCH\nB10"]
+F0_O27["O27 INT_SUB\nB11"]
+F0_O28["O28 INT_MULT\nB11"]
+F0_O29["O29 INT_ADD\nB11"]
+F0_O30["O30 INT_AND\nB11"]
+F0_O31["O31 INT_NOTEQUAL\nB11"]
+F0_O32["O32 CBRANCH\nB11"]
+F0_O33["O33 BRANCH\nB12"]
+F0_O34["O34 COPY\nB13"]
+F0_O35["O35 RETURN\nB13"]
+F0_V23 -->|input 0| F0_O1
+F0_V24 -->|input 0| F0_O2
 F0_V25 -->|input 0| F0_O3
 F0_V26 -->|input 1| F0_O3
-F0_O3 --> F0_V3
-F0_O4["O4 INT_EQUAL\nB1"]
-F0_V3 -->|input 0| F0_O4
+F0_O3 -->|writes start / input 0| F0_O4
 F0_V27 -->|input 1| F0_O4
-F0_O4 --> F0_V4
-F0_O5["O5 CBRANCH\nB1"]
 F0_V28 -->|input 0| F0_O5
-F0_V4 -->|input 1| F0_O5
-F0_O6["O6 INT_EQUAL\nB2"]
-F0_V3 -->|input 0| F0_O6
+F0_O4 -->|writes condition / input 1| F0_O5
+F0_O3 -->|writes start / input 0| F0_O6
 F0_V29 -->|input 1| F0_O6
-F0_O6 --> F0_V5
-F0_O7["O7 CBRANCH\nB2"]
 F0_V30 -->|input 0| F0_O7
-F0_V5 -->|input 1| F0_O7
-F0_O8["O8 BRANCH\nB3"]
+F0_O6 -->|writes condition / input 1| F0_O7
 F0_V31 -->|input 0| F0_O8
-F0_O9["O9 INT_EQUAL\nB4"]
 F0_V32 -->|input 0| F0_O9
 F0_V27 -->|input 1| F0_O9
-F0_O9 --> F0_V6
-F0_O10["O10 CBRANCH\nB4"]
 F0_V33 -->|input 0| F0_O10
-F0_V6 -->|input 1| F0_O10
-F0_O11["O11 INT_SUB\nB5"]
+F0_O9 -->|writes condition / input 1| F0_O10
 F0_V32 -->|input 0| F0_O11
 F0_V29 -->|input 1| F0_O11
-F0_O11 --> F0_V7
-F0_O12["O12 INT_XOR\nB5"]
 F0_V34 -->|input 0| F0_O12
 F0_V29 -->|input 1| F0_O12
-F0_O12 --> F0_V8
-F0_O13["O13 INT_AND\nB5"]
-F0_V8 -->|input 0| F0_O13
+F0_O12 -->|writes state / input 0| F0_O13
 F0_V29 -->|input 1| F0_O13
-F0_O13 --> F0_V9
-F0_O14["O14 INT_NOTEQUAL\nB5"]
-F0_V9 -->|input 0| F0_O14
+F0_O13 -->|writes bit / input 0| F0_O14
 F0_V27 -->|input 1| F0_O14
-F0_O14 --> F0_V10
-F0_O15["O15 CBRANCH\nB5"]
 F0_V30 -->|input 0| F0_O15
-F0_V10 -->|input 1| F0_O15
-F0_O16["O16 BRANCH\nB6"]
+F0_O14 -->|writes condition / input 1| F0_O15
 F0_V31 -->|input 0| F0_O16
-F0_O17["O17 INT_EQUAL\nB7"]
 F0_V35 -->|input 0| F0_O17
 F0_V27 -->|input 1| F0_O17
-F0_O17 --> F0_V11
-F0_O18["O18 CBRANCH\nB7"]
 F0_V33 -->|input 0| F0_O18
-F0_V11 -->|input 1| F0_O18
-F0_O19["O19 INT_SUB\nB8"]
+F0_O17 -->|writes condition / input 1| F0_O18
 F0_V35 -->|input 0| F0_O19
 F0_V29 -->|input 1| F0_O19
-F0_O19 --> F0_V12
-F0_O20["O20 INT_ADD\nB8"]
 F0_V36 -->|input 0| F0_O20
 F0_V26 -->|input 1| F0_O20
-F0_O20 --> F0_V13
-F0_O21["O21 INT_AND\nB8"]
-F0_V13 -->|input 0| F0_O21
+F0_O20 -->|writes state / input 0| F0_O21
 F0_V26 -->|input 1| F0_O21
-F0_O21 --> F0_V14
-F0_O22["O22 INT_EQUAL\nB8"]
-F0_V14 -->|input 0| F0_O22
+F0_O21 -->|writes bit / input 0| F0_O22
 F0_V27 -->|input 1| F0_O22
-F0_O22 --> F0_V15
-F0_O23["O23 CBRANCH\nB8"]
 F0_V31 -->|input 0| F0_O23
-F0_V15 -->|input 1| F0_O23
-F0_O24["O24 BRANCH\nB9"]
+F0_O22 -->|writes condition / input 1| F0_O23
 F0_V28 -->|input 0| F0_O24
-F0_O25["O25 INT_EQUAL\nB10"]
 F0_V37 -->|input 0| F0_O25
 F0_V27 -->|input 1| F0_O25
-F0_O25 --> F0_V16
-F0_O26["O26 CBRANCH\nB10"]
 F0_V33 -->|input 0| F0_O26
-F0_V16 -->|input 1| F0_O26
-F0_O27["O27 INT_SUB\nB11"]
+F0_O25 -->|writes condition / input 1| F0_O26
 F0_V37 -->|input 0| F0_O27
 F0_V29 -->|input 1| F0_O27
-F0_O27 --> F0_V17
-F0_O28["O28 INT_MULT\nB11"]
 F0_V38 -->|input 0| F0_O28
 F0_V39 -->|input 1| F0_O28
-F0_O28 --> F0_V18
-F0_O29["O29 INT_ADD\nB11"]
-F0_V18 -->|input 0| F0_O29
+F0_O28 -->|writes state / input 0| F0_O29
 F0_V40 -->|input 1| F0_O29
-F0_O29 --> F0_V19
-F0_O30["O30 INT_AND\nB11"]
-F0_V19 -->|input 0| F0_O30
+F0_O29 -->|writes state / input 0| F0_O30
 F0_V41 -->|input 1| F0_O30
-F0_O30 --> F0_V20
-F0_O31["O31 INT_NOTEQUAL\nB11"]
-F0_V20 -->|input 0| F0_O31
+F0_O30 -->|writes bit / input 0| F0_O31
 F0_V27 -->|input 1| F0_O31
-F0_O31 --> F0_V21
-F0_O32["O32 CBRANCH\nB11"]
 F0_V28 -->|input 0| F0_O32
-F0_V21 -->|input 1| F0_O32
-F0_O33["O33 BRANCH\nB12"]
+F0_O31 -->|writes condition / input 1| F0_O32
 F0_V30 -->|input 0| F0_O33
-F0_O34["O34 COPY\nB13"]
 F0_V42 -->|input 0| F0_O34
-F0_O34 --> F0_V22
-F0_O35["O35 RETURN\nB13"]
+F0_O34 -->|writes return_value| F0_V22
 F0_V43 -->|input 0| F0_O35
-F0_V2 -->|phi e2 slot 0| F0_V32
-F0_V12 -->|phi e16 slot 1| F0_V32
-F0_V17 -->|phi e19 slot 2| F0_V32
-F0_V1 -->|phi e2 slot 0| F0_V34
-F0_V13 -->|phi e16 slot 1| F0_V34
-F0_V19 -->|phi e19 slot 2| F0_V34
-F0_V2 -->|phi e4 slot 0| F0_V35
-F0_V7 -->|phi e9 slot 1| F0_V35
-F0_V17 -->|phi e21 slot 2| F0_V35
-F0_V1 -->|phi e4 slot 0| F0_V36
-F0_V8 -->|phi e9 slot 1| F0_V36
-F0_V19 -->|phi e21 slot 2| F0_V36
-F0_V2 -->|phi e6 slot 0| F0_V37
-F0_V7 -->|phi e11 slot 1| F0_V37
-F0_V12 -->|phi e14 slot 2| F0_V37
-F0_V1 -->|phi e6 slot 0| F0_V38
-F0_V8 -->|phi e11 slot 1| F0_V38
-F0_V13 -->|phi e14 slot 2| F0_V38
+F0_O2 -->|writes left / phi e2 slot 0| F0_V32
+F0_O19 -->|writes left / phi e16 slot 1| F0_V32
+F0_O27 -->|writes left / phi e19 slot 2| F0_V32
+F0_O1 -->|writes state / phi e2 slot 0| F0_V34
+F0_O20 -->|writes state / phi e16 slot 1| F0_V34
+F0_O29 -->|writes state / phi e19 slot 2| F0_V34
+F0_O2 -->|writes left / phi e4 slot 0| F0_V35
+F0_O11 -->|writes left / phi e9 slot 1| F0_V35
+F0_O27 -->|writes left / phi e21 slot 2| F0_V35
+F0_O1 -->|writes state / phi e4 slot 0| F0_V36
+F0_O12 -->|writes state / phi e9 slot 1| F0_V36
+F0_O29 -->|writes state / phi e21 slot 2| F0_V36
+F0_O2 -->|writes left / phi e6 slot 0| F0_V37
+F0_O11 -->|writes left / phi e11 slot 1| F0_V37
+F0_O19 -->|writes left / phi e14 slot 2| F0_V37
+F0_O1 -->|writes state / phi e6 slot 0| F0_V38
+F0_O12 -->|writes state / phi e11 slot 1| F0_V38
+F0_O20 -->|writes state / phi e14 slot 2| F0_V38
 F0_V34 -->|phi e7 slot 0| F0_V42
 F0_V36 -->|phi e12 slot 1| F0_V42
 F0_V38 -->|phi e17 slot 2| F0_V42
