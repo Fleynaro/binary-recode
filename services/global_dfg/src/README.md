@@ -7,7 +7,7 @@ The source modules implement a Low P-code-only function graph builder and a read
   partial-register compositions lazily, marks demanded call effects, and indexes memory facts and local guards.
 - [global_dfg_service.cppm](global_dfg_service.cppm) publishes immutable local graphs, stores versioned call-target
   sets, maintains reverse caller indexes, and implements register, stack, memory, summary, slice, context, and
-  discriminator queries.
+  discriminator queries. Global slices preserve storage/call/guard context and return typed guarded dependency edges.
 - The public value/interface contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.

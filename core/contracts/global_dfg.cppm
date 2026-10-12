@@ -505,10 +505,27 @@ struct GlobalDfgSliceOrigin final {
     bool is_operation{};
 };
 
+/// Exposes one typed dependency discovered while traversing a bounded global slice.
+/// The endpoints use semantic dependency direction even when the query walks backward.
+struct GlobalDfgSliceEdge final {
+    /// Value or operation that supplies the dependency.
+    GlobalDfgNodeRef dependency;
+    /// Value or operation whose result or execution depends on the dependency.
+    GlobalDfgNodeRef dependent;
+    /// Relationship category kept distinct for consumers that explain or filter a slice.
+    GlobalDfgEdgeKind kind{GlobalDfgEdgeKind::unknown_external};
+    /// Guard under which this particular dependency route is reachable.
+    std::string guard{"true"};
+    /// Confidence that the represented relationship exists under its recorded guard.
+    GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
+};
+
 /// Reports graph nodes reached by a bounded global backward or forward dependency traversal.
 struct GlobalDfgSliceResult final {
     /// Stable local nodes reached by the traversal.
     std::vector<GlobalDfgNodeRef> nodes;
+    /// Typed semantic relationships connecting nodes included in the traversal.
+    std::vector<GlobalDfgSliceEdge> edges;
     /// Guarded dependency alternatives discovered on the traversal.
     std::vector<GlobalDfgResolutionAlternative> alternatives;
     /// True when a state, call-depth, alias, or target budget stopped exploration.

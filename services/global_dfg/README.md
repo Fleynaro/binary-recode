@@ -25,6 +25,10 @@ local inputs are created only after real Low P-code operands demand them. Calls 
 no target is known. Updating call targets changes only the virtual interprocedural relation and its reverse caller
 index; it does not rebuild a local graph.
 
+Forward and backward slices retain storage, accumulated guards, and matched call frames in their visited-state keys.
+Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and
+call effects, alongside guarded alternatives and an explicit incomplete reason when a relation cannot be modeled.
+
 Replacing a function graph invalidates every explicit target overlay owned by its previous call boundaries before
 publishing the replacement. The call ID can remain stable across a body edit, but target evidence is tied to the old
 machine snapshot and must be revalidated against the replacement; direct targets are derived again from the new body.

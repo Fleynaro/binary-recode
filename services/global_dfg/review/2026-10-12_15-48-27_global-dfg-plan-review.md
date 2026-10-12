@@ -14,15 +14,15 @@ Navigation: [assessment](#executive-assessment) · [findings](#findings) · [pha
 
 ## Executive Assessment
 
-**The requested complete implementation is not delivered.** The repository contains a useful independent service foundation, reusable contracts, substantial English documentation, focused build wiring, telemetry, and seven deterministic visual integration reports. However, several central machine-semantics and traversal invariants are violated. This is not ready to become an authoritative provenance or lifting analysis service.
+**The requested complete implementation is not delivered.** The repository contains a useful independent service foundation, reusable contracts, substantial English documentation, focused build wiring, telemetry, and seven deterministic visual integration reports. The priority-10 and priority-9 defects recorded here have since been corrected in linked follow-ups, but priority-8 findings and broader plan gates remain. This is not yet ready to become an authoritative provenance or lifting analysis service.
 
-At the reviewed commit, the suite passed **46 tests across eight suites**, including all seven Markdown goldens. During review, **17 additional diagnostic scenarios all failed their semantic assertions**. The temporary assertions were compiled through the normal build wrapper; original test bytes were restored after every run. These failures include false exact memory results, incorrect branch predicates, missing dependencies reported as complete, and stale target overlays after body mutation. The priority-10 follow-up below adds three regressions; the current focused suite now passes **49 tests across eight suites**. Passing goldens currently preserve some of the other errors.
+At the reviewed commit, the suite passed **46 tests across eight suites**, including all seven Markdown goldens. During review, **17 additional diagnostic scenarios all failed their semantic assertions**. The temporary assertions were compiled through the normal build wrapper; original test bytes were restored after every run. Those failures included false exact memory results, incorrect branch predicates, missing dependencies reported as complete, and stale target overlays after body mutation. The priority-10 follow-up resolved R01–R02; this priority-9 follow-up resolves R03–R07, adds typed guarded slice edges, and the focused suite now contains **61 tests across nine suites**. The remaining priority-8 findings and unimplemented plan phases still limit trust.
 
 | Assessment | Score | Interpretation |
 |---|---:|---|
 | Independence, ownership, and build foundation | 8/10 | Clear separation from the decompiler; portable immutable graph handles and a focused target exist. |
 | Correctness readiness for downstream lifting | 3/10 | Demonstrated violations of dependency and certainty contracts require correction first. |
-| Weighted design completion | **38/100** | Engineering estimate derived from the phase rubric below; not a measured percentage of correct code. |
+| Weighted design completion at the original review snapshot | **38/100** | Historical engineering estimate derived from the phase rubric below; not a measured percentage of correct code. |
 | Existing report usefulness | 6/10 | Full local inventories and graphs are valuable, but semantic defects, missing global views, and presentation gaps limit trust. |
 | Fulfillment of the complete original acceptance scope | Incomplete | Mandatory cases, SCC summaries, indexed scale, persistence/reload, contextual reasoning, and real compiled fixtures remain open. |
 
@@ -79,7 +79,7 @@ No verified critical findings. This does not certify the implementation's analys
 
 #### GDFG-R03 — Guards use the first matching storage definition instead of reaching SSA — Priority 9/10
 
-- [ ] Unresolved. **Evidence: dynamic counterexample and existing golden errors.** Sources: [condition lookup](../src/global_dfg_builder.cppm#L990), [discriminator comparison lookup](../src/global_dfg_service.cppm#L663), [overlap report e5/e6](../tests/reports/OverlappingSubregisterWritesThroughLoopJoins.md#L119), and [irreducible operation table](../tests/reports/IrreducibleThreeEntryStateMachine.md#L343).
+- [x] Resolved in the priority-9 follow-up; see [execution report](../../../tasks/2026-10-12_17-07-29_fix_global_dfg_priority_9.md). Branch guards are refreshed after SSA linking from the CBRANCH's exact input value, and unsupported merged conditions retain an SSA identity. The reused-storage and PHI-condition regressions pass; both affected Markdown baselines were refreshed after reviewing the semantic diff. Comparison leaves remain readable storage labels rather than full bit-vector formulas.
 - **Expected:** the predicate attached to a branch must reference the actual reaching comparison/SSA value of that branch input.
 - **Actual/reproduction:** define a flag with `RDX==1`, overwrite it with `RCX==2`, then branch on it. The taken guard is `(true && register:16:8 == const:1:8)`, although the correct comparison is RCX==2. The routine scans every instruction from the beginning and returns the first matching output storage.
 - **Existing report evidence:** the overlap loop's second test is `mask != 0`, but e5/e6 repeat `count == 0` and its negation. The irreducible dispatch's second test is `start==1`, but its guard repeats `start==0`; this creates contradictory path text even before considering loop widening.
@@ -89,7 +89,7 @@ No verified critical findings. This does not certify the implementation's analys
 
 #### GDFG-R04 — Cyclic SSA construction leaves persistent PHIs with no inputs — Priority 9/10
 
-- [ ] Unresolved. **Evidence: dynamic counterexample and four empty PHIs in an accepted golden.** Sources: [cycle placeholder allocation and single-predecessor path](../src/global_dfg_builder.cppm#L775), [PHI population](../src/global_dfg_builder.cppm#L791), and [overlap SSA table](../tests/reports/OverlappingSubregisterWritesThroughLoopJoins.md#L286).
+- [x] Resolved in the priority-9 follow-up; see [execution report](../../../tasks/2026-10-12_17-07-29_fix_global_dfg_priority_9.md). Recursive single-predecessor placeholders are sealed with their exact incoming edge, and PHI input insertion updates reverse uses atomically. The regression checks nonempty inputs, matching edge slots, and predecessor arity across the cycle fixture.
 - **Expected:** every retained PHI is sealed with exactly one incoming value per represented incoming edge, or is replaced by a canonical equivalent/explicit unknown with an explanation.
 - **Actual/reproduction:** enter a loop whose header has an entry and back edge, and start resolving an unchanged register from the next single-predecessor block. Recursion reserves a PHI for that block, but the single-predecessor return path never populates it. The diagnostic produced empty V6 and V9.
 - **Existing report evidence:** V26/V27 (`replacement`) and V32/V33 (`accumulator bytes 0 through 1`) are persistent PHIs with empty inputs and empty edge mappings. Other PHIs depend on these nodes.
@@ -100,7 +100,7 @@ No verified critical findings. This does not certify the implementation's analys
 
 #### GDFG-R05 — Global slices lose real dependencies while reporting completeness — Priority 9/10
 
-- [ ] Unresolved. **Evidence: four dynamic counterexamples plus static context gaps.** Sources: [PHI construction](../src/global_dfg_builder.cppm#L801), [slice state/visited key](../src/global_dfg_service.cppm#L1927), [local traversal](../src/global_dfg_service.cppm#L2024), [call-effect traversal](../src/global_dfg_service.cppm#L2042), and [forward call expansion](../src/global_dfg_service.cppm#L2068).
+- [x] Resolved for the reported missing-dependency and false-completeness cases in the priority-9 follow-up; see [execution report](../../../tasks/2026-10-12_17-07-29_fix_global_dfg_priority_9.md). PHI, memory-content, call-input, call-effect, and matched continuation paths are now traversed with storage, call context, and guard in the visited-state identity. The public slice result includes typed guarded edges. Unknown targets, missing graphs, unsupported local control flow, and query budgets remain explicitly incomplete; memory effects without a modeled summary are not claimed complete.
 - **Expected:** forward/backward traversal follows the requested value, memory, and boundary dependencies and reports unsupported relations as incomplete. Call/return contexts must match.
 - **Actual/reproductions:**
   1. Forward slice from one diamond-arm definition does not reach the PHI's consumer: PHI inputs have no reverse `uses` links.
@@ -114,7 +114,7 @@ No verified critical findings. This does not certify the implementation's analys
 
 #### GDFG-R06 — Relative Low P-code branches inside one instruction are flattened — Priority 9/10
 
-- [ ] Unresolved. **Evidence: dynamic counterexample.** Sources: [flow inference](../src/global_dfg_builder.cppm#L227), [block construction](../src/global_dfg_builder.cppm#L302), [tail classification](../src/global_dfg_builder.cppm#L505), and [required flow behavior](../../../todo/global-dfg/RECODE_GLOBAL_ISOLATED_DFG_DESIGN.md#L285).
+- [x] Resolved through the design's safe-degradation fallback in the priority-9 follow-up; see [execution report](../../../tasks/2026-10-12_17-07-29_fix_global_dfg_priority_9.md). Multi-operation control transfers and terminal relative transfers without a decoded destination set `cfg_incomplete` and `has_unmodeled_control_flow`, which slice and point queries propagate. A complete indirect successor table remains usable. Operation-level block splitting is still pending, so these inputs are visibly incomplete rather than modeled as exact intra-instruction CFGs.
 - **Expected:** a constant-space BRANCH/CBRANCH target may be relative to the current P-code ordinal. Control-flow splitting must work at operation granularity inside a decoded instruction.
 - **Actual/reproduction:** one instruction emits `CBRANCH +3; RCX=1; BRANCH +2; RCX=2; RAX=RCX`, followed by a machine RETURN. The builder publishes one block, no PHI, and an artificial tail-call boundary for the internal BRANCH. It effectively sequences both writes.
 - **Root cause:** `effective_flow` examines the last operation and CFG leaders are instruction indexes. `local_branch_target` interprets constant operands as machine addresses; call classification does not distinguish internal relative destinations.
@@ -124,7 +124,7 @@ No verified critical findings. This does not certify the implementation's analys
 
 #### GDFG-R07 — Object and tag stability proofs use storage names and omit callee mutations — Priority 9/10
 
-- [ ] Unresolved. **Evidence: two dynamic counterexamples.** Sources: [address normalization](../src/global_dfg_builder.cppm#L915), [staleness ordering](../src/global_dfg_service.cppm#L137), [local same-object evidence](../src/global_dfg_service.cppm#L694), and [contextual evidence](../src/global_dfg_service.cppm#L768).
+- [x] The two demonstrated false proofs are resolved conservatively in the priority-9 follow-up; see [execution report](../../../tasks/2026-10-12_17-07-29_fix_global_dfg_priority_9.md). Rewriting the observed base storage, a preceding nested call, or a may-alias write in the caller or callee now invalidates same-object/current-tag evidence. This intentionally prefers incomplete evidence; pointer copies, PHI-merged object expressions, and loop-sensitive alias proofs remain conservative precision limits.
 - **Expected:** prove equality of the actual object SSA/base expression and validate the discriminator memory observation through caller and callee paths. Historical checks must remain distinguishable from current memory invariants.
 - **Actual/reproduction A:** read `RCX.type`, test it, then assign `RCX=RDX` before reading `RCX.field`. The analyzer reports `same_object_proven=true` for the original tag and the new object.
 - **Actual/reproduction B:** Y checks `object.type==1` and calls X; X writes `object.type=2` before reading a field. Contextual evidence still reports the caller tag with `incomplete=false`. The existing inside-callee mutation test covers a local tag observation, not this caller-to-callee scenario.
@@ -526,6 +526,10 @@ The review-only probe source/runner/log remain disposable build-tree artifacts; 
 | CallOutputHonorsCalleeMemoryWrites | Known STORE invalidates old caller memory. | Old constant 42 returned complete instead of 43/Unknown. | R02 |
 | CallerTagEvidenceChecksCalleeMutation | Callee tag write invalidates current tag evidence. | Evidence retained, incomplete=false. | R07 |
 
+### Priority 9 follow-up validation
+
+The later [priority-9 execution report](../../../tasks/2026-10-12_17-07-29_fix_global_dfg_priority_9.md) records the complete command history, failed iterations, and resolutions. After the fixes, `build.bat global_dfg --test` passed the focused service target with all **61 tests**. Targeted filtered runs also passed the CFG fallback cases and the typed PHI, memory, call-input, and call-effect slice-edge cases. One intermediate full run caught an over-conservative classification of a fully enumerated indirect switch; the builder was corrected to retain complete explicit switch successors, and the final full run passed.
+
 ## Areas Not Validated and Residual Risks
 
 - No full-project build, unrelated tests, formatter, clang-tidy or other static-analysis tool was run; the focused service mode covers the reviewed target graph.
@@ -547,7 +551,7 @@ These questions are follow-up contract decisions; they do not weaken the demonst
 
 ## Final Conclusion
 
-The standalone architecture and initial tooling are worth retaining. At the original reviewed commit, the implementation was a **partial analysis prototype with known correctness defects**. The two priority-10 false-certainty defects were repaired and verified by the linked follow-up; the remaining high findings and acceptance gates are open. The current seven reports are useful debugging inventories; several cannot yet serve as correct semantic reference examples. Continue repairing graph/query invariants, then regenerate reports deliberately from asserted typed results and add the focused visual layers proposed above.
+The standalone architecture and initial tooling are worth retaining. At the original reviewed commit, the implementation was a **partial analysis prototype with known correctness defects**. Follow-ups have repaired and verified all recorded priority-10 and priority-9 high findings, including the safe incomplete fallback for operation-internal control flow and typed guarded slice relationships. The priority-8 findings and acceptance gates remain open, including local input-use precision, realistic stack arguments, scale, persistence, and compiled-binary regressions. The current seven reports are useful debugging inventories; several still cannot serve as complete semantic reference examples. Continue with the remaining design phases, then expand report views from asserted typed results and add the focused visual layers proposed above.
 
 ## Diagnostic Source Appendix
 

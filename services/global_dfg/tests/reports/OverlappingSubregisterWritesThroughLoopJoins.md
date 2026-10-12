@@ -118,8 +118,8 @@ F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 | e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
 | e3 | B2 | 0 | B7 | 0 | taken | count == 0x0:4 | no |
 | e4 | B2 | 0 | B3 | 0 | fallthrough | !(count == 0x0:4) | no |
-| e5 | B3 | 0 | B5 | 0 | taken | count == 0x0:4 | no |
-| e6 | B3 | 0 | B4 | 0 | fallthrough | !(count == 0x0:4) | no |
+| e5 | B3 | 0 | B5 | 0 | taken | mask != 0x0:4 | no |
+| e6 | B3 | 0 | B4 | 0 | fallthrough | !(mask != 0x0:4) | no |
 | e7 | B4 | 0 | B6 | 0 | unconditional | true | no |
 | e8 | B5 | 0 | B6 | 1 | unconditional | true | no |
 | e9 | B6 | 0 | B2 | 1 | unconditional | true | yes |
@@ -189,9 +189,9 @@ F0_O7 -->|writes mask / input 0| F0_O8
 F0_V18 -->|input 1| F0_O8
 F0_V22 -->|input 0| F0_O9
 F0_O8 -->|writes condition / input 1| F0_O9
-F0_V23 -->|input 0| F0_O10
+F0_V26 -->|input 0| F0_O10
 F0_V28 -->|input 0| F0_O11
-F0_V29 -->|input 0| F0_O12
+F0_V33 -->|input 0| F0_O12
 F0_V34 -->|input 0| F0_O13
 F0_V21 -->|input 1| F0_O13
 F0_O13 -->|writes mask / input 0| F0_O14
@@ -212,10 +212,14 @@ F0_V24 -->|phi e2 slot 0| F0_V23
 F0_V25 -->|phi e9 slot 1| F0_V23
 F0_V26 -->|phi e7 slot 0| F0_V25
 F0_V27 -->|phi e8 slot 1| F0_V25
+F0_V27 -->|phi e6 slot 0| F0_V26
+F0_V23 -->|phi e4 slot 0| F0_V27
 F0_V30 -->|phi e2 slot 0| F0_V29
 F0_V31 -->|phi e9 slot 1| F0_V29
 F0_V32 -->|phi e7 slot 0| F0_V31
 F0_V33 -->|phi e8 slot 1| F0_V31
+F0_V29 -->|phi e4 slot 0| F0_V32
+F0_V32 -->|phi e5 slot 0| F0_V33
 F0_V35 -->|phi e7 slot 0| F0_V34
 F0_V36 -->|phi e8 slot 1| F0_V34
 F0_V20 -->|preserved prior bits| F0_V35
@@ -242,9 +246,9 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | O7 | B3 | ram:0x8406 + 0 | INT_AND | V17, V21 | V5 | unknown(cfg_path) | incomplete |
 | O8 | B3 | ram:0x8407 + 0 | INT_NOTEQUAL | V5, V18 | V6 | unknown(cfg_path) | incomplete |
 | O9 | B3 | ram:0x8408 + 0 | CBRANCH | V22, V6 | — | unknown(cfg_path) | incomplete |
-| O10 | B4 | ram:0x8409 + 0 | COPY | V23 | V7 | unknown(cfg_path) | incomplete |
+| O10 | B4 | ram:0x8409 + 0 | COPY | V26 | V7 | unknown(cfg_path) | incomplete |
 | O11 | B4 | ram:0x840a + 0 | BRANCH | V28 | — | unknown(cfg_path) | incomplete |
-| O12 | B5 | ram:0x840b + 0 | COPY | V29 | V8 | unknown(cfg_path) | incomplete |
+| O12 | B5 | ram:0x840b + 0 | COPY | V33 | V8 | unknown(cfg_path) | incomplete |
 | O13 | B6 | ram:0x840c + 0 | INT_RIGHT | V34, V21 | V9 | unknown(cfg_path) | incomplete |
 | O14 | B6 | ram:0x840d + 0 | INT_XOR | V9, V37 | V10 | unknown(cfg_path) | incomplete |
 | O15 | B6 | ram:0x840e + 0 | INT_SUB | V38, V21 | V11 | unknown(cfg_path) | incomplete |
@@ -286,14 +290,14 @@ F0_V17 -->|phi e8 slot 1| F0_V38
 | V23 | PHI | replacement | — | — | V24 via e2[slot 0], V25 via e9[slot 1] | yes |
 | V24 | local entry | replacement | — | — |  | yes |
 | V25 | PHI | replacement | — | — | V26 via e7[slot 0], V27 via e8[slot 1] | yes |
-| V26 | PHI | replacement | — | — |  | yes |
-| V27 | PHI | replacement | — | — |  | yes |
+| V26 | PHI | replacement | — | — | V27 via e6[slot 0] | yes |
+| V27 | PHI | replacement | — | — | V23 via e4[slot 0] | yes |
 | V28 | constant | 0x840c:8 | — | 0x840c |  | yes |
 | V29 | PHI | accumulator bytes 0 through 1 | — | — | V30 via e2[slot 0], V31 via e9[slot 1] | yes |
 | V30 | local entry | accumulator bytes 0 through 1 | — | — |  | yes |
 | V31 | PHI | accumulator bytes 0 through 1 | — | — | V32 via e7[slot 0], V33 via e8[slot 1] | yes |
-| V32 | PHI | accumulator bytes 0 through 1 | — | — |  | yes |
-| V33 | PHI | accumulator bytes 0 through 1 | — | — |  | yes |
+| V32 | PHI | accumulator bytes 0 through 1 | — | — | V29 via e4[slot 0] | yes |
+| V33 | PHI | accumulator bytes 0 through 1 | — | — | V32 via e5[slot 0] | yes |
 | V34 | PHI | accumulator | — | — | V35 via e7[slot 0], V36 via e8[slot 1] | yes |
 | V35 | register composition | accumulator | O10 | — | V20, V7; write accumulator bytes 2 through 5; preserve other bits | yes |
 | V36 | register composition | accumulator | O12 | — | V20, V8; write accumulator bytes 1 through 2; preserve other bits | yes |

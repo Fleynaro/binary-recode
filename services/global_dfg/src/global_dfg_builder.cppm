@@ -305,6 +305,26 @@ private:
         std::set<std::size_t> leaders{0U};
         for (std::size_t index = 0; index < instructions_.size(); ++index) {
             const auto& instruction = *instructions_[index];
+            for (std::size_t ordinal = 0; ordinal < instruction.pcode.operations.size(); ++ordinal) {
+                const auto opcode = instruction.pcode.operations[ordinal].opcode;
+                if (opcode == PcodeOpcode::branch || opcode == PcodeOpcode::cbranch ||
+                    opcode == PcodeOpcode::branch_ind) {
+                    const bool is_terminal = ordinal + 1U == instruction.pcode.operations.size();
+                    const bool has_decoded_machine_target = is_terminal && instruction.flow.target.has_value();
+                    const bool has_complete_indirect_successors =
+                        is_terminal && opcode == PcodeOpcode::branch_ind && input_.cfg_successors_complete &&
+                        std::ranges::any_of(input_.explicit_successors, [&](const GlobalDfgControlSuccessor& edge) {
+                            return edge.source_instruction == instruction.key.address;
+                        });
+                    if (has_decoded_machine_target || has_complete_indirect_successors)
+                        continue;
+                    // Relative P-code destinations name operation positions, while this graph currently owns
+                    // instruction-granularity blocks. Missing decoded machine destinations are also ambiguous at
+                    // the final ordinal, so refuse completeness until those targets can be represented directly.
+                    graph_.cfg_incomplete = true;
+                    graph_.has_unmodeled_control_flow = true;
+                }
+            }
             const auto flow = effective_flow(instruction);
             if (flow == FlowKind::branch || flow == FlowKind::conditional_branch || flow == FlowKind::indirect_branch) {
                 if (const auto target = local_branch_target(instruction)) {
@@ -369,7 +389,7 @@ private:
                     : std::optional<GlobalDfgId>{instruction_blocks_[target_index->second]};
             // Resolve the branch boolean back to its local comparison when available so guard consumers retain the
             // machine operand and tag constant that caused the edge instead of seeing only a temporary flag byte.
-            const auto branch_condition = condition_text(instruction);
+            const std::string branch_condition{"unknown(branch_condition_pending_ssa)"};
             const auto next_block = block_index + 1U < graph_.blocks.size()
                                         ? std::optional<GlobalDfgId>{graph_.blocks[block_index + 1U].id}
                                         : std::nullopt;
@@ -502,13 +522,15 @@ private:
                                                                        : GlobalDfgCallKind::unknown;
             else if (opcode == PcodeOpcode::call_ind)
                 boundary.kind = GlobalDfgCallKind::indirect;
-            else if (opcode == PcodeOpcode::branch || opcode == PcodeOpcode::branch_ind) {
+            else if ((opcode == PcodeOpcode::branch || opcode == PcodeOpcode::branch_ind) &&
+                     operation.pcode_ordinal + 1U ==
+                         instructions_[instruction_indices_.at(address_key(operation.instruction_address))]
+                             ->pcode.operations.size()) {
                 const auto& instruction = *instructions_[instruction_indices_.at(address_key(operation.instruction_address))];
-                const auto target = local_branch_target(instruction);
-                if ((target && !instruction_indices_.contains(address_key(*target))) ||
-                    (raw_target && is_constant(*raw_target) &&
-                     !instruction_indices_.contains(address_key(Address{operation.instruction_address.space,
-                                                                        raw_target->offset})))) {
+                // Only a decoded machine-level destination can distinguish an external tail transfer from a
+                // relative Low P-code branch. An unresolved relative operand remains CFG uncertainty, never a call.
+                if (instruction.flow.target &&
+                    !instruction_indices_.contains(address_key(*instruction.flow.target))) {
                     is_call = true;
                     boundary.kind = opcode == PcodeOpcode::branch ? GlobalDfgCallKind::tail
                                                                   : GlobalDfgCallKind::unknown;
@@ -689,6 +711,20 @@ private:
         return next_value_id_ - 1U;
     }
 
+    /// Adds one edge-indexed PHI operand and its reverse use so both slice directions see the same dependency.
+    /// @param phi_id PHI value receiving this predecessor's reaching definition.
+    /// @param edge_id Exact CFG edge represented by the appended operand.
+    /// @param input_id SSA value selected on that edge.
+    /// @return No value; updates the PHI's ordered inputs and the source value's use list together.
+    void append_phi_input(GlobalDfgId phi_id, GlobalDfgId edge_id, GlobalDfgId input_id) {
+        const auto phi_index = value_indices_.at(phi_id);
+        const auto input_ordinal = static_cast<std::uint32_t>(graph_.values[phi_index].inputs.size());
+        graph_.values[phi_index].inputs.push_back(input_id);
+        graph_.values[phi_index].phi_incoming_edges.push_back(edge_id);
+        graph_.values[value_indices_.at(input_id)].uses.push_back(
+            GlobalDfgUseRef{phi_id, input_ordinal, true});
+    }
+
     /// Composes one explicitly modeled partial register write into a wider machine-state value.
     /// @param operation Narrow Low P-code definition whose output overlaps the demanded full register.
     /// @param demanded Exact wider register slice requested by a real operation operand.
@@ -786,6 +822,14 @@ private:
             active.insert(key);
             const auto value = resolve_block_end(edge.source, storage, active);
             active.erase(key);
+            // A recursive cycle may have reserved this single-predecessor block while another frame was active.
+            // Seal that placeholder now so cyclic SSA never publishes a rootless PHI.
+            if (const auto reserved = phi_values_.find(key); reserved != phi_values_.end()) {
+                auto& phi_value = graph_.values[value_indices_.at(reserved->second)];
+                if (phi_value.inputs.empty())
+                    append_phi_input(reserved->second, edge.id, value);
+                return reserved->second;
+            }
             return value;
         }
         const auto phi = reserve_phi(block, storage);
@@ -798,8 +842,7 @@ private:
             const auto value = edge.source == 0U
                                    ? (is_machine_storage(storage) ? entry_value(storage) : unknown_value(storage))
                                    : resolve_block_end(edge.source, storage, active);
-            graph_.values[phi_index].inputs.push_back(value);
-            graph_.values[phi_index].phi_incoming_edges.push_back(edge_id);
+            append_phi_input(phi, edge_id, value);
         }
         active.erase(key);
         return phi;
@@ -984,32 +1027,131 @@ private:
         span.result("ok");
     }
 
-    /// Produces a bounded readable comparison expression for one conditional branch condition input.
-    /// @param instruction Instruction containing the conditional branch operation.
-    /// @return Stable storage-level predicate text, or unknown when the source cannot be decoded.
-    [[nodiscard]] std::string condition_text(const Instruction& instruction) const {
-        for (auto iterator = instruction.pcode.operations.rbegin(); iterator != instruction.pcode.operations.rend();
-             ++iterator) {
-            if (iterator->opcode != PcodeOpcode::cbranch || iterator->inputs.size() < 2U)
-                continue;
-            const auto& condition = iterator->inputs[1];
-            for (const auto& candidate_instruction : instructions_) {
-                for (const auto& candidate : candidate_instruction->pcode.operations) {
-                    if (!candidate.output || *candidate.output != condition ||
-                        (candidate.opcode != PcodeOpcode::int_equal && candidate.opcode != PcodeOpcode::int_not_equal &&
-                         candidate.opcode != PcodeOpcode::int_less && candidate.opcode != PcodeOpcode::int_sless) ||
-                        candidate.inputs.size() < 2U)
-                        continue;
-                    const auto relation = candidate.opcode == PcodeOpcode::int_equal       ? " == "
-                                          : candidate.opcode == PcodeOpcode::int_not_equal ? " != "
-                                          : candidate.opcode == PcodeOpcode::int_sless     ? " <s "
-                                                                                           : " <u ";
-                    return storage_key(candidate.inputs[0]) + relation + storage_key(candidate.inputs[1]);
-                }
-            }
-            return storage_key(condition) + " != 0";
+    /// Renders a predicate from the branch's linked SSA condition rather than a same-named earlier varnode.
+    /// @param value_id SSA value consumed as the conditional branch predicate.
+    /// @param active Values already expanded while following boolean operations.
+    /// @return Bounded predicate text, or an explicit unknown for merged or unsupported expressions.
+    [[nodiscard]] std::string condition_text(GlobalDfgId value_id, std::set<GlobalDfgId>& active) const {
+        if (!active.insert(value_id).second)
+            return "unknown(cyclic_condition)";
+        const auto value_index = value_indices_.find(value_id);
+        if (value_index == value_indices_.end())
+            return "unknown(missing_condition_value)";
+        const auto& value = graph_.values[value_index->second];
+        if (value.kind == GlobalDfgValueKind::constant && value.constant_value) {
+            active.erase(value_id);
+            return *value.constant_value == 0U ? "false" : "true";
         }
-        return "unknown";
+        if (!value.defining_operation) {
+            active.erase(value_id);
+            if (value.kind == GlobalDfgValueKind::local_entry && value.storage)
+                return storage_key(*value.storage) + " != 0";
+            if (value.kind == GlobalDfgValueKind::unknown)
+                return "unknown(undefined_condition)";
+            // PHIs and call effects have exact local identities even when their source expression cannot be
+            // flattened into one comparison. Naming the SSA node avoids falling back to a reused storage label.
+            return "value:v" + std::to_string(value_id) + " != 0";
+        }
+        const auto operation_position = operation_positions_.find(*value.defining_operation);
+        if (operation_position == operation_positions_.end()) {
+            active.erase(value_id);
+            return "unknown(missing_condition_definition)";
+        }
+        const auto& definition = graph_.operations[operation_position->second.graph_ordinal];
+        const auto& inputs = definition.inputs;
+        const auto& raw_inputs = definition.low_pcode.inputs;
+        std::string expression;
+        const auto comparison = [&]() -> std::string {
+            if (inputs.size() < 2U || raw_inputs.size() < 2U)
+                return "unknown(malformed_comparison)";
+            const auto relation = definition.low_pcode.opcode == PcodeOpcode::int_equal        ? " == "
+                                  : definition.low_pcode.opcode == PcodeOpcode::int_not_equal  ? " != "
+                                  : definition.low_pcode.opcode == PcodeOpcode::int_sless      ? " <s "
+                                  : definition.low_pcode.opcode == PcodeOpcode::int_sless_equal ? " <=s "
+                                  : definition.low_pcode.opcode == PcodeOpcode::int_less        ? " <u "
+                                                                                                : " <=u ";
+            const auto left_index = value_indices_.find(inputs[0]);
+            const auto right_index = value_indices_.find(inputs[1]);
+            const auto left = left_index == value_indices_.end() || !graph_.values[left_index->second].storage
+                                  ? storage_key(raw_inputs[0])
+                                  : storage_key(*graph_.values[left_index->second].storage);
+            const auto right = right_index == value_indices_.end() || !graph_.values[right_index->second].storage
+                                   ? storage_key(raw_inputs[1])
+                                   : storage_key(*graph_.values[right_index->second].storage);
+            return left + relation + right;
+        };
+        switch (definition.low_pcode.opcode) {
+        case PcodeOpcode::int_equal:
+        case PcodeOpcode::int_not_equal:
+        case PcodeOpcode::int_sless:
+        case PcodeOpcode::int_sless_equal:
+        case PcodeOpcode::int_less:
+        case PcodeOpcode::int_less_equal:
+            expression = comparison();
+            break;
+        case PcodeOpcode::bool_negate:
+            expression = inputs.size() == 1U ? "!(" + condition_text(inputs.front(), active) + ")"
+                                             : "unknown(malformed_boolean_negation)";
+            break;
+        case PcodeOpcode::copy:
+            expression = inputs.size() == 1U ? condition_text(inputs.front(), active)
+                                             : "unknown(malformed_condition_copy)";
+            break;
+        case PcodeOpcode::bool_and:
+        case PcodeOpcode::bool_or:
+            if (inputs.size() == 2U) {
+                const auto connective = definition.low_pcode.opcode == PcodeOpcode::bool_and ? " && " : " || ";
+                expression = "(" + condition_text(inputs[0], active) + connective +
+                             condition_text(inputs[1], active) + ")";
+            } else {
+                expression = "unknown(malformed_boolean_expression)";
+            }
+            break;
+        default:
+            expression = "value:v" + std::to_string(value_id) + " != 0";
+            break;
+        }
+        active.erase(value_id);
+        return expression.size() <= 512U ? expression : "unknown(condition_budget)";
+    }
+
+    /// Replaces generated conditional-edge text with a predicate expanded from the branch's exact SSA operand.
+    /// @return No value; explicit provider guards are preserved and unsupported SSA forms remain visibly unknown.
+    void refresh_branch_guards() {
+        for (auto& edge : graph_.cfg_edges) {
+            if (edge.source == 0U || (edge.predicate != GlobalDfgEdgePredicate::branch_taken &&
+                                     edge.predicate != GlobalDfgEdgePredicate::branch_not_taken))
+                continue;
+            const auto& block = graph_.blocks[static_cast<std::size_t>(edge.source - 1U)];
+            if (block.instructions.empty())
+                continue;
+            const auto instruction_index = instruction_indices_.find(address_key(block.instructions.back()));
+            if (instruction_index == instruction_indices_.end())
+                continue;
+            const auto& instruction = *instructions_[instruction_index->second];
+            if (std::ranges::any_of(input_.explicit_successors, [&](const GlobalDfgControlSuccessor& successor) {
+                    return successor.source_instruction == instruction.key.address;
+                }))
+                continue;
+            const auto reversed_operations = block.operations | std::views::reverse;
+            const auto branch = std::ranges::find_if(reversed_operations, [&](GlobalDfgId operation_id) {
+                const auto position = operation_positions_.find(operation_id);
+                return position != operation_positions_.end() &&
+                       graph_.operations[position->second.graph_ordinal].low_pcode.opcode == PcodeOpcode::cbranch;
+            });
+            if (branch == std::ranges::end(reversed_operations))
+                continue;
+            const auto& operation = graph_.operations[operation_positions_.at(*branch).graph_ordinal];
+            if (operation.inputs.size() < 2U) {
+                edge.guard_expression = "unknown(malformed_branch_condition)";
+                continue;
+            }
+            std::set<GlobalDfgId> active;
+            auto expression = condition_text(operation.inputs[1], active);
+            if (edge.predicate == GlobalDfgEdgePredicate::branch_not_taken)
+                expression = "!(" + expression + ")";
+            edge.guard_expression = std::move(expression);
+        }
     }
 
     /// Combines path predicates in deterministic order and widens cyclic or oversized alternatives.
@@ -1040,6 +1182,7 @@ private:
     void build_local_guards() {
         telemetry::Span span{"global_dfg.build_local_guards", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
+        refresh_branch_guards();
         std::vector<std::string> block_guards(graph_.blocks.size());
         block_guards.front() = "true";
         std::vector<bool> incomplete(graph_.blocks.size(), graph_.cfg_incomplete);
