@@ -1147,8 +1147,8 @@ public:
         const auto qualified_name = [](const legacy::PdbTypeRecord& type) {
             return type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
         };
-        /// Assigns one deterministic source file per named PDB type so unrelated declarations cannot break a user
-        /// function's include graph; namespace directories keep the generated files browsable in the project tree.
+        /// Assigns one deterministic source file per emitted PDB type so unrelated declarations cannot break a user
+        /// function's include graph; namespace directories keep generated files browsable in the project tree.
         const auto file_binding_for = [](const core::DataTypeDescriptor& type) {
             const auto digest = core::hypothesis_digest_hex(type.id);
             std::string relative_path{"types/pdb/"};
@@ -1191,7 +1191,11 @@ public:
                     break;
                 scope_begin = separator + 2U;
             }
-            return type.namespace_name.empty() ? type.name.front() != '_' : true;
+            // This CRT aggregate is intentionally emitted with its exact PDB spelling: generated function prototypes
+            // already use it, and omitting its declaration breaks both field-aware lifting and type navigation.
+            return type.namespace_name.empty()
+                       ? type.name.front() != '_' || type.name == "__crt_cached_ptd_host"
+                       : true;
         };
 
         std::map<std::uint32_t, const legacy::PdbTypeRecord*> by_index;
@@ -1199,7 +1203,11 @@ public:
         std::map<std::string, std::uint32_t> preferred_named_index;
         for (const auto& type : records) {
             by_index.emplace(type.type_index, &type);
-            if (type.name.empty() || !valid_identifier(type.name) || !valid_namespace(type.namespace_name))
+            const bool nested_aggregate = type.nested && (type.kind == "struct" || type.kind == "union");
+            // Nested CodeView template aggregates such as `cached<int>` are valid layout nodes even though their
+            // source spelling cannot be used as a C++ identifier; retain an identity so containing fields resolve.
+            if (type.name.empty() || (!valid_identifier(type.name) && !nested_aggregate) ||
+                !valid_namespace(type.namespace_name))
                 continue;
             const auto full_name = qualified_name(type);
             const auto id = "type.pdb.named." + core::hypothesis_digest_hex(full_name);
@@ -1486,17 +1494,23 @@ public:
 
             core::DataTypeDescriptor type;
             type.id = type_id;
-            type.name = record.name.empty() ? "PdbFunctionType_" + std::to_string(index) : record.name;
-            type.namespace_name = record.name.empty() ? std::string{} : record.namespace_name;
+            const bool synthetic_nested_name = record.nested && (record.kind == "struct" || record.kind == "union") &&
+                                               !valid_identifier(record.name);
+            type.name = record.name.empty() ? "PdbFunctionType_" + std::to_string(index)
+                                            : synthetic_nested_name ? "PdbNestedType_" + std::to_string(index)
+                                                                    : record.name;
+            type.namespace_name = record.name.empty() || synthetic_nested_name ? std::string{} : record.namespace_name;
             type.kind = kind;
             type.size = kind == core::DataTypeKind::pointer ? pointer_size : record.size;
             type.alignment = 1U;
             type.source_priority = 3;
             type.source_archive = "PDB Universal";
             type.path = "PDB";
+            if (synthetic_nested_name)
+                type.comment = "PDB nested declaration: " + qualified_name(record);
             if ((kind == core::DataTypeKind::structure || kind == core::DataTypeKind::union_type ||
                  kind == core::DataTypeKind::enumeration || kind == core::DataTypeKind::typedef_type) &&
-                source_declarable(record))
+                (source_declarable(record) || synthetic_nested_name))
                 type.file_id = file_binding_for(type).id;
             if (kind == core::DataTypeKind::function_definition)
                 type.file_id = file_binding_for(type).id;
@@ -1654,7 +1668,7 @@ public:
         };
 
         for (const auto& record : records) {
-            if (record.name.empty() || record.forward_reference ||
+            if (record.name.empty() || record.forward_reference || record.nested ||
                 (record.kind != "struct" && record.kind != "union" && record.kind != "enum" &&
                  record.kind != "typedef"))
                 continue;

@@ -2920,6 +2920,63 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_NE(health_field, ped_detail.at("fields").array().end()) << ped_detail.stringify();
     EXPECT_EQ(health_field->at("offset").integer(), 24);
 
+    // The CRT host type uses a reserved-looking global spelling, but its complete PDB layout must remain navigable.
+    const auto crt_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
+        return type.at("name").string() == "__crt_cached_ptd_host" && type.at("namespaceName").string().empty();
+    });
+    ASSERT_NE(crt_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(crt_type->at("fileId").string().starts_with("type-file.pdb.")) << crt_type->stringify();
+    const auto crt_type_files = pdb_service.handle("type/file/list", object({}));
+    const auto crt_type_file = std::ranges::find_if(crt_type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == crt_type->at("fileId").string();
+    });
+    ASSERT_NE(crt_type_file, crt_type_files.array().end()) << crt_type_files.stringify();
+    EXPECT_TRUE(crt_type_file->at("relativePath").string().starts_with("types/pdb/__crt_cached_ptd_host_"))
+        << crt_type_file->stringify();
+    const auto crt_detail = pdb_service.handle("type/get", object({{"typeId", crt_type->at("id")}}));
+    ASSERT_EQ(crt_detail.at("fields").array().size(), 7U) << crt_detail.stringify();
+    const auto current_errno = std::ranges::find_if(crt_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_current_errno";
+    });
+    ASSERT_NE(current_errno, crt_detail.at("fields").array().end()) << crt_detail.stringify();
+    EXPECT_EQ(current_errno->at("offset").integer(), 44);
+    const auto current_doserrno = std::ranges::find_if(crt_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_current_doserrno";
+    });
+    ASSERT_NE(current_doserrno, crt_detail.at("fields").array().end()) << crt_detail.stringify();
+    EXPECT_EQ(current_doserrno->at("offset").integer(), 52);
+
+    // Nested CodeView template aggregates keep their inner names so the recovered field accesses remain meaningful.
+    const auto errno_cache = pdb_service.handle("type/get", object({{"typeId", current_errno->at("typeId")}}));
+    const auto errno_value = std::ranges::find_if(errno_cache.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_value";
+    });
+    const auto errno_valid = std::ranges::find_if(errno_cache.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_valid";
+    });
+    ASSERT_NE(errno_value, errno_cache.at("fields").array().end()) << errno_cache.stringify();
+    ASSERT_NE(errno_valid, errno_cache.at("fields").array().end()) << errno_cache.stringify();
+
+    const auto fclose_workspace = pdb_service.handle("workspace/load", object({}));
+    const auto fclose_function = std::ranges::find_if(
+        fclose_workspace.at("functions").array(), [](const JsonValue& function) {
+            return function.at("name").string() == "_fclose_internal";
+        });
+    ASSERT_NE(fclose_function, fclose_workspace.at("functions").array().end()) << fclose_workspace.stringify();
+    // Prime the selected artifact so the later source-tree pass renders its declaration from the PDB-backed signature.
+    const auto fclose_decompiled =
+        pdb_service.handle("decompiler/get", object({{"functionId", fclose_function->at("id")}}));
+    EXPECT_NE(fclose_decompiled.at("source").string().find("_current_errno"), std::string::npos)
+        << fclose_decompiled.at("source").string();
+
+    const auto fclose_reports = pdb_service.handle(
+        "function/reports/generate", object({{"functionIds", JsonValue::Array{fclose_function->at("id")}}}));
+    ASSERT_EQ(fclose_reports.at("generatedFunctionCount").integer(), 1) << fclose_reports.stringify();
+    const auto& fclose_markdown = fclose_reports.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(fclose_markdown.find("param_2->_current_errno"), std::string::npos) << fclose_markdown;
+    EXPECT_NE(fclose_markdown.find("._valid"), std::string::npos) << fclose_markdown;
+    EXPECT_NE(fclose_markdown.find("._value"), std::string::npos) << fclose_markdown;
+
     const auto damage_results = pdb_service.handle(
         "search/global", object({{"query", "snapshot_damage"}, {"filter", "functions"},
                                  {"requestId", "pdb-snapshot-damage-type"}}));
@@ -2936,6 +2993,35 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_NE(damage_markdown.find("param_1->health"), std::string::npos) << damage_markdown;
     // Imported PDB fields need stable source-map IDs so F2 and Change Type target the real declaration from body uses.
     const auto pdb_source_tree = pdb_service.handle("source/tree", object({}));
+    const auto fclose_header = std::ranges::find_if(
+        pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "function-header" &&
+                   file.at("entityId").string() == fclose_function->at("id").string();
+        });
+    ASSERT_NE(fclose_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream fclose_header_file(fclose_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(fclose_header_file) << fclose_header->stringify();
+    const std::string fclose_header_source((std::istreambuf_iterator<char>(fclose_header_file)),
+                                           std::istreambuf_iterator<char>());
+    fclose_header_file.close();
+    EXPECT_NE(fclose_header_source.find("#include \"types/pdb/__crt_cached_ptd_host_"), std::string::npos)
+        << fclose_header_source;
+
+    // Read the materialized type file too: the UI file binding must point at a real declaration for F12 navigation.
+    const auto crt_header = std::ranges::find_if(
+        pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "type-header" &&
+                   file.at("fileId").string() == crt_type->at("fileId").string();
+        });
+    ASSERT_NE(crt_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream crt_header_file(crt_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(crt_header_file) << crt_header->stringify();
+    const std::string crt_header_source((std::istreambuf_iterator<char>(crt_header_file)),
+                                        std::istreambuf_iterator<char>());
+    crt_header_file.close();
+    EXPECT_NE(crt_header_source.find("_current_errno"), std::string::npos) << crt_header_source;
+    EXPECT_NE(crt_header_source.find("_current_doserrno"), std::string::npos) << crt_header_source;
+
     const auto damage_source = std::ranges::find_if(
         pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
             return file.at("kind").string() == "function-source" &&

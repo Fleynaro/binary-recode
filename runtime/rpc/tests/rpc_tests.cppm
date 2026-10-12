@@ -832,6 +832,170 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     EXPECT_NE(function_header.find("engine::Ped* param_1"), std::string::npos) << function_header;
 }
 
+/// Verifies a global CRT aggregate can retain nested PDB fields and that its generated type and function headers link.
+TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedFieldTypes) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor int4;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.alignment = 4U;
+    int4.signed_value = true;
+    int4.file_id = "type-file.primitives";
+    types.emplace(int4.id, int4);
+
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+    uint4.file_id = "type-file.primitives";
+    types.emplace(uint4.id, uint4);
+
+    core::DataTypeDescriptor boolean;
+    boolean.id = "type.pdb.bool";
+    boolean.name = "bool";
+    boolean.kind = core::DataTypeKind::boolean;
+    boolean.size = 1U;
+    boolean.alignment = 1U;
+    boolean.file_id = "type-file.primitives";
+    types.emplace(boolean.id, boolean);
+
+    core::DataTypeDescriptor errno_cache;
+    errno_cache.id = "type.pdb.nested.cached-int";
+    errno_cache.name = "PdbNestedType_4573";
+    errno_cache.kind = core::DataTypeKind::structure;
+    errno_cache.size = 8U;
+    errno_cache.alignment = 4U;
+    errno_cache.file_id = "type-file.pdb.cached-int";
+    errno_cache.comment = "PDB nested declaration: __crt_cached_ptd_host::cached<int>";
+    errno_cache.fields = {
+        core::DataTypeField{.id = errno_cache.id + ".field._value",
+                            .name = "_value",
+                            .type_id = int4.id,
+                            .offset = 0U,
+                            .length = 4U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = errno_cache.id + ".field._valid",
+                            .name = "_valid",
+                            .type_id = boolean.id,
+                            .offset = 4U,
+                            .length = 1U,
+                            .ordinal = 1U},
+    };
+    types.emplace(errno_cache.id, errno_cache);
+
+    core::DataTypeDescriptor doserrno_cache;
+    doserrno_cache.id = "type.pdb.nested.cached-uint";
+    doserrno_cache.name = "PdbNestedType_4581";
+    doserrno_cache.kind = core::DataTypeKind::structure;
+    doserrno_cache.size = 8U;
+    doserrno_cache.alignment = 4U;
+    doserrno_cache.file_id = "type-file.pdb.cached-uint";
+    doserrno_cache.comment = "PDB nested declaration: __crt_cached_ptd_host::cached<unsigned long>";
+    doserrno_cache.fields = {
+        core::DataTypeField{.id = doserrno_cache.id + ".field._value",
+                            .name = "_value",
+                            .type_id = uint4.id,
+                            .offset = 0U,
+                            .length = 4U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = doserrno_cache.id + ".field._valid",
+                            .name = "_valid",
+                            .type_id = boolean.id,
+                            .offset = 4U,
+                            .length = 1U,
+                            .ordinal = 1U},
+    };
+    types.emplace(doserrno_cache.id, doserrno_cache);
+
+    core::DataTypeDescriptor host;
+    host.id = "type.pdb.named.crt-cached-ptd-host";
+    host.name = "__crt_cached_ptd_host";
+    host.kind = core::DataTypeKind::structure;
+    host.size = 64U;
+    host.alignment = 8U;
+    host.file_id = "type-file.pdb.crt-cached-ptd-host";
+    host.fields = {
+        core::DataTypeField{.id = host.id + ".field._current_errno",
+                            .name = "_current_errno",
+                            .type_id = errno_cache.id,
+                            .offset = 44U,
+                            .length = 8U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = host.id + ".field._current_doserrno",
+                            .name = "_current_doserrno",
+                            .type_id = doserrno_cache.id,
+                            .offset = 52U,
+                            .length = 8U,
+                            .ordinal = 1U},
+    };
+    types.emplace(host.id, host);
+
+    core::DataTypeDescriptor host_pointer;
+    host_pointer.id = "type.pdb.pointer.crt-cached-ptd-host";
+    host_pointer.name = "PdbPointer";
+    host_pointer.kind = core::DataTypeKind::pointer;
+    host_pointer.size = 8U;
+    host_pointer.alignment = 8U;
+    host_pointer.element_type = host.id;
+    types.emplace(host_pointer.id, host_pointer);
+
+    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto found = types.find(id);
+        return found == types.end() ? std::nullopt : std::optional{found->second};
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.pdb.crt-cached-ptd-host",
+                                  "types/pdb/__crt_cached_ptd_host_cce5a78de624.h", {host.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.pdb.cached-int", "types/pdb/PdbNestedType_4573.h", {errno_cache.id},
+                                  true, 0U},
+        core::DataTypeFileBinding{"type-file.pdb.cached-uint", "types/pdb/PdbNestedType_4581.h", {doserrno_cache.id},
+                                  true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {int4.id, uint4.id, boolean.id}, true,
+                                  0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array<core::DataTypeDescriptor, 1> host_declaration{host};
+    const auto host_header = source::GeneratedSourceTextBuilder::render_type_file(
+        host_declaration, "types/pdb/__crt_cached_ptd_host_cce5a78de624.h", context);
+    EXPECT_NE(host_header.find("struct alignas(8) __crt_cached_ptd_host {"), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("_current_errno"), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("_current_doserrno"), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("#include \"types/pdb/PdbNestedType_4573.h\""), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("#include \"types/pdb/PdbNestedType_4581.h\""), std::string::npos) << host_header;
+
+    core::FunctionSnapshot fclose_function;
+    fclose_function.name = "_fclose_internal";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{int4.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{.name = "param_2",
+                                                             .type = core::DataTypeId{host_pointer.id},
+                                                             .ordinal = 0U});
+    fclose_function.signature = signature;
+    const std::string fclose_source{
+        "int4 __cdecl _fclose_internal(__crt_cached_ptd_host* param_2) { "
+        "return param_2->_current_errno._value; }"};
+    const auto fclose_header = source::GeneratedSourceTextBuilder::render_function_header(
+        fclose_function, fclose_source, fclose_function.signature, context);
+    EXPECT_NE(fclose_header.find("#include \"types/pdb/__crt_cached_ptd_host_cce5a78de624.h\""), std::string::npos)
+        << fclose_header;
+    EXPECT_NE(fclose_header.find("__crt_cached_ptd_host* param_2"), std::string::npos) << fclose_header;
+}
+
 /// Verifies patch rewriting preserves a qualified PDB type even when a binary function has the same basename.
 TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctionCalls) {
     ScopedRuntimePatchTestDirectory project;
