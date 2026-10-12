@@ -5871,10 +5871,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             ghidra::Datatype* variable_type = detail::resolve_provider_type(
                 state_->context, state_->architecture->types, variable.type_name, state_->type_cache,
                 state_->description.pointer_size, &state_->type_declarations);
-            if (variable.first_use_address) {
+            if (variable.first_use_address || variable_space->getType() == ghidra::IPTR_SPACEBASE) {
                 // A mapped HighSymbol needs its storage and first-use scope installed before type recovery; an
                 // address-only recommendation can otherwise land on a different value reusing the same register.
-                const ghidra::Address usepoint(code_space, *variable.first_use_address);
+                // Stack objects without a first-use PC still have a function-scoped storage identity, and binding
+                // their complete type lets MapEntry::getSizedType expose array element types to indirect STOREs.
+                const ghidra::Address usepoint = variable.first_use_address
+                                                      ? ghidra::Address(code_space, *variable.first_use_address)
+                                                      : ghidra::Address();
                 ghidra::MapEntry* mapping =
                     data->getScopeLocal()->addSymbol(variable.name, variable_type, variable_address, usepoint);
                 ghidra::Symbol* provider_symbol = mapping->getSymbol();

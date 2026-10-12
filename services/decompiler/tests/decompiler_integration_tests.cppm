@@ -512,6 +512,66 @@ TEST(DecompilerLowPcode, AppliesStructureTypeToStackLocal) {
                                      {"ped.health", "ped.ammo"});
 }
 
+/// Verifies a stack array's complete provider type reaches indirect element stores before type propagation runs.
+/// The base pointer and index are derived in Low P-Code, so no whole-array input Varnode exists for a size-based
+/// recommendation; the mapped array symbol must instead supply its signed element type to the native STORE printer.
+TEST(DecompilerLowPcode, AppliesArrayElementTypeToIndexedStackStoreWithoutFirstUse) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4054;
+    constexpr std::uint64_t array_stack_offset = static_cast<std::uint64_t>(-0x40);
+    AdvancedLowPcodeProgram program{entry};
+    const auto array_address = advanced_unique(0x180, 8);
+    const auto element_offset = advanced_unique(0x188, 8);
+    const auto element_address = advanced_unique(0x190, 8);
+    const auto loaded_value = advanced_unique(0x198, 8);
+
+    // Reconstruct the common indexed-array address shape: frame base plus scaled index, then indirect memory access.
+    program.add(low_pcode::INT_ADD(array_address, advanced_reg(8), advanced_const(array_stack_offset)));
+    program.add(low_pcode::INT_MULT(element_offset, advanced_reg(0x18), advanced_const(8)));
+    program.add(low_pcode::INT_ADD(element_address, array_address, element_offset));
+    program.add(low_pcode::STORE(element_address, advanced_reg(0x10), "data"));
+    program.add(low_pcode::LOAD(loaded_value, element_address, "data"));
+    program.add(low_pcode::COPY(advanced_reg(0, 8), loaded_value));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription signed_word_array;
+    signed_word_array.name = "SignedWordArray2";
+    signed_word_array.size = 16;
+    signed_word_array.kind = TypeKind::array;
+    signed_word_array.element_type = "int64_t";
+    signed_word_array.element_count = 2;
+    auto types = advanced_common_types();
+    types.push_back(std::move(signed_word_array));
+    auto providers = advanced_metadata(
+        entry, "uint64_t", Storage{"registers", 0, 8},
+        advanced_parameters({{"source", "uint8_t *", 0x10, 8}, {"index", "uint64_t", 0x18, 8}}),
+        std::move(types), {}, {},
+        {{entry, {variable("items", "SignedWordArray2", Storage{"stack", array_stack_offset, 16})}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_array_store", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_advanced_low_pcode_report(
+        *run, "DirectLowPcodeTypedStackArrayIndexedStore", "typed_array_store",
+        "A mapped int64 array supplies its element type to indexed STORE and LOAD expressions without a whole-array input.",
+        {"int64_t items [2];", "items[index] = (int64_t)source;"});
+
+    const auto provider_span = std::ranges::find(spans.spans(), "decompiler.local_variable.provider",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(provider_span, spans.spans().end());
+    const auto scoped_count = std::ranges::find(provider_span->attributes,
+                                                "recode.decompiler.local_variable.scope_bound_count",
+                                                &telemetry::Field::key);
+    ASSERT_NE(scoped_count, provider_span->attributes.end());
+    const auto* scoped_count_value = std::get_if<std::int64_t>(&scoped_count->value);
+    ASSERT_NE(scoped_count_value, nullptr);
+    EXPECT_EQ(*scoped_count_value, 1);
+    const auto recommendation_count = std::ranges::find(
+        provider_span->attributes, "recode.decompiler.local_variable.recommendation_count", &telemetry::Field::key);
+    ASSERT_NE(recommendation_count, provider_span->attributes.end());
+    const auto* recommendation_count_value = std::get_if<std::int64_t>(&recommendation_count->value);
+    ASSERT_NE(recommendation_count_value, nullptr);
+    EXPECT_EQ(*recommendation_count_value, 0);
+}
+
 /// Checks that a first-use scoped unique-space local receives its selected scalar type before C expressions render.
 /// The local is initially inferred as a pointer, then locked as an integer; the final source must cast that integer
 /// back to the pointer required by LOAD, while the mapped provider span proves the exact unique storage was rebound.

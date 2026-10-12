@@ -6094,9 +6094,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     EXPECT_EQ(restored.at("entityId").string(), function_id);
 }
 
-/// Verifies array declarator extents resolve as type-edit targets and can be replaced by a multidimensional pointer array.
-/// The real expanded fixture's qsort has a stack byte array like the user's screenshot; RPC edits must preserve its
-/// stable local ID, expose F2 ranges on both name and dimensions, and remove the old extent during type replacement.
+/// Verifies array declarators resolve as type-edit targets, update indexed-store signedness, and accept a
+/// multidimensional pointer-array replacement while retaining the local's original stack extent.
 TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAcceptsMultidimensionalPointerType) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140002200");
@@ -6149,6 +6148,29 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
         "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}));
     EXPECT_EQ(renamed.at("entityId").string(), local_id);
 
+    // Matching the original whole-array extent keeps the storage identity stable while testing operation-level typing.
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.signed_words"},
+                                                 {"name", "LocalSignedWords62"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{496}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.int8"},
+                                                 {"elementCount", std::int64_t{62}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    const auto signed_array_type = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.signed_words"},
+                {"targetKind", "local"}}));
+    EXPECT_EQ(signed_array_type.at("entityId").string(), local_id);
+    const auto signed_array_source =
+        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    EXPECT_NE(signed_array_source.find("int8 arrayScratch[62];"), std::string::npos) << signed_array_source;
+    EXPECT_NE(signed_array_source.find("arrayScratch[iStack_448] = (int8)param_1;"), std::string::npos)
+        << "Changing only the declaration while retaining the old unsigned STORE cast is a regression:\n"
+        << signed_array_source;
+
     // The user-facing type grammar must retain pointer binding and all array dimensions in the backend model.
     static_cast<void>(service().handle(
         "type/create", object({{"type", object({{"id", "type.rpc.local_array.byte_pointer"},
@@ -6183,10 +6205,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
         "type/create", object({{"type", object({{"id", "type.rpc.local_array.pointer_grid"},
                                                  {"name", "LocalArrayPointerGrid"},
                                                  {"kind", "array"},
-                                                 {"size", std::int64_t{32}},
+                                                 {"size", std::int64_t{496}},
                                                  {"alignment", std::int64_t{8}},
                                                  {"elementTypeId", "type.rpc.local_array.pointer_plane"},
-                                                 {"elementCount", std::int64_t{2}},
+                                                 {"elementCount", std::int64_t{31}},
                                                  {"fileId", "type-file.rpc.local-array"}})},
                                 {"relativePath", "types/rpc-local-array.h"}})));
     const auto retyped = service().handle(
@@ -6196,14 +6218,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
 
     const auto typed_source =
         service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
-    EXPECT_NE(typed_source.find("uint1 *arrayScratch[2][2][1];"), std::string::npos) << typed_source;
+    EXPECT_NE(typed_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << typed_source;
     // The mutation response must publish the changed declaration to disk immediately, even while project-wide
     // background source generation is pending; otherwise the open VS Code editor continues to show the old extent.
     std::ifstream published_source_file{source_path, std::ios::binary};
     ASSERT_TRUE(published_source_file.is_open()) << source_path;
     const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
                                        std::istreambuf_iterator<char>{}};
-    EXPECT_NE(published_source.find("uint1 *arrayScratch[2][2][1];"), std::string::npos) << published_source;
+    EXPECT_NE(published_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << published_source;
     const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
     const auto final_type_range = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&

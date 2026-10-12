@@ -40,6 +40,13 @@ dimensions as type targets. Balanced suffix parsing preserves arbitrary
 dimension counts and prevents a type replacement from leaving old extents in
 the generated declaration.
 
+Local array type mutations are sent to native decompilation as the complete
+array type. For stack arrays whose native mapping has no first-use PC, the
+decompiler installs an address-tied HighSymbol so indexed stores receive the
+selected element type and render the corresponding conversion. The expanded
+qsort fixture checks this through `source/setSymbolType` and verifies the
+updated cast in generated C.
+
 For listing navigation, `BackendService` handles `source/refreshEntity` for a
 function directly: it resolves one analyzed function, obtains its interactive
 decompilation artifact, and publishes that function's `.cpp` and `.h` without
