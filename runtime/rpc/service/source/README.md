@@ -26,10 +26,19 @@ and HighSymbol storage identity: mapped storage includes size and first use,
 while dynamic storage uses its first-use PC and DynamicHash. Function-scoped
 body, signature, comment, and symbol edits
 preserve cached artifacts for unrelated functions and invalidate the edited
-function so its generated files are refreshed on demand. Broader project/type
-mutations retain their wider invalidation scope. `BackendService` retains
+function so its generated files can be refreshed without rebuilding unrelated
+functions. Local type assignment immediately publishes the edited function
+through the interactive decompiler path, even while project-wide source
+generation is still pending. Broader project/type mutations retain their wider
+invalidation scope. `BackendService` retains
 canonical query adaptation, decompiler scheduling, resource ownership, and the
 lock-scoped callbacks consumed by these services.
+
+Local declaration maps keep the identifier as a rename target and expose the
+leading type/pointer tokens plus all trailing array or pointer-to-array
+dimensions as type targets. Balanced suffix parsing preserves arbitrary
+dimension counts and prevents a type replacement from leaving old extents in
+the generated declaration.
 
 For listing navigation, `BackendService` handles `source/refreshEntity` for a
 function directly: it resolves one analyzed function, obtains its interactive
@@ -64,7 +73,8 @@ continue through `SourceMutationCoordinator`.
   type overlays replace the generated declaration declarator after a stable
   local ID has been resolved, preserving its initializer. Local declaration
   tokens receive the same source-map ID as their P-Code uses so F2 and context
-  actions work on the declaration line as well.
+  actions work on the declaration line as well; every local array extent is a
+  type-edit range, and retyping replaces the complete prior array declarator.
 - [`mutations.cppm`](mutations.cppm) owns source edit validation and applies
   type, bit-field, enum, comment, rename, and refresh operations. Canonical
   updates commit through `ProjectFacade`; short-lived callbacks preserve model

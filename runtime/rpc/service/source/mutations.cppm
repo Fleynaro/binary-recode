@@ -60,6 +60,8 @@ struct SourceMutationContext final {
     std::function<void(bool)> refresh_model;
     /// Callback that invalidates cached generated artifacts for a function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
+    /// Callback that immediately decompiles and publishes one changed function's current source.
+    std::function<JsonValue(std::string_view)> materialize_function_source;
     /// Callback that retrieves generated source and mappings for a function.
     std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that resolves the signature used to render a function declaration.
@@ -258,27 +260,34 @@ public:
                     native_binding = existing_binding->second;
                 if (!native_binding) {
                     const auto& artifact = context.generated_function_artifact(*function);
+                    if (const auto recovered = artifact.local_symbol_bindings.find(id);
+                        recovered != artifact.local_symbol_bindings.end())
+                        native_binding = recovered->second;
                     const JsonValue* storage_value = nullptr;
-                    for (const auto& value : artifact.high_pcode_values) {
-                        if (value.find("symbolId") == nullptr || value.at("symbolId").string() != id)
-                            continue;
-                        const auto& space = value.at("space").string();
-                        const JsonValue* first_use_value = value.find("firstUseAddress");
-                        const bool mapped_unique_with_scope =
-                            space == "unique" && id.find(".mapped.") != std::string::npos && first_use_value != nullptr &&
-                            first_use_value->is_string() && !first_use_value->string().empty();
-                        // A mapped unique-space HighSymbol is recoverable only with its mapped ID and first-use scope;
-                        // dynamic-only temporaries have neither native storage identity nor this stable mapping.
-                        if (space == "stack") {
-                            storage_value = &value;
-                            break;
+                    if (!native_binding) {
+                        // Most locals have a selectable High-Pcode value; declaration-only arrays use captured scope storage.
+                        for (const auto& value : artifact.high_pcode_values) {
+                            if (value.find("symbolId") == nullptr || value.at("symbolId").string() != id)
+                                continue;
+                            const auto& space = value.at("space").string();
+                            const JsonValue* first_use_value = value.find("firstUseAddress");
+                            const bool mapped_unique_with_scope =
+                                space == "unique" && id.find(".mapped.") != std::string::npos &&
+                                first_use_value != nullptr && first_use_value->is_string() &&
+                                !first_use_value->string().empty();
+                            // A mapped unique-space HighSymbol is recoverable only with its mapped ID and first-use scope;
+                            // dynamic-only temporaries have neither native storage identity nor this stable mapping.
+                            if (space == "stack") {
+                                storage_value = &value;
+                                break;
+                            }
+                            if (space == "unique" && !mapped_unique_with_scope)
+                                continue;
+                            if (space != "const" && space != "ram" && storage_value == nullptr)
+                                storage_value = &value;
                         }
-                        if (space == "unique" && !mapped_unique_with_scope)
-                            continue;
-                        if (space != "const" && space != "ram" && storage_value == nullptr)
-                            storage_value = &value;
                     }
-                    if (storage_value != nullptr) {
+                    if (!native_binding && storage_value != nullptr) {
                         try {
                             const std::string& offset_text = storage_value->at("offset").string();
                             std::size_t parsed_characters{};
@@ -315,6 +324,7 @@ public:
                 if (!native_binding || native_binding->storage.pieces.size() != 1U)
                     throw RpcError{-32602,
                                    "The selected local variable has no mapped storage for native type recovery: " + id};
+                native_binding->id = core::EntityId{id};
                 native_binding->name = context.local_symbol_names.at(id);
                 native_binding->type = core::DataTypeId{target};
                 if (type->size > std::numeric_limits<std::uint32_t>::max())
@@ -330,20 +340,25 @@ public:
                 context.refresh_model(true);
                 context.invalidate_function_source_artifacts(function_id);
                 auto result = type_mutation_result(context, id, context.source_version(), target);
-                const auto tree = context.source_tree();
-                for (const auto& file : tree.at("files").array()) {
-                    if (file.at("entityId").string() != function_id ||
-                        file.at("kind").string() != "function-source")
-                        continue;
-                    const auto relative_path = file.at("relativePath").string();
-                    for (const auto key : {"changedFiles", "invalidatedFiles"}) {
-                        auto& paths = result.object().at(key).array();
-                        if (std::ranges::none_of(paths, [&](const auto& path) {
-                                return path.string() == relative_path;
-                            }))
-                            paths.emplace_back(relative_path);
-                    }
-                }
+                // A background source pass can leave the open function marked unmaterialized; publish this one
+                // interactive edit before acknowledging it so the editor never keeps showing the pre-edit C text.
+                const auto materialized = context.materialize_function_source(function_id);
+                const auto& materialized_paths = materialized.at("changedFiles").array();
+                auto& changed_paths = result.object().at("changedFiles").array();
+                for (const auto& path : materialized_paths)
+                    if (std::ranges::none_of(changed_paths, [&](const auto& existing) {
+                            return existing.string() == path.string();
+                        }))
+                        changed_paths.emplace_back(path);
+                auto& invalidated_paths = result.object().at("invalidatedFiles").array();
+                std::erase_if(invalidated_paths, [&](const auto& invalidated) {
+                    return std::ranges::any_of(materialized_paths, [&](const auto& published) {
+                        return invalidated.string() == published.string();
+                    });
+                });
+                result.object().insert_or_assign("sourceVersion", materialized.at("sourceVersion"));
+                span.attribute("recode.local_type.materialized_file_count",
+                               static_cast<std::int64_t>(materialized_paths.size()));
                 span.result("applied");
                 telemetry::log(telemetry::Severity::info, "source", "Local variable type override applied",
                                std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});

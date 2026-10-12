@@ -5960,6 +5960,10 @@ private:
                 .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
                 .invalidate_function_source_artifacts =
                     [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
+                .materialize_function_source = [this](std::string_view function_id) {
+                    // Local type edits must publish their affected function without waiting for the project worker.
+                    return refresh_source_entity(object({{"entityId", std::string{function_id}}}));
+                },
                 .generated_function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
                     return generated_function_artifact(function);
                 },

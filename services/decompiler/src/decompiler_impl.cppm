@@ -1937,17 +1937,110 @@ static void validate_provider_pcode_arity(const PcodeOperation& operation) {
     }
 }
 
+/// Converts a native address into a stable textual address-space/offset identity.
+/// @param address Native address captured before its owning Funcdata graph is released.
+/// @return Stable address identity, or `unknown` when the native address is invalid.
+static std::string native_address_identity(const ghidra::Address& address) {
+    if (address.isInvalid() || address.getSpace() == nullptr)
+        return "unknown";
+    return std::string{address.getSpace()->getName()} + "." + std::to_string(address.getOffset());
+}
+
+/// Builds the same ordered storage/scope identity used by native HighSymbol varnode provenance.
+/// @param symbol Native symbol whose map entries define its storage and use scope.
+/// @return Length-prefixed identity that remains independent of native pointers and entry ordering.
+static std::string native_high_symbol_identity(const ghidra::Symbol& symbol) {
+    std::vector<std::string> entry_identities;
+    entry_identities.reserve(static_cast<std::size_t>(symbol.numEntries()));
+    for (ghidra::int4 index = 0; index < symbol.numEntries(); ++index) {
+        const ghidra::SymbolEntry* entry = symbol.getMapEntry(index);
+        if (entry->isDynamic()) {
+            const auto* dynamic = static_cast<const ghidra::DynamicEntry*>(entry);
+            entry_identities.push_back("dynamic." + native_address_identity(entry->getFirstUseAddress()) + "." +
+                                       std::to_string(dynamic->getHash()));
+        } else {
+            const auto* mapped = static_cast<const ghidra::MapEntry*>(entry);
+            entry_identities.push_back("mapped." + native_address_identity(mapped->getAddr()) + "." +
+                                       std::to_string(mapped->getSize()) + "." +
+                                       native_address_identity(entry->getFirstUseAddress()));
+        }
+    }
+    std::ranges::sort(entry_identities);
+    std::string identity;
+    for (const auto& entry_identity : entry_identities) {
+        identity.append(std::to_string(entry_identity.size()));
+        identity.push_back('.');
+        identity.append(entry_identity);
+        identity.push_back('.');
+    }
+    return identity;
+}
+
+/// Captures mapped function locals independently of whether Clang emitted a selectable variable token.
+/// @param data Live native function scope whose HighSymbols are still owned by Funcdata.
+/// @param result Output record that receives portable local names, storage, and first-use scope.
+/// @post Every representable mapped local is copied once; parameters and non-local address spaces are excluded.
+static void capture_native_local_symbols(const ghidra::Funcdata& data, DecompilationResult& result) {
+    result.recovered_variables.clear();
+    const ghidra::ScopeLocal* scope = data.getScopeLocal();
+    if (scope == nullptr)
+        return;
+
+    std::set<const ghidra::Symbol*> captured_symbols;
+    for (auto iterator = scope->begin(); iterator != scope->end(); ++iterator) {
+        const ghidra::MapEntry* mapped_entry = *iterator;
+        if (mapped_entry == nullptr)
+            continue;
+        const ghidra::Symbol* symbol = mapped_entry->getSymbol();
+        if (symbol == nullptr || symbol->getCategory() == ghidra::Symbol::function_parameter ||
+            symbol->getName().empty() || symbol->getType() == nullptr || symbol->getType()->getSize() <= 0 ||
+            !captured_symbols.insert(symbol).second)
+            continue;
+
+        recode::core::VariableDescription variable;
+        variable.id = recode::core::EntityId{native_high_symbol_identity(*symbol)};
+        variable.name = symbol->getName();
+        variable.type = recode::core::DataTypeId{symbol->getType()->getName()};
+        variable.source = "native-high-symbol";
+        variable.isolated = symbol->isIsolated();
+        for (ghidra::int4 index = 0; index < symbol->numEntries(); ++index) {
+            const ghidra::SymbolEntry* entry = symbol->getMapEntry(index);
+            // Dynamic-only entries have no addressable storage for the mapped-local type provider.
+            if (entry->isDynamic() || entry->getSize() <= 0)
+                continue;
+            const auto* storage_entry = static_cast<const ghidra::MapEntry*>(entry);
+            const ghidra::Address& address = storage_entry->getAddr();
+            if (address.isInvalid() || address.getSpace() == nullptr)
+                continue;
+            const std::string space_name = address.getSpace()->getName();
+            if (space_name != "stack" && space_name != "register" && space_name != "unique")
+                continue;
+            const auto storage_size = static_cast<std::uint32_t>(entry->getSize());
+            const recode::core::StorageLocation storage{space_name, address.getOffset(), storage_size};
+            if (!std::ranges::contains(variable.storage.pieces, storage))
+                variable.storage.pieces.push_back(storage);
+            const ghidra::Address first_use = entry->getFirstUseAddress();
+            if (!variable.first_use_address && !first_use.isInvalid())
+                variable.first_use_address = first_use.getOffset();
+        }
+        if (!variable.storage.pieces.empty())
+            result.recovered_variables.push_back(std::move(variable));
+    }
+}
+
 /// Copies the live native Funcdata provenance graph into stable value records.
 ///
 /// Original sources: `Ghidra/Features/Decompiler/src/decompile/cpp/funcdata.cc`
 /// (`Funcdata::beginOpAll`, `Funcdata::beginLoc`) and
 /// `Ghidra/Features/Decompiler/src/decompile/cpp/prettyprint.cc`
-/// (`EmitMarkup::tagVariable`, `EmitMarkup::tagOp`).  The sequence time is
-/// deliberately retained because it is the cross-representation key used by
-/// Clang markup `opref` attributes.
+/// (`EmitMarkup::tagVariable`, `EmitMarkup::tagOp`), plus `database.cc`
+/// (`ScopeLocal` storage mappings). Sequence time is deliberately retained as
+/// the cross-representation key for Clang `opref`; mapped local declarations
+/// are also captured directly because array accesses need not emit a variable token.
 static void capture_native_provenance(const ghidra::Funcdata& data, DecompilationResult& result) {
     result.pcode_provenance.clear();
     result.varnode_provenance.clear();
+    result.recovered_variables.clear();
     result.high_control_flow_blocks.clear();
     result.high_control_flow_edges.clear();
 
@@ -2049,39 +2142,9 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
                             if (!first_use.isInvalid())
                                 snapshot.symbol_first_use_address = first_use.getOffset();
                         }
-                        std::vector<std::string> symbol_entry_identities;
-                        symbol_entry_identities.reserve(static_cast<std::size_t>(symbol->numEntries()));
                         // A HighSymbol may cover several storage ranges, so sort and length-prefix every entry to
                         // preserve merge identity without depending on map order or ambiguous delimiters.
-                        // Address space and offset form one storage/PC component without process-local pointers.
-                        const auto address_identity = [](const ghidra::Address& address) {
-                            if (address.isInvalid() || address.getSpace() == nullptr)
-                                return std::string{"unknown"};
-                            return std::string{address.getSpace()->getName()} + "." +
-                                   std::to_string(address.getOffset());
-                        };
-                        for (ghidra::int4 index = 0; index < symbol->numEntries(); ++index) {
-                            const ghidra::SymbolEntry* entry = symbol->getMapEntry(index);
-                            if (entry->isDynamic()) {
-                                const auto* dynamic = static_cast<const ghidra::DynamicEntry*>(entry);
-                                symbol_entry_identities.push_back(
-                                    "dynamic." + address_identity(entry->getFirstUseAddress()) + "." +
-                                    std::to_string(dynamic->getHash()));
-                            } else {
-                                const auto* mapped = static_cast<const ghidra::MapEntry*>(entry);
-                                symbol_entry_identities.push_back(
-                                    "mapped." + address_identity(mapped->getAddr()) + "." +
-                                    std::to_string(mapped->getSize()) + "." +
-                                    address_identity(entry->getFirstUseAddress()));
-                            }
-                        }
-                        std::ranges::sort(symbol_entry_identities);
-                        for (const auto& entry_identity : symbol_entry_identities) {
-                            snapshot.stable_symbol_identity.append(std::to_string(entry_identity.size()));
-                            snapshot.stable_symbol_identity.push_back('.');
-                            snapshot.stable_symbol_identity.append(entry_identity);
-                            snapshot.stable_symbol_identity.push_back('.');
-                        }
+                        snapshot.stable_symbol_identity = native_high_symbol_identity(*symbol);
                         if (snapshot.stable_symbol_identity.empty()) {
                             // A dynamic symbol can lack a stored entry while the symbol map is being assembled;
                             // Ghidra's DFG hash then supplies its stable PC-plus-identity fallback.
@@ -2091,7 +2154,7 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
                                 // The native API keeps a mutable Funcdata signature although this hash reads its graph.
                                 dynamic_hash.uniqueHash(representative, const_cast<ghidra::Funcdata*>(&data));
                                 snapshot.stable_symbol_identity =
-                                    "dynamic." + address_identity(dynamic_hash.getAddress()) + "." +
+                                    "dynamic." + native_address_identity(dynamic_hash.getAddress()) + "." +
                                     std::to_string(dynamic_hash.getHash());
                             }
                         }
@@ -2160,6 +2223,8 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
         }
         result.pcode_provenance.push_back(std::move(snapshot));
     }
+    // Native declaration emission can include locals omitted from Clang variable markup, so preserve ScopeLocal too.
+    capture_native_local_symbols(data, result);
 }
 
 /// Reads one signed markup integer while accepting the decimal and hexadecimal

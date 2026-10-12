@@ -831,6 +831,7 @@ protected:
         // The pointer-local RPC regression uses the same PDB-backed image that supplied the user's operation.
         const bool needs_expanded_fixture =
             test_name.starts_with("SnapshotCreation") || test_name.starts_with("SnapshotLocalTypeAssignment") ||
+            test_name.starts_with("GeneratedLocalArray") ||
             test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("SourceBreakpointMapping");
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
@@ -6091,6 +6092,132 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const auto restored = service().handle("function/prototype/set",
                                            object({{"functionId", function_id}, {"prototype", original_prototype}}));
     EXPECT_EQ(restored.at("entityId").string(), function_id);
+}
+
+/// Verifies array declarator extents resolve as type-edit targets and can be replaced by a multidimensional pointer array.
+/// The real expanded fixture's qsort has a stack byte array like the user's screenshot; RPC edits must preserve its
+/// stable local ID, expose F2 ranges on both name and dimensions, and remove the old extent during type replacement.
+TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAcceptsMultidimensionalPointerType) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140002200");
+    const auto refreshed =
+        service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    EXPECT_EQ(refreshed.at("entityId").string(), function_id);
+    const auto source_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end()) << source_tree.stringify();
+    const auto source_path = source_file->at("absolutePath").string();
+    const auto source = service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    ASSERT_NE(source.find("auStack_438"), std::string::npos) << source;
+    ASSERT_NE(source.find("[62]"), std::string::npos) << source;
+    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto local_name_entry = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("name").string() == "auStack_438" &&
+               entry.find("editTarget") == nullptr;
+    });
+    ASSERT_NE(local_name_entry, initial_map.at("entries").array().end())
+        << "The array declaration needs a source-map rename target: " << initial_map.stringify();
+    const auto name_range = local_name_entry->at("range");
+    const auto local = service().handle(
+        "source/resolveSymbol", object({{"documentPath", source_path},
+                                        {"line", name_range.at("startLine")},
+                                        {"character", name_range.at("startCharacter")}}));
+    ASSERT_FALSE(local.is_null()) << "The stack array's mapped rename target must resolve";
+    ASSERT_EQ(local.at("entityType").string(), "local") << local.stringify();
+    const auto local_id = local.at("entityId").string();
+    EXPECT_TRUE(local_id.starts_with(function_id + ".local.")) << local_id;
+
+    const auto mapped_extent = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(mapped_extent, initial_map.at("entries").array().end())
+        << "Every array dimension must have a local type-edit range: " << initial_map.stringify();
+    const auto extent_range = mapped_extent->at("range");
+    const auto extent = service().handle("source/resolveSymbol",
+                                         object({{"documentPath", source_path},
+                                                 {"line", extent_range.at("startLine")},
+                                                 {"character", extent_range.at("startCharacter")}}));
+    ASSERT_FALSE(extent.is_null()) << "Every array dimension must expose a local type-edit range";
+    EXPECT_EQ(extent.at("entityType").string(), "local") << extent.stringify();
+    EXPECT_EQ(extent.at("entityId").string(), local_id);
+    EXPECT_EQ(extent.at("editTarget").string(), "type") << extent.stringify();
+
+    const auto renamed = service().handle(
+        "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), local_id);
+
+    // The user-facing type grammar must retain pointer binding and all array dimensions in the backend model.
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.byte_pointer"},
+                                                 {"name", "LocalArrayBytePointer"},
+                                                 {"kind", "pointer"},
+                                                 {"size", std::int64_t{8}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"targetTypeId", "type.uint1"},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.pointer_row"},
+                                                 {"name", "LocalArrayPointerRow"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{8}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.rpc.local_array.byte_pointer"},
+                                                 {"elementCount", std::int64_t{1}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.pointer_plane"},
+                                                 {"name", "LocalArrayPointerPlane"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{16}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.rpc.local_array.pointer_row"},
+                                                 {"elementCount", std::int64_t{2}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.local_array.pointer_grid"},
+                                                 {"name", "LocalArrayPointerGrid"},
+                                                 {"kind", "array"},
+                                                 {"size", std::int64_t{32}},
+                                                 {"alignment", std::int64_t{8}},
+                                                 {"elementTypeId", "type.rpc.local_array.pointer_plane"},
+                                                 {"elementCount", std::int64_t{2}},
+                                                 {"fileId", "type-file.rpc.local-array"}})},
+                                {"relativePath", "types/rpc-local-array.h"}})));
+    const auto retyped = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.pointer_grid"}, {"targetKind", "local"}}));
+    EXPECT_EQ(retyped.at("entityId").string(), local_id);
+
+    const auto typed_source =
+        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    EXPECT_NE(typed_source.find("uint1 *arrayScratch[2][2][1];"), std::string::npos) << typed_source;
+    // The mutation response must publish the changed declaration to disk immediately, even while project-wide
+    // background source generation is pending; otherwise the open VS Code editor continues to show the old extent.
+    std::ifstream published_source_file{source_path, std::ios::binary};
+    ASSERT_TRUE(published_source_file.is_open()) << source_path;
+    const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
+                                       std::istreambuf_iterator<char>{}};
+    EXPECT_NE(published_source.find("uint1 *arrayScratch[2][2][1];"), std::string::npos) << published_source;
+    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto final_type_range = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
+               entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(final_type_range, final_map.at("entries").array().end()) << final_map.stringify();
+    const auto grid_range = final_type_range->at("range");
+    const auto resolved_grid_type = service().handle("source/resolveSymbol",
+                                                     object({{"documentPath", source_path},
+                                                             {"line", grid_range.at("startLine")},
+                                                             {"character", grid_range.at("startCharacter")}}));
+    ASSERT_FALSE(resolved_grid_type.is_null()) << final_map.stringify();
+    EXPECT_EQ(resolved_grid_type.at("entityId").string(), local_id);
+    EXPECT_EQ(resolved_grid_type.at("editTarget").string(), "type") << resolved_grid_type.stringify();
 }
 
 /// Verifies a widened mapped type does not leak into another local that reuses part of its stack range.

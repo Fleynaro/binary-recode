@@ -2721,6 +2721,7 @@ public:
                         varnode.symbol_first_use_address,
                     });
                 }
+                decompilation.recovered_variables = result.recovered_variables;
                 for (const auto& operation : result.pcode_provenance) {
                     core::DecompilationPcodeOperationProvenance snapshot{
                         operation.sequence,       operation.opcode,
@@ -2746,6 +2747,8 @@ public:
                                           static_cast<std::int64_t>(result.varnode_provenance.size()));
                 provenance_span.attribute("recode.decompiler.output_varnode_provenance_count",
                                           static_cast<std::int64_t>(decompilation.varnode_provenance.size()));
+                provenance_span.attribute("recode.decompiler.output_recovered_local_symbol_count",
+                                          static_cast<std::int64_t>(decompilation.recovered_variables.size()));
                 provenance_span.attribute("recode.decompiler.input_pcode_provenance_count",
                                           static_cast<std::int64_t>(result.pcode_provenance.size()));
                 provenance_span.attribute("recode.decompiler.output_pcode_provenance_count",

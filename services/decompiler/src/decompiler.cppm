@@ -889,6 +889,8 @@ struct DecompilationResult {
     std::vector<PcodeOpProvenance> pcode_provenance;
     /// Native Varnodes keyed by the markup `varref` creation index.
     std::vector<VarnodeProvenance> varnode_provenance;
+    /// Mapped function-local HighSymbols, including declarations that do not emit selectable varnode markup.
+    std::vector<recode::core::VariableDescription> recovered_variables;
     /// Basic blocks from the native graph that owns the captured High P-Code operations.
     std::vector<HighControlFlowBlockProvenance> high_control_flow_blocks;
     /// Ordered edges from that graph, including the matching incoming slot for parallel edges.

@@ -166,6 +166,9 @@ public:
                 }
                 if (!global && !parameter_ordinal && symbol_id) {
                     current_local_names[*symbol_id] = symbol_name;
+                    // Some native HighSymbols, notably stack arrays, have no selectable Clang varnode token. Keep
+                    // their stable identity here so declaration-only names and type ranges can still be mapped.
+                    context.local_symbol_names.insert_or_assign(*symbol_id, symbol_name);
                     if (const auto selected_type = local_type_override_for(*symbol_id, varnode))
                         effective_local_type_overrides.try_emplace(*symbol_id, *selected_type);
                 }
@@ -228,6 +231,20 @@ public:
             if (varnode.defining_op)
                 value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
             artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
+        }
+        for (const auto& variable : result->recovered_variables) {
+            if (variable.name.empty() || variable.id.value().empty())
+                continue;
+            const auto symbol_id = local_symbol_id(function, variable.id.value());
+            const auto rename = context.variable_renames.find(symbol_id);
+            const auto& symbol_name = rename == context.variable_renames.end() ? variable.name : rename->second.second;
+            current_local_names.insert_or_assign(symbol_id, symbol_name);
+            context.local_symbol_names.insert_or_assign(symbol_id, symbol_name);
+            artifact.local_symbol_bindings.insert_or_assign(symbol_id, variable);
+            // Exact recovered identities let declaration-only arrays keep their chosen type across another decompile.
+            if (const auto selected_type = context.local_type_overrides.find(symbol_id);
+                selected_type != context.local_type_overrides.end())
+                effective_local_type_overrides.insert_or_assign(symbol_id, selected_type->second);
         }
         // The block IDs are local to this exact decompilation and are shared by operation ownership,
         // edge endpoints, and phi predecessor mappings; preserving one table prevents accidental remapping.
@@ -1012,39 +1029,42 @@ public:
                                                    {"entityType", "local"},
                                                    {"entityId", symbol_id},
                                                    {"name", symbol_name}}));
-            const auto type_token =
-                find_local_declaration_type_range(artifact.source, effective_function_name, symbol_name);
-            if (!type_token)
+            const auto type_tokens =
+                find_local_declaration_type_ranges(artifact.source, effective_function_name, symbol_name);
+            if (type_tokens.empty())
                 continue;
-            const auto type_range = range_for(type_token->first, type_token->second);
-            const bool type_already_mapped = std::ranges::any_of(artifact.entries, [&](const auto& entry) {
-                if (entry.at("entityId").string() != symbol_id || entry.find("editTarget") == nullptr ||
-                    entry.at("editTarget").string() != "type")
-                    return false;
-                const auto& existing_range = entry.at("range");
-                return existing_range.at("startLine").integer() == type_range.at("startLine").integer() &&
-                       existing_range.at("startCharacter").integer() ==
-                           type_range.at("startCharacter").integer() &&
-                       existing_range.at("endLine").integer() == type_range.at("endLine").integer() &&
-                       existing_range.at("endCharacter").integer() == type_range.at("endCharacter").integer();
-            });
-            if (type_already_mapped)
-                continue;
-            auto type_entry = object({{"range", type_range},
-                                      {"entityType", "local"},
-                                      {"entityId", symbol_id},
-                                      {"name", symbol_name},
-                                      {"editTarget", "type"}})
-                                  .object();
-            if (const auto type = effective_local_type_overrides.find(symbol_id);
-                type != effective_local_type_overrides.end())
-                type_entry.emplace("typeId", type->second);
-            else if (const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
-                         return candidate.name == symbol_name;
-                     });
-                     variable != function.variables.end())
-                type_entry.emplace("typeId", variable->type.value());
-            artifact.entries.emplace_back(JsonValue{std::move(type_entry)});
+            // Keep the base type and each declarator suffix separately editable so changing one span preserves the
+            // stable local identity and does not merge pointer binding with array dimensions.
+            for (const auto& [type_begin, type_end] : type_tokens) {
+                const auto type_range = range_for(type_begin, type_end);
+                const bool type_already_mapped = std::ranges::any_of(artifact.entries, [&](const auto& entry) {
+                    if (entry.at("entityId").string() != symbol_id || entry.find("editTarget") == nullptr ||
+                        entry.at("editTarget").string() != "type")
+                        return false;
+                    const auto& existing_range = entry.at("range");
+                    return existing_range.at("startLine").integer() == type_range.at("startLine").integer() &&
+                           existing_range.at("startCharacter").integer() == type_range.at("startCharacter").integer() &&
+                           existing_range.at("endLine").integer() == type_range.at("endLine").integer() &&
+                           existing_range.at("endCharacter").integer() == type_range.at("endCharacter").integer();
+                });
+                if (type_already_mapped)
+                    continue;
+                auto type_entry = object({{"range", type_range},
+                                          {"entityType", "local"},
+                                          {"entityId", symbol_id},
+                                          {"name", symbol_name},
+                                          {"editTarget", "type"}})
+                                      .object();
+                if (const auto type = effective_local_type_overrides.find(symbol_id);
+                    type != effective_local_type_overrides.end())
+                    type_entry.emplace("typeId", type->second);
+                else if (const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                             return candidate.name == symbol_name;
+                         });
+                         variable != function.variables.end())
+                    type_entry.emplace("typeId", variable->type.value());
+                artifact.entries.emplace_back(JsonValue{std::move(type_entry)});
+            }
         }
         return artifact;
     }
@@ -1097,19 +1117,9 @@ public:
             const auto first_nonspace = prefix.find_first_not_of(" \t");
             const auto declaration_prefix =
                 first_nonspace == std::string_view::npos ? std::string_view{} : prefix.substr(first_nonspace);
-            auto declarator_end = source.find_first_not_of(" \t\r", end);
-            if (declarator_end != std::string_view::npos && source[declarator_end] == '[') {
-                // Include array extents in the declarator so replacing a type does not leave an invalid suffix.
-                std::size_t bracket_depth = 0;
-                do {
-                    if (source[declarator_end] == '[')
-                        ++bracket_depth;
-                    else if (source[declarator_end] == ']')
-                        --bracket_depth;
-                    ++declarator_end;
-                } while (declarator_end < source.size() && bracket_depth != 0U);
-                declarator_end = source.find_first_not_of(" \t\r", declarator_end);
-            }
+            const auto declarator_suffix = find_local_declarator_suffix_range(source, end);
+            const auto declarator_end = source.find_first_not_of(
+                " \t\r", declarator_suffix ? declarator_suffix->second : end);
             if (declaration_prefix.empty() || forbidden_prefix(declaration_prefix) ||
                 declarator_end == std::string_view::npos ||
                 (source[declarator_end] != ';' && source[declarator_end] != '=')) {
@@ -1121,26 +1131,68 @@ public:
         return std::nullopt;
     }
 
-    /// Finds the declaration's complete type token so F2 can assign a local type from its visible type spelling.
+    /// Finds the balanced array or pointer-to-array suffix after a local identifier.
+    /// @param source Generated C text containing one possible local declarator.
+    /// @param variable_end Byte offset immediately after the local identifier.
+    /// @return Half-open suffix range, including every dimension and closing pointer grouping, or no value when absent.
+    [[nodiscard]] static std::optional<std::pair<std::size_t, std::size_t>> find_local_declarator_suffix_range(
+        std::string_view source, std::size_t variable_end) {
+        auto cursor = source.find_first_not_of(" \t\r", variable_end);
+        if (cursor == std::string_view::npos)
+            return std::nullopt;
+        const auto suffix_begin = cursor;
+        bool consumed_suffix = false;
+        while (cursor < source.size()) {
+            if (source[cursor] == '[') {
+                // Balance nested bracket expressions before scanning the next dimension; stopping at one close
+                // bracket leaves multidimensional declarations only partially mapped or replaced.
+                consumed_suffix = true;
+                std::size_t bracket_depth = 0U;
+                do {
+                    if (source[cursor] == '[')
+                        ++bracket_depth;
+                    else if (source[cursor] == ']')
+                        --bracket_depth;
+                    ++cursor;
+                } while (cursor < source.size() && bracket_depth != 0U);
+                if (bracket_depth != 0U)
+                    return std::nullopt;
+            } else if (source[cursor] == ')') {
+                // Pointer-to-array declarators close their grouping after the identifier and before dimensions.
+                consumed_suffix = true;
+                ++cursor;
+            } else {
+                break;
+            }
+            const auto next = source.find_first_not_of(" \t\r", cursor);
+            cursor = next == std::string_view::npos ? source.size() : next;
+        }
+        if (!consumed_suffix)
+            return std::nullopt;
+        return std::pair{suffix_begin, cursor};
+    }
+
+    /// Finds every declaration range that contributes to a local's type, including its trailing array dimensions.
     /// @param source Generated C text containing the selected local declaration.
     /// @param function_name Function declaration name used to begin scanning inside its body.
     /// @param variable_name Current generated identifier for the local variable.
-    /// @return The half-open byte range covering type specifiers and pointer/reference markers, or no value when the
-    /// declaration is not recognized.
-    [[nodiscard]] static std::optional<std::pair<std::size_t, std::size_t>>
-    find_local_declaration_type_range(std::string_view source, std::string_view function_name,
-                                      std::string_view variable_name) {
+    /// @return Half-open ranges for leading type/pointer tokens and the trailing array suffix; empty when unrecognized.
+    [[nodiscard]] static std::vector<std::pair<std::size_t, std::size_t>> find_local_declaration_type_ranges(
+        std::string_view source, std::string_view function_name, std::string_view variable_name) {
         const auto variable_range = find_local_declaration_range(source, function_name, variable_name);
         if (!variable_range || variable_range->first == 0U)
-            return std::nullopt;
+            return {};
         const auto line_start = source.rfind('\n', variable_range->first);
         const auto line_begin = line_start == std::string_view::npos ? 0U : line_start + 1U;
         const auto type_begin = source.find_first_not_of(" \t\r", line_begin);
         const auto type_end = source.find_last_not_of(" \t\r", variable_range->first - 1U);
         if (type_begin == std::string_view::npos || type_begin >= variable_range->first ||
             type_end == std::string_view::npos || type_end < type_begin)
-            return std::nullopt;
-        return std::pair{type_begin, type_end + 1U};
+            return {};
+        std::vector<std::pair<std::size_t, std::size_t>> ranges{{type_begin, type_end + 1U}};
+        if (const auto suffix = find_local_declarator_suffix_range(source, variable_range->second))
+            ranges.push_back(*suffix);
+        return ranges;
     }
 
     /// Replaces a local's type and declarator while retaining its initializer and surrounding indentation.
@@ -1160,19 +1212,9 @@ public:
         const auto type_start = source.find_first_not_of(" \t\r", prefix_start);
         if (type_start == std::string::npos || type_start > variable_range->first)
             return false;
-        auto replacement_end = source.find_first_not_of(" \t\r", variable_range->second);
-        if (replacement_end != std::string::npos && source[replacement_end] == '[') {
-            std::size_t bracket_depth = 0;
-            do {
-                if (source[replacement_end] == '[')
-                    ++bracket_depth;
-                else if (source[replacement_end] == ']')
-                    --bracket_depth;
-                ++replacement_end;
-            } while (replacement_end < source.size() && bracket_depth != 0U);
-        } else {
-            replacement_end = variable_range->second;
-        }
+        // Replace the previous complete declarator so stale dimensions do not survive a type reassignment.
+        const auto suffix = find_local_declarator_suffix_range(source, variable_range->second);
+        const auto replacement_end = suffix ? suffix->second : variable_range->second;
         source.replace(type_start, replacement_end - type_start, declaration);
         return true;
     }
