@@ -1,0 +1,16 @@
+add_library(recode_global_dfg STATIC)
+add_library(ReCode::GlobalDfg ALIAS recode_global_dfg)
+target_sources(recode_global_dfg
+    PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/src
+        FILES
+            src/global_dfg_builder.cppm
+            src/global_dfg_service.cppm
+)
+target_compile_features(recode_global_dfg PUBLIC cxx_std_23)
+target_link_libraries(recode_global_dfg PUBLIC ReCode::Core ReCode::RuntimeTelemetry ReCode::Std)
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

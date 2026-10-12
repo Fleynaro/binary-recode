@@ -1,0 +1,280 @@
+# Global DFG Integration Report: TransitRegisterAcrossThreeFunctions
+
+A defines RCX, B neither consumes nor writes RCX locally, and C consumes RCX to address a four-byte field load.
+
+## Analysis boundary
+
+Input is hand-authored canonical Low P-code plus decoded instruction flow. No decompiler High P-code, source type, prototype parameter list, or user variable name participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
+
+## Machine and ABI assumptions
+
+Register and stack identities below are literal address-space, byte-offset, and width tuples. Branch targets come from the fixture's explicit FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; neither register names nor source types imply one.
+
+| Function | Effect profile | Convention established | Partial-register rules |
+|---|---|---|---|
+| transit_A | none | no | none |
+| transit_B | none | no | none |
+| transit_C | none | no | none |
+
+## Function inventory
+
+| Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
+|---|---|---:|---:|---:|---:|---:|---|
+| transit_A | ram:0x9000 | 2 | 3 | 4 | 1 | 0 | yes |
+| transit_B | ram:0xa000 | 2 | 2 | 2 | 1 | 0 | yes |
+| transit_C | ram:0xb000 | 1 | 4 | 7 | 0 | 1 | yes |
+
+## Query observations
+
+- A -> B call input RCX resolves to A's COPY output, whose raw Low P-code input is constant 0x123400.
+- B -> C call input RCX is an implicit B entry; B stores no persistent RCX entry value.
+- C's real RCX address use materializes one local entry value.
+- B's effective MayReadInput(RCX) is may because C consumes the transit value.
+- Backward slicing from C's local RCX entry crosses both call boundaries and reaches function transit_A.
+- The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store.
+
+## Function transit_A
+
+Entry: ram:0x9000; local graph revision: 3; incomplete CFG: no.
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x9000 | 0 | COPY | register:0x8:8 | const:0x123400:8 |
+| ram:0x9001 | 0 | CALL | — | const:0xa000:8 |
+| ram:0x9002 | 0 | RETURN | — | const:0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F0_ENTRY([function entry])
+F0_B1["B1\nram:0x9000 … ram:0x9001\nops=2"]
+F0_B2["B2\nram:0x9002 … ram:0x9002\nops=1"]
+F0_ENTRY -->|entry e1| F0_B1
+F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
+```
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+| e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F0_V1["V1 SSA output\nregister:0x8:8"]
+F0_V2["V2 constant\nconst:0x123400:8\n0x123400"]
+F0_V3["V3 constant\nconst:0xa000:8\n0xa000"]
+F0_V4["V4 constant\nconst:0x0:8\n0x0"]
+F0_O1["O1 COPY\nB1"]
+F0_V2 -->|input 0| F0_O1
+F0_O1 --> F0_V1
+F0_O2["O2 CALL\nB1"]
+F0_V3 -->|input 0| F0_O2
+F0_O3["O3 RETURN\nB2"]
+F0_V4 -->|input 0| F0_O3
+```
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0x9000 + 0 | COPY | V2 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x9001 + 0 | CALL | V3 | — | true | exact under CFG |
+| O3 | B2 | ram:0x9002 + 0 | RETURN | V4 | — | true | exact under CFG |
+
+### SSA values and sparse entries
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | SSA output | register:0x8:8 | O1 | — |  | yes |
+| V2 | constant | const:0x123400:8 | — | 0x123400 |  | yes |
+| V3 | constant | const:0xa000:8 | — | 0xa000 |  | yes |
+| V4 | constant | const:0x0:8 | — | 0x0 |  | yes |
+
+### Actual local input reads
+
+| Storage | Operation | Input ordinal |
+|---|---:|---:|
+
+| Input storage | Local read certainty |
+|---|---|
+| register:0x8:8 | proven no |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+| transit_A@ram:36864/call:36865:0 | 0 | O2 | V3 | 0xa000 | virtual target/effect relation resolved at query time |
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+
+## Function transit_B
+
+Entry: ram:0xa000; local graph revision: 2; incomplete CFG: no.
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xa000 | 0 | CALL | — | const:0xb000:8 |
+| ram:0xa001 | 0 | RETURN | — | const:0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F1_ENTRY([function entry])
+F1_B1["B1\nram:0xa000 … ram:0xa000\nops=1"]
+F1_B2["B2\nram:0xa001 … ram:0xa001\nops=1"]
+F1_ENTRY -->|entry e1| F1_B1
+F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
+```
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+| e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F1_V1["V1 constant\nconst:0xb000:8\n0xb000"]
+F1_V2["V2 constant\nconst:0x0:8\n0x0"]
+F1_O1["O1 CALL\nB1"]
+F1_V1 -->|input 0| F1_O1
+F1_O2["O2 RETURN\nB2"]
+F1_V2 -->|input 0| F1_O2
+```
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0xa000 + 0 | CALL | V1 | — | true | exact under CFG |
+| O2 | B2 | ram:0xa001 + 0 | RETURN | V2 | — | true | exact under CFG |
+
+### SSA values and sparse entries
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | constant | const:0xb000:8 | — | 0xb000 |  | yes |
+| V2 | constant | const:0x0:8 | — | 0x0 |  | yes |
+
+### Actual local input reads
+
+| Storage | Operation | Input ordinal |
+|---|---:|---:|
+
+| Input storage | Local read certainty |
+|---|---|
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+| transit_B@ram:40960/call:40960:0 | 0 | O1 | V1 | 0xb000 | virtual target/effect relation resolved at query time |
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+
+## Function transit_C
+
+Entry: ram:0xb000; local graph revision: 1; incomplete CFG: no.
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xb000 | 0 | INT_ADD | unique:0x20:8 | register:0x8:8, const:0x30:8 |
+| ram:0xb001 | 0 | LOAD | unique:0x28:4 | const:0x1:8, unique:0x20:8 |
+| ram:0xb002 | 0 | COPY | register:0x0:4 | unique:0x28:4 |
+| ram:0xb003 | 0 | RETURN | — | const:0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F2_ENTRY([function entry])
+F2_B1["B1\nram:0xb000 … ram:0xb003\nops=4"]
+F2_ENTRY -->|entry e1| F2_B1
+```
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F2_V1["V1 SSA output\nunique:0x20:8"]
+F2_V2["V2 SSA output\nunique:0x28:4"]
+F2_V3["V3 SSA output\nregister:0x0:4"]
+F2_V4["V4 local entry\nregister:0x8:8"]
+F2_V5["V5 constant\nconst:0x30:8\n0x30"]
+F2_V6["V6 constant\nconst:0x1:8\n0x1"]
+F2_V7["V7 constant\nconst:0x0:8\n0x0"]
+F2_O1["O1 INT_ADD\nB1"]
+F2_V4 -->|input 0| F2_O1
+F2_V5 -->|input 1| F2_O1
+F2_O1 --> F2_V1
+F2_O2["O2 LOAD\nB1"]
+F2_V6 -->|input 0| F2_O2
+F2_V1 -->|input 1| F2_O2
+F2_O2 --> F2_V2
+F2_O3["O3 COPY\nB1"]
+F2_V2 -->|input 0| F2_O3
+F2_O3 --> F2_V3
+F2_O4["O4 RETURN\nB1"]
+F2_V7 -->|input 0| F2_O4
+```
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0xb000 + 0 | INT_ADD | V4, V5 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0xb001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
+| O3 | B1 | ram:0xb002 + 0 | COPY | V2 | V3 | true | exact under CFG |
+| O4 | B1 | ram:0xb003 + 0 | RETURN | V7 | — | true | exact under CFG |
+
+### SSA values and sparse entries
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | SSA output | unique:0x20:8 | O1 | — |  | yes |
+| V2 | SSA output | unique:0x28:4 | O2 | — |  | yes |
+| V3 | SSA output | register:0x0:4 | O3 | — |  | yes |
+| V4 | local entry | register:0x8:8 | — | — |  | yes |
+| V5 | constant | const:0x30:8 | — | 0x30 |  | yes |
+| V6 | constant | const:0x1:8 | — | 0x1 |  | yes |
+| V7 | constant | const:0x0:8 | — | 0x0 |  | yes |
+
+### Actual local input reads
+
+| Storage | Operation | Input ordinal |
+|---|---:|---:|
+| register:0x8:8 | O1 | 0 |
+| unique:0x20:8 | O2 | 1 |
+| unique:0x28:4 | O3 | 0 |
+
+| Input storage | Local read certainty |
+|---|---|
+| register:0x0:4 | proven no |
+| register:0x8:8 | must read |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+| M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
+

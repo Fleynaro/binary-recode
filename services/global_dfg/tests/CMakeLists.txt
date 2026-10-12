@@ -1,0 +1,24 @@
+find_package(GTest CONFIG REQUIRED)
+
+add_executable(global_dfg_tests)
+target_sources(global_dfg_tests
+    PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        FILES
+            global_dfg_test_support.cppm
+            global_dfg_report_generator.cppm
+            global_dfg_tests.cppm
+            global_dfg_integration_tests.cppm
+)
+target_link_libraries(global_dfg_tests PRIVATE ReCode::GlobalDfg ReCode::Core ReCode::RuntimeTelemetry
+                                               GTest::gtest_main)
+target_compile_features(global_dfg_tests PRIVATE cxx_std_23)
+target_compile_definitions(global_dfg_tests PRIVATE
+    RECODE_GLOBAL_DFG_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/global_dfg"
+    RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/reports"
+)
+
+add_test(NAME global_dfg_tests COMMAND global_dfg_tests)
+set_tests_properties(global_dfg_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+)

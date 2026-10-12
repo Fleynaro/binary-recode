@@ -1,0 +1,1249 @@
+// Module purpose: This module builds one immutable, prototype-independent graph from a canonical Low P-code function
+// snapshot. It preserves instruction origins, exact CFG edge slots, sparse storage entries, call-effect barriers,
+// memory-access provenance, and local path guards before the graph enters the virtual project-wide service.
+export module recode.service.global_dfg.builder;
+
+import std;
+import recode.core.address;
+import recode.core.diagnostics;
+import recode.core.flow;
+import recode.core.function;
+import recode.core.instruction;
+import recode.core.pcode;
+import recode.core.pcode_opcode;
+import recode.core.storage_location;
+import recode.core.contracts.global_dfg;
+import recode.runtime.telemetry;
+
+namespace recode::services::global_dfg::detail {
+
+using recode::core::Address;
+using recode::core::DiagnosticCode;
+using recode::core::Error;
+using recode::core::FlowKind;
+using recode::core::FunctionKey;
+using recode::core::Instruction;
+using recode::core::PcodeOpcode;
+using recode::core::PcodeOp;
+using recode::core::Result;
+using recode::core::StorageLocation;
+using namespace recode::core::contracts;
+namespace telemetry = recode::runtime::telemetry;
+
+/// Produces a stable text key for an address-space-qualified storage slice.
+/// @param storage Storage slice whose exact space, offset, and width identify an analysis location.
+/// @return Canonical key used only for deterministic local indexes and memoization.
+[[nodiscard]] std::string storage_key(const StorageLocation& storage) {
+    return storage.space.name() + ":" + std::to_string(storage.offset) + ":" + std::to_string(storage.size);
+}
+
+/// Produces a stable text key for an address without relying on process-local object identity.
+/// @param address Address-space-qualified machine address to index.
+/// @return Canonical key used by the builder's instruction and block indexes.
+[[nodiscard]] std::string address_key(const Address& address) {
+    return address.space.name() + ":" + std::to_string(address.offset);
+}
+
+/// Detects physical byte-range overlap without assuming a processor-specific partial-register write rule.
+/// @param first First address-space-qualified machine-storage slice.
+/// @param second Second address-space-qualified machine-storage slice queried by SSA construction.
+/// @return True when the slices overlap; arithmetic overflow is conservatively treated as overlap.
+[[nodiscard]] bool storage_slices_overlap(const StorageLocation& first, const StorageLocation& second) {
+    if (first.space != second.space)
+        return false;
+    const auto first_end = first.offset + first.size;
+    const auto second_end = second.offset + second.size;
+    if (first_end < first.offset || second_end < second.offset)
+        return true;
+    return first.offset < second_end && second.offset < first_end;
+}
+
+/// Checks whether one byte slice wholly overwrites another slice in the same space.
+/// @param output Storage slice written by the later Low P-code operation.
+/// @param demanded Storage slice whose post-call value is being tracked.
+/// @return True when every demanded byte is replaced and interval arithmetic is representable.
+[[nodiscard]] bool storage_slice_contains(const StorageLocation& output, const StorageLocation& demanded) {
+    if (output.space != demanded.space || output.offset > demanded.offset)
+        return false;
+    const auto output_end = output.offset + output.size;
+    const auto demanded_end = demanded.offset + demanded.size;
+    return output_end >= output.offset && demanded_end >= demanded.offset && output_end >= demanded_end;
+}
+
+/// Reports whether a Low P-code storage slice denotes an immediate bit-vector.
+/// @param storage P-code storage to classify.
+/// @return True only for the constant address space.
+[[nodiscard]] bool is_constant(const StorageLocation& storage) {
+    return storage.space.name() == "const";
+}
+
+/// Reports whether an undefined P-code input is a genuine machine-state entry candidate.
+/// @param storage Undefined input storage to classify.
+/// @return False for constants, unique temporaries, and native bookkeeping spaces.
+[[nodiscard]] bool is_machine_storage(const StorageLocation& storage) {
+    const auto& name = storage.space.name();
+    return name != "const" && name != "unique" && name != "iop" && name != "fspec";
+}
+
+/// Represents one instruction plus its stable position in the sorted function input.
+struct OrderedInstruction final {
+    /// Borrowed canonical instruction retained by the input for the builder lifetime.
+    const Instruction* instruction{};
+    /// Zero-based deterministic position after in-scope instructions are sorted by address.
+    std::size_t sorted_index{};
+};
+
+/// Represents an operation position in its containing block for data-flow construction.
+struct OperationPosition final {
+    /// Stable block identity that owns the operation.
+    GlobalDfgId block{};
+    /// Position in the block's ordered operation list.
+    std::size_t block_ordinal{};
+    /// Position in the graph-wide operation vector.
+    std::size_t graph_ordinal{};
+};
+
+/// Builds a portable function graph from its raw Low P-code and decoded instruction flow.
+class LocalGraphBuilder final {
+public:
+    /// Captures one immutable function snapshot as the source of all graph facts.
+    /// @param input Function body, decoded instructions, and optional architecture effect profile.
+    explicit LocalGraphBuilder(const GlobalDfgFunctionInput& input) : input_(input) {
+        graph_.function = input.function.key;
+        graph_.graph_version = input.body_revision;
+        graph_.effect_profile = input.effect_profile;
+        graph_.cfg_incomplete = !input.cfg_successors_complete;
+    }
+
+    /// Executes the ordered local graph pipeline and returns a complete immutable value graph.
+    /// @return A portable graph when all mandatory source invariants hold.
+    /// @errors Returns invalid_argument for malformed function or Low P-code records.
+    [[nodiscard]] Result<GlobalDfgLocalGraph> run() {
+        telemetry::Span span{"global_dfg.build_local_graph", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.instruction_count", static_cast<std::int64_t>(input_.instructions.size()));
+        span.attribute("recode.global_dfg.body_revision", static_cast<std::int64_t>(input_.body_revision));
+        telemetry::log(telemetry::Severity::debug, "global_dfg", "Building an isolated Low P-code function graph",
+                       std::array{telemetry::Field{"recode.global_dfg.instruction_count",
+                                                   static_cast<std::int64_t>(input_.instructions.size())}});
+
+        auto input_check = collect_instructions();
+        if (!input_check) {
+            span.fail(input_check.error(), "input_validation");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "input_validation",
+                                      input_check.error());
+            return std::unexpected(input_check.error());
+        }
+        auto cfg_result = build_cfg();
+        if (!cfg_result) {
+            span.fail(cfg_result.error(), "cfg_build");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "cfg_build", cfg_result.error());
+            return std::unexpected(cfg_result.error());
+        }
+        auto operations_result = build_operations();
+        if (!operations_result) {
+            span.fail(operations_result.error(), "operation_snapshot");
+            return std::unexpected(operations_result.error());
+        }
+        build_call_boundaries();
+        add_demanded_call_effects();
+        build_ssa_links();
+        build_memory_index();
+        build_local_guards();
+        build_input_summaries();
+
+        span.attribute("recode.global_dfg.block_count", static_cast<std::int64_t>(graph_.blocks.size()));
+        span.attribute("recode.global_dfg.cfg_edge_count", static_cast<std::int64_t>(graph_.cfg_edges.size()));
+        span.attribute("recode.global_dfg.operation_count", static_cast<std::int64_t>(graph_.operations.size()));
+        span.attribute("recode.global_dfg.value_count", static_cast<std::int64_t>(graph_.values.size()));
+        span.attribute("recode.global_dfg.call_count", static_cast<std::int64_t>(graph_.call_boundaries.size()));
+        span.attribute("recode.global_dfg.memory_access_count", static_cast<std::int64_t>(graph_.memory_accesses.size()));
+        span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
+        span.result("ok");
+        telemetry::log(telemetry::Severity::info, "global_dfg", "Isolated Low P-code graph was built",
+                       std::array{telemetry::Field{"recode.global_dfg.block_count",
+                                                   static_cast<std::int64_t>(graph_.blocks.size())},
+                                  telemetry::Field{"recode.global_dfg.operation_count",
+                                                   static_cast<std::int64_t>(graph_.operations.size())},
+                                  telemetry::Field{"recode.global_dfg.value_count",
+                                                   static_cast<std::int64_t>(graph_.values.size())},
+                                  telemetry::Field{"recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete}});
+        return std::move(graph_);
+    }
+
+private:
+    /// Validates function identity and selects only instructions owned by the requested function.
+    /// @return Success when at least one canonical instruction belongs to this function.
+    /// @errors Returns an input diagnostic for an empty identity, zero revision, duplicate addresses, or empty body.
+    [[nodiscard]] Result<void> collect_instructions() {
+        if (input_.body_revision == 0U || input_.function.key.entity.value().empty() ||
+            input_.function.key.entry.space.name().empty())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                "Global DFG function identity and body revision must be non-empty",
+                                                "Provide a stable function entity, code address space, and nonzero body revision."));
+        std::set<std::uint64_t> requested_starts(input_.function.instruction_starts.begin(),
+                                                 input_.function.instruction_starts.end());
+        for (const auto& instruction : input_.instructions) {
+            if (instruction.key.address.space != input_.function.key.entry.space)
+                continue;
+            if (!requested_starts.empty() && !requested_starts.contains(instruction.key.address.offset))
+                continue;
+            instructions_.push_back(&instruction);
+        }
+        std::ranges::sort(instructions_, {}, [](const Instruction* instruction) { return instruction->key.address; });
+        for (std::size_t index = 0; index < instructions_.size(); ++index) {
+            const auto key = address_key(instructions_[index]->key.address);
+            if (!instruction_indices_.emplace(key, index).second)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                    "Global DFG input contains duplicate instruction addresses",
+                                                    "Provide one canonical decoded instruction per address."));
+            if (instructions_[index]->length == 0U)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                    "Global DFG instruction has a zero byte length",
+                                                    "Preserve the decoded instruction length before graph construction."));
+            for (const auto& operation : instructions_[index]->pcode.operations) {
+                if (operation.output && operation.output->size == 0U)
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                        "Low P-code output has a zero-width storage slice",
+                                                        "Correct the decoded varnode width before analysis."));
+                if (std::ranges::any_of(operation.inputs, [](const StorageLocation& storage) {
+                        return storage.size == 0U;
+                    }))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                        "Low P-code input has a zero-width storage slice",
+                                                        "Correct the decoded varnode width before analysis."));
+            }
+        }
+        if (instructions_.empty())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                "Global DFG function has no in-scope Low P-code instructions",
+                                                "Supply decoded body instructions and their exact function membership."));
+        return {};
+    }
+
+    /// Returns the decoded flow kind, inferring only unambiguous terminal Low P-code opcodes.
+    /// @param instruction Canonical instruction whose last P-code operation may imply local flow behavior.
+    /// @return Explicit provider flow when present, otherwise a conservative opcode-derived category.
+    [[nodiscard]] FlowKind effective_flow(const Instruction& instruction) const {
+        if (instruction.flow.kind != FlowKind::none)
+            return instruction.flow.kind;
+        if (instruction.pcode.operations.empty())
+            return FlowKind::none;
+        switch (instruction.pcode.operations.back().opcode) {
+            case PcodeOpcode::branch:
+                return FlowKind::branch;
+            case PcodeOpcode::cbranch:
+                return FlowKind::conditional_branch;
+            case PcodeOpcode::branch_ind:
+                return FlowKind::indirect_branch;
+            case PcodeOpcode::return_op:
+                return FlowKind::return_op;
+            case PcodeOpcode::call:
+                return FlowKind::call;
+            case PcodeOpcode::call_ind:
+                return FlowKind::indirect_call;
+            default:
+                return FlowKind::none;
+        }
+    }
+
+    /// Resolves a direct branch target only when it names an instruction in the supplied function body.
+    /// @param instruction Instruction carrying the branch and any provider-resolved flow target.
+    /// @return Address of a known local target, or no value when target resolution is incomplete.
+    [[nodiscard]] std::optional<Address> local_branch_target(const Instruction& instruction) const {
+        if (instruction.flow.target)
+            return instruction.flow.target;
+        if (instruction.pcode.operations.empty())
+            return std::nullopt;
+        const auto& operation = instruction.pcode.operations.back();
+        if (operation.inputs.empty() || !is_constant(operation.inputs.front()))
+            return std::nullopt;
+        const Address candidate{instruction.key.address.space, operation.inputs.front().offset};
+        if (instruction_indices_.contains(address_key(candidate)))
+            return candidate;
+        return std::nullopt;
+    }
+
+    /// Appends one unique edge occurrence and updates both endpoint adjacency indexes.
+    /// @param source Source block; zero is reserved for the virtual function-entry edge.
+    /// @param destination Known destination block, or empty when target recovery is incomplete.
+    /// @param predicate Machine branch polarity or explicit unknown state.
+    /// @param expression Bounded edge condition retained for local guard construction.
+    /// @param unresolved_exit True when a missing destination means local successor recovery is incomplete.
+    /// @return Stable graph-local CFG edge identity.
+    GlobalDfgId append_cfg_edge(GlobalDfgId source, std::optional<GlobalDfgId> destination,
+                                GlobalDfgEdgePredicate predicate, std::string expression,
+                                bool unresolved_exit = true) {
+        GlobalDfgCfgEdge edge;
+        edge.id = next_edge_id_++;
+        edge.source = source;
+        edge.destination = destination;
+        edge.predicate = predicate;
+        edge.guard_expression = std::move(expression);
+        if (destination) {
+            auto& target = graph_.blocks[static_cast<std::size_t>(*destination - 1U)];
+            edge.incoming_ordinal = static_cast<std::uint32_t>(target.predecessors.size());
+            target.predecessors.push_back(edge.id);
+            edge.is_back_edge = *destination <= source;
+            if (edge.is_back_edge)
+                target.is_loop_header = true;
+        } else if (unresolved_exit) {
+            graph_.cfg_incomplete = true;
+        }
+        if (source != 0U)
+            graph_.blocks[static_cast<std::size_t>(source - 1U)].successors.push_back(edge.id);
+        graph_.cfg_edges.push_back(std::move(edge));
+        return next_edge_id_ - 1U;
+    }
+
+    /// Builds address-ordered basic blocks and preserves every decoded edge occurrence.
+    /// @return Success after the graph has explicit blocks, edge ordinals, and unresolved exits.
+    /// @errors Returns a resource diagnostic if graph identity limits are exceeded.
+    [[nodiscard]] Result<void> build_cfg() {
+        telemetry::Span span{"global_dfg.build_cfg", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::set<std::size_t> leaders{0U};
+        for (std::size_t index = 0; index < instructions_.size(); ++index) {
+            const auto& instruction = *instructions_[index];
+            const auto flow = effective_flow(instruction);
+            if (flow == FlowKind::branch || flow == FlowKind::conditional_branch || flow == FlowKind::indirect_branch) {
+                if (const auto target = local_branch_target(instruction)) {
+                    if (const auto found = instruction_indices_.find(address_key(*target));
+                        found != instruction_indices_.end())
+                        leaders.insert(found->second);
+                }
+            }
+            if (index + 1U == instructions_.size())
+                continue;
+            const auto next = instruction.key.address.add(static_cast<std::uint64_t>(instruction.length));
+            const bool contiguous = next && *next == instructions_[index + 1U]->key.address;
+            const bool ends_block = flow != FlowKind::none || instruction.flow.terminal || !contiguous;
+            if (ends_block)
+                leaders.insert(index + 1U);
+        }
+        for (const auto& successor : input_.explicit_successors) {
+            const auto source = instruction_indices_.find(address_key(successor.source_instruction));
+            if (source == instruction_indices_.end())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                    "Explicit CFG successor source is outside its function body"));
+            // Explicit edge facts split the source and every known local destination so block ownership remains exact.
+            if (source->second + 1U < instructions_.size())
+                leaders.insert(source->second + 1U);
+            if (successor.target_instruction) {
+                const auto destination = instruction_indices_.find(address_key(*successor.target_instruction));
+                if (destination != instruction_indices_.end())
+                    leaders.insert(destination->second);
+            }
+        }
+        const std::vector<std::size_t> leader_indices(leaders.begin(), leaders.end());
+        instruction_blocks_.resize(instructions_.size());
+        for (std::size_t block_index = 0; block_index < leader_indices.size(); ++block_index) {
+            const auto first = leader_indices[block_index];
+            const auto end = block_index + 1U < leader_indices.size() ? leader_indices[block_index + 1U]
+                                                                      : instructions_.size();
+            GlobalDfgBlock block;
+            block.id = static_cast<GlobalDfgId>(block_index + 1U);
+            for (std::size_t instruction_index = first; instruction_index < end; ++instruction_index) {
+                instruction_blocks_[instruction_index] = block.id;
+                block.instructions.push_back(instructions_[instruction_index]->key.address);
+            }
+            graph_.blocks.push_back(std::move(block));
+        }
+
+        // A virtual entry edge lets an entry block that is also a loop header retain its first-invocation state.
+        append_cfg_edge(0U, graph_.blocks.front().id, GlobalDfgEdgePredicate::unconditional, "true");
+        for (std::size_t block_index = 0; block_index < graph_.blocks.size(); ++block_index) {
+            const auto last_instruction_index =
+                block_index + 1U < leader_indices.size() ? leader_indices[block_index + 1U] - 1U : instructions_.size() - 1U;
+            const auto& instruction = *instructions_[last_instruction_index];
+            const auto flow = effective_flow(instruction);
+            const auto branch_target = local_branch_target(instruction);
+            const auto target_index = branch_target ? instruction_indices_.find(address_key(*branch_target))
+                                                    : instruction_indices_.end();
+            // The address index stores an instruction ordinal; map that ordinal directly to its owning block.
+            // Searching the block-ID vector for the instruction ordinal confuses the two ID spaces and can send
+            // branches to an unrelated block with the same numeric value.
+            const std::optional<GlobalDfgId> target_block =
+                target_index == instruction_indices_.end()
+                    ? std::nullopt
+                    : std::optional<GlobalDfgId>{instruction_blocks_[target_index->second]};
+            // Resolve the branch boolean back to its local comparison when available so guard consumers retain the
+            // machine operand and tag constant that caused the edge instead of seeing only a temporary flag byte.
+            const auto branch_condition = condition_text(instruction);
+            const auto next_block = block_index + 1U < graph_.blocks.size()
+                                        ? std::optional<GlobalDfgId>{graph_.blocks[block_index + 1U].id}
+                                        : std::nullopt;
+            const bool can_fallthrough = instruction.flow.has_fallthrough;
+            const bool has_explicit_successors = std::ranges::any_of(
+                input_.explicit_successors, [&](const GlobalDfgControlSuccessor& successor) {
+                    return successor.source_instruction == instruction.key.address;
+                });
+            if (has_explicit_successors) {
+                for (const auto& successor : input_.explicit_successors) {
+                    if (successor.source_instruction != instruction.key.address)
+                        continue;
+                    std::optional<GlobalDfgId> destination_block;
+                    std::optional<Address> external_target;
+                    bool unresolved_exit = !successor.target_instruction.has_value();
+                    if (successor.target_instruction) {
+                        const auto target = instruction_indices_.find(address_key(*successor.target_instruction));
+                        if (target == instruction_indices_.end())
+                            external_target = successor.target_instruction;
+                        else
+                            destination_block = instruction_blocks_[target->second];
+                    }
+                    const auto edge_id = append_cfg_edge(graph_.blocks[block_index].id, destination_block,
+                                                         successor.predicate, successor.guard_expression,
+                                                         unresolved_exit);
+                    auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                    edge.external_target = std::move(external_target);
+                    edge.case_value = successor.case_value;
+                    graph_.has_unmodeled_control_flow = graph_.has_unmodeled_control_flow || unresolved_exit ||
+                                                         successor.predicate == GlobalDfgEdgePredicate::unknown ||
+                                                         successor.guard_expression.starts_with("unknown");
+                }
+                continue;
+            }
+            if (flow == FlowKind::branch) {
+                if (target_block)
+                    append_cfg_edge(graph_.blocks[block_index].id, target_block,
+                                    GlobalDfgEdgePredicate::unconditional, "true");
+                else if (branch_target) {
+                    const auto edge_id = append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
+                                                         GlobalDfgEdgePredicate::unconditional, "true", false);
+                    graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)].external_target = branch_target;
+                }
+                else if (!instruction.pcode.operations.empty() &&
+                         instruction.pcode.operations.back().opcode == PcodeOpcode::branch) {
+                    append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
+                                    GlobalDfgEdgePredicate::unknown, "unknown_branch");
+                }
+            } else if (flow == FlowKind::conditional_branch) {
+                append_cfg_edge(graph_.blocks[block_index].id, target_block,
+                                target_block ? GlobalDfgEdgePredicate::branch_taken
+                                             : GlobalDfgEdgePredicate::unknown,
+                                target_block ? branch_condition : "unknown_branch_target");
+                if (can_fallthrough && next_block)
+                    append_cfg_edge(graph_.blocks[block_index].id, next_block,
+                                    GlobalDfgEdgePredicate::branch_not_taken, "!(" + branch_condition + ")");
+            } else if (flow == FlowKind::indirect_branch) {
+                append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
+                                GlobalDfgEdgePredicate::unknown, "unknown_indirect_target");
+                graph_.has_unmodeled_control_flow = true;
+            } else if (flow != FlowKind::return_op && !instruction.flow.terminal && can_fallthrough && next_block) {
+                // Calls end a local block but resume at the following block; an ordinary gap is an unknown route.
+                const auto next = instruction.key.address.add(static_cast<std::uint64_t>(instruction.length));
+                const bool contiguous = next && *next == instructions_[last_instruction_index + 1U]->key.address;
+                if (contiguous || flow == FlowKind::call || flow == FlowKind::conditional_call ||
+                    flow == FlowKind::indirect_call)
+                    append_cfg_edge(graph_.blocks[block_index].id, next_block,
+                                    GlobalDfgEdgePredicate::unconditional, "true");
+                else {
+                    append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
+                                    GlobalDfgEdgePredicate::unknown, "unknown_fallthrough");
+                    graph_.cfg_incomplete = true;
+                }
+            }
+        }
+        span.attribute("recode.global_dfg.block_count", static_cast<std::int64_t>(graph_.blocks.size()));
+        span.attribute("recode.global_dfg.edge_count", static_cast<std::int64_t>(graph_.cfg_edges.size()));
+        span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
+        span.result(graph_.cfg_incomplete ? "partial" : "ok");
+        return {};
+    }
+
+    /// Flattens block-owned Low P-code while preserving the source ordinal and operation provenance.
+    /// @return Success after operation IDs and operation-to-block positions are assigned deterministically.
+    /// @errors Returns a diagnostic if the source operation count exceeds the contract identity range.
+    [[nodiscard]] Result<void> build_operations() {
+        telemetry::Span span{"global_dfg.snapshot_low_pcode", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
+            const auto& instruction = *instructions_[instruction_index];
+            for (std::size_t ordinal = 0; ordinal < instruction.pcode.operations.size(); ++ordinal) {
+                if (ordinal > std::numeric_limits<std::uint32_t>::max())
+                    return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                                        "One instruction exceeds the portable Low P-code ordinal range"));
+                GlobalDfgOperation operation;
+                operation.id = static_cast<GlobalDfgId>(graph_.operations.size() + 1U);
+                operation.low_pcode = instruction.pcode.operations[ordinal];
+                operation.instruction_address = instruction.key.address;
+                operation.pcode_ordinal = static_cast<std::uint32_t>(ordinal);
+                operation.parent_block = instruction_blocks_[instruction_index];
+                operation_positions_.emplace(
+                    operation.id, OperationPosition{operation.parent_block,
+                                                    graph_.blocks[static_cast<std::size_t>(operation.parent_block - 1U)]
+                                                            .operations.size(),
+                                                    graph_.operations.size()});
+                graph_.operation_blocks.emplace(operation.id, operation.parent_block);
+                graph_.blocks[static_cast<std::size_t>(operation.parent_block - 1U)].operations.push_back(operation.id);
+                graph_.operations.push_back(std::move(operation));
+            }
+        }
+        span.attribute("recode.global_dfg.operation_count", static_cast<std::int64_t>(graph_.operations.size()));
+        span.result("ok");
+        return {};
+    }
+
+    /// Creates a permanent call-site row for every raw CALL, CALLIND, or proven out-of-body tail transfer.
+    /// @return No value; updates local call-boundary and inverse indexes.
+    void build_call_boundaries() {
+        telemetry::Span span{"global_dfg.index_call_boundaries", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        for (const auto& operation : graph_.operations) {
+            const auto opcode = operation.low_pcode.opcode;
+            const auto raw_target = !operation.low_pcode.inputs.empty()
+                                        ? std::optional<StorageLocation>{operation.low_pcode.inputs.front()}
+                                        : std::nullopt;
+            GlobalDfgCallBoundary boundary;
+            bool is_call = opcode == PcodeOpcode::call || opcode == PcodeOpcode::call_ind;
+            if (opcode == PcodeOpcode::call)
+                boundary.kind = raw_target && is_constant(*raw_target) ? GlobalDfgCallKind::direct
+                                                                       : GlobalDfgCallKind::unknown;
+            else if (opcode == PcodeOpcode::call_ind)
+                boundary.kind = GlobalDfgCallKind::indirect;
+            else if (opcode == PcodeOpcode::branch || opcode == PcodeOpcode::branch_ind) {
+                const auto& instruction = *instructions_[instruction_indices_.at(address_key(operation.instruction_address))];
+                const auto target = local_branch_target(instruction);
+                if ((target && !instruction_indices_.contains(address_key(*target))) ||
+                    (raw_target && is_constant(*raw_target) &&
+                     !instruction_indices_.contains(address_key(Address{operation.instruction_address.space,
+                                                                        raw_target->offset})))) {
+                    is_call = true;
+                    boundary.kind = opcode == PcodeOpcode::branch ? GlobalDfgCallKind::tail
+                                                                  : GlobalDfgCallKind::unknown;
+                }
+            }
+            if (!is_call)
+                continue;
+            boundary.operation = operation.id;
+            boundary.block = operation.parent_block;
+            boundary.before_operation = operation.id;
+            boundary.after_operation = operation.id;
+            const auto function_prefix = input_.function.key.entity.value() + "@" +
+                                         input_.function.key.entry.space.name() + ":" +
+                                         std::to_string(input_.function.key.entry.offset);
+            boundary.id = function_prefix + "/call:" + std::to_string(operation.instruction_address.offset) + ":" +
+                          std::to_string(operation.pcode_ordinal);
+            if (raw_target && is_constant(*raw_target))
+                boundary.direct_target = raw_target->offset;
+            graph_.call_site_index.emplace(boundary.id, graph_.call_boundaries.size());
+            graph_.call_boundaries.push_back(std::move(boundary));
+        }
+        span.attribute("recode.global_dfg.call_count", static_cast<std::int64_t>(graph_.call_boundaries.size()));
+        span.result("ok");
+    }
+
+    /// Determines whether a demanded storage can reach a real read after a call without a local overwrite.
+    /// @param call_operation Operation identity of the call whose post-call state is being tracked.
+    /// @param storage Exact storage slice requested after that boundary.
+    /// @return True when some known CFG path reaches a local read before a definite write.
+    [[nodiscard]] bool has_read_after_call(GlobalDfgId call_operation, const StorageLocation& storage) const {
+        const auto position = operation_positions_.find(call_operation);
+        if (position == operation_positions_.end())
+            return false;
+        struct PendingPoint final {
+            /// Block being inspected on this possible execution path.
+            GlobalDfgId block{};
+            /// First operation ordinal to inspect within that block.
+            std::size_t next_ordinal{};
+        };
+        std::vector<PendingPoint> pending{{position->second.block, position->second.block_ordinal + 1U}};
+        std::set<std::string> visited;
+        while (!pending.empty()) {
+            const auto point = pending.back();
+            pending.pop_back();
+            const auto point_key = std::to_string(point.block) + ":" + std::to_string(point.next_ordinal);
+            if (!visited.insert(point_key).second)
+                continue;
+            const auto& block = graph_.blocks[static_cast<std::size_t>(point.block - 1U)];
+            bool stopped = false;
+            for (std::size_t ordinal = point.next_ordinal; ordinal < block.operations.size(); ++ordinal) {
+                const auto operation_id = block.operations[ordinal];
+                const auto& operation = graph_.operations[operation_positions_.at(operation_id).graph_ordinal];
+                if (std::ranges::any_of(operation.low_pcode.inputs, [&](const StorageLocation& input_storage) {
+                        return storage_slices_overlap(input_storage, storage);
+                    }))
+                    return true;
+                if (operation.low_pcode.output && storage_slice_contains(*operation.low_pcode.output, storage)) {
+                    stopped = true;
+                    break;
+                }
+                if (std::ranges::any_of(graph_.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
+                        return boundary.operation == operation_id;
+                    })) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (stopped)
+                continue;
+            for (const auto edge_id : block.successors) {
+                const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                if (edge.destination)
+                    pending.push_back(PendingPoint{*edge.destination, 0U});
+            }
+        }
+        return false;
+    }
+
+    /// Allocates call-effect values only for storage with a real later local consumer.
+    /// @return No value; appends sparse effect values and indexes them by call operation and storage.
+    void add_demanded_call_effects() {
+        telemetry::Span span{"global_dfg.model_call_effect_barriers", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::map<std::string, StorageLocation> demanded_storage;
+        for (const auto& operation : graph_.operations) {
+            for (const auto& input_storage : operation.low_pcode.inputs) {
+                if (is_machine_storage(input_storage))
+                    demanded_storage.emplace(storage_key(input_storage), input_storage);
+            }
+        }
+        for (const auto& boundary : graph_.call_boundaries) {
+            for (const auto& [key, storage] : demanded_storage) {
+                if (!has_read_after_call(boundary.operation, storage))
+                    continue;
+                GlobalDfgValue effect;
+                effect.id = next_value_id_++;
+                effect.kind = GlobalDfgValueKind::call_effect;
+                effect.storage = storage;
+                effect.defining_operation = boundary.operation;
+                effect.call_site = boundary.id;
+                effect_values_by_operation_[boundary.operation].emplace(key, effect.id);
+                value_indices_.emplace(effect.id, graph_.values.size());
+                graph_.values.push_back(std::move(effect));
+            }
+        }
+        span.attribute("recode.global_dfg.call_effect_count",
+                       static_cast<std::int64_t>(effect_values_by_operation_.size()));
+        span.result("ok");
+    }
+
+    /// Allocates one constant value and reuses it for repeated identical varnode inputs.
+    /// @param storage Constant-space varnode describing the bit-vector value and width.
+    /// @return Stable local identity of the canonicalized constant.
+    GlobalDfgId constant_value(const StorageLocation& storage) {
+        const auto key = storage_key(storage);
+        if (const auto found = constant_values_.find(key); found != constant_values_.end())
+            return found->second;
+        GlobalDfgValue value;
+        value.id = next_value_id_++;
+        value.kind = GlobalDfgValueKind::constant;
+        value.storage = storage;
+        value.constant_value = storage.offset;
+        constant_values_.emplace(key, value.id);
+        value_indices_.emplace(value.id, graph_.values.size());
+        graph_.values.push_back(std::move(value));
+        return next_value_id_ - 1U;
+    }
+
+    /// Allocates a local entry value only after a real Low P-code operand asks for it.
+    /// @param storage Machine-state storage consumed by the local operation.
+    /// @return Persistent sparse entry identity shared by other reads of the exact slice.
+    GlobalDfgId entry_value(const StorageLocation& storage) {
+        const auto key = storage_key(storage);
+        if (const auto found = entry_values_.find(key); found != entry_values_.end())
+            return found->second;
+        GlobalDfgValue value;
+        value.id = next_value_id_++;
+        value.kind = GlobalDfgValueKind::local_entry;
+        value.storage = storage;
+        entry_values_.emplace(key, value.id);
+        value_indices_.emplace(value.id, graph_.values.size());
+        graph_.values.push_back(std::move(value));
+        return next_value_id_ - 1U;
+    }
+
+    /// Allocates an explicit unknown source for an undefined non-machine P-code temporary.
+    /// @param storage Uninitialized unique or native bookkeeping storage.
+    /// @return Stable local unknown value identity shared by reads of the exact slice.
+    GlobalDfgId unknown_value(const StorageLocation& storage) {
+        const auto key = storage_key(storage);
+        if (const auto found = unknown_values_.find(key); found != unknown_values_.end())
+            return found->second;
+        GlobalDfgValue value;
+        value.id = next_value_id_++;
+        value.kind = GlobalDfgValueKind::unknown;
+        value.storage = storage;
+        unknown_values_.emplace(key, value.id);
+        value_indices_.emplace(value.id, graph_.values.size());
+        graph_.values.push_back(std::move(value));
+        return next_value_id_ - 1U;
+    }
+
+    /// Allocates a merge node before resolving incoming states so loop cycles terminate.
+    /// @param block Basic block whose exact incoming edge slots feed this merge.
+    /// @param storage Storage slice merged at block entry.
+    /// @return Existing or newly reserved PHI value identity.
+    GlobalDfgId reserve_phi(GlobalDfgId block, const StorageLocation& storage) {
+        const auto key = std::to_string(block) + "/" + storage_key(storage);
+        if (const auto found = phi_values_.find(key); found != phi_values_.end())
+            return found->second;
+        GlobalDfgValue value;
+        value.id = next_value_id_++;
+        value.kind = GlobalDfgValueKind::phi;
+        value.storage = storage;
+        phi_values_.emplace(key, value.id);
+        value_indices_.emplace(value.id, graph_.values.size());
+        graph_.values.push_back(std::move(value));
+        return next_value_id_ - 1U;
+    }
+
+    /// Composes one explicitly modeled partial register write into a wider machine-state value.
+    /// @param operation Narrow Low P-code definition whose output overlaps the demanded full register.
+    /// @param demanded Exact wider register slice requested by a real operation operand.
+    /// @return Stable composition node when an architecture rule exactly covers the write, otherwise Unknown.
+    GlobalDfgId partial_register_value(const GlobalDfgOperation& operation, const StorageLocation& demanded) {
+        if (!operation.output || !input_.effect_profile)
+            return unknown_value(demanded);
+        const auto write_value = std::ranges::find(graph_.values, *operation.output, &GlobalDfgValue::id);
+        if (write_value == graph_.values.end() || !write_value->storage)
+            return unknown_value(demanded);
+        const auto rule = std::ranges::find_if(input_.effect_profile->register_write_rules,
+                                               [&](const auto& candidate) {
+                                                   return candidate.full_storage == demanded &&
+                                                          candidate.written_storage == *write_value->storage;
+                                               });
+        if (rule == input_.effect_profile->register_write_rules.end() ||
+            !storage_slice_contains(rule->full_storage, rule->written_storage) ||
+            rule->full_storage.space != rule->written_storage.space ||
+            (rule->mode == GlobalDfgRegisterWriteMode::zero_extend_high_bits &&
+             rule->written_storage.offset != rule->full_storage.offset))
+            return unknown_value(demanded);
+
+        const auto key = std::to_string(operation.id) + "/" + storage_key(demanded);
+        if (const auto found = register_composition_values_.find(key); found != register_composition_values_.end())
+            return found->second;
+        GlobalDfgValue composition;
+        composition.id = next_value_id_++;
+        composition.kind = GlobalDfgValueKind::register_composition;
+        composition.storage = demanded;
+        composition.defining_operation = operation.id;
+        composition.register_composition = GlobalDfgRegisterComposition{rule->written_storage, rule->mode};
+        const auto composition_id = composition.id;
+        register_composition_values_.emplace(key, composition_id);
+        value_indices_.emplace(composition_id, graph_.values.size());
+        graph_.values.push_back(std::move(composition));
+
+        std::vector<GlobalDfgId> composition_inputs;
+        // A preserving write needs the old full value; a zero-extending write defines the whole result from the
+        // written low slice and architectural zeros, so it must not retain the previous high bits.
+        if (rule->mode == GlobalDfgRegisterWriteMode::preserve_unwritten_bits)
+            composition_inputs.push_back(resolve_before_operation(operation, demanded));
+        composition_inputs.push_back(*operation.output);
+        graph_.values[value_indices_.at(composition_id)].inputs = composition_inputs;
+        for (std::size_t ordinal = 0; ordinal < composition_inputs.size(); ++ordinal) {
+            const auto source = value_indices_.find(composition_inputs[ordinal]);
+            if (source != value_indices_.end())
+                graph_.values[source->second].uses.push_back(
+                    GlobalDfgUseRef{composition_id, static_cast<std::uint32_t>(ordinal), true});
+        }
+        return composition_id;
+    }
+
+    /// Resolves the value at the end of a block, recursing only across its predecessor edges.
+    /// @param block Basic block whose terminal machine state is queried.
+    /// @param storage Exact storage slice requested by the current local use.
+    /// @param active Recursion keys used to detect loop-carried state resolution.
+    /// @return Reaching SSA value identity, including a lazy entry or loop PHI when needed.
+    GlobalDfgId resolve_block_end(GlobalDfgId block, const StorageLocation& storage, std::set<std::string>& active) {
+        const auto& local_block = graph_.blocks[static_cast<std::size_t>(block - 1U)];
+        for (auto iterator = local_block.operations.rbegin(); iterator != local_block.operations.rend(); ++iterator) {
+            const auto& operation = graph_.operations[operation_positions_.at(*iterator).graph_ordinal];
+            if (operation.output) {
+                const auto output_index = value_indices_.at(*operation.output);
+                const auto& output_storage = graph_.values[output_index].storage;
+                if (output_storage == storage)
+                    return *operation.output;
+                if (output_storage && storage_slices_overlap(*output_storage, storage))
+                    return partial_register_value(operation, storage);
+            }
+            if (const auto effects = effect_values_by_operation_.find(operation.id);
+                effects != effect_values_by_operation_.end()) {
+                if (const auto effect = effects->second.find(storage_key(storage)); effect != effects->second.end())
+                    return effect->second;
+            }
+        }
+        return resolve_block_entry(block, storage, active);
+    }
+
+    /// Resolves a block-entry value using every exact predecessor edge, including parallel edges.
+    /// @param block Basic block whose input state is queried.
+    /// @param storage Exact storage slice demanded by a local Low P-code read.
+    /// @param active Recursion keys used to detect back-edge cycles.
+    /// @return A single predecessor value, sparse entry, or edge-indexed PHI value.
+    GlobalDfgId resolve_block_entry(GlobalDfgId block, const StorageLocation& storage, std::set<std::string>& active) {
+        const auto key = std::to_string(block) + "/" + storage_key(storage);
+        if (active.contains(key))
+            return reserve_phi(block, storage);
+        const auto& local_block = graph_.blocks[static_cast<std::size_t>(block - 1U)];
+        if (local_block.predecessors.empty())
+            return is_machine_storage(storage) ? entry_value(storage) : unknown_value(storage);
+        if (local_block.predecessors.size() == 1U) {
+            const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(local_block.predecessors.front() - 1U)];
+            if (edge.source == 0U)
+                return is_machine_storage(storage) ? entry_value(storage) : unknown_value(storage);
+            active.insert(key);
+            const auto value = resolve_block_end(edge.source, storage, active);
+            active.erase(key);
+            return value;
+        }
+        const auto phi = reserve_phi(block, storage);
+        const auto phi_index = value_indices_.at(phi);
+        if (!graph_.values[phi_index].inputs.empty())
+            return phi;
+        active.insert(key);
+        for (const auto edge_id : local_block.predecessors) {
+            const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+            const auto value = edge.source == 0U
+                                   ? (is_machine_storage(storage) ? entry_value(storage) : unknown_value(storage))
+                                   : resolve_block_end(edge.source, storage, active);
+            graph_.values[phi_index].inputs.push_back(value);
+            graph_.values[phi_index].phi_incoming_edges.push_back(edge_id);
+        }
+        active.erase(key);
+        return phi;
+    }
+
+    /// Resolves a storage input immediately before one operation within its containing block.
+    /// @param operation Operation whose input operand is being connected.
+    /// @param storage Exact storage slice consumed by that operand.
+    /// @return The latest local definition, call effect, or path-merged block-entry value.
+    GlobalDfgId resolve_before_operation(const GlobalDfgOperation& operation, const StorageLocation& storage) {
+        const auto& position = operation_positions_.at(operation.id);
+        const auto& block = graph_.blocks[static_cast<std::size_t>(position.block - 1U)];
+        for (std::size_t ordinal = position.block_ordinal; ordinal > 0U; --ordinal) {
+            const auto prior_id = block.operations[ordinal - 1U];
+            const auto& prior = graph_.operations[operation_positions_.at(prior_id).graph_ordinal];
+            if (prior.output) {
+                const auto& output_storage = graph_.values[value_indices_.at(*prior.output)].storage;
+                if (output_storage == storage)
+                    return *prior.output;
+                if (output_storage && storage_slices_overlap(*output_storage, storage))
+                    return partial_register_value(prior, storage);
+            }
+            if (const auto effects = effect_values_by_operation_.find(prior.id);
+                effects != effect_values_by_operation_.end()) {
+                if (const auto effect = effects->second.find(storage_key(storage)); effect != effects->second.end())
+                    return effect->second;
+            }
+        }
+        std::set<std::string> active;
+        return resolve_block_entry(position.block, storage, active);
+    }
+
+    /// Determines whether a value can reach a real operand through PHI and ordinary definition links.
+    /// @param value_id Local value identity to inspect.
+    /// @param visited Value identities already examined on this walk.
+    /// @return True when the value depends on a materialized local entry on at least one path.
+    [[nodiscard]] bool depends_on_entry(GlobalDfgId value_id, std::set<GlobalDfgId>& visited) const {
+        if (!visited.insert(value_id).second)
+            return false;
+        const auto found = value_indices_.find(value_id);
+        if (found == value_indices_.end())
+            return false;
+        const auto& value = graph_.values[found->second];
+        if (value.kind == GlobalDfgValueKind::local_entry)
+            return true;
+        for (const auto input : value.inputs) {
+            if (depends_on_entry(input, visited))
+                return true;
+        }
+        if (value.kind == GlobalDfgValueKind::operation_output && value.defining_operation) {
+            const auto position = operation_positions_.find(*value.defining_operation);
+            if (position != operation_positions_.end()) {
+                const auto& definition = graph_.operations[position->second.graph_ordinal];
+                for (const auto input : definition.inputs) {
+                    if (depends_on_entry(input, visited))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Connects every raw operation operand to sparse local SSA values and records real entry reads.
+    /// @return No value; fills output definitions, ordered uses, PHIs, and entry-read facts.
+    void build_ssa_links() {
+        telemetry::Span span{"global_dfg.build_sparse_ssa", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        for (auto& operation : graph_.operations) {
+            if (!operation.low_pcode.output)
+                continue;
+            GlobalDfgValue value;
+            value.id = next_value_id_++;
+            value.kind = GlobalDfgValueKind::operation_output;
+            value.storage = *operation.low_pcode.output;
+            value.defining_operation = operation.id;
+            operation.output = value.id;
+            value_indices_.emplace(value.id, graph_.values.size());
+            graph_.values.push_back(std::move(value));
+        }
+        for (auto& operation : graph_.operations) {
+            operation.inputs.reserve(operation.low_pcode.inputs.size());
+            for (std::size_t ordinal = 0; ordinal < operation.low_pcode.inputs.size(); ++ordinal) {
+                const auto& storage = operation.low_pcode.inputs[ordinal];
+                const auto value_id = is_constant(storage) ? constant_value(storage)
+                                                            : resolve_before_operation(operation, storage);
+                operation.inputs.push_back(value_id);
+                graph_.values[value_indices_.at(value_id)].uses.push_back(
+                    GlobalDfgUseRef{operation.id, static_cast<std::uint32_t>(ordinal)});
+                std::set<GlobalDfgId> visited;
+                if (depends_on_entry(value_id, visited))
+                    graph_.local_input_reads.push_back(
+                        GlobalDfgLocalInputRead{storage, operation.id, static_cast<std::uint32_t>(ordinal)});
+            }
+        }
+        for (auto& boundary : graph_.call_boundaries) {
+            const auto& operation = graph_.operations[operation_positions_.at(boundary.operation).graph_ordinal];
+            if (!operation.inputs.empty())
+                boundary.target_value = operation.inputs.front();
+        }
+        span.attribute("recode.global_dfg.value_count", static_cast<std::int64_t>(graph_.values.size()));
+        span.attribute("recode.global_dfg.local_entry_count",
+                       static_cast<std::int64_t>(entry_values_.size()));
+        span.attribute("recode.global_dfg.phi_count", static_cast<std::int64_t>(phi_values_.size()));
+        span.attribute("recode.global_dfg.local_entry_read_count",
+                       static_cast<std::int64_t>(graph_.local_input_reads.size()));
+        span.result("ok");
+    }
+
+    /// Finds a simple base-plus-constant address expression without applying a type or alias assumption.
+    /// @param value_id SSA value used as a memory address.
+    /// @return Optional base storage and signed offset when one Low P-code add is sufficient.
+    [[nodiscard]] std::pair<std::optional<StorageLocation>, std::optional<std::int64_t>>
+    normalize_address(GlobalDfgId value_id) const {
+        const auto& address_value = graph_.values[value_indices_.at(value_id)];
+        if (!address_value.defining_operation)
+            return {address_value.storage, address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
+        const auto& definition = graph_.operations[operation_positions_.at(*address_value.defining_operation).graph_ordinal];
+        if (definition.low_pcode.opcode != PcodeOpcode::int_add || definition.inputs.size() != 2U)
+            return {address_value.storage, address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
+        const auto& first = graph_.values[value_indices_.at(definition.inputs[0])];
+        const auto& second = graph_.values[value_indices_.at(definition.inputs[1])];
+        const GlobalDfgValue* base = &first;
+        const GlobalDfgValue* offset = &second;
+        if (first.kind == GlobalDfgValueKind::constant) {
+            base = &second;
+            offset = &first;
+        }
+        if (!base->storage || !offset->constant_value ||
+            *offset->constant_value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return {address_value.storage, std::nullopt};
+        return {base->storage, static_cast<std::int64_t>(*offset->constant_value)};
+    }
+
+    /// Builds conservative memory content and address indexes without claiming exact heap aliases.
+    /// @return No value; records ordered LOAD/STORE accesses and possible preceding memory contributors.
+    void build_memory_index() {
+        telemetry::Span span{"global_dfg.index_memory_accesses", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::vector<GlobalDfgId> preceding_accesses;
+        bool preceding_unknown_call = false;
+        for (auto& operation : graph_.operations) {
+            if (std::ranges::any_of(graph_.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
+                    return boundary.operation == operation.id;
+                }))
+                preceding_unknown_call = true;
+            const bool is_load = operation.low_pcode.opcode == PcodeOpcode::load;
+            const bool is_store = operation.low_pcode.opcode == PcodeOpcode::store;
+            if (!is_load && !is_store)
+                continue;
+            GlobalDfgMemoryAccess access;
+            access.id = static_cast<GlobalDfgId>(graph_.memory_accesses.size() + 1U);
+            access.operation = operation.id;
+            access.memory_space = operation.low_pcode.memory_space;
+            access.size_bytes = is_load && operation.low_pcode.output
+                                    ? operation.low_pcode.output->size
+                                    : (operation.low_pcode.inputs.size() > 2U
+                                           ? operation.low_pcode.inputs[2].size
+                                           : 0U);
+            access.is_write = is_store;
+            access.has_unknown_effect = preceding_unknown_call || graph_.cfg_incomplete;
+            if (operation.inputs.size() > 1U) {
+                access.address_value = operation.inputs[1];
+                const auto [base, offset] = normalize_address(operation.inputs[1]);
+                access.normalized_base = base;
+                access.normalized_offset = offset;
+            }
+            if (is_store && operation.inputs.size() > 2U)
+                access.content_value = operation.inputs[2];
+            if (is_load)
+                access.content_value = operation.output;
+            for (const auto prior_id : preceding_accesses) {
+                const auto& prior = graph_.memory_accesses[static_cast<std::size_t>(prior_id - 1U)];
+                if (!access.memory_space || !prior.memory_space || access.memory_space == prior.memory_space)
+                    access.may_reach_accesses.push_back(prior_id);
+            }
+            operation.memory_access = access.id;
+            preceding_accesses.push_back(access.id);
+            graph_.memory_accesses.push_back(std::move(access));
+        }
+        span.attribute("recode.global_dfg.memory_access_count",
+                       static_cast<std::int64_t>(graph_.memory_accesses.size()));
+        span.result("ok");
+    }
+
+    /// Produces a bounded readable comparison expression for one conditional branch condition input.
+    /// @param instruction Instruction containing the conditional branch operation.
+    /// @return Stable storage-level predicate text, or unknown when the source cannot be decoded.
+    [[nodiscard]] std::string condition_text(const Instruction& instruction) const {
+        for (auto iterator = instruction.pcode.operations.rbegin(); iterator != instruction.pcode.operations.rend();
+             ++iterator) {
+            if (iterator->opcode != PcodeOpcode::cbranch || iterator->inputs.size() < 2U)
+                continue;
+            const auto& condition = iterator->inputs[1];
+            for (const auto& candidate_instruction : instructions_) {
+                for (const auto& candidate : candidate_instruction->pcode.operations) {
+                    if (!candidate.output || *candidate.output != condition ||
+                        (candidate.opcode != PcodeOpcode::int_equal && candidate.opcode != PcodeOpcode::int_not_equal &&
+                         candidate.opcode != PcodeOpcode::int_less && candidate.opcode != PcodeOpcode::int_sless) ||
+                        candidate.inputs.size() < 2U)
+                        continue;
+                    const auto relation = candidate.opcode == PcodeOpcode::int_equal       ? " == "
+                                          : candidate.opcode == PcodeOpcode::int_not_equal ? " != "
+                                          : candidate.opcode == PcodeOpcode::int_sless     ? " <s "
+                                                                                           : " <u ";
+                    return storage_key(candidate.inputs[0]) + relation + storage_key(candidate.inputs[1]);
+                }
+            }
+            return storage_key(condition) + " != 0";
+        }
+        return "unknown";
+    }
+
+    /// Combines path predicates in deterministic order and widens cyclic or oversized alternatives.
+    /// @return One shared expression spelling or unknown when the presentation budget is exceeded.
+    [[nodiscard]] std::string join_guards(std::vector<std::string> guards) const {
+        std::ranges::sort(guards);
+        guards.erase(std::unique(guards.begin(), guards.end()), guards.end());
+        if (guards.empty())
+            return "unreachable";
+        if (guards.size() == 1U)
+            return guards.front();
+        if (guards.size() > 8U)
+            return "unknown(join_budget)";
+        std::string joined{"("};
+        for (std::size_t index = 0; index < guards.size(); ++index) {
+            if (index != 0U)
+                joined += " || ";
+            joined += guards[index];
+            if (joined.size() > 512U)
+                return "unknown(guard_budget)";
+        }
+        joined += ")";
+        return joined;
+    }
+
+    /// Propagates local CFG guards without copying caller preconditions into callee graphs.
+    /// @return No value; records one bounded path condition for each machine operation.
+    void build_local_guards() {
+        telemetry::Span span{"global_dfg.build_local_guards", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::vector<std::string> block_guards(graph_.blocks.size());
+        block_guards.front() = "true";
+        std::vector<bool> incomplete(graph_.blocks.size(), graph_.cfg_incomplete);
+        for (std::size_t pass = 0; pass < graph_.blocks.size() + 1U; ++pass) {
+            bool changed = false;
+            for (const auto& block : graph_.blocks) {
+                if (block.id == graph_.blocks.front().id)
+                    continue;
+                std::vector<std::string> paths;
+                bool path_incomplete = false;
+                for (const auto edge_id : block.predecessors) {
+                    const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                    if (edge.source == 0U)
+                        continue;
+                    if (!edge.destination || edge.guard_expression.starts_with("unknown")) {
+                        path_incomplete = true;
+                        continue;
+                    }
+                    const auto source_guard = block_guards[static_cast<std::size_t>(edge.source - 1U)];
+                    if (source_guard.empty() || source_guard.starts_with("unknown")) {
+                        path_incomplete = true;
+                        continue;
+                    }
+                    const auto expression = edge.guard_expression == "true"
+                                                ? source_guard
+                                                : "(" + source_guard + " && " + edge.guard_expression + ")";
+                    paths.push_back(expression);
+                    path_incomplete = path_incomplete || incomplete[static_cast<std::size_t>(edge.source - 1U)];
+                    path_incomplete = path_incomplete || edge.is_back_edge;
+                }
+                std::string candidate = path_incomplete && paths.empty() ? "unknown(cfg_path)" : join_guards(paths);
+                if (path_incomplete && !candidate.starts_with("unknown"))
+                    candidate = "unknown(widened:" + candidate + ")";
+                if (candidate != block_guards[static_cast<std::size_t>(block.id - 1U)]) {
+                    block_guards[static_cast<std::size_t>(block.id - 1U)] = std::move(candidate);
+                    incomplete[static_cast<std::size_t>(block.id - 1U)] = path_incomplete;
+                    changed = true;
+                }
+            }
+            if (!changed)
+                break;
+            // Loops can add path terms without reaching a useful fixed textual form, so the next pass widens them.
+            if (pass == graph_.blocks.size())
+                std::ranges::fill(block_guards, "unknown(loop_widening)");
+        }
+        for (const auto& operation : graph_.operations) {
+            const auto expression = block_guards[static_cast<std::size_t>(operation.parent_block - 1U)];
+            const bool complete = !graph_.cfg_incomplete && !incomplete[static_cast<std::size_t>(operation.parent_block - 1U)] &&
+                                  !expression.starts_with("unknown");
+            graph_.operation_guards.emplace(
+                operation.id,
+                GlobalDfgGuardResult{expression,
+                                     complete ? GlobalDfgGuardPrecision::exact_under_cfg
+                                              : GlobalDfgGuardPrecision::conservative,
+                                     complete});
+        }
+        span.attribute("recode.global_dfg.guarded_operation_count",
+                       static_cast<std::int64_t>(graph_.operation_guards.size()));
+        span.result("ok");
+    }
+
+    /// Classifies local incoming-storage consumption with a bounded may/must path-state analysis.
+    /// @return No value; one explicit proof category is stored for every observed or relevant input slice.
+    void build_input_summaries() {
+        telemetry::Span span{"global_dfg.summarize_local_inputs", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::map<std::string, StorageLocation> tracked;
+        for (const auto& operation : graph_.operations) {
+            for (const auto& input : operation.low_pcode.inputs) {
+                if (is_machine_storage(input))
+                    tracked.emplace(storage_key(input), input);
+            }
+            if (operation.low_pcode.output && is_machine_storage(*operation.low_pcode.output))
+                tracked.emplace(storage_key(*operation.low_pcode.output), *operation.low_pcode.output);
+        }
+        for (const auto& [key, storage] : tracked) {
+            const bool has_entry_read = std::ranges::any_of(graph_.local_input_reads, [&](const auto& read) {
+                return read.storage == storage;
+            });
+            std::vector<std::set<std::uint8_t>> incoming(graph_.blocks.size());
+            std::vector<std::set<std::uint8_t>> outgoing(graph_.blocks.size());
+            incoming.front().insert(1U); // 1 = incoming bits remain live and unread.
+            bool changed = true;
+            std::size_t passes = 0U;
+            while (changed && passes <= graph_.blocks.size() * 4U + 4U) {
+                changed = false;
+                ++passes;
+                for (const auto& block : graph_.blocks) {
+                    std::set<std::uint8_t> states;
+                    if (block.id == graph_.blocks.front().id)
+                        states.insert(1U);
+                    for (const auto edge_id : block.predecessors) {
+                        const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                        if (edge.source != 0U) {
+                            const auto& edge_states = outgoing[static_cast<std::size_t>(edge.source - 1U)];
+                            states.insert(edge_states.begin(), edge_states.end());
+                        }
+                    }
+                    if (states.empty())
+                        continue;
+                    for (const auto operation_id : block.operations) {
+                        const auto& operation = graph_.operations[operation_positions_.at(operation_id).graph_ordinal];
+                        const bool reads = std::ranges::any_of(operation.low_pcode.inputs, [&](const auto& input) {
+                            return input == storage;
+                        });
+                        const bool writes = operation.low_pcode.output && *operation.low_pcode.output == storage;
+                        std::set<std::uint8_t> next_states;
+                        for (const auto state : states) {
+                            if (state == 1U && reads)
+                                next_states.insert(2U);
+                            else
+                                next_states.insert(state);
+                            if (state == 1U && writes)
+                                next_states.insert(4U);
+                            else if (state == 2U && writes)
+                                next_states.insert(2U);
+                        }
+                        if (effect_values_by_operation_.contains(operation_id)) {
+                            if (effect_values_by_operation_.at(operation_id).contains(key)) {
+                                // Copy the finite state set before widening call effects; inserting while iterating
+                                // a std::set would invalidate the range's intended transfer snapshot.
+                                const auto states_before_call = next_states;
+                                for (const auto state : states_before_call)
+                                    next_states.insert(state == 1U ? 4U : state);
+                            }
+                        }
+                        states = std::move(next_states);
+                    }
+                    auto& prior_in = incoming[static_cast<std::size_t>(block.id - 1U)];
+                    auto& prior_out = outgoing[static_cast<std::size_t>(block.id - 1U)];
+                    if (prior_in != states) {
+                        prior_in = states;
+                        changed = true;
+                    }
+                    if (prior_out != states) {
+                        prior_out = std::move(states);
+                        changed = true;
+                    }
+                }
+            }
+            bool every_exit_reads = !graph_.cfg_incomplete && passes <= graph_.blocks.size() * 4U + 4U;
+            bool saw_exit = false;
+            for (const auto& block : graph_.blocks) {
+                if (!block.successors.empty())
+                    continue;
+                saw_exit = true;
+                const auto& states = outgoing[static_cast<std::size_t>(block.id - 1U)];
+                if (states.empty() || states.contains(1U) || states.contains(4U))
+                    every_exit_reads = false;
+            }
+            GlobalDfgProofState state = GlobalDfgProofState::proven_no;
+            if (graph_.cfg_incomplete || !saw_exit)
+                state = GlobalDfgProofState::unknown;
+            else if (has_entry_read)
+                state = every_exit_reads ? GlobalDfgProofState::must : GlobalDfgProofState::may;
+            graph_.input_summaries.push_back(GlobalDfgInputSummary{storage, state});
+        }
+        span.attribute("recode.global_dfg.input_summary_count",
+                       static_cast<std::int64_t>(graph_.input_summaries.size()));
+        span.result("ok");
+    }
+
+    /// Immutable function facts borrowed while the graph is built.
+    const GlobalDfgFunctionInput& input_;
+    /// Mutable graph under construction, moved out only after every index is complete.
+    GlobalDfgLocalGraph graph_;
+    /// In-scope machine instructions sorted by code address.
+    std::vector<const Instruction*> instructions_;
+    /// Canonical address-to-instruction index for local target and provenance lookup.
+    std::map<std::string, std::size_t> instruction_indices_;
+    /// Basic block assigned to every sorted instruction.
+    std::vector<GlobalDfgId> instruction_blocks_;
+    /// Operation IDs mapped to block ordinals and graph-wide array positions.
+    std::unordered_map<GlobalDfgId, OperationPosition> operation_positions_;
+    /// Value IDs mapped to deterministic vector offsets.
+    std::unordered_map<GlobalDfgId, std::size_t> value_indices_;
+    /// Sparse local entries materialized only after an actual input use reaches them.
+    std::unordered_map<std::string, GlobalDfgId> entry_values_;
+    /// Interned constants keyed by their exact space, bit pattern, and width.
+    std::unordered_map<std::string, GlobalDfgId> constant_values_;
+    /// Explicit unknowns for undefined unique or native bookkeeping values.
+    std::unordered_map<std::string, GlobalDfgId> unknown_values_;
+    /// PHI nodes keyed by block and storage slice so recursive loops terminate.
+    std::unordered_map<std::string, GlobalDfgId> phi_values_;
+    /// Architecture-defined wide views reserved before recursively resolving their preserved prior bits.
+    std::unordered_map<std::string, GlobalDfgId> register_composition_values_;
+    /// Post-call abstract definitions indexed by call operation and demanded storage key.
+    std::unordered_map<GlobalDfgId, std::unordered_map<std::string, GlobalDfgId>> effect_values_by_operation_;
+    /// Monotonic identity source for local operations and their value namespace.
+    GlobalDfgId next_value_id_{1U};
+    /// Monotonic identity source for edge occurrences, including the virtual entry edge.
+    GlobalDfgId next_edge_id_{1U};
+};
+
+} // namespace recode::services::global_dfg::detail
+
+export namespace recode::services::global_dfg {
+
+/// Builds one independent Low P-code function graph using the service's canonical local semantics.
+/// @param input Function metadata, decoded instruction flow, and raw Low P-code machine facts.
+/// @return Immutable-ready portable local graph or a typed input/build diagnostic.
+[[nodiscard]] recode::core::Result<recode::core::contracts::GlobalDfgLocalGraph>
+build_global_dfg_local_graph(const recode::core::contracts::GlobalDfgFunctionInput& input) {
+    return recode::services::global_dfg::detail::LocalGraphBuilder{input}.run();
+}
+
+} // namespace recode::services::global_dfg

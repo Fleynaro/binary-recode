@@ -4,6 +4,7 @@ add_subdirectory(pe_loader)
 add_subdirectory(sleigh)
 add_subdirectory(function_id)
 add_subdirectory(decompiler)
+add_subdirectory(global_dfg)
 add_subdirectory(bsim)
 add_subdirectory(analyzers)
 add_subdirectory(debugger)
@@ -20,6 +21,7 @@ add_dependencies(recode_services
     function_id
     recode_decompiler
     recode_decompiler_frontend
+    recode_global_dfg
     recode_bsim
     recode_bsim_decompiler_adapter
     analyzer

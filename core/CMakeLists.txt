@@ -65,6 +65,7 @@ set(RECODE_CORE_MODULES
     contracts/pcode_decoder.cppm
     contracts/pe_loader.cppm
     contracts/decompiler.cppm
+    contracts/global_dfg.cppm
     contracts/function_id.cppm
     contracts/function_id_database.cppm
     contracts/analyzer.cppm

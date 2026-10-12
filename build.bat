@@ -135,6 +135,11 @@ if /I "%MODE%"=="decompiler" (
     set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests|decompiler_cli_help)$"
     goto mode_selected
 )
+if /I "%MODE%"=="global_dfg" (
+    set "BUILD_TARGET=recode_global_dfg global_dfg_tests"
+    set "TEST_FILTER=^global_dfg_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="debugger" (
     set "BUILD_TARGET=win_dbg_eng_tests"
     set "TEST_FILTER=^win_dbg_eng_tests$"
