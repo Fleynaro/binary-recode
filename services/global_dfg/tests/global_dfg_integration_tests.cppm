@@ -1,7 +1,7 @@
 // Module purpose: This module exercises the Global DFG service on demanding hand-authored Low P-code bodies,
-// including edge-indexed joins, partial-register writes, and interprocedural register/stack argument flow. The
-// fixtures adapt selected shapes from the decompiler integration suite while keeping graph construction independent
-// of decompiler state and recovered types.
+// including edge-indexed joins, partial-register writes, interprocedural register/stack argument flow, and local
+// object-discriminator branches. The fixtures adapt selected shapes from the decompiler integration suite while
+// keeping graph construction independent of decompiler state and recovered types.
 module;
 
 #include <gtest/gtest.h>
@@ -729,6 +729,268 @@ void __fastcall fastcall_A(void) {
          "Callee stack:0x28 resolves to the caller's outgoing stack:0x20 write after subtracting the 8-byte return address.",
          "Callee stack:0x30 resolves to the caller's outgoing stack:0x28 write after subtracting the 8-byte return address.",
          "Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5."});
+}
+
+/// Verifies that local control flow keeps vehicle-only and ped-only field reads under their own type guards.
+/// The fixture loads the shared entity prefix first, branches on the discriminator, and reports every field path.
+TEST(GlobalDfgLowPcodeReports, DiscriminatorSelectsVehicleAndPedFields) {
+    constexpr std::uint64_t entry = 0xf000U;
+    const auto entity = storage("register", 0x08U, 8U);
+    const auto id_address = storage("unique", 0x20U, 8U);
+    const auto id = storage("unique", 0x28U, 4U);
+    const auto id_snapshot = storage("unique", 0x30U, 4U);
+    const auto type_address = storage("unique", 0x38U, 8U);
+    const auto type = storage("unique", 0x40U, 4U);
+    const auto vehicle_condition = storage("register", 0x90U, 1U);
+    const auto ped_condition = storage("register", 0x91U, 1U);
+    const auto vehicle_speed_address = storage("unique", 0x48U, 8U);
+    const auto vehicle_speed = storage("unique", 0x50U, 4U);
+    const auto vehicle_fuel_address = storage("unique", 0x58U, 8U);
+    const auto vehicle_fuel = storage("unique", 0x60U, 4U);
+    const auto ped_health_address = storage("unique", 0x68U, 8U);
+    const auto ped_health = storage("unique", 0x70U, 4U);
+    const auto ped_stamina_address = storage("unique", 0x78U, 8U);
+    const auto ped_stamina = storage("unique", 0x80U, 4U);
+    const auto return_value = storage("register", 0x100U, 4U);
+    const auto ram_space = storage("const", 1U);
+
+    LowPcodeFixture fixture{"inspect_entity", entry};
+    fixture.emit(operation(PcodeOpcode::int_add, id_address, {entity, storage("const", 0U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, id, {ram_space, id_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::copy, id_snapshot, {id}));
+    fixture.emit(operation(PcodeOpcode::int_add, type_address, {entity, storage("const", 4U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, type, {ram_space, type_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::int_equal, vehicle_condition, {type, storage("const", 1U, 4U)}));
+    fixture.cbranch("vehicle", vehicle_condition);
+    fixture.emit(operation(PcodeOpcode::int_equal, ped_condition, {type, storage("const", 2U, 4U)}));
+    fixture.cbranch("ped", ped_condition);
+    fixture.emit(operation(PcodeOpcode::copy, return_value, {storage("const", 0U, 4U)}));
+    fixture.return_from_function();
+
+    // Each variant branch reads only its own layout offsets and returns a value computed from those fields.
+    fixture.label("vehicle");
+    fixture.emit(operation(PcodeOpcode::int_add, vehicle_speed_address, {entity, storage("const", 8U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, vehicle_speed, {ram_space, vehicle_speed_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::int_add, vehicle_fuel_address, {entity, storage("const", 12U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, vehicle_fuel, {ram_space, vehicle_fuel_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::float_add, return_value, {vehicle_speed, vehicle_fuel}));
+    fixture.return_from_function();
+
+    fixture.label("ped");
+    fixture.emit(operation(PcodeOpcode::int_add, ped_health_address, {entity, storage("const", 16U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, ped_health, {ram_space, ped_health_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::int_add, ped_stamina_address, {entity, storage("const", 20U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, ped_stamina, {ram_space, ped_stamina_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::float_add, return_value, {ped_health, ped_stamina}));
+    fixture.return_from_function();
+    const auto input = fixture.finish();
+
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built);
+    const auto& graph = **built;
+    EXPECT_EQ(count_opcode(graph, PcodeOpcode::load), 6U);
+    EXPECT_EQ(count_opcode(graph, PcodeOpcode::cbranch), 2U);
+    EXPECT_EQ(count_opcode(graph, PcodeOpcode::float_add), 2U);
+
+    // The normalized field offsets are the object-layout contract: two shared fields and two fields per subtype.
+    std::set<std::int64_t> loaded_offsets;
+    for (const auto& access : graph.memory_accesses) {
+        if (!access.is_write && access.normalized_offset)
+            loaded_offsets.insert(*access.normalized_offset);
+    }
+    EXPECT_EQ(loaded_offsets, (std::set<std::int64_t>{0, 4, 8, 12, 16, 20}));
+
+    report::verify_function_report(
+        "DiscriminatorSelectsVehicleAndPedFields",
+        "One entity function reads common id/type fields, then follows separate vehicle and ped discriminator guards to subtype-only data.",
+        {{input, *built,
+          {{"register:0x8:8", "entity"}, {"register:0x90:1", "is_vehicle"},
+           {"register:0x91:1", "is_ped"}, {"register:0x100:4", "return_value"}},
+          R"c(typedef unsigned int uint32_t;
+
+typedef struct Entity {
+    uint32_t id;   // Shared identity field at byte offset 0.
+    uint32_t type; // Shared discriminator at byte offset 4: 1 means vehicle, 2 means ped.
+} Entity;
+
+typedef struct Vehicle {
+    Entity common;
+    float speed; // Vehicle-only field at byte offset 8.
+    float fuel;  // Vehicle-only field at byte offset 12.
+} Vehicle;
+
+typedef struct Ped {
+    Entity common;
+    float health;  // Ped-only field at byte offset 16.
+    float stamina; // Ped-only field at byte offset 20.
+} Ped;
+
+float inspect_entity(Entity *entity) {
+    // Keep the shared identifier read visible alongside the discriminator load.
+    volatile uint32_t observed_id = entity->id;
+    uint32_t type = entity->type;
+    (void)observed_id;
+
+    if (type == 1U) {
+        Vehicle *vehicle = (Vehicle *)entity;
+        return vehicle->speed + vehicle->fuel;
+    }
+    if (type == 2U) {
+        Ped *ped = (Ped *)entity;
+        return ped->health + ped->stamina;
+    }
+    return 0.0f;
+})c"}},
+        {"The common prefix loads id at offset 0 and type at offset 4 before either subtype branch.",
+         "Vehicle reads at offsets 8 and 12 occur only on the type == 1 control-flow arm.",
+         "Ped reads at offsets 16 and 20 occur only on the type == 2 control-flow arm."});
+}
+
+/// Verifies independent caller guards and a shared callee graph without running discriminator-context aggregation.
+/// X reads common Entity fields; Y and Z each call X only from their own matching discriminator branch.
+TEST(GlobalDfgLowPcodeReports, GuardedVehicleAndPedCallersRemainSeparate) {
+    constexpr std::uint64_t entity_inspect_entry = 0x11000U;
+    constexpr std::uint64_t handle_vehicle_entry = 0x12000U;
+    constexpr std::uint64_t handle_ped_entry = 0x13000U;
+    const auto entity = storage("register", 0x08U, 8U);
+    const auto ram_space = storage("const", 1U);
+
+    // X is deliberately built as a standalone local graph: callers are shown in the report, but their guards are
+    // not propagated into or combined with X by a context/discriminator analysis query.
+    const auto id_address = storage("unique", 0x10U, 8U);
+    const auto id = storage("unique", 0x18U, 4U);
+    const auto type_address = storage("unique", 0x20U, 8U);
+    const auto type = storage("unique", 0x28U, 4U);
+    const auto id_observation = storage("unique", 0x30U, 4U);
+    const auto type_observation = storage("unique", 0x38U, 4U);
+    LowPcodeFixture entity_inspect{"entity_inspect", entity_inspect_entry};
+    entity_inspect.emit(operation(PcodeOpcode::int_add, id_address, {entity, storage("const", 0U, 8U)}));
+    entity_inspect.emit(operation(PcodeOpcode::load, id, {ram_space, id_address}, memory_space("ram")));
+    entity_inspect.emit(operation(PcodeOpcode::copy, id_observation, {id}));
+    entity_inspect.emit(operation(PcodeOpcode::int_add, type_address, {entity, storage("const", 4U, 8U)}));
+    entity_inspect.emit(operation(PcodeOpcode::load, type, {ram_space, type_address}, memory_space("ram")));
+    entity_inspect.emit(operation(PcodeOpcode::copy, type_observation, {type}));
+    entity_inspect.return_from_function();
+    const auto entity_inspect_input = entity_inspect.finish();
+
+    /// Builds either guarded caller using the same shape so only its discriminator value and call label vary.
+    /// @param name Stable function name assigned to the caller fixture.
+    /// @param entry Caller entry address used to keep all three functions disjoint.
+    /// @param discriminator Type value that must dominate the direct call to X.
+    /// @param call_label Label assigned to the matching branch's call block.
+    /// @return Standalone input snapshot for the caller's local CFG and DFG.
+    const auto build_guarded_caller = [&](std::string name, std::uint64_t entry, std::uint64_t discriminator,
+                                          std::string call_label) {
+        const auto tag_address = storage("unique", entry + 0x10U, 8U);
+        const auto tag = storage("unique", entry + 0x18U, 4U);
+        const auto condition = storage("register", 0x90U, 1U);
+        LowPcodeFixture caller{std::move(name), entry};
+        caller.emit(operation(PcodeOpcode::int_add, tag_address, {entity, storage("const", 4U, 8U)}));
+        caller.emit(operation(PcodeOpcode::load, tag, {ram_space, tag_address}, memory_space("ram")));
+        caller.emit(operation(PcodeOpcode::int_equal, condition, {tag, storage("const", discriminator, 4U)}));
+        caller.cbranch(call_label, condition);
+        caller.return_from_function();
+        caller.label(call_label);
+        caller.call(entity_inspect_entry);
+        caller.return_from_function();
+        return caller.finish();
+    };
+    const auto handle_vehicle_input = build_guarded_caller("handle_vehicle", handle_vehicle_entry, 1U, "vehicle");
+    const auto handle_ped_input = build_guarded_caller("handle_ped", handle_ped_entry, 2U, "ped");
+
+    GlobalDataFlowService service;
+    const auto entity_inspect_graph = service.build_function(entity_inspect_input);
+    ASSERT_TRUE(entity_inspect_graph);
+    const auto handle_vehicle_graph = service.build_function(handle_vehicle_input);
+    ASSERT_TRUE(handle_vehicle_graph);
+    const auto handle_ped_graph = service.build_function(handle_ped_input);
+    ASSERT_TRUE(handle_ped_graph);
+    EXPECT_TRUE((*entity_inspect_graph)->call_boundaries.empty());
+
+    /// Checks the caller-local guard, direct target, and branching structure independently for Y or Z.
+    /// @param graph Function-local graph for one guarded caller.
+    /// @param expected_discriminator Constant compared with Entity.type in that caller.
+    /// @return No value; GoogleTest records each structural mismatch against the owning function graph.
+    const auto expect_guarded_call = [&](const GlobalDfgLocalGraph& graph, std::uint64_t expected_discriminator) {
+        const auto compare = std::ranges::find_if(graph.operations, [](const auto& item) {
+            return item.low_pcode.opcode == PcodeOpcode::int_equal;
+        });
+        ASSERT_NE(compare, graph.operations.end());
+        ASSERT_EQ(compare->low_pcode.inputs.size(), 2U);
+        EXPECT_EQ(compare->low_pcode.inputs.back().space.name(), "const");
+        EXPECT_EQ(compare->low_pcode.inputs.back().offset, expected_discriminator);
+
+        const auto call = std::ranges::find_if(graph.call_boundaries, [](const auto& boundary) {
+            return boundary.kind == GlobalDfgCallKind::direct;
+        });
+        ASSERT_NE(call, graph.call_boundaries.end());
+        EXPECT_EQ(call->direct_target, entity_inspect_entry);
+        EXPECT_EQ(count_opcode(graph, PcodeOpcode::cbranch), 1U);
+        EXPECT_FALSE(graph.cfg_edges.empty());
+    };
+    expect_guarded_call(**handle_vehicle_graph, 1U);
+    expect_guarded_call(**handle_ped_graph, 2U);
+
+    report::verify_function_report(
+        "GuardedVehicleAndPedCallersRemainSeparate",
+        "Two callers check different Entity.type values before invoking one common function; each local graph is reported without combining caller contexts.",
+        {{entity_inspect_input, *entity_inspect_graph,
+          {{"register:0x8:8", "entity"}},
+          R"c(typedef unsigned int uint32_t;
+
+typedef struct Entity {
+    uint32_t id;
+    uint32_t type;
+} Entity;
+
+void entity_inspect(Entity *entity) {
+    // X observes only fields in the shared Entity prefix; its graph has no caller-derived type guard.
+    volatile uint32_t observed_id = entity->id;
+    volatile uint32_t observed_type = entity->type;
+    (void)observed_id;
+    (void)observed_type;
+})c"},
+         {handle_vehicle_input, *handle_vehicle_graph,
+          {{"register:0x8:8", "entity"}, {"register:0x90:1", "is_vehicle"}},
+          R"c(typedef unsigned int uint32_t;
+
+typedef struct Entity {
+    uint32_t id;
+    uint32_t type;
+} Entity;
+
+void entity_inspect(Entity *entity); // Global prototype for the shared callee.
+
+void handle_vehicle(Entity *entity) {
+    // Only the vehicle discriminator reaches the call to X.
+    if (entity->type != 1U) {
+        return;
+    }
+    entity_inspect(entity);
+})c"},
+         {handle_ped_input, *handle_ped_graph,
+          {{"register:0x8:8", "entity"}, {"register:0x90:1", "is_ped"}},
+          R"c(typedef unsigned int uint32_t;
+
+typedef struct Entity {
+    uint32_t id;
+    uint32_t type;
+} Entity;
+
+void entity_inspect(Entity *entity); // Global prototype for the shared callee.
+
+void handle_ped(Entity *entity) {
+    // Only the ped discriminator reaches the call to X.
+    if (entity->type != 2U) {
+        return;
+    }
+    entity_inspect(entity);
+})c"}},
+        {"entity_inspect is built and rendered as its own local graph, without an incoming caller context.",
+         "handle_vehicle has a local type == 1 guard on its direct call to entity_inspect.",
+         "handle_ped has a local type == 2 guard on its direct call to entity_inspect.",
+         "No cross-caller discriminator aggregation or class-family inference is run by this integration case."});
 }
 
 } // namespace recode::services::global_dfg::tests

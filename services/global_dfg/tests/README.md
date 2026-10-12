@@ -10,9 +10,13 @@ telemetry, and report output.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument
-  and two outgoing stack arguments. Each report test hard-codes a commented C source sketch beside its Low P-code
-  fixture so reports can explain the behavior in familiar terms. These sketches are explanatory only; graph inputs
-  are rebuilt as portable service fixtures and do not depend on decompiler state or recovered type metadata.
+  and two outgoing stack arguments. It also reports a local Entity discriminator split into Vehicle and Ped field
+  reads, plus separate Vehicle/Ped callers guarded by distinct `type` values before calling one shared Entity
+  function. The latter deliberately builds and renders only the three local graphs; it does not aggregate caller
+  discriminator evidence or infer a class family. Each report test hard-codes a commented C source sketch beside
+  its Low P-code fixture so reports can explain the behavior in familiar terms. These sketches are explanatory
+  only; graph inputs are rebuilt as portable service fixtures and do not depend on decompiler state or recovered
+  type metadata.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
   Mermaid CFG/DFG views, inputs, call boundaries, guards, and selected resolution traces. Local DFG diagrams collapse

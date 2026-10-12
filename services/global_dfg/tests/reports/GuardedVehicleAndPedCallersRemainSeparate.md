@@ -1,0 +1,489 @@
+# Global DFG Integration Report: GuardedVehicleAndPedCallersRemainSeparate
+
+Two callers check different Entity.type values before invoking one common function; each local graph is reported without combining caller contexts.
+
+## Analysis boundary
+
+Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.
+
+## Machine and ABI assumptions
+
+Register aliases below are fixture labels for exact byte ranges; calling-convention assumptions come from the fixture's explicit machine profile and assertions, not from source sketches. Branch targets come from explicit fixture FlowInfo. Partial-register semantics are applied only when the input supplies an exact write-slice rule; labels do not imply source types or write behavior.
+
+| Function | Effect profile | Convention established | Partial-register rules |
+|---|---|---|---|
+| entity_inspect | none | no | none |
+| handle_vehicle | none | no | none |
+| handle_ped | none | no | none |
+
+## Function inventory
+
+| Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
+|---|---|---:|---:|---:|---:|---:|---|
+| entity_inspect | ram:0x11000 | 1 | 7 | 10 | 0 | 2 | yes |
+| handle_vehicle | ram:0x12000 | 4 | 7 | 10 | 1 | 1 | yes |
+| handle_ped | ram:0x13000 | 4 | 7 | 10 | 1 | 1 | yes |
+
+## Query observations
+
+- entity_inspect is built and rendered as its own local graph, without an incoming caller context.
+- handle_vehicle has a local type == 1 guard on its direct call to entity_inspect.
+- handle_ped has a local type == 2 guard on its direct call to entity_inspect.
+- No cross-caller discriminator aggregation or class-family inference is run by this integration case.
+
+## Function entity_inspect
+
+Entry: ram:0x11000; local graph revision: 1; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+typedef unsigned int uint32_t;
+
+typedef struct Entity {
+    uint32_t id;
+    uint32_t type;
+} Entity;
+
+void entity_inspect(Entity *entity) {
+    // X observes only fields in the shared Entity prefix; its graph has no caller-derived type guard.
+    volatile uint32_t observed_id = entity->id;
+    volatile uint32_t observed_type = entity->type;
+    (void)observed_id;
+    (void)observed_type;
+}
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x11000 | 0 | INT_ADD | u_10:8 | entity, 0x0:8 |
+| ram:0x11001 | 0 | LOAD | u_18:4 | 0x1:8, u_10:8 |
+| ram:0x11002 | 0 | COPY | u_30:4 | u_18:4 |
+| ram:0x11003 | 0 | INT_ADD | u_20:8 | entity, 0x4:8 |
+| ram:0x11004 | 0 | LOAD | u_28:4 | 0x1:8, u_20:8 |
+| ram:0x11005 | 0 | COPY | u_38:4 | u_28:4 |
+| ram:0x11006 | 0 | RETURN | — | 0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F0_ENTRY([function entry])
+F0_B1["B1\nram:0x11000 … ram:0x11006\nops=7"]
+F0_ENTRY -->|entry e1| F0_B1
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F0_V3["V3 SSA output\nu_30:4"]
+F0_V6["V6 SSA output\nu_38:4"]
+F0_V7["V7 local entry\nentity"]
+F0_V8["V8 constant\n0x0:8\n0x0"]
+F0_V9["V9 constant\n0x1:8\n0x1"]
+F0_V10["V10 constant\n0x4:8\n0x4"]
+F0_O1["O1 INT_ADD\nB1"]
+F0_O2["O2 LOAD\nB1"]
+F0_O3["O3 COPY\nB1"]
+F0_O4["O4 INT_ADD\nB1"]
+F0_O5["O5 LOAD\nB1"]
+F0_O6["O6 COPY\nB1"]
+F0_O7["O7 RETURN\nB1"]
+F0_V7 -->|input 0| F0_O1
+F0_V8 -->|input 1| F0_O1
+F0_V9 -->|input 0| F0_O2
+F0_O1 -->|writes u_10:8 / input 1| F0_O2
+F0_O2 -->|writes u_18:4 / input 0| F0_O3
+F0_O3 -->|writes u_30:4| F0_V3
+F0_V7 -->|input 0| F0_O4
+F0_V10 -->|input 1| F0_O4
+F0_V9 -->|input 0| F0_O5
+F0_O4 -->|writes u_20:8 / input 1| F0_O5
+F0_O5 -->|writes u_28:4 / input 0| F0_O6
+F0_O6 -->|writes u_38:4| F0_V6
+F0_V8 -->|input 0| F0_O7
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0x11000 + 0 | INT_ADD | V7, V8 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x11001 + 0 | LOAD | V9, V1 | V2 | true | exact under CFG |
+| O3 | B1 | ram:0x11002 + 0 | COPY | V2 | V3 | true | exact under CFG |
+| O4 | B1 | ram:0x11003 + 0 | INT_ADD | V7, V10 | V4 | true | exact under CFG |
+| O5 | B1 | ram:0x11004 + 0 | LOAD | V9, V4 | V5 | true | exact under CFG |
+| O6 | B1 | ram:0x11005 + 0 | COPY | V5 | V6 | true | exact under CFG |
+| O7 | B1 | ram:0x11006 + 0 | RETURN | V8 | — | true | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | SSA output | u_10:8 | O1 | — |  | yes |
+| V2 | SSA output | u_18:4 | O2 | — |  | yes |
+| V3 | SSA output | u_30:4 | O3 | — |  | yes |
+| V4 | SSA output | u_20:8 | O4 | — |  | yes |
+| V5 | SSA output | u_28:4 | O5 | — |  | yes |
+| V6 | SSA output | u_38:4 | O6 | — |  | yes |
+| V7 | local entry | entity | — | — |  | yes |
+| V8 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V9 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V10 | constant | 0x4:8 | — | 0x4 |  | yes |
+</details>
+
+### Actual local input reads
+
+| Storage | Operation | Input ordinal |
+|---|---:|---:|
+| entity | O1 | 0 |
+| u_10:8 | O2 | 1 |
+| u_18:4 | O3 | 0 |
+| entity | O4 | 0 |
+| u_20:8 | O5 | 1 |
+| u_28:4 | O6 | 0 |
+
+| Input storage | Local read certainty |
+|---|---|
+| entity | must read |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+| M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
+| M2 | O5 | LOAD | V4 | V5 | 4 | M1 | no |
+
+## Function handle_vehicle
+
+Entry: ram:0x12000; local graph revision: 2; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+typedef unsigned int uint32_t;
+
+typedef struct Entity {
+    uint32_t id;
+    uint32_t type;
+} Entity;
+
+void entity_inspect(Entity *entity); // Global prototype for the shared callee.
+
+void handle_vehicle(Entity *entity) {
+    // Only the vehicle discriminator reaches the call to X.
+    if (entity->type != 1U) {
+        return;
+    }
+    entity_inspect(entity);
+}
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x12000 | 0 | INT_ADD | u_12010:8 | entity, 0x4:8 |
+| ram:0x12001 | 0 | LOAD | u_12018:4 | 0x1:8, u_12010:8 |
+| ram:0x12002 | 0 | INT_EQUAL | is_vehicle | u_12018:4, 0x1:4 |
+| ram:0x12003 | 0 | CBRANCH | — | 0x12005:8, is_vehicle |
+| ram:0x12004 | 0 | RETURN | — | 0x0:8 |
+| ram:0x12005 | 0 | CALL | — | 0x11000:8 |
+| ram:0x12006 | 0 | RETURN | — | 0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F1_ENTRY([function entry])
+F1_B1["B1\nram:0x12000 … ram:0x12003\nops=4"]
+F1_B2["B2\nram:0x12004 … ram:0x12004\nops=1"]
+F1_B3["B3\nram:0x12005 … ram:0x12005\nops=1"]
+F1_B4["B4\nram:0x12006 … ram:0x12006\nops=1"]
+F1_ENTRY -->|entry e1| F1_B1
+F1_B1 -->|e2 taken / in-slot 0| F1_B3
+F1_B1 -->|e3 fallthrough / in-slot 0| F1_B2
+F1_B3 -->|e4 unconditional / in-slot 0| F1_B4
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+| e2 | B1 | 0 | B3 | 0 | taken | u_12018:4 == 0x1:4 | no |
+| e3 | B1 | 0 | B2 | 0 | fallthrough | !(u_12018:4 == 0x1:4) | no |
+| e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F1_V4["V4 local entry\nentity"]
+F1_V5["V5 constant\n0x4:8\n0x4"]
+F1_V6["V6 constant\n0x1:8\n0x1"]
+F1_V7["V7 constant\n0x1:4\n0x1"]
+F1_V8["V8 constant\n0x12005:8\n0x12005"]
+F1_V9["V9 constant\n0x0:8\n0x0"]
+F1_V10["V10 constant\n0x11000:8\n0x11000"]
+F1_O1["O1 INT_ADD\nB1"]
+F1_O2["O2 LOAD\nB1"]
+F1_O3["O3 INT_EQUAL\nB1"]
+F1_O4["O4 CBRANCH\nB1"]
+F1_O5["O5 RETURN\nB2"]
+F1_O6["O6 CALL\nB3"]
+F1_O7["O7 RETURN\nB4"]
+F1_V4 -->|input 0| F1_O1
+F1_V5 -->|input 1| F1_O1
+F1_V6 -->|input 0| F1_O2
+F1_O1 -->|writes u_12010:8 / input 1| F1_O2
+F1_O2 -->|writes u_12018:4 / input 0| F1_O3
+F1_V7 -->|input 1| F1_O3
+F1_V8 -->|input 0| F1_O4
+F1_O3 -->|writes is_vehicle / input 1| F1_O4
+F1_V9 -->|input 0| F1_O5
+F1_V10 -->|input 0| F1_O6
+F1_V9 -->|input 0| F1_O7
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0x12000 + 0 | INT_ADD | V4, V5 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x12001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
+| O3 | B1 | ram:0x12002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
+| O4 | B1 | ram:0x12003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
+| O5 | B2 | ram:0x12004 + 0 | RETURN | V9 | — | (true && !(u_12018:4 == 0x1:4)) | exact under CFG |
+| O6 | B3 | ram:0x12005 + 0 | CALL | V10 | — | (true && u_12018:4 == 0x1:4) | exact under CFG |
+| O7 | B4 | ram:0x12006 + 0 | RETURN | V9 | — | (true && u_12018:4 == 0x1:4) | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | SSA output | u_12010:8 | O1 | — |  | yes |
+| V2 | SSA output | u_12018:4 | O2 | — |  | yes |
+| V3 | SSA output | is_vehicle | O3 | — |  | yes |
+| V4 | local entry | entity | — | — |  | yes |
+| V5 | constant | 0x4:8 | — | 0x4 |  | yes |
+| V6 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V7 | constant | 0x1:4 | — | 0x1 |  | yes |
+| V8 | constant | 0x12005:8 | — | 0x12005 |  | yes |
+| V9 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V10 | constant | 0x11000:8 | — | 0x11000 |  | yes |
+</details>
+
+### Actual local input reads
+
+| Storage | Operation | Input ordinal |
+|---|---:|---:|
+| entity | O1 | 0 |
+| u_12010:8 | O2 | 1 |
+| u_12018:4 | O3 | 0 |
+| is_vehicle | O4 | 1 |
+
+| Input storage | Local read certainty |
+|---|---|
+| is_vehicle | may read |
+| entity | must read |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+| handle_vehicle@ram:73728/call:73733:0 | 0 | O6 | V10 | 0x11000 | virtual target/effect relation resolved at query time |
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+| M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
+
+## Function handle_ped
+
+Entry: ram:0x13000; local graph revision: 3; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+typedef unsigned int uint32_t;
+
+typedef struct Entity {
+    uint32_t id;
+    uint32_t type;
+} Entity;
+
+void entity_inspect(Entity *entity); // Global prototype for the shared callee.
+
+void handle_ped(Entity *entity) {
+    // Only the ped discriminator reaches the call to X.
+    if (entity->type != 2U) {
+        return;
+    }
+    entity_inspect(entity);
+}
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x13000 | 0 | INT_ADD | u_13010:8 | entity, 0x4:8 |
+| ram:0x13001 | 0 | LOAD | u_13018:4 | 0x1:8, u_13010:8 |
+| ram:0x13002 | 0 | INT_EQUAL | is_ped | u_13018:4, 0x2:4 |
+| ram:0x13003 | 0 | CBRANCH | — | 0x13005:8, is_ped |
+| ram:0x13004 | 0 | RETURN | — | 0x0:8 |
+| ram:0x13005 | 0 | CALL | — | 0x11000:8 |
+| ram:0x13006 | 0 | RETURN | — | 0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F2_ENTRY([function entry])
+F2_B1["B1\nram:0x13000 … ram:0x13003\nops=4"]
+F2_B2["B2\nram:0x13004 … ram:0x13004\nops=1"]
+F2_B3["B3\nram:0x13005 … ram:0x13005\nops=1"]
+F2_B4["B4\nram:0x13006 … ram:0x13006\nops=1"]
+F2_ENTRY -->|entry e1| F2_B1
+F2_B1 -->|e2 taken / in-slot 0| F2_B3
+F2_B1 -->|e3 fallthrough / in-slot 0| F2_B2
+F2_B3 -->|e4 unconditional / in-slot 0| F2_B4
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+| e2 | B1 | 0 | B3 | 0 | taken | u_13018:4 == 0x2:4 | no |
+| e3 | B1 | 0 | B2 | 0 | fallthrough | !(u_13018:4 == 0x2:4) | no |
+| e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F2_V4["V4 local entry\nentity"]
+F2_V5["V5 constant\n0x4:8\n0x4"]
+F2_V6["V6 constant\n0x1:8\n0x1"]
+F2_V7["V7 constant\n0x2:4\n0x2"]
+F2_V8["V8 constant\n0x13005:8\n0x13005"]
+F2_V9["V9 constant\n0x0:8\n0x0"]
+F2_V10["V10 constant\n0x11000:8\n0x11000"]
+F2_O1["O1 INT_ADD\nB1"]
+F2_O2["O2 LOAD\nB1"]
+F2_O3["O3 INT_EQUAL\nB1"]
+F2_O4["O4 CBRANCH\nB1"]
+F2_O5["O5 RETURN\nB2"]
+F2_O6["O6 CALL\nB3"]
+F2_O7["O7 RETURN\nB4"]
+F2_V4 -->|input 0| F2_O1
+F2_V5 -->|input 1| F2_O1
+F2_V6 -->|input 0| F2_O2
+F2_O1 -->|writes u_13010:8 / input 1| F2_O2
+F2_O2 -->|writes u_13018:4 / input 0| F2_O3
+F2_V7 -->|input 1| F2_O3
+F2_V8 -->|input 0| F2_O4
+F2_O3 -->|writes is_ped / input 1| F2_O4
+F2_V9 -->|input 0| F2_O5
+F2_V10 -->|input 0| F2_O6
+F2_V9 -->|input 0| F2_O7
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0x13000 + 0 | INT_ADD | V4, V5 | V1 | true | exact under CFG |
+| O2 | B1 | ram:0x13001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
+| O3 | B1 | ram:0x13002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
+| O4 | B1 | ram:0x13003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
+| O5 | B2 | ram:0x13004 + 0 | RETURN | V9 | — | (true && !(u_13018:4 == 0x2:4)) | exact under CFG |
+| O6 | B3 | ram:0x13005 + 0 | CALL | V10 | — | (true && u_13018:4 == 0x2:4) | exact under CFG |
+| O7 | B4 | ram:0x13006 + 0 | RETURN | V9 | — | (true && u_13018:4 == 0x2:4) | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | SSA output | u_13010:8 | O1 | — |  | yes |
+| V2 | SSA output | u_13018:4 | O2 | — |  | yes |
+| V3 | SSA output | is_ped | O3 | — |  | yes |
+| V4 | local entry | entity | — | — |  | yes |
+| V5 | constant | 0x4:8 | — | 0x4 |  | yes |
+| V6 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V7 | constant | 0x2:4 | — | 0x2 |  | yes |
+| V8 | constant | 0x13005:8 | — | 0x13005 |  | yes |
+| V9 | constant | 0x0:8 | — | 0x0 |  | yes |
+| V10 | constant | 0x11000:8 | — | 0x11000 |  | yes |
+</details>
+
+### Actual local input reads
+
+| Storage | Operation | Input ordinal |
+|---|---:|---:|
+| entity | O1 | 0 |
+| u_13010:8 | O2 | 1 |
+| u_13018:4 | O3 | 0 |
+| is_ped | O4 | 1 |
+
+| Input storage | Local read certainty |
+|---|---|
+| is_ped | may read |
+| entity | must read |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+| handle_ped@ram:77824/call:77829:0 | 0 | O6 | V10 | 0x11000 | virtual target/effect relation resolved at query time |
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+| M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
+
