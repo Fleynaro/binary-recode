@@ -434,11 +434,12 @@ struct GlobalDfgProgramPoint final {
 
 /// Selects a storage value or memory-content location for demand-driven resolution.
 struct GlobalDfgLocation final {
-    /// Register, stack, unique, or explicit memory-space slice being requested.
+    /// Register/stack/unique slice, or absolute `const`-space address when requesting memory contents.
     StorageLocation storage;
-    /// True when storage describes an address and the query requests memory contents there.
+    /// True when storage is an address expression and the query requests memory contents there; only absolute
+    /// `const`-space addresses are currently matched to exact stores, while symbolic addresses remain Unknown.
     bool memory_contents{};
-    /// Memory address space to use for a content query when it differs from the storage's space.
+    /// Memory address space to use for a content query; this commonly differs from the `const` pseudo-space.
     std::optional<AddressSpaceId> memory_space;
 };
 
@@ -662,11 +663,12 @@ public:
     [[nodiscard]] virtual Result<GlobalDfgResolutionResult> resolve_call_input(
         std::string_view call_site, GlobalDfgLocation callee_location, GlobalDfgQueryPolicy policy = {}) const = 0;
 
-    /// Resolves caller post-call state for a demanded storage location.
+    /// Resolves caller post-call state for a demanded register/stack slice or memory-content location.
     /// @param call_site Stable call boundary whose effects are queried.
-    /// @param caller_location Storage slice requested after the call.
+    /// @param caller_location Register/stack slice, or an absolute memory-content location requested after the call.
     /// @param policy Explicit state, call-depth, and alias budgets.
-    /// @return Preserved, target-summary, call-effect, or unknown alternatives with residual status.
+    /// @return Register alternatives from target summaries; memory queries remain explicitly Unknown until callee
+    ///         memory effects have a sound summary. Residual targets also remain explicit.
     /// @errors Returns not_found when the call boundary or owning graph is absent.
     [[nodiscard]] virtual Result<GlobalDfgResolutionResult> resolve_call_output(
         std::string_view call_site, GlobalDfgLocation caller_location, GlobalDfgQueryPolicy policy = {}) const = 0;

@@ -202,8 +202,12 @@ public:
             return std::unexpected(built.error());
         }
         auto graph = std::make_shared<const GlobalDfgLocalGraph>(std::move(*built));
+        std::size_t invalidated_target_set_count = 0U;
         {
             std::unique_lock lock{mutex_};
+            // A stable call-site ID can survive a body rebuild even when its CALL target or effect changed. Target
+            // overlays describe the old machine snapshot, so retire them before exposing the replacement graph.
+            invalidated_target_set_count = invalidate_replaced_target_sets_locked(function_key(graph->function));
             functions_.insert_or_assign(function_key(graph->function), graph);
             discard_orphaned_target_sets_locked();
             rebuild_reverse_callers_locked();
@@ -213,6 +217,8 @@ public:
                        static_cast<std::int64_t>(graph->operations.size()));
         span.attribute("recode.global_dfg.function_call_count",
                        static_cast<std::int64_t>(graph->call_boundaries.size()));
+        span.attribute("recode.global_dfg.invalidated_call_target_set_count",
+                       static_cast<std::int64_t>(invalidated_target_set_count));
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Function-local graph published",
                        std::array{telemetry::Field{"recode.global_dfg.graph_version",
@@ -220,7 +226,9 @@ public:
                                   telemetry::Field{"recode.global_dfg.operation_count",
                                                    static_cast<std::int64_t>(graph->operations.size())},
                                   telemetry::Field{"recode.global_dfg.call_count",
-                                                   static_cast<std::int64_t>(graph->call_boundaries.size())}});
+                                                   static_cast<std::int64_t>(graph->call_boundaries.size())},
+                                  telemetry::Field{"recode.global_dfg.invalidated_call_target_set_count",
+                                                   static_cast<std::int64_t>(invalidated_target_set_count)}});
         return graph;
     }
 
@@ -392,6 +400,7 @@ public:
                         GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.query.resolve_call_output", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.query.memory_contents", caller_location.memory_contents);
         std::shared_lock lock{mutex_};
         const auto call = locate_call_locked(call_site);
         if (!call.boundary) {
@@ -957,6 +966,20 @@ private:
         std::erase_if(target_sets_, [&](const auto& entry) { return !live_sites.contains(entry.first); });
     }
 
+    /// Invalidates explicit call-target facts owned by the graph whose body is about to be replaced.
+    /// @param owner_key Canonical identity of the function being rebuilt.
+    /// @return Number of call-site target overlays removed before publishing the replacement snapshot.
+    [[nodiscard]] std::size_t invalidate_replaced_target_sets_locked(std::string_view owner_key) {
+        const auto owner = functions_.find(std::string{owner_key});
+        if (owner == functions_.end())
+            return 0U;
+
+        std::size_t invalidated = 0U;
+        for (const auto& call : owner->second->call_boundaries)
+            invalidated += target_sets_.erase(call.id);
+        return invalidated;
+    }
+
     /// Computes candidate keys and residual status from explicit target updates or direct machine targets.
     /// @param site Stable call-site identity to resolve.
     /// @param boundary Raw call boundary whose constant target may identify a known function.
@@ -1374,13 +1397,17 @@ private:
 
                 const auto& address = operation.low_pcode.inputs[1];
                 const auto write_size = operation.low_pcode.inputs[2].size;
-                const bool exact_address = address.space.name() == "const" &&
+                // A query backed by register/unique storage is a symbolic pointer expression, not an absolute
+                // address. Matching its register offset to a constant STORE address would confuse two namespaces.
+                const bool absolute_query = location.storage.space.name() == "const";
+                const bool exact_address = absolute_query && address.space.name() == "const" &&
                                            address.offset == location.storage.offset &&
                                            write_size == location.storage.size;
                 const StorageLocation write_interval{address.space, address.offset, write_size};
                 const StorageLocation read_interval{address.space, location.storage.offset, location.storage.size};
                 const bool constant_address = address.space.name() == "const";
-                const bool may_overlap = !constant_address || storage_overlaps(write_interval, read_interval);
+                const bool may_overlap = !absolute_query || !constant_address ||
+                                         storage_overlaps(write_interval, read_interval);
                 if (exact_address) {
                     const auto value = std::ranges::find(graph.values, operation.inputs[2], &GlobalDfgValue::id);
                     if (value != graph.values.end()) {
@@ -1409,13 +1436,15 @@ private:
                     path_stopped = true;
                     break;
                 }
-                auto unknown = unknown_alternative(
-                    graph.function, location.storage,
-                    constant_address ? "overlapping store writes only part of the requested interval"
-                                     : "store address may alias the requested memory region");
+                const auto reason = !absolute_query
+                                        ? "symbolic query address cannot be matched to an absolute store"
+                                        : constant_address
+                                              ? "overlapping store writes only part of the requested interval"
+                                              : "store address may alias the requested memory region";
+                auto unknown = unknown_alternative(graph.function, location.storage, reason);
                 unknown.guard = guarded_by_operation(point.guard, operation);
                 append_alternative(result, std::move(unknown));
-                if (constant_address) {
+                if (absolute_query && constant_address) {
                     // A known partial overlap changes some requested bytes; byte composition is not represented by
                     // this memory query result, so older whole-value stores cannot be presented as exact values.
                     path_stopped = true;
@@ -1794,7 +1823,7 @@ private:
     /// @param policy Bounded resolver policy.
     /// @param active_calls Call boundaries already active on the current query path.
     /// @param call_depth Current explicit summary depth.
-    /// @return Candidate-specific preserved values plus unknown effects for modified or residual cases.
+    /// @return Candidate-specific register values, or conservative unknown memory effects until memory summaries exist.
     [[nodiscard]] GlobalDfgResolutionResult resolve_call_output_locked(
         const LocatedCall& call, const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
         std::set<std::string>& active_calls, std::size_t call_depth) const {
@@ -1807,6 +1836,21 @@ private:
         const auto [target_keys, residual, target_version] =
             target_keys_locked(call.boundary->id, *call.boundary);
         static_cast<void>(target_version);
+
+        // Register clobber profiles do not describe Low P-code STORE effects. Reusing them for memory can return
+        // an old caller constant after a known callee writes that address, so memory exits stay explicitly unknown
+        // until a candidate-specific memory summary proves each reachable write or preservation path.
+        if (location.memory_contents) {
+            result.has_unresolved_remainder = true;
+            result.incomplete_reason = "memory_effect_summary_unavailable";
+            auto unknown = unknown_alternative(call.graph->function, location.storage,
+                                               "callee memory effects are not summarized for this address");
+            unknown.provenance.push_back(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
+                                                          call.boundary->operation, true});
+            append_alternative(result, std::move(unknown));
+            return result;
+        }
+
         bool every_candidate_preserves = !target_keys.empty();
         for (const auto& target_key : target_keys) {
             const auto target = functions_.find(target_key);

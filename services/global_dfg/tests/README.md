@@ -7,6 +7,8 @@ telemetry, and report output.
 - [CMakeLists.txt](CMakeLists.txt) creates global_dfg_tests, links the service and GoogleTest, and supplies generated
   and checked-in report roots.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
+  Priority-10 regressions verify body-edit target-overlay invalidation, symbolic pointer/address separation, and
+  conservative memory results across a known callee `STORE`.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument

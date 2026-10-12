@@ -25,6 +25,10 @@ local inputs are created only after real Low P-code operands demand them. Calls 
 no target is known. Updating call targets changes only the virtual interprocedural relation and its reverse caller
 index; it does not rebuild a local graph.
 
+Replacing a function graph invalidates every explicit target overlay owned by its previous call boundaries before
+publishing the replacement. The call ID can remain stable across a body edit, but target evidence is tied to the old
+machine snapshot and must be revalidated against the replacement; direct targets are derived again from the new body.
+
 The implementation uses exact storage-slice equality for register definitions and conservative unknown results for
 partial overlaps. Memory resolution follows predecessor paths and retains guarded exact-store candidates, while dynamic
 aliases, partial-byte composition, and unknown calls remain explicit uncertainty. Normal calls account for the
@@ -42,7 +46,10 @@ This service is a standalone first implementation of the design, and several des
   `INT_SUB` SP expressions when incoming `PHI` alternatives agree. It does not interpret arbitrary stack-pointer
   arithmetic, path-dependent SP values, stack realignment, or dynamic-SP expressions.
 - Memory queries retain exact and guarded whole-value store candidates, but do not implement general points-to alias
-  analysis, pointer chasing, or overlapping byte-level memory composition.
+  analysis, pointer chasing, or overlapping byte-level memory composition. Exact store matching currently requires an
+  absolute `const`-space query address; register/unique pointer expressions remain Unknown until their address SSA
+  relation is resolved. Call-output memory queries also remain Unknown because register-preservation profiles do not
+  summarize callee `STORE` effects. This can be refined when sound per-callee memory summaries are available.
 - Interprocedural summaries are bounded recursive queries, not an SCC fixed-point engine. Return continuations are not
   paired into a context-sensitive cross-return graph.
 - Contextual discriminator evidence covers direct caller guards and object bindings, but not complete nested-context

@@ -16,7 +16,7 @@ Navigation: [assessment](#executive-assessment) · [findings](#findings) · [pha
 
 **The requested complete implementation is not delivered.** The repository contains a useful independent service foundation, reusable contracts, substantial English documentation, focused build wiring, telemetry, and seven deterministic visual integration reports. However, several central machine-semantics and traversal invariants are violated. This is not ready to become an authoritative provenance or lifting analysis service.
 
-The existing suite passes **46 tests across eight suites**, including all seven Markdown goldens. During review, **17 additional diagnostic scenarios all failed their semantic assertions**. The temporary assertions were compiled through the normal build wrapper; original test bytes were restored after every run. These failures include false exact memory results, incorrect branch predicates, missing dependencies reported as complete, and stale target overlays after body mutation. Passing goldens currently preserve some of these errors.
+At the reviewed commit, the suite passed **46 tests across eight suites**, including all seven Markdown goldens. During review, **17 additional diagnostic scenarios all failed their semantic assertions**. The temporary assertions were compiled through the normal build wrapper; original test bytes were restored after every run. These failures include false exact memory results, incorrect branch predicates, missing dependencies reported as complete, and stale target overlays after body mutation. The priority-10 follow-up below adds three regressions; the current focused suite now passes **49 tests across eight suites**. Passing goldens currently preserve some of the other errors.
 
 | Assessment | Score | Interpretation |
 |---|---:|---|
@@ -58,7 +58,7 @@ No verified critical findings. This does not certify the implementation's analys
 
 #### GDFG-R01 — A body change retains a now-invalid exhaustive call-target overlay — Priority 10/10
 
-- [ ] Unresolved. **Evidence: dynamic and static.** Sources: [publication](../src/global_dfg_service.cppm#L195), [orphan cleanup](../src/global_dfg_service.cppm#L950), [overlay precedence](../src/global_dfg_service.cppm#L969), and [call-site identity construction](../src/global_dfg_builder.cppm#L523).
+- [x] Resolved in the priority-10 follow-up; see [execution report](../../../tasks/2026-10-12_16-57-31_fix_global_dfg_priority_10.md). **Original evidence: dynamic and static.** Sources at the reviewed revision: [publication](../src/global_dfg_service.cppm#L195), [orphan cleanup](../src/global_dfg_service.cppm#L950), [overlay precedence](../src/global_dfg_service.cppm#L969), and [call-site identity construction](../src/global_dfg_builder.cppm#L523).
 - **Expected:** changing CALL/CALLIND machine semantics invalidates or explicitly remaps target knowledge associated with the old graph revision. Queries must not use disproven targets.
 - **Actual/reproduction:** publish `A: RCX=100; CALL P`, explicitly resolve its site to a preserving function `P`, then rebuild A with the same call instruction/ordinal targeting a function `Q` that writes RCX. `resolve_call_output` reports preservation with `has_unresolved_remainder=false`, using P's old overlay.
 - **Root cause:** the call-site key has no graph/version/target-expression component. Cleanup removes only vanished site strings. Explicit target rows override the new direct machine target without validating their dependencies.
@@ -68,7 +68,7 @@ No verified critical findings. This does not certify the implementation's analys
 
 #### GDFG-R02 — Memory queries can return false exact values, including through a writing callee — Priority 10/10
 
-- [ ] Unresolved. **Evidence: two dynamic counterexamples.** Sources: [memory matching](../src/global_dfg_service.cppm#L1375), [preservation proof](../src/global_dfg_service.cppm#L1743), [call-output resolution](../src/global_dfg_service.cppm#L1811), and [location contract](../../../core/contracts/global_dfg.cppm#L435).
+- [x] False exactness resolved conservatively in the priority-10 follow-up; see [execution report](../../../tasks/2026-10-12_16-57-31_fix_global_dfg_priority_10.md). **Original evidence: two dynamic counterexamples.** Sources at the reviewed revision: [memory matching](../src/global_dfg_service.cppm#L1375), [preservation proof](../src/global_dfg_service.cppm#L1743), [call-output resolution](../src/global_dfg_service.cppm#L1811), and [location contract](../../../core/contracts/global_dfg.cppm#L435).
 - **Expected:** distinguish absolute addresses from symbolic pointer values and memory contents from register storage. A callee STORE must invalidate affected caller memory or supply a sound new value.
 - **Actual/reproduction A:** `STORE ram[8]=42; LOAD ram[RCX]`, with RCX represented by register storage at offset 8. Querying contents through that symbolic location returns 42 with no unresolved remainder. The STORE address is compared with the register's storage offset, not RCX's value.
 - **Actual/reproduction B:** caller stores 42 at absolute address `0x100`, calls a known callee that stores 43 there, then queries call output memory. The result is the old constant **42**, complete. Preservation checks only P-code output varnodes; STORE has no output and is ignored.
@@ -547,7 +547,7 @@ These questions are follow-up contract decisions; they do not weaken the demonst
 
 ## Final Conclusion
 
-The standalone architecture and initial tooling are worth retaining. The implementation should be treated as a **partial analysis prototype with known correctness defects** until the high findings and remaining acceptance gates are resolved. The current seven reports are useful debugging inventories; several cannot yet serve as correct semantic reference examples. Repair the graph/query invariants first, then regenerate reports deliberately from asserted typed results and add the focused visual layers proposed above.
+The standalone architecture and initial tooling are worth retaining. At the original reviewed commit, the implementation was a **partial analysis prototype with known correctness defects**. The two priority-10 false-certainty defects were repaired and verified by the linked follow-up; the remaining high findings and acceptance gates are open. The current seven reports are useful debugging inventories; several cannot yet serve as correct semantic reference examples. Continue repairing graph/query invariants, then regenerate reports deliberately from asserted typed results and add the focused visual layers proposed above.
 
 ## Diagnostic Source Appendix
 

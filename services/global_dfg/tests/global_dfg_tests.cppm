@@ -557,6 +557,82 @@ TEST(GlobalDfgCallBoundary, KnownPreservingTargetRefinesCallOutputWithoutRebuild
     EXPECT_EQ((*after)->operations.front().id, stable_id);
 }
 
+/// Verifies rebuilding a caller cannot keep target knowledge from the prior call instruction's machine semantics.
+/// The call-site ID intentionally stays stable so this catches overlays that are keyed only by caller and ordinal.
+TEST(GlobalDfgCallBoundary, BodyMutationInvalidatesCallTargetOverlay) {
+    constexpr std::uint64_t caller_entry = 0x3a00U;
+    constexpr std::uint64_t preserving_entry = 0x3b00U;
+    constexpr std::uint64_t writing_entry = 0x3c00U;
+    const auto rcx = storage("register", 0x08U);
+    const auto rax = storage("register", 0x00U);
+    auto preserving = function_input(
+        "mutation_preserving_target", "ram", preserving_entry,
+        {one_operation_instruction("mutation_preserving_target", "ram", preserving_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto writing = function_input(
+        "mutation_writing_target", "ram", writing_entry,
+        {one_operation_instruction("mutation_writing_target", "ram", writing_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 0x200U)})),
+         one_operation_instruction("mutation_writing_target", "ram", writing_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto caller = function_input(
+        "mutation_target_caller", "ram", caller_entry,
+        {one_operation_instruction("mutation_target_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", 0x100U)})),
+         one_operation_instruction("mutation_target_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", preserving_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, preserving_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("mutation_target_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::copy, rax, {rcx})),
+         one_operation_instruction("mutation_target_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(preserving));
+    ASSERT_TRUE(service.build_function(writing));
+    const auto original = service.build_function(caller);
+    ASSERT_TRUE(original);
+    const auto* original_call = find_direct_call(**original, preserving_entry);
+    ASSERT_NE(original_call, nullptr);
+    const std::string stable_call_id = original_call->id;
+    ASSERT_TRUE(service.update_call_targets(stable_call_id, {preserving.function.key}, false));
+
+    const auto before = service.resolve_call_output(stable_call_id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(before);
+    ASSERT_FALSE(before->has_unresolved_remainder);
+    ASSERT_EQ(before->alternatives.size(), 1U);
+    ASSERT_EQ(before->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+
+    // Keep the call operation's identity while changing the raw target and decoded flow to the clobbering callee.
+    caller.body_revision = 2U;
+    caller.instructions[1].pcode.operations.front().inputs.front() = storage("const", writing_entry);
+    caller.instructions[1].flow =
+        FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, writing_entry}, std::nullopt, true, false};
+    const auto replacement = service.build_function(caller);
+    ASSERT_TRUE(replacement);
+    const auto* replacement_call = find_direct_call(**replacement, writing_entry);
+    ASSERT_NE(replacement_call, nullptr);
+    EXPECT_EQ(replacement_call->id, stable_call_id);
+    EXPECT_EQ(replacement_call->direct_target, writing_entry);
+
+    const auto after = service.resolve_call_output(stable_call_id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(after);
+    EXPECT_TRUE(after->has_unresolved_remainder);
+    EXPECT_EQ(after->incomplete_reason, "candidate_may_modify_storage");
+    EXPECT_TRUE(std::ranges::any_of(after->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    const auto old_definition = (*original)->operations.front().output;
+    EXPECT_FALSE(std::ranges::any_of(after->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.value_id == old_definition;
+    }));
+}
+
 /// Verifies a callee cannot inherit a preservation claim through an unresolved nested call.
 /// Its declared profile lists the queried register as preserved, but the inner call target remains unknown.
 TEST(GlobalDfgCallBoundary, UnknownNestedCallCannotClaimPreservation) {
@@ -910,6 +986,117 @@ TEST(GlobalDfgMemory, ExactDominatingStoreResolvesLoadContents) {
     ASSERT_EQ(contents->alternatives.size(), 1U);
     EXPECT_EQ(contents->alternatives.front().value.kind, GlobalDfgValueKind::constant);
     EXPECT_EQ(contents->alternatives.front().value.constant_value, 0x42U);
+}
+
+/// Verifies a register's storage offset is never treated as an absolute memory address.
+/// Without an address SSA relation, a symbolic LOAD must remain unknown even when its register offset matches a STORE.
+TEST(GlobalDfgMemory, SymbolicPointerDoesNotMatchAbsoluteStoreOffset) {
+    constexpr std::uint64_t entry = 0x4a40U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto load_output = storage("unique", 0x20U, 8U);
+    auto input = function_input(
+        "symbolic_pointer_memory", "ram", entry,
+        {one_operation_instruction("symbolic_pointer_memory", "ram", entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", 0x08U, 8U),
+                                              storage("const", 0x42U, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("symbolic_pointer_memory", "ram", entry + 1U,
+                                   operation(PcodeOpcode::load, load_output,
+                                             {storage("const", 1U), rcx}, memory_space("ram"))),
+         one_operation_instruction("symbolic_pointer_memory", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+
+    const auto contents = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{rcx, true, AddressSpaceId{"ram"}});
+    ASSERT_TRUE(contents);
+    EXPECT_TRUE(contents->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(contents->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(contents->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == 0x42U;
+    }));
+}
+
+/// Verifies call-output memory queries do not reuse caller bytes when a known callee performs a STORE.
+/// Until callee memory summaries exist, both direct call-output and caller-after-call queries must stay unknown.
+TEST(GlobalDfgMemory, KnownCalleeStoreInvalidatesCallerMemoryValue) {
+    constexpr std::uint64_t caller_entry = 0x4a60U;
+    constexpr std::uint64_t callee_entry = 0x4a70U;
+    const auto memory_address = storage("const", 0x500U, 8U);
+    const auto memory_contents = GlobalDfgLocation{storage("const", 0x500U, 4U), true,
+                                                   AddressSpaceId{"ram"}};
+    const auto load_output = storage("unique", 0x20U, 4U);
+    auto callee = function_input(
+        "known_memory_writer", "ram", callee_entry,
+        {one_operation_instruction("known_memory_writer", "ram", callee_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), memory_address,
+                                              storage("const", 0x43U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("known_memory_writer", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto caller = function_input(
+        "memory_call_output", "ram", caller_entry,
+        {one_operation_instruction("memory_call_output", "ram", caller_entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), memory_address,
+                                              storage("const", 0x42U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("memory_call_output", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry)}),
+                                   FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                                            std::nullopt, true, false}),
+         one_operation_instruction("memory_call_output", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::load, load_output,
+                                             {storage("const", 1U), memory_address}, memory_space("ram"))),
+         one_operation_instruction("memory_call_output", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    GlobalDataFlowService service;
+    ASSERT_TRUE(service.build_function(callee));
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    const auto* call = find_direct_call(**caller_graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+
+    const auto call_output = service.resolve_call_output(call->id, memory_contents);
+    ASSERT_TRUE(call_output);
+    EXPECT_TRUE(call_output->has_unresolved_remainder);
+    EXPECT_EQ(call_output->incomplete_reason, "memory_effect_summary_unavailable");
+    EXPECT_TRUE(std::ranges::any_of(call_output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(call_output->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == 0x42U;
+    }));
+
+    const auto load = std::ranges::find_if((*caller_graph)->operations, [](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*caller_graph)->operations.end());
+    const auto after_call = service.resolve_value_at(
+        caller.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before}, memory_contents);
+    ASSERT_TRUE(after_call);
+    EXPECT_TRUE(after_call->has_unresolved_remainder);
+    EXPECT_FALSE(std::ranges::any_of(after_call->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == 0x42U;
+    }));
 }
 
 /// Verifies predecessor-aware memory resolution returns a guarded source for each branch-local must-alias store.
