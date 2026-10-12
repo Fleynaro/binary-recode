@@ -100,6 +100,7 @@ public:
         auto result =
             object({{"id", type.id},
                     {"name", type.name},
+                    {"namespaceName", type.namespace_name},
                     {"kind", type_wire_kind(type.kind)},
                     {"comment", type.comment},
                     {"fields", std::move(fields)},
@@ -311,6 +312,13 @@ public:
         if (name.empty() || !std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
             throw RpcError{-32602, "Type name must be a valid C++ identifier"};
         type.name = name;
+        const auto namespace_name = descriptor_string(*source, "namespaceName", type.namespace_name);
+        if (!namespace_name.empty()) {
+            const std::regex namespace_pattern("[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*");
+            if (!std::regex_match(namespace_name, namespace_pattern))
+                throw RpcError{-32602, "Type namespaceName must be a sequence of valid C++ identifiers"};
+        }
+        type.namespace_name = namespace_name;
         type.path = descriptor_string(*source, "path", type.path);
         if (const auto* kind = source->find("kind"); kind != nullptr) {
             if (!kind->is_string())

@@ -53,6 +53,16 @@ TEST(SleighRuntime, NamesPcodeOpcodes) {
     EXPECT_EQ(sleigh_runtime::opcode_name(static_cast<sleigh_runtime::PcodeOpcode>(45)), "UNKNOWN");
 }
 
+/// Verifies the x86 SLA preserves selector names needed to render atomic p-code operations as LOCK and UNLOCK.
+TEST(SleighRuntime, ExposesIndexedX86LockOperationNames) {
+    sleigh_runtime::Decoder decoder("x86-64.sla");
+    const auto names = decoder.user_operation_names();
+
+    ASSERT_GT(names.size(), std::size_t{0x12});
+    EXPECT_EQ(names[0x11], "LOCK");
+    EXPECT_EQ(names[0x12], "UNLOCK");
+}
+
 /// Verifies a register move all the way from SLA matching through p-code emission.
 TEST(SleighRuntime, DecodesRegisterMove) {
     auto decoder = make_decoder();

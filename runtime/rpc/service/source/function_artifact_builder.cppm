@@ -21,6 +21,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::span<const core::DataTypeDescriptor> data_types;
     /// The data objects associated with this generated function artifact build context.
     std::span<const core::DataObject> data_objects;
+    /// Address-backed project symbols whose canonical data types may cover interior global references.
+    std::span<const core::Symbol> symbols;
     /// Name overrides applied to variables in generated function sources.
     const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
     /// User-selected global names indexed by stable symbol identity.
@@ -70,6 +72,11 @@ public:
         const core::Decompilation* result = &decompilation;
         GeneratedFunctionArtifact artifact;
         artifact.source = result->c_source;
+        // Long native declarators can wrap the address label onto a line the declaration renderer does not inspect.
+        // Replace only the exact generated fallback first so the canonical identity survives any line wrapping.
+        const auto address_fallback = std::format("FUN_{:X}", function.key.entry.offset);
+        if (!function.name.empty() && function.name != address_fallback)
+            artifact.source = replace_identifier(std::move(artifact.source), address_fallback, function.name);
         artifact.signature = context.signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
         const auto data_objects = context.data_objects;
@@ -90,8 +97,15 @@ public:
             if (!varnode.high_variable_name.empty() && (varnode.space == "ram" || varnode.space == "register" ||
                                                         varnode.space == "stack" || varnode.space == "unique")) {
                 const bool global = varnode.space == "ram";
+                const auto* data_symbol = global ? typed_global_symbol_for(
+                                                        context.symbols, context.data_types,
+                                                        varnode.space, varnode.offset)
+                                                  : nullptr;
+                const auto global_offset = data_symbol && data_symbol->address
+                                               ? data_symbol->address->offset
+                                               : varnode.offset;
                 symbol_id =
-                    global ? global_symbol_id(varnode.space, varnode.offset)
+                    global ? global_symbol_id(varnode.space, global_offset)
                            : function.key.entity.value() +
                                  (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
                                  std::to_string(varnode.create_index);
@@ -99,6 +113,8 @@ public:
                     if (const auto rename = context.global_renames.find(*symbol_id);
                         rename != context.global_renames.end())
                         symbol_name = rename->second.second;
+                    else if (data_symbol != nullptr)
+                        symbol_name = data_symbol->name;
                 } else {
                     // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
                     for (const auto& [renamed_id, rename] : context.variable_renames)
@@ -116,6 +132,8 @@ public:
                         data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
                     if (data_object != data_objects.end())
                         type_id = data_object->type.value();
+                    else if (data_symbol != nullptr && data_symbol->data_type)
+                        type_id = data_symbol->data_type->value();
                     if (const auto type = context.global_type_overrides.find(*symbol_id);
                         type != context.global_type_overrides.end())
                         type_id = type->second;
@@ -274,7 +292,8 @@ public:
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
-        if (context.render_function_declaration && artifact.signature) {
+        // Name correction also applies without a recovered prototype, so the callback must see every native source.
+        if (context.render_function_declaration) {
             const auto declaration = context.render_function_declaration(function, artifact.source, artifact.signature);
             const auto open_brace = artifact.source.find('{');
             if (!declaration.empty() && open_brace != std::string::npos) {
@@ -307,19 +326,31 @@ public:
             if (varnode == result->varnode_provenance.end() || varnode->space != "ram" ||
                 varnode->high_variable_name.empty())
                 continue;
-            const auto id = global_symbol_id(varnode->space, varnode->offset);
+            const auto* data_symbol = typed_global_symbol_for(
+                context.symbols, context.data_types, varnode->space, varnode->offset);
+            const auto global_offset = data_symbol && data_symbol->address
+                                           ? data_symbol->address->offset
+                                           : varnode->offset;
+            const auto id = global_symbol_id(varnode->space, global_offset);
             const auto rename = context.global_renames.find(id);
-            const auto name =
-                rename == context.global_renames.end() ? varnode->high_variable_name : rename->second.second;
+            const auto name = rename != context.global_renames.end()
+                                  ? rename->second.second
+                                  : data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name;
             std::string type_id;
             const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
-            // Only an object's first byte has its declared object type; interior addresses need width fallback.
+            // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
             const auto data_object = std::ranges::find_if(
                 data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
             if (data_object != data_objects.end())
                 type_id = data_object->type.value();
-            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, varnode->offset,
-                                                          varnode->size});
+            else if (data_symbol != nullptr && data_symbol->data_type)
+                type_id = data_symbol->data_type->value();
+            const auto* declared_type = type_descriptor(context.data_types, type_id);
+            const auto global_size = declared_type != nullptr && declared_type->size != 0U
+                                         ? declared_type->size
+                                         : varnode->size;
+            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, global_offset,
+                                                          global_size});
         }
         for (auto& [unused, global] : globals) {
             static_cast<void>(unused);
@@ -714,6 +745,7 @@ public:
             }
             return std::nullopt;
         };
+        std::set<std::pair<std::size_t, std::size_t>> mapped_field_ranges;
         for (const auto& node : result->markup_nodes) {
             if (node.element != "field" || node.content.empty())
                 continue;
@@ -734,6 +766,7 @@ public:
             if (!field)
                 continue;
             const auto& [owner_type_id, field_id, field_name, field_type_id] = *field;
+            mapped_field_ranges.insert(range->second);
             artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
                                                {"entityType", "field"},
                                                {"entityId", field_id},
@@ -742,6 +775,124 @@ public:
                                                {"parentTypeId", owner_type_id},
                                                {"ownerTypeId", owner_type_id},
                                                {"fieldId", field_id}}));
+        }
+        // Native markup can omit field nodes for a named imported type even when the emitted C++ access is clear.
+        // Recover direct variable member tokens from declared parameter/local types so those uses still carry the
+        // stable imported field identity required by editor rename and type-change actions.
+        // Resolve the visible variable spelling through the same stable IDs used by source rename operations.
+        const auto variable_type_for_name = [&](std::string_view variable_name) -> std::optional<std::string> {
+            if (artifact.signature) {
+                for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
+                    const auto& parameter = artifact.signature->parameters[index];
+                    const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                    const auto rename = context.variable_renames.find(parameter_id);
+                    const auto effective_name =
+                        rename == context.variable_renames.end() ? parameter.name : rename->second.second;
+                    if (parameter.name == variable_name || effective_name == variable_name)
+                        return parameter.type.value();
+                }
+            }
+            for (const auto& variable : function.variables) {
+                const auto rename = context.variable_renames.find(variable.id.value());
+                const auto effective_name =
+                    rename == context.variable_renames.end() ? variable.name : rename->second.second;
+                if (variable.name == variable_name || effective_name == variable_name)
+                    return variable.type.value();
+            }
+            return std::nullopt;
+        };
+        const auto function_body_start = artifact.source.find('{', function_declaration_search_start);
+        if (function_body_start != std::string::npos) {
+            static const std::regex direct_member_access(
+                R"(\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:->|\.)\s*([A-Za-z_][A-Za-z0-9_]*)\b)");
+            const auto body_offset = function_body_start + 1U;
+            // Preserve offsets while blanking comments and literals so text that only describes an access cannot
+            // acquire a semantic field identity.
+            auto code_source = artifact.source;
+            bool in_line_comment{};
+            bool in_block_comment{};
+            bool in_string{};
+            bool in_character{};
+            bool escaped{};
+            for (std::size_t index = body_offset; index < code_source.size(); ++index) {
+                const char current = code_source[index];
+                const char next = index + 1U < code_source.size() ? code_source[index + 1U] : '\0';
+                // Newlines terminate line comments and remain unmasked so all later offsets stay unchanged.
+                if (in_line_comment) {
+                    if (current == '\n')
+                        in_line_comment = false;
+                    else
+                        code_source[index] = ' ';
+                    continue;
+                }
+                // A block-comment close must be consumed as one delimiter before access matching resumes.
+                if (in_block_comment) {
+                    code_source[index] = ' ';
+                    if (current == '*' && next == '/') {
+                        code_source[index + 1U] = ' ';
+                        ++index;
+                        in_block_comment = false;
+                    }
+                    continue;
+                }
+                // Escaped quotes are content, not literal terminators, so they cannot expose fake member tokens.
+                if (in_string || in_character) {
+                    code_source[index] = ' ';
+                    if (escaped) {
+                        escaped = false;
+                    } else if (current == '\\') {
+                        escaped = true;
+                    } else if ((in_string && current == '"') || (in_character && current == '\'')) {
+                        in_string = false;
+                        in_character = false;
+                    }
+                    continue;
+                }
+                // Enter comment and literal states only from ordinary code; their text is blanked in place.
+                if (current == '/' && next == '/') {
+                    code_source[index] = ' ';
+                    code_source[index + 1U] = ' ';
+                    ++index;
+                    in_line_comment = true;
+                } else if (current == '/' && next == '*') {
+                    code_source[index] = ' ';
+                    code_source[index + 1U] = ' ';
+                    ++index;
+                    in_block_comment = true;
+                } else if (current == '"') {
+                    code_source[index] = ' ';
+                    in_string = true;
+                } else if (current == '\'') {
+                    code_source[index] = ' ';
+                    in_character = true;
+                }
+            }
+            for (std::sregex_iterator match(code_source.cbegin() + static_cast<std::ptrdiff_t>(body_offset),
+                                            code_source.cend(), direct_member_access),
+                 end;
+                 match != end; ++match) {
+                const auto variable_name = (*match)[1].str();
+                const auto field_name = (*match)[2].str();
+                const auto variable_type = variable_type_for_name(variable_name);
+                if (!variable_type)
+                    continue;
+                const auto field = find_field_in_type(*variable_type, field_name, std::nullopt);
+                if (!field)
+                    continue;
+                const auto field_start = body_offset + static_cast<std::size_t>((*match).position(2));
+                const auto field_end = field_start + field_name.size();
+                if (!mapped_field_ranges.insert({field_start, field_end}).second)
+                    continue;
+                const auto& [owner_type_id, field_id, resolved_field_name, field_type_id] = *field;
+                artifact.entries.push_back(object({{"range", range_for(field_start, field_end)},
+                                                   {"entityType", "field"},
+                                                   {"entityId", field_id},
+                                                   {"name", resolved_field_name},
+                                                   {"typeId", field_type_id},
+                                                   {"parentTypeId", owner_type_id},
+                                                   {"ownerTypeId", owner_type_id},
+                                                   {"fieldId", field_id}}));
+            }
         }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos
@@ -848,19 +999,28 @@ public:
                 }
             }
             const bool parameter = parameter_ordinal.has_value();
-            const auto symbol_id = global ? global_symbol_id(varnode->space, varnode->offset)
+            const auto* data_symbol = global ? typed_global_symbol_for(
+                                                   context.symbols, context.data_types,
+                                                   varnode->space, varnode->offset)
+                                             : nullptr;
+            const auto global_offset = data_symbol && data_symbol->address
+                                           ? data_symbol->address->offset
+                                           : varnode->offset;
+            const auto symbol_id = global ? global_symbol_id(varnode->space, global_offset)
                                           : function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
                                                 std::to_string(parameter ? *parameter_ordinal : varnode->create_index);
             const auto global_rename = global ? context.global_renames.find(symbol_id) : context.global_renames.end();
             const auto variable_rename =
                 global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
             const auto symbol_name =
-                global ? (global_rename == context.global_renames.end() ? varnode->high_variable_name
-                                                                        : global_rename->second.second)
+                global ? (global_rename == context.global_renames.end()
+                              ? (data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name)
+                              : global_rename->second.second)
                        : (variable_rename == context.variable_renames.end() ? varnode->high_variable_name
                                                                             : variable_rename->second.second);
             if (global)
-                context.global_symbol_names.try_emplace(symbol_id, varnode->high_variable_name);
+                context.global_symbol_names.try_emplace(
+                    symbol_id, data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name);
             else
                 context.parameter_symbol_names[symbol_id] = symbol_name;
             const auto range = node_ranges.find(node.id);
@@ -879,6 +1039,55 @@ public:
     }
 
 private:
+    /// Finds the canonical descriptor referenced by a type identity.
+    /// @param data_types Immutable descriptors pinned to the source-generation project revision.
+    /// @param type_id Canonical identity carried by a symbol or typed data object.
+    /// @return Descriptor storage owned by `data_types`, or null when the identity is unavailable.
+    [[nodiscard]] static const core::DataTypeDescriptor* type_descriptor(
+        std::span<const core::DataTypeDescriptor> data_types, std::string_view type_id) {
+        if (type_id.empty())
+            return nullptr;
+        const auto type = std::ranges::find_if(data_types, [&](const auto& candidate) {
+            return candidate.id == type_id;
+        });
+        return type == data_types.end() ? nullptr : &*type;
+    }
+
+    /// Resolves an interior global reference to the most specific imported data object that contains it.
+    /// @param symbols Project symbols captured from the same revision as the type descriptors.
+    /// @param data_types Canonical descriptors used to bound each typed symbol's storage.
+    /// @param space Address-space name containing the reference.
+    /// @param offset Address offset referenced by native p-code.
+    /// @return A typed project data symbol containing the reference, with deterministic alias selection.
+    [[nodiscard]] static const core::Symbol* typed_global_symbol_for(
+        std::span<const core::Symbol> symbols, std::span<const core::DataTypeDescriptor> data_types,
+        std::string_view space, std::uint64_t offset) {
+        const core::Symbol* selected{};
+        std::uint32_t selected_size = std::numeric_limits<std::uint32_t>::max();
+        for (const auto& symbol : symbols) {
+            if (symbol.kind != core::SymbolKind::data || !symbol.address || !symbol.data_type ||
+                symbol.address->space.name() != space || offset < symbol.address->offset)
+                continue;
+            const auto* type = type_descriptor(data_types, symbol.data_type->value());
+            if (type == nullptr || type->size == 0U || offset - symbol.address->offset >= type->size)
+                continue;
+            const bool more_specific = selected == nullptr || type->size < selected_size;
+            const bool stronger_alias = selected != nullptr && type->size == selected_size &&
+                                        std::tie(symbol.primary, symbol.source_priority) >
+                                            std::tie(selected->primary, selected->source_priority);
+            const bool stable_tie_break = selected != nullptr && type->size == selected_size &&
+                                          std::tie(symbol.primary, symbol.source_priority) ==
+                                              std::tie(selected->primary, selected->source_priority) &&
+                                          std::tie(symbol.name, symbol.id) <
+                                              std::tie(selected->name, selected->id);
+            if (more_specific || stronger_alias || stable_tie_break) {
+                selected = &symbol;
+                selected_size = type->size;
+            }
+        }
+        return selected;
+    }
+
     /// Returns the stable JSON identity for one native SSA Varnode snapshot.
     /// @param create_index Index assigned to the generated source object.
     [[nodiscard]] static std::string high_pcode_value_id(std::uint32_t create_index) {

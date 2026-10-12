@@ -276,7 +276,9 @@ reconstruction remains part of event/history storage.
   an optional limit after sorting, and returns function metadata, low P-code,
   collapsible caller/callee relationships with address-named report links, and
   decompiled C alongside the report text. Native relationships include resolved
-  local direct calls; unresolved indirect calls are omitted. The RPC integration
+  local direct calls and unconditional branches that leave one function body for
+  another local function entry, which are reported as tail calls. Intra-body
+  branches and unresolved indirect calls are omitted. The RPC integration
   test writes a report for every local function and a run summary under
   [`tests/reports/native-function-report-generation`](tests/reports/native-function-report-generation).
 - The `recode-backend` target is composed by the parent runtime CMake file and

@@ -54,6 +54,10 @@ public:
     [[nodiscard]] std::expected<Instruction, DecodeError>
     decode(std::uint64_t address, std::span<const std::uint8_t> bytes, const ProcessorContext& context = {});
 
+    /// Returns the loaded language's user-defined p-code operation names in their stable SLA index order.
+    /// @return Names indexed by the numeric CALLOTHER selector, with empty entries preserved when present.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const;
+
     /// Returns the processor register name for one exact storage range, or an empty string.
     [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size);
 

@@ -5,6 +5,7 @@ export module recode.core.symbol;
 
 import std;
 import recode.core.address;
+import recode.core.data_type;
 import recode.core.identifiers;
 
 export namespace recode::core {
@@ -37,6 +38,8 @@ struct Symbol {
     std::int32_t source_priority{};
     /// Symbol identity replaced by this symbol.
     std::optional<EntityId> supersedes_symbol_id;
+    /// Canonical data type associated with address-backed data symbols when the provider knows its layout.
+    std::optional<DataTypeId> data_type;
 };
 
 } // namespace recode::core

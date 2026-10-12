@@ -1,0 +1,64 @@
+# Dynamic PDB Array Names and Lock User-Operation Rendering
+
+## Task Statement
+
+Fix the report discrepancies for `FUN_140003A7C` and `FUN_1400088CC`. Ghidra renders the PDB globals `module_handles` and `function_pointers` by name, while ReCode currently emits raw address arithmetic such as `*(int8 *)(uVar4 * 8 + 0x140017f48)`. ReCode also prints `userop_17` and `userop_18` where Ghidra renders `LOCK` and `UNLOCK`; identify and correct the naming behavior for language user-operations. Use Ghidra source, RPC, and OpenTelemetry evidence where useful. After the fixes, regenerate the complete function-report corpus, not only the focused reports, and inspect the generated Markdown against the Ghidra oracle.
+
+## Execution Timeline
+
+- 2026-10-11 22:24:39 UTC: Began investigation in the `decompiler-function-names` worktree at commit `55574cdc`; the worktree was clean.
+- 2026-10-11 22:29-22:34 UTC (approx.): Compared the oracle and native Markdown and checked the PDB global symbols. The PDB contains named array symbols at the expected addresses, so this discrepancy is downstream of PDB symbol extraction.
+- 2026-10-11 22:31-22:38 UTC (approx.): Traced user-operation naming through the native Ghidra port, ReCode Sleigh runtime, decoder contract, and the RPC-owned decompiler provider. Added forwarding of the SLA operation-name table through those layers.
+- 2026-10-11 22:38 UTC: A focused RPC run reached the wrong fixture because its test name did not match the test fixture's snapshot-selection prefix. Renamed the test to `PdbUniversalResolves...`, which selects the full integration binary.
+- 2026-10-11 22:41:20 UTC: Focused RPC integration test passed for `LOCK` and `UNLOCK` in both target functions.
+- 2026-10-11 22:42:47 UTC (approx.): Began the separate investigation of dynamic global array recognition. Added a focused native regression and reproduced the raw-address output with both a direct global base and an image-base-plus-RVA base.
+- 2026-10-11 23:03 UTC (approx.): Confirmed that `ActionConstantPtr` resolves the complete global address but rejects it because `highPtrPossible` suppresses heuristic pointer inference for that range before checking the exact provider symbol.
+- 2026-10-11 23:08 UTC (approx.): Changed exact typed-array matches to override that conservative range mask while preserving it for untyped, interior, and non-array references. Focused decompiler validation passed.
+- 2026-10-11 23:11 UTC (approx.): Focused RPC regression passed against the full PDB fixture for all six expected global-array addresses and both target functions; `LOCK` and `UNLOCK` remained correctly named.
+- 2026-10-11 23:19 UTC (approx.): Regenerated the complete report corpus and passed its owning test. Confirmed 356 function reports plus `SUMMARY.md` exist in both the native and Ghidra report directories, and reviewed the changed reports.
+- 2026-10-11 23:25 UTC: Updated the module README and Ghidra port evidence for the narrow provider-authoritative array-symbol rule. Rechecked all 357 Markdown files in each corpus, confirmed no numeric `userop_*` names remain in native reports, inspected both target reports, and passed `git diff --check`.
+- 2026-10-11 23:27 UTC: Committed the array-symbol fix separately and confirmed the worktree is clean.
+
+## Implementation Details
+
+- Added a `user_operation_names()` contract to [`core/contracts/pcode_decoder.cppm`](../core/contracts/pcode_decoder.cppm) and forwarded the loaded SLA selector table through [`services/sleigh/sleigh_runtime.cppm`](../services/sleigh/sleigh_runtime.cppm), [`services/sleigh/sleigh_service.cppm`](../services/sleigh/sleigh_service.cppm), and [`services/decompiler/decompiler_service.cppm`](../services/decompiler/decompiler_service.cppm).
+- Updated [`services/decompiler/src/decompiler_impl.cppm`](../services/decompiler/src/decompiler_impl.cppm) so its native Ghidra `Translate` adapter supplies the provider's names instead of always clearing the table. This lets native CALLOTHER rendering use the language's operation names; providers without metadata retain the empty-table fallback.
+- Added a Sleigh unit test for selector indices `0x11` and `0x12`, and an RPC integration regression that checks the C sections for `FUN_140003A7C` and `FUN_1400088CC` in [`services/sleigh/tests/sleigh_runtime_tests.cppm`](../services/sleigh/tests/sleigh_runtime_tests.cppm) and [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../runtime/rpc/tests/backend_service_integration_tests.cppm).
+- Oracle evidence is in [`tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003A7C.md`](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_140003A7C.md) and [`tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_1400088CC.md`](../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_1400088CC.md). Regenerated native reports [`runtime/rpc/tests/reports/native-function-report-generation/FUN_140003A7C.md`](../runtime/rpc/tests/reports/native-function-report-generation/FUN_140003A7C.md) and [`runtime/rpc/tests/reports/native-function-report-generation/FUN_1400088CC.md`](../runtime/rpc/tests/reports/native-function-report-generation/FUN_1400088CC.md) now render `function_pointers`, `module_handles`, and `module_names` with dynamic indexing and use `LOCK()`/`UNLOCK()`.
+- Updated [`services/decompiler/src/interface_actions.cppm`](../services/decompiler/src/interface_actions.cppm) so an exact provider-mapped array symbol is sufficient evidence to form a symbolic pointer even when the address space's conservative `highPtrPossible` mask rejects inference. Unknown addresses, interior hits, and non-array symbols still follow the original mask.
+- Added a native decompiler regression in [`services/decompiler/tests/decompiler_datatests.cppm`](../services/decompiler/tests/decompiler_datatests.cppm) that checks both a direct constant array base and the image-base-plus-RVA addressing form. Expanded the RPC integration regression to verify all six PDB arrays from the real fixture and inspect both target functions' generated C.
+- Full report regeneration changed 48 Markdown files where the current generator now emits named globals, named user-operations, or corrected PDB-backed result types. The complete corpus contains 356 function reports plus `SUMMARY.md`, matching the oracle directory's 356 function reports plus its summary.
+- Ghidra source inspected under `<GHIDRA_SOURCE_DIR>/Ghidra/Features/Decompiler/src/decompile/cpp`, including `sleighbase.cc` (`SleighBase::getUserOpNames`), `ghidra_translate.cc`, `userop.cc`, `coreaction.cc` (`ActionConstantPtr`), and `ruleaction.cc` (`RulePtrArith`).
+
+## Problems and Resolutions
+
+- Initially only the native `SleighPcodeProvider` exposed the language operation names. The actual RPC decompiler path wraps `IPCodeDecoder` in `ContractPcodeProvider`, so the selector table was still lost there. Added the method to the shared decoder contract and forwarded it through `SleighService` and the RPC provider.
+- The initial test name did not satisfy `select_fixture_for_current_test()`'s `PdbUniversalResolves` prefix. The test therefore used the compact fixture, which has neither target RVA and made PDB-global lookup return no rows. Renaming the test to retain the established prefix selected the full snapshot fixture; the focused test then passed.
+- Native dynamic-index tests showed that the exact array address resolved successfully, but `ActionConstantPtr` returned before querying the symbol because the address-space's conservative `highPtrPossible` mask rejects that range. Exact provider-mapped array starts now override this heuristic; the mask continues to reject unknown addresses and unsafe interior/non-array matches.
+- One incremental Ninja build failed with MSVC C3474 while producing a synthesized Sleigh module BMI. A subsequent incremental build completed and ran the focused integration test. CMake also prints non-fatal module output-location disagreement diagnostics for the PDB and Microsoft demangler modules in this preserved build tree.
+- An early PowerShell search quoted `$env:GHIDRA_SOURCE_DIR` literally and failed to resolve that path. Re-ran the search using PowerShell environment expansion; this had no repository impact.
+
+## Validation
+
+- Passed: `.\build.bat sleigh --test --gtest_filter=SleighRuntime.ExposesIndexedX86LockOperationNames` (one test; GoogleTest 0.21 s, build wrapper about 9.95 s).
+- Passed: `.\build.bat decompiler --test --gtest_filter=DecompilerDatatests.IndexedGlobalAccessResolvesAfterConstantImageBaseAddition` (one focused datatest; CTest ran 6 entries, the other five targets had no matching cases and passed; final CTest duration 0.24 s, build and wrapper about 43 s).
+- Passed: `.\build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.PdbUniversalResolvesDynamicGlobalArraysAndLockUserOperations` (one focused RPC integration case; CTest ran 3 entries, the two patch SDK suites also passed; RPC case took 22.97 s, CTest 23.06 s, build and wrapper about 94 s).
+- Passed: `.\build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.FunctionReportGenerationWritesAllOracleStyleFiles` (regenerated all 356 function reports; CTest ran 3 entries, including the two patch SDK suites; report-generation RPC case took 232.14 s and CTest 232.22 s).
+- Passed: `git -c core.safecrlf=false diff --check` (no whitespace errors). The regenerated report directory contains no remaining `userop_<number>` spellings. Both target C sections contain the expected indexed array names and no raw table addresses.
+- Failed exploratory RPC runs were retained as evidence: the first exposed missing RPC provider forwarding; a later run stopped at an unrelated pre-existing global-search assertion; a run before correcting the test name selected the compact fixture. Their failure modes were addressed as described above. One separate build-only attempt failed with C3474.
+- The complete backend suite was not run. The full-corpus report-generation integration test is the broadest validation run because the user explicitly requested regeneration of every report; no unrelated full-project test suite was run.
+- The most recent successful test output is recorded in the ignored build log [`build/Testing/Temporary/LastTest.log`](../build/Testing/Temporary/LastTest.log).
+
+## Performance and Process Reflection
+
+- Total wall-clock duration: about 62 min 31 sec, from 2026-10-11 22:24:39 UTC to 2026-10-11 23:27:10 UTC.
+- Across the whole task, investigation took about 28 minutes, implementation, test, and documentation edits about 14 minutes, and builds/tests/report generation plus waiting about 20 minutes; these category totals are estimates from command and CTest durations.
+- The final focused decompiler build/test ran once after the fix and passed (about 43 s wrapper time); six earlier runs of the same focused test were intentionally red while establishing direct-index and image-base-plus-RVA failure modes and narrowing the root cause. The focused RPC regression ran once after the fix and passed (about 94 s wrapper time). Full report generation ran once and passed in 232.22 s CTest time. The Sleigh unit test ran once and passed (about 9.95 s wrapper time).
+- Across setup and diagnosis, the earlier focused RPC test took four attempts, with the first exposing missing forwarding, a later attempt blocked by an unrelated global-search assertion, another using the wrong fixture, and the final run passing. A separate C3474 BMI build failed once before a successful retry. The report-generation test was not repeated.
+- Six red unit-test iterations and two fixture-selection iterations cost roughly five minutes; using a focused reproducer with a direct symbol address and the test fixture prefix from the outset would have saved this time. The broad rebuild after editing the shared decompiler module was the main setup cost; module BMI dependencies caused dependent decompiler and RPC targets to rebuild.
+- No agents or extra worktrees were used. No active live RPC backend was available for Grafana tracing; the issue was reproduced and resolved through the owning RPC integration test plus native p-code inspection, so no telemetry trace was needed to establish the root cause.
+
+
+## Final Outcome
+
+Both fixes are complete. Sleigh user-operation names now reach the native decompiler, exact PDB array symbols survive pointer inference in masked address ranges, the focused native and RPC regressions pass, and the complete function-report corpus was regenerated and reviewed. The full backend suite was intentionally not run; the focused report-generation integration test and targeted unit/RPC checks passed. The code, tests, generated reports, documentation, and this execution report are committed separately as `fix(decompiler): resolve indexed PDB array symbols`.

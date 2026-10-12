@@ -1213,6 +1213,13 @@ public:
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_at(Address address) const = 0;
 
+    /// Returns stored function identity metadata without selecting a derived body overlay.
+    /// This supports exact symbol recovery when multiple semantic resources make a current body ambiguous; callers
+    /// must use `function_at` before relying on the returned snapshot's body or ABI.
+    /// @param address Exact function entry whose durable name and namespace are requested.
+    /// @return Raw function identity from the project row, or no value when the exact entry has no function row.
+    [[nodiscard]] virtual std::optional<FunctionSnapshot> legacy_function_at(Address address) const = 0;
+
     /// Returns the function containing an address, if known.
     /// @param address Address to locate inside a function body.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_containing(Address address) const = 0;

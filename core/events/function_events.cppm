@@ -85,6 +85,7 @@ export namespace recode::core::events {
         {"space", function.key.entry.space.name()},
         {"entry", std::to_string(function.key.entry.offset)},
         {"name", function.name},
+        {"namespace", function.namespace_name},
         {"end", end},
         {"status", function.analysis_status},
         {"no_return", function.no_return ? "1" : "0"},

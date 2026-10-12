@@ -571,9 +571,12 @@ public:
             std::size_t original_instruction_total{};
             std::size_t pcode_operation_total{};
             std::size_t markdown_byte_total{};
+            std::size_t tail_branch_call_site_total{};
             const FunctionCallRelationships no_call_relationships;
             for (const auto* function : selected) {
                 const auto relationships = call_relationships.find(function->key.entity.value());
+                if (relationships != call_relationships.end())
+                    tail_branch_call_site_total += relationships->second.tail_branch_call_site_count;
                 const auto rendered = render_function_report(
                     *function, memory_regions,
                     relationships == call_relationships.end() ? no_call_relationships : relationships->second,
@@ -600,6 +603,8 @@ public:
             span.attribute("recode.function_report.pcode_operation_count",
                            static_cast<std::int64_t>(pcode_operation_total));
             span.attribute("recode.function_report.markdown_bytes", static_cast<std::int64_t>(markdown_byte_total));
+            span.attribute("recode.function_report.tail_branch_call_site_count",
+                           static_cast<std::int64_t>(tail_branch_call_site_total));
             span.result("completed");
             telemetry::log(
                 telemetry::Severity::debug, "analysis", "Generated function comparison reports",
@@ -611,6 +616,8 @@ public:
                                             static_cast<std::int64_t>(pcode_operation_total)},
                            telemetry::Field{"recode.function_report.markdown_bytes",
                                             static_cast<std::int64_t>(markdown_byte_total)},
+                           telemetry::Field{"recode.function_report.tail_branch_call_site_count",
+                                            static_cast<std::int64_t>(tail_branch_call_site_total)},
                            telemetry::Field{"recode.result", std::string{"completed"}}});
 
             return object({{"imageId", context_.image_id},
@@ -3674,13 +3681,15 @@ private:
 
     /// Stores the address-ordered local functions reached by or targeting one function.
     struct FunctionCallRelationships final {
-        /// Unique local callee functions resolved from direct call-flow targets.
+        /// Unique local callees resolved from direct call flow or cross-function tail branches.
         std::vector<const core::FunctionSnapshot*> callees;
-        /// Unique local caller functions whose direct call targets resolve to this function.
+        /// Unique local caller functions whose direct calls or cross-function branches resolve here.
         std::vector<const core::FunctionSnapshot*> callers;
+        /// Number of cross-function branch sites reported as tail-call relationships.
+        std::size_t tail_branch_call_site_count{};
     };
 
-    /// Builds deterministic local call relationships from decoded direct-call instructions.
+    /// Builds deterministic local call relationships from decoded calls and cross-function tail branches.
     /// @return Relationships indexed by stable function entity ID; unresolved and indirect targets are omitted.
     [[nodiscard]] std::map<std::string, FunctionCallRelationships> build_function_call_relationships() const {
         std::map<core::Address, const core::FunctionSnapshot*> functions_by_entry;
@@ -3688,6 +3697,7 @@ private:
         std::map<std::string, const core::FunctionSnapshot*> functions_by_id;
         std::map<std::string, std::set<std::string>> callees_by_function;
         std::map<std::string, std::set<std::string>> callers_by_function;
+        std::map<std::string, std::size_t> tail_branch_call_sites_by_function;
         std::vector<const core::FunctionSnapshot*> body_fallback_functions;
 
         for (const auto& function : context_.functions) {
@@ -3710,8 +3720,9 @@ private:
 
         for (const auto& instruction : context_.instructions) {
             const auto kind = instruction.flow.kind;
-            if ((kind != core::FlowKind::call && kind != core::FlowKind::conditional_call) ||
-                !instruction.flow.target)
+            const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
+            const bool direct_branch_candidate = kind == core::FlowKind::branch;
+            if ((!direct_call_flow && !direct_branch_candidate) || !instruction.flow.target)
                 continue;
 
             const core::FunctionSnapshot* caller{};
@@ -3737,6 +3748,14 @@ private:
 
             const auto& caller_id = caller->key.entity.value();
             const auto& callee_id = callee->second->key.entity.value();
+            if (direct_branch_candidate) {
+                // A branch to a different function entry outside the caller's body transfers the original
+                // continuation, so report it as a tail call even when the instruction remains BRANCH in P-Code.
+                if (caller_id == callee_id || caller->body.contains(*instruction.flow.target))
+                    continue;
+                ++tail_branch_call_sites_by_function[caller_id];
+            }
+
             callees_by_function[caller_id].insert(callee_id);
             callers_by_function[callee_id].insert(caller_id);
         }
@@ -3748,6 +3767,7 @@ private:
                 function_relationships.callees.push_back(functions_by_id.at(callee_id));
             for (const auto& caller_id : callers_by_function.at(function_id))
                 function_relationships.callers.push_back(functions_by_id.at(caller_id));
+            function_relationships.tail_branch_call_site_count = tail_branch_call_sites_by_function[function_id];
             const auto by_entry = [](const auto* left, const auto* right) {
                 if (left->key.entry != right->key.entry)
                     return left->key.entry < right->key.entry;
@@ -3962,8 +3982,10 @@ private:
                                     : rendered.name;
         const auto calling_convention = function.signature ? function.signature->calling_convention.name : std::string{};
         if (!calling_convention.empty() && calling_convention != "unknown") {
-            const auto function_name_offset = signature.find(rendered.name);
-            // The native declaration omits ABI tokens; add a known one only when the signature has a clear name slot.
+            const auto argument_list = signature.find('(');
+            const auto function_name_offset = signature.rfind(rendered.name, argument_list);
+            // The final name occurrence before arguments is the function identifier; an earlier one may belong to a
+            // qualified return type such as `engine::Asset*` for the `Asset` constructor.
             if (function_name_offset != std::string::npos)
                 signature.insert(function_name_offset, calling_convention + " ");
         }

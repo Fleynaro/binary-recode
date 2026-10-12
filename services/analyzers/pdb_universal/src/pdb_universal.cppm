@@ -1,7 +1,7 @@
-// Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies supported function/global names,
-// explicit procedure no-return flags, and ordinary procedure ABI signatures after proving the PDB identity matches a
-// PE CodeView record. The raw parser also exposes bounded C++ member-function ABI evidence for consumers such as TTD
-// snapshots, while general aggregate type application remains outside this analyzer's contract.
+// Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies named types, field layouts,
+// typedefs, procedure prototypes, symbols, and explicit procedure attributes after proving that the PDB identity
+// matches a PE CodeView record. It also retains the indexed TPI graph so project promotion can resolve nested pointer,
+// array, alias, bit-field, and function types without reparsing or guessing from display strings.
 export module analyzer_pdb_universal;
 
 import analyzer;
@@ -59,12 +59,17 @@ struct PdbSymbol {
     bool global{};
 };
 
-/// Represents one named TPI declaration and its fields or enumerators.
+/// Represents one named aggregate or enumeration declaration with a readable field summary.
 struct PdbType {
+    /// Fully qualified CodeView name retained as one stable spelling for legacy consumers.
     std::string name;
+    /// CodeView TPI index of this declaration.
     std::uint32_t index{};
+    /// Aggregate category, such as struct, class, union, or enum.
     std::string kind;
+    /// Declared storage size in bytes.
     std::uint32_t size{};
+    /// Human-readable field and enumerator summaries retained for parser clients.
     std::vector<std::pair<std::string, std::string>> fields;
 };
 
@@ -110,8 +115,10 @@ struct PdbProcedureAbiSignature {
 struct PdbFile {
     /// Identity stream copied from the PDB so consumers can validate its PE CodeView reference.
     PdbIdentity identity;
-    /// Named aggregate and enumeration declarations supported by the analyzer-facing applicator.
+    /// Named aggregate, enumeration, and alias declarations decoded from the TPI stream.
     std::vector<PdbType> types;
+    /// Indexed CodeView TPI nodes, including anonymous wrappers referenced by declarations and prototypes.
+    std::vector<recode::analyzer::PdbTypeRecord> type_records;
     /// Function and data symbols whose section/offset coordinates belong to the original image.
     std::vector<PdbSymbol> symbols;
     /// Legacy return/parameter spellings keyed by ordinary procedure type index.
@@ -160,13 +167,13 @@ public:
 
 export namespace recode::analyzer {
 
-/// Imports supported raw PDB procedure and global names without publishing TPI declarations or signatures.
+/// Imports supported raw PDB types, procedure prototypes, function/global names, and explicit no-return attributes.
 class PdbUniversalAnalyzer final : public Analyzer {
 public:
     /// Returns the PDB Universal priority and whole-image trigger contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Parses the configured raw PDB and applies only identity-matched supported records to context.
+    /// Parses the configured raw PDB and applies identity-matched type, symbol, and prototype records to context.
     /// @param context Mutable PE analysis state carrying the loaded image's CodeView identity and output model.
     /// @param events Trigger events; PDB symbol application inspects the current image rather than one event subset.
     /// @param cancellation Cooperative stop request checked before parsing and while applying symbols.
@@ -466,40 +473,110 @@ struct TypeNode {
     }
 }
 
-/// Resolves the primitive CodeView type indices emitted by MSVC.
+/// Resolves the direct and pointer-encoded primitive CodeView type indices emitted by MSVC.
+/// @param index Compact CodeView type index with the simple kind in its low byte and pointer mode in bits 8–10.
+/// @return Source spelling for a supported simple type, or empty for an indexed TPI node, unknown kind, or mode.
 [[nodiscard]] std::string primitive_type_name(std::uint32_t index) {
-    switch (index) {
-        case 0x0003:
-            return "void";
-        case 0x0603:
-            // CodeView T_64PFVOID is an encoded primitive pointer, not a TPI record to resolve recursively.
-            return "void *";
-        case 0x0010:
-        case 0x0070:
-            return "char";
-        case 0x0030:
-            return "bool";
-        case 0x0072:
-            return "short";
-        case 0x0073:
-            return "unsigned short";
-        case 0x0074:
-            return "int";
-        case 0x0075:
-            return "unsigned int";
-        case 0x0012:
-        case 0x0013:
-            return "__int64";
-        case 0x0022:
-        case 0x0023:
-            return "unsigned __int64";
-        case 0x0040:
-            return "float";
-        case 0x0041:
-            return "double";
+    constexpr std::uint32_t simple_kind_mask = 0x00FFU;
+    constexpr std::uint32_t simple_mode_mask = 0x0700U;
+    if (index >= 0x1000U)
+        return {};
+    const auto kind = index & simple_kind_mask;
+    const auto mode = index & simple_mode_mask;
+    std::string name;
+    switch (kind) {
+        case 0x0003U:
+            name = "void";
+            break;
+        case 0x0007U:
+            name = "unknown";
+            break;
+        case 0x0008U:
+            name = "HRESULT";
+            break;
+        case 0x0010U:
+            name = "signed char";
+            break;
+        case 0x0020U:
+            name = "unsigned char";
+            break;
+        case 0x0068U:
+            name = "__int8";
+            break;
+        case 0x0069U:
+            name = "unsigned __int8";
+            break;
+        case 0x0070U:
+            name = "char";
+            break;
+        case 0x0071U:
+            name = "wchar_t";
+            break;
+        case 0x007AU:
+            name = "char16_t";
+            break;
+        case 0x007BU:
+            name = "char32_t";
+            break;
+        case 0x007CU:
+            name = "char8_t";
+            break;
+        case 0x0011U:
+            name = "short";
+            break;
+        case 0x0021U:
+            name = "unsigned short";
+            break;
+        case 0x0072U:
+            name = "short";
+            break;
+        case 0x0073U:
+            name = "unsigned short";
+            break;
+        case 0x0012U:
+            name = "long";
+            break;
+        case 0x0022U:
+            name = "unsigned long";
+            break;
+        case 0x0074U:
+            name = "int";
+            break;
+        case 0x0075U:
+            name = "unsigned int";
+            break;
+        case 0x0013U:
+            name = "__int64";
+            break;
+        case 0x0023U:
+            name = "unsigned __int64";
+            break;
+        case 0x0076U:
+            name = "__int64";
+            break;
+        case 0x0077U:
+            name = "unsigned __int64";
+            break;
+        case 0x0030U:
+            name = "bool";
+            break;
+        case 0x0040U:
+            name = "float";
+            break;
+        case 0x0041U:
+            name = "double";
+            break;
         default:
             return {};
     }
+
+    if (mode == 0U)
+        return name;
+    if (mode != 0x0100U && mode != 0x0200U && mode != 0x0300U && mode != 0x0400U && mode != 0x0500U &&
+        mode != 0x0600U && mode != 0x0700U)
+        return {};
+    // LLVM's TypeIndex stores the simple primitive kind and its pointer mode in separate bit fields.
+    return name == "void" ? "void *" : name + "*";
 }
 
 /// Provides safe cursor access to a type-node payload.
@@ -546,90 +623,214 @@ parse_types(const std::vector<std::uint8_t>& stream) {
 [[nodiscard]] std::string describe_type(const std::map<std::uint32_t, TypeNode>& types, std::uint32_t index,
                                         std::set<std::uint32_t>& visiting);
 
-/// Parses the members of an LF_FIELDLIST record.
-[[nodiscard]] std::vector<std::pair<std::string, std::string>>
-parse_field_list(const std::map<std::uint32_t, TypeNode>& types, std::uint32_t field_index,
-                 std::set<std::uint32_t>& visiting) {
+/// Collects the structured members and enumerators represented by an LF_FIELDLIST chain.
+struct ParsedFieldList final {
+    /// Ordered instance, base, and static member records with their original CodeView type identities.
+    std::vector<recode::analyzer::PdbTypeFieldRecord> fields;
+    /// Ordered enumeration values decoded from LF_ENUMERATE records.
+    std::vector<recode::analyzer::PdbTypeEnumValueRecord> enum_values;
+};
+
+/// Parses members, enumerators, base classes, and continuation records from LF_FIELDLIST records.
+/// @param types Complete TPI node table used to resolve bit-field wrappers.
+/// @param field_index Starting field-list type index.
+/// @param visiting Active continuation indices used to reject malformed cycles.
+/// @return Structured field and enumerator records; unsupported leaves stop only their current list segment.
+[[nodiscard]] ParsedFieldList parse_field_list(const std::map<std::uint32_t, TypeNode>& types,
+                                               std::uint32_t field_index,
+                                               std::set<std::uint32_t>& visiting) {
+    ParsedFieldList result;
     const auto iterator = types.find(field_index);
-    if (iterator == types.end() || iterator->second.leaf != 0x1203U)
-        return {};
+    if (iterator == types.end() || iterator->second.leaf != 0x1203U || !visiting.insert(field_index).second)
+        return result;
+
     const auto bytes = payload(iterator->second);
-    std::vector<std::pair<std::string, std::string>> fields;
+    const auto read_u32 = [bytes](std::size_t position) -> std::optional<std::uint32_t> {
+        if (position + 4U > bytes.size())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(bytes[position]) |
+               (static_cast<std::uint32_t>(bytes[position + 1U]) << 8U) |
+               (static_cast<std::uint32_t>(bytes[position + 2U]) << 16U) |
+               (static_cast<std::uint32_t>(bytes[position + 3U]) << 24U);
+    };
+    const auto read_name = [bytes](std::size_t& position) -> std::optional<std::string> {
+        const auto begin = position;
+        while (position < bytes.size() && bytes[position] != 0U)
+            ++position;
+        if (position >= bytes.size())
+            return std::nullopt;
+        std::string name(reinterpret_cast<const char*>(bytes.data() + begin), position - begin);
+        ++position;
+        return name;
+    };
     std::size_t position = 0;
     while (position + 2U <= bytes.size()) {
+        // CodeView aligns field records with LF_PAD bytes whose low nibble advances past the marker itself.
         while (position < bytes.size() && bytes[position] >= 0xf0U)
             position += std::max<std::size_t>(1U, bytes[position] & 0x0fU);
         if (position + 2U > bytes.size())
             break;
-        const auto leaf =
-            static_cast<std::uint16_t>(bytes[position]) | (static_cast<std::uint16_t>(bytes[position + 1U]) << 8U);
+        const auto leaf = static_cast<std::uint16_t>(bytes[position]) |
+                          (static_cast<std::uint16_t>(bytes[position + 1U]) << 8U);
         position += 2U;
         if (leaf == 0x150dU) { // LF_MEMBER
             if (position + 6U > bytes.size())
                 break;
-            const auto type_index = static_cast<std::uint32_t>(bytes[position + 2U]) |
-                                    (static_cast<std::uint32_t>(bytes[position + 3U]) << 8U) |
-                                    (static_cast<std::uint32_t>(bytes[position + 4U]) << 16U) |
-                                    (static_cast<std::uint32_t>(bytes[position + 5U]) << 24U);
-            position += 6U;
+            const auto type_index = read_u32(position + 2U);
+            if (!type_index)
+                break;
+            position += 6U; // Member attributes plus type index.
             const auto offset = numeric_leaf(bytes, position);
-            if (!offset)
+            if (!offset || offset->first < 0 ||
+                static_cast<std::uint64_t>(offset->first) > std::numeric_limits<std::uint32_t>::max())
                 break;
             position = offset->second;
-            const auto name_begin = position;
-            while (position < bytes.size() && bytes[position] != 0U)
-                ++position;
-            if (position >= bytes.size())
+            const auto name = read_name(position);
+            if (!name)
                 break;
-            fields.emplace_back(
-                std::string(reinterpret_cast<const char*>(bytes.data() + name_begin), position - name_begin),
-                describe_type(types, type_index, visiting) + " @" + std::to_string(offset->first));
-            ++position;
+            recode::analyzer::PdbTypeFieldRecord field;
+            field.name = *name;
+            field.type_index = *type_index;
+            field.offset = static_cast<std::uint32_t>(offset->first);
+            if (const auto field_type = types.find(*type_index);
+                field_type != types.end() && field_type->second.leaf == 0x1205U) { // LF_BITFIELD
+                const auto bitfield = payload(field_type->second);
+                if (bitfield.size() >= 6U) {
+                    field.type_index = static_cast<std::uint32_t>(bitfield[0]) |
+                                       (static_cast<std::uint32_t>(bitfield[1]) << 8U) |
+                                       (static_cast<std::uint32_t>(bitfield[2]) << 16U) |
+                                       (static_cast<std::uint32_t>(bitfield[3]) << 24U);
+                    field.bit_size = bitfield[4];
+                    field.bit_offset = bitfield[5];
+                }
+            }
+            result.fields.push_back(std::move(field));
         } else if (leaf == 0x1502U) { // LF_ENUMERATE
             if (position + 2U > bytes.size())
                 break;
-            position += 2U;
+            position += 2U; // Enumerator attributes.
             const auto value = numeric_leaf(bytes, position);
             if (!value)
                 break;
             position = value->second;
-            const auto name_begin = position;
-            while (position < bytes.size() && bytes[position] != 0U)
-                ++position;
-            if (position >= bytes.size())
+            const auto name = read_name(position);
+            if (!name)
                 break;
-            fields.emplace_back(
-                std::string(reinterpret_cast<const char*>(bytes.data() + name_begin), position - name_begin),
-                std::to_string(value->first));
-            ++position;
+            result.enum_values.push_back(recode::analyzer::PdbTypeEnumValueRecord{*name, value->first});
         } else if (leaf == 0x150eU) { // LF_STMEMBER
             if (position + 6U > bytes.size())
                 break;
-            const auto type_index = static_cast<std::uint32_t>(bytes[position + 2U]) |
-                                    (static_cast<std::uint32_t>(bytes[position + 3U]) << 8U) |
-                                    (static_cast<std::uint32_t>(bytes[position + 4U]) << 16U) |
-                                    (static_cast<std::uint32_t>(bytes[position + 5U]) << 24U);
-            position += 6U;
-            const auto name_begin = position;
-            while (position < bytes.size() && bytes[position] != 0U)
-                ++position;
-            if (position >= bytes.size())
+            const auto type_index = read_u32(position + 2U);
+            const auto name = [&]() -> std::optional<std::string> {
+                position += 6U;
+                return read_name(position);
+            }();
+            if (!type_index || !name)
                 break;
-            fields.emplace_back(
-                std::string(reinterpret_cast<const char*>(bytes.data() + name_begin), position - name_begin),
-                describe_type(types, type_index, visiting) + " static");
-            ++position;
+            recode::analyzer::PdbTypeFieldRecord field;
+            field.name = *name;
+            field.type_index = *type_index;
+            field.static_member = true;
+            result.fields.push_back(std::move(field));
+        } else if (leaf == 0x1400U) { // LF_BCLASS
+            if (position + 6U > bytes.size())
+                break;
+            const auto type_index = read_u32(position + 2U);
+            if (!type_index)
+                break;
+            position += 6U;
+            const auto offset = numeric_leaf(bytes, position);
+            if (!offset || offset->first < 0 ||
+                static_cast<std::uint64_t>(offset->first) > std::numeric_limits<std::uint32_t>::max())
+                break;
+            position = offset->second;
+            result.fields.push_back(recode::analyzer::PdbTypeFieldRecord{
+                .type_index = *type_index, .offset = static_cast<std::uint32_t>(offset->first), .base_class = true});
+        } else if (leaf == 0x1401U || leaf == 0x1402U) { // LF_VBCLASS / LF_IVBCLASS
+            if (position + 10U > bytes.size())
+                break;
+            const auto type_index = read_u32(position + 2U);
+            if (!type_index)
+                break;
+            position += 10U; // Attributes, base type, and virtual-base-pointer type.
+            const auto virtual_offset = numeric_leaf(bytes, position);
+            if (!virtual_offset)
+                break;
+            position = virtual_offset->second;
+            const auto vbtable_index = numeric_leaf(bytes, position);
+            if (!vbtable_index)
+                break;
+            position = vbtable_index->second;
+            result.fields.push_back(recode::analyzer::PdbTypeFieldRecord{
+                .type_index = *type_index, .base_class = true, .virtual_base = true});
+        } else if (leaf == 0x1404U) { // LF_INDEX continuation
+            // LF_INDEX carries two bytes of CodeView padding before its continuation type index.
+            if (const auto continuation = read_u32(position + 2U)) {
+                auto continued = parse_field_list(types, *continuation, visiting);
+                result.fields.insert(result.fields.end(), std::make_move_iterator(continued.fields.begin()),
+                                     std::make_move_iterator(continued.fields.end()));
+                result.enum_values.insert(result.enum_values.end(),
+                                          std::make_move_iterator(continued.enum_values.begin()),
+                                          std::make_move_iterator(continued.enum_values.end()));
+            }
+            position += 6U;
+        } else if (leaf == 0x1511U) { // LF_ONEMETHOD
+            if (position + 6U > bytes.size())
+                break;
+            const auto attributes = static_cast<std::uint16_t>(bytes[position]) |
+                                    (static_cast<std::uint16_t>(bytes[position + 1U]) << 8U);
+            position += 6U; // Member attributes and method type index.
+            const auto method_property = (attributes >> 2U) & 0x07U;
+            if ((method_property == 4U || method_property == 6U) && position + 4U <= bytes.size())
+                position += 4U; // Introducing virtual methods carry a vtable offset before their name.
+            if (!read_name(position))
+                break;
+        } else if (leaf == 0x150fU) { // LF_METHOD
+            if (position + 6U > bytes.size())
+                break;
+            position += 6U; // Overload count and method-list type index.
+            if (!read_name(position))
+                break;
+        } else if (leaf == 0x1510U || leaf == 0x1512U) { // LF_NESTTYPE / LF_NESTTYPEEX
+            if (position + 6U > bytes.size())
+                break;
+            position += 6U; // Nested-type attributes and type index.
+            if (!read_name(position))
+                break;
+        } else if (leaf == 0x1409U) { // LF_VFUNCTAB
+            if (position + 6U > bytes.size())
+                break;
+            position += 6U;
+        } else if (leaf == 0x1403U) { // LF_FRIENDCLS
+            if (position + 6U > bytes.size())
+                break;
+            position += 6U;
+        } else if (leaf == 0x140aU) { // LF_FRIENDFCN
+            if (position + 4U > bytes.size())
+                break;
+            position += 4U;
+            if (!read_name(position))
+                break;
+        } else if (leaf == 0x140cU) { // LF_VFUNCOFF
+            if (position + 8U > bytes.size())
+                break;
+            position += 8U;
         } else {
-            // Unknown field-list entries are deliberately not guessed.  The
-            // record remains parsed, while unsupported members are omitted.
+            // Unknown field leaves are not guessed because their byte length is not encoded in this list segment.
             break;
         }
     }
-    return fields;
+    visiting.erase(field_index);
+    return result;
 }
 
-/// Resolves a type index using the supported primitive, modifier, pointer,
-/// array, enum, structure, and procedure CodeView records.
+/// Converts one CodeView call-convention byte to the Ghidra-compatible source spelling.
+/// @param value CodeView's CV_call_e byte from a procedure or member-function record.
+/// @return Source-level calling-convention keyword used by PDB signatures.
+[[nodiscard]] std::string calling_convention(std::uint8_t value);
+
+/// Resolves a type index using supported primitive, modifier, pointer, array, alias, aggregate, bit-field, and procedure
+/// CodeView records.
 [[nodiscard]] std::string describe_type(const std::map<std::uint32_t, TypeNode>& types, std::uint32_t index,
                                         std::set<std::uint32_t>& visiting) {
     if (const auto primitive = primitive_type_name(index); !primitive.empty())
@@ -660,6 +861,11 @@ parse_field_list(const std::map<std::uint32_t, TypeNode>& types, std::uint32_t f
             result = underlying ? describe_type(types, *underlying, visiting) + " *" : "void *";
             break;
         }
+        case 0x1205U: { // LF_BITFIELD
+            const auto underlying = reader.u32();
+            result = underlying ? describe_type(types, *underlying, visiting) : "bitfield";
+            break;
+        }
         case 0x1503U: { // LF_ARRAY
             const auto element = reader.u32();
             const auto index_type = reader.u32();
@@ -669,9 +875,11 @@ parse_field_list(const std::map<std::uint32_t, TypeNode>& types, std::uint32_t f
                 static_cast<void>(reader.seek(size->second));
             const auto name = reader.string();
             static_cast<void>(name);
-            result = element
-                         ? describe_type(types, *element, visiting) + "[" + std::to_string(size ? size->first : 0) + "]"
-                         : "array";
+            // CodeView records array storage bytes rather than element count; the structured importer resolves the
+            // count from the referenced element descriptor before materializing the canonical array type.
+            result = element ? describe_type(types, *element, visiting) + "[bytes=" +
+                                   std::to_string(size ? size->first : 0) + "]"
+                             : "array";
             break;
         }
         case 0x1504U:
@@ -691,16 +899,23 @@ parse_field_list(const std::map<std::uint32_t, TypeNode>& types, std::uint32_t f
             result = name ? *name : "anonymous";
             break;
         }
+        case 0x150aU: { // LF_ALIAS
+            const auto underlying = reader.u32();
+            const auto name = reader.string();
+            static_cast<void>(underlying);
+            result = name ? *name : "alias";
+            break;
+        }
         case 0x1008U: { // LF_PROCEDURE
             const auto return_type = reader.u32();
             const auto call_convention = reader.u8();
             const auto attributes = reader.u8();
             const auto count = reader.u16();
             const auto argument_list = reader.u32();
-            static_cast<void>(call_convention);
             static_cast<void>(attributes);
             static_cast<void>(count);
-            result = (return_type ? describe_type(types, *return_type, visiting) : "void") + " __cdecl";
+            result = (return_type ? describe_type(types, *return_type, visiting) : "void") + " " +
+                     (call_convention ? calling_convention(*call_convention) : std::string{});
             if (argument_list)
                 result += " (" + describe_type(types, *argument_list, visiting) + ")";
             break;
@@ -903,6 +1118,28 @@ procedure_abi_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::ui
 [[nodiscard]] std::optional<PdbMemberFunctionSignature>
 member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32_t index);
 
+/// Splits the final C++ identifier from a qualified CodeView name without treating template scopes as namespaces.
+/// @param qualified_name CodeView's complete type spelling, possibly containing nested namespace and template parts.
+/// @return Namespace prefix and final name, or an empty namespace for an unqualified spelling.
+[[nodiscard]] std::pair<std::string, std::string> split_type_namespace(std::string_view qualified_name) {
+    std::size_t namespace_separator = std::string_view::npos;
+    std::int32_t template_depth{};
+    for (std::size_t index = 0; index + 1U < qualified_name.size(); ++index) {
+        if (qualified_name[index] == '<')
+            ++template_depth;
+        else if (qualified_name[index] == '>')
+            template_depth = std::max<std::int32_t>(0, template_depth - 1);
+        else if (template_depth == 0 && qualified_name[index] == ':' && qualified_name[index + 1U] == ':') {
+            namespace_separator = index;
+            ++index;
+        }
+    }
+    if (namespace_separator == std::string_view::npos)
+        return {{}, std::string{qualified_name}};
+    return {std::string{qualified_name.substr(0U, namespace_separator)},
+            std::string{qualified_name.substr(namespace_separator + 2U)}};
+}
+
 /// Parses PDB identity, TPI declarations, DBI module symbols, and global symbols.
 [[nodiscard]] std::expected<PdbFile, PdbError> parse_pdb(const std::filesystem::path& path) {
     telemetry::Span reader_span{"analyzer.pdb.reader", telemetry::current_operation_id(),
@@ -985,43 +1222,229 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
         visiting.clear();
         file.type_names.emplace(index, describe_type(*type_nodes, index, visiting));
     }
+    // Keep all supported graph nodes, including anonymous wrappers, so project promotion can resolve declarations
+    // by TPI identity instead of attempting to reverse-engineer a lossy display spelling.
+    const auto read_u32_at = [](std::span<const std::uint8_t> bytes, std::size_t offset)
+        -> std::optional<std::uint32_t> {
+        if (offset + 4U > bytes.size())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(bytes[offset]) |
+               (static_cast<std::uint32_t>(bytes[offset + 1U]) << 8U) |
+               (static_cast<std::uint32_t>(bytes[offset + 2U]) << 16U) |
+               (static_cast<std::uint32_t>(bytes[offset + 3U]) << 24U);
+    };
+    const auto argument_indices = [&](std::uint32_t argument_list_index, std::uint32_t expected_count,
+                                      recode::analyzer::PdbTypeRecord& record) {
+        const auto argument_list = type_nodes->find(argument_list_index);
+        if (argument_list == type_nodes->end() || argument_list->second.leaf != 0x1201U)
+            return;
+        ByteReader reader(payload(argument_list->second));
+        const auto listed_count = reader.u32();
+        if (!listed_count || *listed_count != expected_count || *listed_count > 0x10000U)
+            return;
+        for (std::uint32_t ordinal = 0U; ordinal < *listed_count; ++ordinal) {
+            const auto argument_type = reader.u32();
+            if (!argument_type)
+                return;
+            if (*argument_type == std::numeric_limits<std::uint32_t>::max()) {
+                record.variadic = ordinal + 1U == *listed_count;
+                if (!record.variadic)
+                    record.parameter_type_indices.clear();
+                return;
+            }
+            record.parameter_type_indices.push_back(*argument_type);
+        }
+    };
     for (const auto& [index, node] : *type_nodes) {
         const auto bytes_node = payload(node);
-        ByteReader reader(bytes_node);
-        if (node.leaf == 0x1507U) { // LF_ENUM
-            if (bytes_node.size() < 12U)
-                continue;
-            static_cast<void>(reader.seek(12U));
-            const auto name = reader.string();
-            if (!name)
-                continue;
-            const auto field_list = static_cast<std::uint32_t>(bytes_node[4U]) |
-                                    (static_cast<std::uint32_t>(bytes_node[5U]) << 8U) |
-                                    (static_cast<std::uint32_t>(bytes_node[6U]) << 16U) |
-                                    (static_cast<std::uint32_t>(bytes_node[7U]) << 24U);
-            file.types.push_back(
-                PdbType{*name, index, "enum", 4U, parse_field_list(*type_nodes, field_list, visiting)});
-        } else if (node.leaf == 0x1504U || node.leaf == 0x1505U || node.leaf == 0x1506U) {
-            if (bytes_node.size() < 16U)
-                continue;
-            const auto field_list = static_cast<std::uint32_t>(bytes_node[4U]) |
-                                    (static_cast<std::uint32_t>(bytes_node[5U]) << 8U) |
-                                    (static_cast<std::uint32_t>(bytes_node[6U]) << 16U) |
-                                    (static_cast<std::uint32_t>(bytes_node[7U]) << 24U);
-            const auto size_value = numeric_leaf(bytes_node, 16U);
-            if (size_value)
-                static_cast<void>(reader.seek(size_value->second));
-            const auto name = reader.string();
-            if (!name || name->empty() || (size_value && size_value->first == 0 && field_list == 0U))
-                continue;
-            const std::string kind = node.leaf == 0x1506U ? "union" : "struct";
-            file.types.push_back(PdbType{*name, index, kind,
-                                         static_cast<std::uint32_t>(size_value ? size_value->first : 0),
-                                         parse_field_list(*type_nodes, field_list, visiting)});
+        recode::analyzer::PdbTypeRecord record;
+        record.type_index = index;
+        bool supported = true;
+        std::uint32_t field_list_index{};
+        std::uint32_t name_offset{};
+        std::string display_kind;
+        switch (node.leaf) {
+            case 0x1001U: // LF_MODIFIER
+                record.kind = "modifier";
+                record.element_type_index = read_u32_at(bytes_node, 0U).value_or(0U);
+                supported = record.element_type_index != 0U;
+                break;
+            case 0x1002U: // LF_POINTER
+                record.kind = "pointer";
+                record.element_type_index = read_u32_at(bytes_node, 0U).value_or(0U);
+                supported = record.element_type_index != 0U;
+                break;
+            case 0x1008U: { // LF_PROCEDURE
+                if (bytes_node.size() < 12U)
+                    break;
+                record.kind = "procedure";
+                record.return_type_index = read_u32_at(bytes_node, 0U).value_or(0U);
+                record.calling_convention = calling_convention(bytes_node[4U]);
+                const auto parameter_count = static_cast<std::uint32_t>(bytes_node[6U]) |
+                                             (static_cast<std::uint32_t>(bytes_node[7U]) << 8U);
+                argument_indices(read_u32_at(bytes_node, 8U).value_or(0U), parameter_count, record);
+                supported = record.return_type_index != 0U;
+                break;
+            }
+            case 0x1009U: { // LF_MFUNCTION
+                if (bytes_node.size() < 24U)
+                    break;
+                record.kind = "procedure";
+                record.member_function = true;
+                record.return_type_index = read_u32_at(bytes_node, 0U).value_or(0U);
+                record.class_type_index = read_u32_at(bytes_node, 4U).value_or(0U);
+                record.element_type_index = read_u32_at(bytes_node, 8U).value_or(0U); // Implicit receiver.
+                record.calling_convention = calling_convention(bytes_node[12U]);
+                const auto parameter_count = static_cast<std::uint32_t>(bytes_node[14U]) |
+                                             (static_cast<std::uint32_t>(bytes_node[15U]) << 8U);
+                if (record.element_type_index != 0U)
+                    record.parameter_type_indices.push_back(record.element_type_index);
+                argument_indices(read_u32_at(bytes_node, 16U).value_or(0U), parameter_count, record);
+                supported = record.return_type_index != 0U && record.class_type_index != 0U;
+                break;
+            }
+            case 0x1205U: // LF_BITFIELD
+                record.kind = "bitfield";
+                record.element_type_index = read_u32_at(bytes_node, 0U).value_or(0U);
+                if (bytes_node.size() >= 6U) {
+                    record.bit_size = bytes_node[4U];
+                    record.bit_offset = bytes_node[5U];
+                }
+                supported = record.element_type_index != 0U;
+                break;
+            case 0x1503U: { // LF_ARRAY
+                record.kind = "array";
+                record.element_type_index = read_u32_at(bytes_node, 0U).value_or(0U);
+                if (const auto size = numeric_leaf(bytes_node, 8U); size && size->first >= 0 &&
+                    static_cast<std::uint64_t>(size->first) <= std::numeric_limits<std::uint32_t>::max())
+                    record.size = static_cast<std::uint32_t>(size->first);
+                supported = record.element_type_index != 0U;
+                break;
+            }
+            case 0x1504U: // LF_CLASS
+            case 0x1505U: // LF_STRUCTURE
+            case 0x1506U: { // LF_UNION
+                const auto fixed_size_offset = node.leaf == 0x1506U ? 8U : 16U;
+                if (bytes_node.size() < fixed_size_offset)
+                    break;
+                record.kind = node.leaf == 0x1506U ? "union" : "struct";
+                display_kind = record.kind;
+                field_list_index = read_u32_at(bytes_node, 4U).value_or(0U);
+                const auto properties = static_cast<std::uint16_t>(bytes_node[2U]) |
+                                        (static_cast<std::uint16_t>(bytes_node[3U]) << 8U);
+                record.forward_reference = (properties & 0x0080U) != 0U;
+                record.packed = (properties & 0x0001U) != 0U;
+                record.nested = (properties & 0x0008U) != 0U;
+                const auto size = numeric_leaf(bytes_node, fixed_size_offset);
+                if (size && size->first >= 0 &&
+                    static_cast<std::uint64_t>(size->first) <= std::numeric_limits<std::uint32_t>::max()) {
+                    record.size = static_cast<std::uint32_t>(size->first);
+                    name_offset = static_cast<std::uint32_t>(size->second);
+                }
+                break;
+            }
+            case 0x1507U: { // LF_ENUM
+                if (bytes_node.size() < 12U)
+                    break;
+                record.kind = "enum";
+                display_kind = "enum";
+                record.element_type_index = read_u32_at(bytes_node, 4U).value_or(0U);
+                field_list_index = read_u32_at(bytes_node, 8U).value_or(0U);
+                const auto properties = static_cast<std::uint16_t>(bytes_node[2U]) |
+                                        (static_cast<std::uint16_t>(bytes_node[3U]) << 8U);
+                record.forward_reference = (properties & 0x0080U) != 0U;
+                name_offset = 12U;
+                break;
+            }
+            case 0x150aU: // LF_ALIAS
+                if (bytes_node.size() < 5U)
+                    break;
+                record.kind = "typedef";
+                display_kind = "typedef";
+                record.element_type_index = read_u32_at(bytes_node, 0U).value_or(0U);
+                name_offset = 4U;
+                supported = record.element_type_index != 0U;
+                break;
+            default:
+                supported = false;
+                break;
         }
-        static_cast<void>(index);
+        if (!supported || record.kind.empty())
+            continue;
+        if (supported && (node.leaf == 0x1504U || node.leaf == 0x1505U || node.leaf == 0x1506U ||
+                          node.leaf == 0x1507U)) {
+            visiting.clear();
+            const auto fields = parse_field_list(*type_nodes, field_list_index, visiting);
+            record.fields = fields.fields;
+            record.enum_values = fields.enum_values;
+        }
+        if (supported && node.leaf == 0x1009U) {
+            const auto member = member_function_from_nodes(*type_nodes, index);
+            supported = member.has_value();
+            if (member)
+                record.variadic = member->variadic;
+        }
+        if (supported && (node.leaf == 0x1008U || node.leaf == 0x1009U)) {
+            if (record.member_function) {
+                const auto member = member_function_from_nodes(*type_nodes, index);
+                supported = member.has_value();
+                if (member)
+                    record.variadic = member->variadic;
+            } else {
+                const auto procedure = procedure_abi_from_nodes(*type_nodes, index);
+                supported = procedure.has_value();
+                if (procedure)
+                    record.variadic = procedure->variadic;
+            }
+        }
+        if (!supported)
+            continue;
+        if (name_offset != 0U) {
+            ByteReader name_reader(bytes_node);
+            if (!name_reader.seek(name_offset))
+                continue;
+            const auto qualified_name = name_reader.string();
+            if (!qualified_name)
+                continue;
+            const auto [namespace_name, name] = split_type_namespace(*qualified_name);
+            record.namespace_name = namespace_name;
+            record.name = name;
+            // Forward references stay in the indexed graph for type resolution, but only complete declarations form
+            // standalone type summaries for consumers that cannot merge declarations across the TPI stream.
+            if ((node.leaf == 0x1504U || node.leaf == 0x1505U || node.leaf == 0x1506U ||
+                 node.leaf == 0x1507U || node.leaf == 0x150aU) && !name.empty() && !record.forward_reference) {
+                PdbType declaration;
+                declaration.name = *qualified_name;
+                declaration.index = index;
+                declaration.kind = display_kind;
+                declaration.size = record.size;
+                for (const auto& field : record.fields) {
+                    if (field.static_member)
+                        declaration.fields.emplace_back(field.name, "static");
+                    else if (field.base_class)
+                        declaration.fields.emplace_back(
+                            std::string{"base "} + (file.type_names.contains(field.type_index)
+                                                        ? file.type_names.at(field.type_index)
+                                                        : std::string{"type_"} + std::to_string(field.type_index)),
+                            "@" + std::to_string(field.offset));
+                    else if (node.leaf == 0x1507U)
+                        declaration.fields.emplace_back(field.name, std::to_string(field.offset));
+                    else {
+                        std::set<std::uint32_t> field_type_visiting;
+                        declaration.fields.emplace_back(
+                            field.name, describe_type(*type_nodes, field.type_index, field_type_visiting) + " @" +
+                                            std::to_string(field.offset));
+                    }
+                }
+                for (const auto& value : record.enum_values)
+                    declaration.fields.emplace_back(value.name, std::to_string(value.value));
+                file.types.push_back(std::move(declaration));
+            }
+        }
+        file.type_records.push_back(std::move(record));
     }
     reader_span.attribute("recode.pdb.type_declaration_count", static_cast<std::int64_t>(file.types.size()));
+    reader_span.attribute("recode.pdb.type_graph_node_count", static_cast<std::int64_t>(file.type_records.size()));
     std::vector<PdbSymbol> symbols;
     {
         telemetry::Span symbol_span{"analyzer.pdb.reader.symbol_records", telemetry::current_operation_id(),
@@ -1354,8 +1777,89 @@ namespace {
 
 namespace telemetry = recode::runtime::telemetry;
 
-/// Summarizes imported names, procedure ABI signatures, and explicit procedure flags without per-symbol telemetry.
+/// Carries one normalized function basename and the namespace path parsed from its CodeView spelling.
+struct PdbFunctionSymbolPath {
+    /// Function basename used as the primary label and decompiler declaration.
+    std::string name;
+    /// Ordered namespace components, joined with `::`, or empty for global functions.
+    std::string namespace_name;
+};
+
+/// Splits a CodeView C++ procedure spelling like Ghidra's template-aware `SymbolPathParser`.
+/// @param spelling Original readable PDB procedure label, which may contain nested templates and local scopes.
+/// @return Sanitized basename and namespace path; unqualified labels remain global.
+[[nodiscard]] PdbFunctionSymbolPath pdb_function_symbol_path(std::string_view spelling) {
+    std::vector<std::string_view> components;
+    const auto split = [&](bool honor_nesting) {
+        components.clear();
+        std::size_t component_start{};
+        std::int32_t template_depth{};
+        std::int32_t parentheses_depth{};
+        for (std::size_t index = 0U; index + 1U < spelling.size(); ++index) {
+            if (spelling[index] == ':' && spelling[index + 1U] == ':' &&
+                (!honor_nesting || (template_depth == 0 && parentheses_depth == 0))) {
+                if (index > component_start)
+                    components.push_back(spelling.substr(component_start, index - component_start));
+                component_start = index + 2U;
+                ++index;
+                continue;
+            }
+            if (!honor_nesting)
+                continue;
+            if (spelling[index] == '<')
+                ++template_depth;
+            else if (spelling[index] == '>')
+                --template_depth;
+            else if (spelling[index] == '(')
+                ++parentheses_depth;
+            else if (spelling[index] == ')')
+                --parentheses_depth;
+        }
+        components.push_back(spelling.substr(component_start));
+        return template_depth == 0 && parentheses_depth == 0;
+    };
+    if (!split(true))
+        static_cast<void>(split(false));
+
+    const auto normalize_component = [](std::string_view component) {
+        // Ghidra converts anonymous-namespace spelling and embedded local scopes before replacing invalid spaces.
+        std::string normalized{component};
+        constexpr std::string_view anonymous_namespace{"`anonymous-namespace'"};
+        for (std::size_t position = normalized.find(anonymous_namespace); position != std::string::npos;
+             position = normalized.find(anonymous_namespace, position + 1U))
+            normalized.replace(position, anonymous_namespace.size(), "`anonymous namespace'");
+
+        if (normalized.size() >= 3U && normalized.front() == '`' && normalized.back() == '\'') {
+            const auto digits = std::string_view{normalized}.substr(1U, normalized.size() - 2U);
+            if (!digits.empty() && std::ranges::all_of(digits, [](char value) {
+                    return value >= '0' && value <= '9';
+                }))
+                normalized = "__l" + std::string{digits};
+        }
+        for (auto& character : normalized) {
+            // CodeView names in this path are UTF-8 text; ASCII whitespace covers the PDB spellings Ghidra rewrites.
+            if (character == ' ' || character == '\t' || character == '\r' || character == '\n')
+                character = '_';
+        }
+        return normalized;
+    };
+
+    PdbFunctionSymbolPath result;
+    result.name = normalize_component(components.back());
+    for (std::size_t index = 0U; index + 1U < components.size(); ++index) {
+        if (!result.namespace_name.empty())
+            result.namespace_name += "::";
+        result.namespace_name += normalize_component(components[index]);
+    }
+    if (result.name.empty())
+        result.name = normalize_component(spelling);
+    return result;
+}
+
+/// Summarizes imported type graph nodes, names, procedure signatures, and explicit procedure flags without per-record telemetry.
 struct PdbApplySummary {
+    /// Number of supported CodeView TPI graph nodes newly accepted by the analysis context.
+    std::size_t type_records_added{};
     /// Number of function records examined from the parsed symbol stream.
     std::size_t function_candidates{};
     /// Number of global data records examined from the parsed symbol stream.
@@ -1391,17 +1895,28 @@ struct PdbApplySummary {
     return address ? std::optional<Address>{*address} : std::nullopt;
 }
 
-/// Applies supported PDB names, ordinary procedure signatures, and explicit no-return attributes.
-/// @param context Mutable PE analysis state receiving imported names, ABI facts, and procedure behavior flags.
-/// @param pdb Fully parsed PDB identity and supported symbol records.
-/// @param cancellation Cooperative cancellation signal checked between records.
+/// Applies supported PDB types, names, ordinary procedure signatures, and explicit no-return attributes.
+/// @param context Mutable PE analysis state receiving imported types, names, ABI facts, and procedure behavior flags.
+/// @param pdb Fully parsed PDB identity, TPI graph, and supported symbol records.
+/// @param cancellation Cooperative cancellation signal checked between type and symbol records.
 /// @return Aggregate accepted, skipped, promoted, signature, and cancellation counts for this apply pass.
 PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& pdb,
                           CancellationToken& cancellation) {
     PdbApplySummary summary;
-    // TPI procedure records provide explicit source types but no parameter names or storage; leave locations to ABI
-    // recovery and reject incomplete signatures so they cannot replace stronger existing facts with placeholders.
-    // Apply procedures first so an overlapping PDB data record cannot replace a function's symbol.
+    // Apply TPI graph nodes before function symbols so signature promotion can resolve exact aggregate and alias types.
+    for (const auto& type : pdb.type_records) {
+        if (cancellation.is_cancelled()) {
+            summary.cancelled = true;
+            break;
+        }
+        summary.type_records_added += context.add_pdb_type(type);
+    }
+    if (summary.cancelled)
+        return summary;
+
+    // Procedure records carry explicit source types but no parameter storage; leave locations to ABI recovery and
+    // reject incomplete signatures so they cannot replace stronger existing facts with placeholders. Apply functions
+    // first so an overlapping PDB data record cannot replace a function's symbol.
     auto symbols = pdb.symbols;
     std::stable_sort(symbols.begin(), symbols.end(),
                      [](const auto& left, const auto& right) { return left.function && !right.function; });
@@ -1421,6 +1936,8 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
             ++summary.unmapped_symbols;
             continue;
         }
+        const auto function_symbol_path = symbol.function ? pdb_function_symbol_path(symbol.name)
+                                                          : PdbFunctionSymbolPath{symbol.name, {}};
         if (symbol.function && !context.options().pdb_function_rvas.empty()) {
             // A focused analysis still imports data names but disassembles only the caller-selected PDB procedures.
             const auto image_base = context.image().optional_header().image_base;
@@ -1431,9 +1948,11 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         }
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
         summary.pdb_records_added += context.add_pdb_symbol(
-            PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false, symbol.no_return});
+            PdbSymbolRecord{*address, symbol.name, function_symbol_path.namespace_name, type, symbol.size,
+                            symbol.function, false, symbol.no_return, symbol.type_index});
         const bool imported_symbol_added = context.add_symbol(
-            SymbolRecord{*address, {}, symbol.name, {}, type, false, true, SymbolSource::imported});
+            SymbolRecord{*address, {}, function_symbol_path.name, function_symbol_path.namespace_name, type, false,
+                         true, SymbolSource::imported});
         summary.imported_symbols_added += imported_symbol_added;
         if (!symbol.function) {
             summary.global_names_promoted += imported_symbol_added;
@@ -1442,8 +1961,12 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         if (!context.instructions().contains(*address))
             static_cast<void>(context.disassemble_flow(*address));
         if (!context.functions().contains(*address))
-            summary.functions_created += context.create_function(*address, symbol.name);
-        summary.function_names_promoted += context.set_function_name(*address, symbol.name);
+            summary.functions_created += context.create_function(*address, function_symbol_path.name);
+        // Ghidra applies the PDB label with imported source priority; analysis priority would leave a same-priority
+        // decorated/imported primary label in place and hide this readable, unqualified spelling from reports.
+        summary.function_names_promoted +=
+            context.set_function_name(*address, function_symbol_path.name, SymbolSource::imported,
+                                      function_symbol_path.namespace_name);
         const auto has_supported_spelling = [](std::string_view type) {
             return !type.empty() && type != "unknown" && !type.starts_with("undefined") &&
                    !type.starts_with("type_0x");
@@ -1473,7 +1996,8 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
                 parameters.push_back(std::move(parameter));
             }
             if (context.set_function_signature(*address, std::string{calling_convention}, std::string{return_type},
-                                               std::move(parameters), variadic, true, SymbolSource::imported))
+                                               std::move(parameters), variadic, true, SymbolSource::imported, false,
+                                               symbol.type_index))
                 ++summary.function_signatures_applied;
         };
 
@@ -1596,6 +2120,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
     const auto summary = apply_pdb(context, *parsed, cancellation);
     apply_span.attribute("recode.analysis.pdb.function_candidate_count",
                          static_cast<std::int64_t>(summary.function_candidates));
+    apply_span.attribute("recode.analysis.pdb.type_record_added_count",
+                         static_cast<std::int64_t>(summary.type_records_added));
     apply_span.attribute("recode.analysis.pdb.global_candidate_count",
                          static_cast<std::int64_t>(summary.global_candidates));
     apply_span.attribute("recode.analysis.pdb.unmapped_symbol_count",
@@ -1616,6 +2142,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                          static_cast<std::int64_t>(summary.global_names_promoted));
     apply_span.result(summary.cancelled ? "cancelled" : "applied");
     span.attribute("recode.analysis.pdb.symbol_count", static_cast<std::int64_t>(parsed->symbols.size()));
+    span.attribute("recode.analysis.pdb.type_record_added_count",
+                   static_cast<std::int64_t>(summary.type_records_added));
     span.attribute("recode.analysis.pdb.function_name_promoted_count",
                    static_cast<std::int64_t>(summary.function_names_promoted));
     span.attribute("recode.analysis.pdb.function_signature_applied_count",
@@ -1626,9 +2154,11 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                    static_cast<std::int64_t>(summary.global_names_promoted));
     span.attribute("recode.analysis.pdb_universal.identity_match", "matched");
     span.result(summary.cancelled ? "cancelled_during_apply" : "applied");
-    telemetry::log(telemetry::Severity::info, "analyzer", "Applied identity-matched PDB procedure metadata",
+    telemetry::log(telemetry::Severity::info, "analyzer", "Applied identity-matched PDB types and procedure metadata",
                    std::array{telemetry::Field{"recode.analysis.pdb.function_candidate_count",
                                                static_cast<std::int64_t>(summary.function_candidates)},
+                              telemetry::Field{"recode.analysis.pdb.type_record_added_count",
+                                               static_cast<std::int64_t>(summary.type_records_added)},
                               telemetry::Field{"recode.analysis.pdb.function_signature_applied_count",
                                                static_cast<std::int64_t>(summary.function_signatures_applied)},
                               telemetry::Field{"recode.analysis.pdb.no_return_flag_count",

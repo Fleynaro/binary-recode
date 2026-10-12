@@ -46,9 +46,9 @@ Not applicable: no branch or value conditions are inferred.
 |---|---|---|---|
 | Current body | `hyp-sha256-v1-ae7bb481ae21f6f2483a396bcdea8e53` | `[0x1000, 0x1006)`; exact starts and bytes retained | yes |
 | Current name | `hyp-sha256-v1-45f425149bb658c4edc8f0a8b2a49cab` | `latest_name`, owned by current body | yes |
-| Current prototype | `hyp-sha256-v1-375399278a9da0ce8cf256efc3366937` | Return/parameter IDs, comments, flags, convention, and storage from revision 3; owned by current body | yes |
-| Return type | `hyp-sha256-v1-128c0961dbd21507a44cb40079898caa` | Complete current signed integer descriptor | yes |
-| Parameter type | `hyp-sha256-v1-86d18425bd6326e3f840c7762698d676` | Complete current signed integer descriptor | yes |
+| Current prototype | `hyp-sha256-v1-af18a6dcb3a6133058cf430521156545` | Return/parameter IDs, comments, flags, convention, and storage from revision 3; owned by current body | yes |
+| Return type | `hyp-sha256-v1-912c4b7cc4bcdd45a1128033f31a072a` | Complete current signed integer descriptor | yes |
+| Parameter type | `hyp-sha256-v1-a65ca572bacd25a3517a264e061bdb8d` | Complete current signed integer descriptor | yes |
 
 The manifest records one function mapping, two direct type mappings, zero skipped or unresolved references, and `shadow` body/name/prototype/type authorities.
 

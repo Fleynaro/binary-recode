@@ -696,10 +696,11 @@ public:
         return resolve_function_body_locked(base, *resource, query, eligible);
     }
 
-    /// Returns the raw legacy snapshot for migration and reconciliation code that must not observe selected overlays.
+    /// Returns durable function identity metadata independently from overlays that may make its body ambiguous.
+    /// Callers can use its exact name for symbol recovery but must resolve the current snapshot before using its ABI.
     /// @param address Entry address of the legacy function row to retrieve.
     /// @return The stored legacy snapshot, or no value when that source row is absent.
-    [[nodiscard]] std::optional<core::FunctionSnapshot> legacy_function_at(core::Address address) const {
+    [[nodiscard]] std::optional<core::FunctionSnapshot> legacy_function_at(core::Address address) const override {
         std::shared_lock lock(mutex_);
         const auto found = functions_.find(address);
         return found == functions_.end() ? std::nullopt : std::optional{found->second};
@@ -1643,6 +1644,7 @@ private:
             core::DataTypeDescriptor type;
             type.id = std::move(*id);
             type.name = std::move(*name);
+            type.namespace_name = fields.contains("namespace") ? fields.at("namespace") : "";
             type.kind = *parsed_kind;
             type.size = static_cast<std::uint32_t>(*size);
             type.alignment = static_cast<std::uint32_t>(*alignment);
@@ -1855,6 +1857,8 @@ private:
             function.key = core::FunctionKey{core::EntityId{std::move(*id)},
                                              core::Address{core::AddressSpaceId{std::move(*space)}, *entry}};
             function.name = std::move(*name);
+            // Historical function events had no namespace field, so absence remains the global namespace.
+            function.namespace_name = fields.contains("namespace") ? fields.at("namespace") : std::string{};
             function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
             function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
             // Old snapshots omit these optional fields; new ones replay the complete CFG instead of losing it.
@@ -2076,7 +2080,7 @@ private:
                                                          "Semantic authority event requests an unsupported cut"));
             semantic_authorities_[{*resource, *parsed_kind}] = core::contracts::SemanticAuthority::hypothesis;
         } else if (event.event_type == "SymbolStateChanged") {
-            if (event.schema_version != 1U && event.schema_version != core::events::symbol_event_schema_version)
+            if (event.schema_version != 1U && event.schema_version != 2U && event.schema_version != core::events::symbol_event_schema_version)
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Symbol event schema is unsupported"));
             auto id = require("id");
@@ -2093,7 +2097,7 @@ private:
                 if (!offset)
                     return std::unexpected(offset.error());
                 std::string address_space{"ram"};
-                if (event.schema_version == core::events::symbol_event_schema_version) {
+                if (event.schema_version >= 2U) {
                     const auto serialized_space = require("address_space");
                     if (!serialized_space || serialized_space->empty())
                         return std::unexpected(core::Error::make(
@@ -2137,6 +2141,14 @@ private:
                 symbol.source = *source;
                 if (!serialized_supersedes->empty())
                     symbol.supersedes_symbol_id = core::EntityId{*serialized_supersedes};
+            }
+            // Only v3 symbol events carry type identity; older durable rows replay as untyped symbols.
+            if (event.schema_version >= 3U) {
+                const auto serialized_data_type = require("data_type");
+                if (!serialized_data_type)
+                    return std::unexpected(serialized_data_type.error());
+                if (!serialized_data_type->empty())
+                    symbol.data_type = core::DataTypeId{*serialized_data_type};
             }
             symbols_[symbol.id] = std::move(symbol);
         }

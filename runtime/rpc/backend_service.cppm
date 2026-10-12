@@ -5312,9 +5312,11 @@ private:
         const auto query = project_state_.facade->query();
         const auto data_types = query->data_types();
         const auto data_objects = query->data_objects();
+        const auto symbols = query->symbols();
         const source::GeneratedFunctionArtifactBuildContext context{
             .data_types = std::span<const core::DataTypeDescriptor>{data_types},
             .data_objects = std::span<const core::DataObject>{data_objects},
+            .symbols = std::span<const core::Symbol>{symbols},
             .variable_renames = source_state_.variable_renames,
             .global_renames = source_state_.global_renames,
             .function_renames = source_state_.function_renames,

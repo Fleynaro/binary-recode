@@ -1554,21 +1554,29 @@ public:
         return true;
     }
 
-    /// Stores one PDB symbol and preserves an explicit no-return attribute when providers repeat the same record.
-    /// @param symbol Imported PDB record with a mapped address and any supported procedure attributes.
-    /// @return True when a record is inserted or an existing record gains its first no-return attribute.
+    /// Stores one PDB symbol and merges supported metadata when providers repeat the same record.
+    /// @param symbol Imported PDB record with a mapped address, type identity, and procedure attributes.
+    /// @return True when a record is inserted or gains a previously missing type index or no-return attribute.
     [[nodiscard]] bool add_pdb_symbol(PdbSymbolRecord symbol) {
         MutationScope mutation{*this, "pdb_symbol"};
         const auto duplicate = std::find_if(pdb_symbols_.begin(), pdb_symbols_.end(), [&](const auto& existing) {
             return existing.address == symbol.address && existing.name == symbol.name;
         });
         if (duplicate != pdb_symbols_.end()) {
-            // A second provider can carry richer procedure flags for the same symbol; retain positive metadata without
-            // allowing a names-only provider to erase it, and publish the upgrade so dependent analyzers can react.
+            // Universal and DIA providers can discover one address independently; keep whichever source contributes
+            // the richer signature/data type while never replacing already accepted positive metadata.
+            bool enriched{};
             if (!duplicate->no_return && symbol.no_return) {
                 duplicate->no_return = true;
+                enriched = true;
+            }
+            if (duplicate->type_index == 0U && symbol.type_index != 0U) {
+                duplicate->type_index = symbol.type_index;
+                enriched = true;
+            }
+            if (enriched) {
                 emit(EventKind::pdb_symbol_added, duplicate->address);
-                mutation.finish("no_return_upgraded");
+                mutation.finish("metadata_upgraded");
                 return true;
             }
             mutation.finish("duplicate_noop");
@@ -1580,11 +1588,12 @@ public:
         return true;
     }
 
-    /// Stores one PDB type without replacing an existing declaration.
+    /// Stores one PDB type-graph node without replacing a declaration at the same TPI identity.
     [[nodiscard]] bool add_pdb_type(PdbTypeRecord type) {
         MutationScope mutation{*this, "pdb_type"};
-        const auto duplicate = std::find_if(pdb_types_.begin(), pdb_types_.end(),
-                                            [&](const auto& existing) { return existing.name == type.name; });
+        const auto duplicate = std::find_if(pdb_types_.begin(), pdb_types_.end(), [&](const auto& existing) {
+            return existing.type_index == type.type_index;
+        });
         if (duplicate != pdb_types_.end()) {
             mutation.finish("duplicate_noop");
             return false;
@@ -1616,11 +1625,13 @@ public:
     /// @param committed Whether the signature is committed rather than speculative.
     /// @param source Provenance whose priority is compared with the stored signature.
     /// @param complete_parameter_id Whether this same mutation also completes recovered parameter analysis.
+    /// @param pdb_signature_type_index Exact CodeView LF_PROCEDURE/LF_MFUNCTION index when the source is PDB.
     /// @return True when signature facts or completion state change; all mutations emit at most one function event.
     [[nodiscard]] bool set_function_signature(Address entry, std::string calling_convention, std::string return_type,
                                               std::vector<FunctionParameter> parameters, bool variadic,
                                               bool committed = true, SymbolSource source = SymbolSource::analysis,
-                                              bool complete_parameter_id = false) {
+                                              bool complete_parameter_id = false,
+                                              std::optional<std::uint32_t> pdb_signature_type_index = std::nullopt) {
         MutationScope mutation{*this, "function_signature"};
         auto function = functions_.find(entry);
         if (function == functions_.end()) {
@@ -1633,7 +1644,8 @@ public:
         const bool signature_changed =
             function->second.calling_convention != calling_convention || function->second.return_type != return_type ||
             function->second.parameters != parameters || function->second.variadic != variadic ||
-            function->second.signature_committed != committed || function->second.signature_source != source;
+            function->second.signature_committed != committed || function->second.signature_source != source ||
+            function->second.pdb_signature_type_index != pdb_signature_type_index;
         const bool completion_changed = complete_parameter_id && !function->second.parameter_id_complete;
         const bool attempt_changed = complete_parameter_id && !function->second.parameter_id_attempted;
         if (!signature_changed && !completion_changed && !attempt_changed) {
@@ -1650,6 +1662,7 @@ public:
             function->second.variadic = variadic;
             function->second.signature_committed = committed;
             function->second.signature_source = source;
+            function->second.pdb_signature_type_index = pdb_signature_type_index;
         }
         if (complete_parameter_id) {
             // Commit the recovered signature and its completion fact atomically to avoid event-driven re-analysis.
@@ -1663,13 +1676,15 @@ public:
         return true;
     }
 
-    /// Changes the primary function name while retaining its body and respecting stronger source metadata.
+    /// Changes a primary function label and its optional namespace while retaining its body and source priority.
     /// @param entry Entry address of the function to rename.
     /// @param name New nonempty primary name to apply.
     /// @param source Provenance whose priority is compared with the existing name.
-    /// @return True when the name or its source priority changes.
+    /// @param namespace_name Optional namespace path to store with the name; omitted preserves the current path.
+    /// @return True when the name, namespace, or source priority changes.
     [[nodiscard]] bool set_function_name(Address entry, std::string name,
-                                         SymbolSource source = SymbolSource::analysis) {
+                                         SymbolSource source = SymbolSource::analysis,
+                                         std::optional<std::string> namespace_name = std::nullopt) {
         MutationScope mutation{*this, "function_name"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || name.empty()) {
@@ -1679,12 +1694,18 @@ public:
             mutation.finish("superseded_by_priority");
             return false;
         }
-        if (function->second.name == name && function->second.name_source == source) {
+        const bool name_changed = function->second.name != name || function->second.name_source != source;
+        const bool namespace_changed = namespace_name && function->second.namespace_name != *namespace_name;
+        if (!name_changed && !namespace_changed) {
             mutation.finish("duplicate_noop");
             return false;
         }
-        function->second.name = std::move(name);
-        function->second.name_source = source;
+        if (name_changed) {
+            function->second.name = std::move(name);
+            function->second.name_source = source;
+        }
+        if (namespace_name)
+            function->second.namespace_name = std::move(*namespace_name);
         emit(EventKind::function_changed, entry);
         mutation.finish("applied");
         return true;

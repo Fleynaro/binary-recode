@@ -1643,6 +1643,95 @@ TEST(DecompilerDatatests, PortedDataSymbolMetadata) {
     expect_contains(result.c_source, "readonly_value");
 }
 
+/// Verifies an indexed access whose base combines a constant image base with a static RVA resolves through a named
+/// array symbol. This is the addressing shape emitted by PE code that loads a global table through a saved image base.
+TEST(DecompilerDatatests, IndexedGlobalAccessResolvesAfterConstantImageBaseAddition) {
+    constexpr std::uint64_t entry = 0x140008800U;
+    constexpr std::uint64_t table_address = 0x140017F48U;
+    constexpr std::string_view direct_code = "49bf487f014001000000498b07c3";
+    const std::string code = "49bf0000004001000000498b84cf487f0100c3";
+
+    TypeDescription element = integer_type("uint8", 8U, false);
+    TypeDescription table = array_type("FunctionPointerTable", "uint8", 5U, 8U);
+    SymbolDescription table_symbol;
+    table_symbol.address = table_address;
+    table_symbol.name = "function_pointers";
+    table_symbol.kind = SymbolKind::data;
+    table_symbol.size = 40U;
+    table_symbol.type_name = table.name;
+    table_symbol.identity = 0x9120U;
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "uint8", Storage{"register", 0U, 8U},
+                       {PrototypeParameterDescription{"index", "uint8", Storage{"register", 8U, 8U}}});
+    const std::vector<TypeDescription> types{element, table};
+    const std::vector<std::pair<std::uint64_t, std::string>> table_chunks{
+        {table_address, std::string(80U, '0')},
+    };
+
+    const std::uint64_t direct_entry = entry + 0x100U;
+    const ProviderContext direct_metadata = make_metadata(
+        {{direct_entry, "direct_array_lookup", ""}, table_symbol}, types, {{direct_entry, prototype}});
+    const DecompilationResult direct_result = decompile_embedded_chunks(
+        direct_entry, {{direct_entry, std::string{direct_code}}, table_chunks.front()}, direct_code.size() / 2U,
+        "direct_array_lookup", direct_metadata);
+    expect_complete_analysis(direct_result);
+    EXPECT_NE(direct_result.c_source.find("function_pointers"), std::string::npos)
+        << "High P-code:\n" << direct_result.high_pcode << "C source:\n" << direct_result.c_source;
+
+    // A pointer-sized immediate used as the scaled-index base should become the same named array expression;
+    // this control separates dynamic indexing from image-base-plus-RVA constant folding below.
+    constexpr std::uint64_t direct_indexed_entry = entry + 0x200U;
+    constexpr std::string_view direct_indexed_code = "49bf487f014001000000498b04cfc3";
+    const ProviderContext direct_indexed_metadata = make_metadata(
+        {{direct_indexed_entry, "direct_dynamic_array_lookup", ""}, table_symbol}, types,
+        {{direct_indexed_entry, prototype}});
+    const DecompilationResult direct_indexed_result = decompile_embedded_chunks(
+        direct_indexed_entry,
+        {{direct_indexed_entry, std::string{direct_indexed_code}}, table_chunks.front()},
+        direct_indexed_code.size() / 2U, "direct_dynamic_array_lookup", direct_indexed_metadata);
+    expect_complete_analysis(direct_indexed_result);
+    EXPECT_NE(direct_indexed_result.c_source.find("function_pointers[index]"), std::string::npos)
+        << "High P-code:\n" << direct_indexed_result.high_pcode << "C source:\n" << direct_indexed_result.c_source;
+
+    const ProviderContext metadata = make_metadata(
+        {{entry, "dynamic_array_lookup", ""}, table_symbol}, types, {{entry, prototype}});
+
+    const DecompilationResult result = decompile_embedded_chunks(
+        entry, {{entry, code}, table_chunks.front()}, code.size() / 2U, "dynamic_array_lookup", metadata);
+
+    expect_complete_analysis(result);
+    EXPECT_NE(result.c_source.find("function_pointers[index]"), std::string::npos)
+        << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
+    EXPECT_EQ(result.c_source.find("0x140017f48"), std::string::npos) << result.c_source;
+}
+
+/// Keeps a named global usable when its provider type width conflicts with the declared storage extent.
+TEST(DecompilerDatatests, NamedGlobalSurvivesInconsistentProviderTypeWidth) {
+    constexpr std::uint64_t entry = 0x40e850U;
+    constexpr std::uint64_t data_address = entry + 0x20U;
+    std::vector<std::uint8_t> bytes{
+        0x8b, 0x05, 0x1a, 0x00, 0x00, 0x00, // mov eax, [rip + 0x1a]
+        0xc3,                               // return the loaded global value
+    };
+    bytes.resize(0x24U, 0U);
+    SymbolDescription data_symbol;
+    data_symbol.address = data_address;
+    data_symbol.name = "provider_global";
+    data_symbol.kind = SymbolKind::data;
+    data_symbol.size = 4U;
+    data_symbol.type_name = "ProviderInt64";
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4}, {});
+    const auto metadata = make_metadata({{entry, "typed_global_root", ""}, data_symbol},
+                                        {integer_type("int32", 4, true), integer_type("ProviderInt64", 8, true)},
+                                        {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded(entry, bytes, 7U, "typed_global_root", metadata);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "provider_global");
+    expect_excludes(result.c_source, "DAT_40e870");
+}
+
 /// Infers an untyped global's accessed width from decoded LOAD/STORE p-code and preserves its project-owned name.
 TEST(DecompilerDatatests, NamedUntypedGlobalKeepsItsProviderName) {
     constexpr std::uint64_t entry = 0x40e900U;
@@ -1959,6 +2048,40 @@ TEST(DecompilerDatatests, PortedStructuredCallFixupInjection) {
     expect_complete_analysis(result);
     expect_contains(result.c_source, "return");
     expect_contains(result.c_source, "return 7");
+}
+
+/// Replaces a direct call to the Windows CFG dispatcher with an indirect call through RAX.
+/// Original fixup: `Ghidra/Processors/x86/data/languages/x86-64-win.cspec`, `guard_dispatch_icall`.
+TEST(DecompilerDatatests, WindowsGuardDispatchFixupEmitsIndirectCall) {
+    const std::uint64_t entry = 0x450000;
+    const std::uint64_t target = entry + 0x20;
+    std::vector<std::uint8_t> bytes = bytes_from_hex("4889c848c7c1faffffffe811000000c3");
+    bytes.resize(static_cast<std::size_t>(target - entry), 0x90);
+    bytes.push_back(0xc3);
+
+    const PrototypeDescription root =
+        make_prototype("__cdecl", "int64", Storage{"register", 0, 8},
+                       {PrototypeParameterDescription{"function_pointer", "void *", Storage{"register", 8, 8}},
+                        PrototypeParameterDescription{"value", "int64", Storage{"register", 0x10, 8}}});
+    PrototypeDescription dispatcher = make_prototype("__cdecl", "int64", Storage{"register", 0, 8}, {});
+    dispatcher.call_fixup = "guard_dispatch_icall";
+    CallFixupDescription fixup;
+    fixup.name = "guard_dispatch_icall";
+    fixup.operations.push_back(
+        InjectionOperation{std::to_underlying(sleigh_runtime::PcodeOpcode::call_ind), std::nullopt,
+                           {InjectionVarnode{InjectionVarnodeKind::storage, Storage{"register", 0, 8}, 0}}});
+
+    ProviderContext metadata = make_metadata(
+        {{entry, "guard_dispatch_root", ""}, {target, "_guard_dispatch_icall", ""}},
+        {integer_type("int64", 8, true), pointer_type("void *", "int64")},
+        {{entry, root}, {target, dispatcher}});
+    metadata.injections = std::make_shared<InjectionTableProvider>(std::vector<CallFixupDescription>{fixup});
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "guard_dispatch_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "(*");
+    expect_excludes(result.c_source, "_guard_dispatch_icall(");
 }
 
 /// Exercises overlapping union members through a typed load and verifies that
@@ -3486,7 +3609,7 @@ TEST(DecompilerDatatests, VariableCrossingRetainsStableLocalIdentity) {
 }
 
 /// Verifies that offcut references resolve through mapped structure fields and
-/// string interiors, including the exact `"world"` suffix from the XML fixture.
+/// string interiors, including the named string start and exact `"world"` suffix from the XML fixture.
 /// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/offcut.xml`.
 TEST(DecompilerDatatests, OffcutReferencesResolveThroughDataSymbols) {
     const std::uint64_t entry = 0x100000;
@@ -3562,8 +3685,308 @@ TEST(DecompilerDatatests, OffcutReferencesResolveThroughDataSymbols) {
     expect_function_body_contains(result, "offcut", "read_sub((substruct *)0x100080)");
     expect_function_body_contains(result, "offcut", "read_sub((substruct *)0x10009c)");
     expect_function_body_contains(result, "offcut", "read_int((int32 *)0x10009c)");
-    expect_function_body_contains(result, "offcut", "read_string((char *)0x1000a4)");
+    expect_function_body_contains(result, "offcut", "read_string(globstring)");
     expect_function_body_contains(result, "offcut", "read_string((char *)0x1000aa)");
+}
+
+/// Exercises a constant string argument whose recovered pointee is a signed one-byte integer type.
+/// The input models a PDB spelling normalized to `int1 *`; the read-only and terminated byte sequence
+/// must still be rendered as a C string, matching Ghidra's character-pointer constant handling.
+TEST(DecompilerDatatests, SignedBytePointerConstantsRenderReadOnlyStrings) {
+    const std::uint64_t entry = 0x4a0100;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::string_view message = "GTA-like native analysis integration fixture";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48; // movabs rcx, string_address (the Windows x64 first argument register)
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8; // call the typed string consumer
+    image[11] = 0x01;
+    image[15] = 0xc3; // root return
+    image[16] = 0xc3; // external consumer body is not part of the root range
+    std::ranges::copy(message, image.begin() + 0x100);
+    image[0x100U + message.size()] = 0U;
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "int1 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "string_argument_root", ""}, {consumer, "string_consumer", ""}},
+                      {integer_type("int1", 1U, true), pointer_type("int1 *", "int1")},
+                      {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "string_argument_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "string_argument_root",
+                                  "string_consumer(\"GTA-like native analysis integration fixture\")");
+}
+
+/// Exercises a read-only string passed through a non-character pointer type.
+/// The actual image bytes provide stronger evidence than the incomplete `uint4 *` pointee type, so the call must
+/// retain the literal after the string terminator and read-only range are validated.
+TEST(DecompilerDatatests, GenericPointerConstantsRenderReadOnlyStrings) {
+    const std::uint64_t entry = 0x4a0200;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::string_view message = "AppPolicyGetProcessTerminationMethod";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8;
+    image[11] = 0x01;
+    image[15] = 0xc3;
+    image[16] = 0xc3;
+    std::ranges::copy(message, image.begin() + 0x100);
+    image[0x100U + message.size()] = 0U;
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint4 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "generic_string_root", ""}, {consumer, "string_consumer", ""}},
+                      {integer_type("uint4", 4U, false), pointer_type("uint4 *", "uint4")},
+                      {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "generic_string_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "generic_string_root",
+                                  "string_consumer(\"AppPolicyGetProcessTerminationMethod\")");
+}
+
+/// Exercises a string address that analysis currently exposes as an integer-sized value.
+/// A pointer-width constant in immutable memory is emitted as a literal only after the bytes pass string checks;
+/// this recovers names passed through incomplete imported-function prototypes without rewriting small integers.
+TEST(DecompilerDatatests, PointerSizedIntegerConstantsRenderReadOnlyStrings) {
+    const std::uint64_t entry = 0x4a0300;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::string_view message = "CorExitProcess";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8;
+    image[11] = 0x01;
+    image[15] = 0xc3;
+    image[16] = 0xc3;
+    std::ranges::copy(message, image.begin() + 0x100);
+    image[0x100U + message.size()] = 0U;
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint8", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata = make_metadata({{entry, "integer_string_root", ""}, {consumer, "opaque_consumer", ""}},
+                                             {integer_type("uint8", 8U, false)},
+                                             {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "integer_string_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "integer_string_root", "opaque_consumer(\"CorExitProcess\")");
+}
+
+/// Exercises encoding inference for a UTF-16 string passed through a generic pointer type.
+/// The initial ASCII code units distinguish the wide representation before the string cache records the address.
+TEST(DecompilerDatatests, GenericPointerConstantsRenderReadOnlyWideStrings) {
+    const std::uint64_t entry = 0x4a0400;
+    const std::uint64_t consumer = entry + 0x10;
+    const std::uint64_t string_address = entry + 0x100;
+    constexpr std::u16string_view message = u"mscoree.dll";
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb9;
+    write_fixture_u64(image, 2U, string_address);
+    image[10] = 0xe8;
+    image[11] = 0x01;
+    image[15] = 0xc3;
+    image[16] = 0xc3;
+    for (std::size_t index = 0; index < message.size(); ++index) {
+        image[0x100U + index * 2U] = static_cast<std::uint8_t>(message[index] & 0xffU);
+        image[0x100U + index * 2U + 1U] = static_cast<std::uint8_t>(message[index] >> 8U);
+    }
+
+    const PrototypeDescription root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint4 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "wide_string_root", ""}, {consumer, "wide_string_consumer", ""}},
+                      {integer_type("uint4", 4U, false), pointer_type("uint4 *", "uint4")},
+                      {{entry, root}, {consumer, sink}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 16U, "wide_string_root", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "wide_string_root", "wide_string_consumer(L\"mscoree.dll\")");
+}
+
+/// Keeps a read-only table base numeric even when its first bytes happen to look like a terminated string.
+/// This guards against turning indexed data references into string literals while retaining inference for direct
+/// call arguments whose imported prototypes lost their character-pointer types.
+TEST(DecompilerDatatests, GenericPointerConstantsKeepReadOnlyTableAddresses) {
+    const std::uint64_t entry = 0x4a0500;
+    const std::uint64_t table_address = entry + 0x100;
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0xb8;
+    write_fixture_u64(image, 2U, table_address);
+    image[10] = 0x8b;
+    image[11] = 0x04;
+    image[12] = 0x88; // mov eax, dword ptr [rax + rcx * 4]
+    image[13] = 0xc3;
+    image[0x100] = static_cast<std::uint8_t>('B');
+    image[0x101] = 0U;
+
+    const PrototypeDescription root =
+        make_prototype("__cdecl", "uint4", Storage{"register", 0U, 4U},
+                       {PrototypeParameterDescription{"index", "uint4", Storage{"register", 8U, 4U}}});
+    ProviderContext metadata = make_metadata({{entry, "lookup_value", ""}},
+                                             {integer_type("uint4", 4U, false)}, {{entry, root}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 14U, "lookup_value", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", table_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_excludes(result.c_source, "\"B\"");
+}
+
+/// Preserves ordinary strings stored through an untyped pointer while refusing short, control-byte, and empty data
+/// passed through generic imported-call prototypes.
+/// The object-field stores and opaque calls model the distinct false-positive shapes found in the oracle corpus.
+TEST(DecompilerDatatests, GenericPointerConstantsFilterNonTextAndRenderStoredStrings) {
+    const std::uint64_t call_entry = 0x4a0600;
+    const std::uint64_t call_consumer = call_entry + 0x80;
+    const std::uint64_t control_address = call_entry + 0x100;
+    const std::uint64_t empty_address = call_entry + 0x110;
+    std::vector<std::uint8_t> call_image(0x200U, 0U);
+    call_image[0] = 0x48;
+    call_image[1] = 0xb9;
+    write_fixture_u64(call_image, 2U, control_address);
+    call_image[10] = 0xe8;
+    call_image[11] = 0x71; // Call the opaque sink with the control-byte address.
+    call_image[15] = 0x48;
+    call_image[16] = 0xb9;
+    write_fixture_u64(call_image, 17U, empty_address);
+    call_image[25] = 0xe8;
+    call_image[26] = 0x62; // Call the opaque sink with an empty-data address.
+    call_image[30] = 0xc3;
+    call_image[call_consumer - call_entry] = 0xc3;
+    call_image[0x100U] = 0x15;
+    call_image[0x101U] = 0U;
+
+    const PrototypeDescription call_root = make_prototype("__cdecl", "void", std::nullopt, {});
+    const PrototypeDescription sink =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"text", "uint4 *", Storage{"register", 8U, 8U}}});
+    ProviderContext call_metadata =
+        make_metadata({{call_entry, "non_text_call_root", ""}, {call_consumer, "opaque_consumer", ""}},
+                      {integer_type("uint4", 4U, false), pointer_type("uint4 *", "uint4")},
+                      {{call_entry, call_root}, {call_consumer, sink}});
+    call_metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult call_result = decompile_embedded(
+        call_entry, std::move(call_image), 31U, "non_text_call_root", std::move(call_metadata),
+        make_x86_64_architecture(), {MemoryRangeDescription{"ram", control_address, 0x20U}});
+
+    expect_complete_analysis(call_result);
+    expect_excludes(call_result.c_source, "\"\\x15\"");
+    expect_excludes(call_result.c_source, "\"\"");
+
+    const std::uint64_t store_entry = 0x4a0700;
+    const std::uint64_t string_address = store_entry + 0x100;
+    const std::uint64_t short_data_address = store_entry + 0x120;
+    constexpr std::string_view message = "bad exception";
+    std::vector<std::uint8_t> store_image(0x100U + 64U, 0U);
+    store_image[0] = 0x48;
+    store_image[1] = 0xb8;
+    write_fixture_u64(store_image, 2U, string_address);
+    store_image[10] = 0x48;
+    store_image[11] = 0x89;
+    store_image[12] = 0x41;
+    store_image[13] = 0x08; // Store the full string in a pointer-sized object field.
+    store_image[14] = 0x48;
+    store_image[15] = 0xb8;
+    write_fixture_u64(store_image, 16U, short_data_address);
+    store_image[24] = 0x48;
+    store_image[25] = 0x89;
+    store_image[26] = 0x01; // Store short metadata at offset zero, as constructors do with vtable data.
+    store_image[27] = 0xc3;
+    std::ranges::copy(message, store_image.begin() + 0x100);
+    store_image[0x100U + message.size()] = 0U;
+    store_image[0x120U] = static_cast<std::uint8_t>('@');
+    store_image[0x121U] = static_cast<std::uint8_t>('!');
+    store_image[0x122U] = 0U;
+
+    const PrototypeDescription store_root =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"object", "uint8 *", Storage{"register", 8U, 8U}}});
+    ProviderContext store_metadata =
+        make_metadata({{store_entry, "stored_string_root", ""}},
+                      {integer_type("uint8", 8U, false), pointer_type("uint8 *", "uint8")},
+                      {{store_entry, store_root}});
+    store_metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult store_result = decompile_embedded(
+        store_entry, std::move(store_image), 28U, "stored_string_root", std::move(store_metadata),
+        make_x86_64_architecture(), {MemoryRangeDescription{"ram", string_address, 64U}});
+
+    expect_complete_analysis(store_result);
+    expect_function_body_contains(store_result, "stored_string_root", "\"bad exception\"");
+    expect_excludes(store_result.c_source, "\"@!\"");
+}
+
+/// Renders the empty-string fallback when a byte pointer is selected through a control-flow merge.
+/// The null-input path points to a read-only zero terminator, while an ordinary empty call argument remains rejected
+/// by the preceding regression case because call context alone cannot distinguish it from zero-filled metadata.
+TEST(DecompilerDatatests, GenericBytePointerMergeRendersEmptyStringFallback) {
+    const std::uint64_t entry = 0x4a0800;
+    const std::uint64_t empty_string_address = entry + 0x100;
+    std::vector<std::uint8_t> image(0x100U + 64U, 0U);
+    image[0] = 0x48;
+    image[1] = 0x85;
+    image[2] = 0xc9; // test rcx, rcx
+    image[3] = 0x74;
+    image[4] = 0x05; // Select the empty fallback when the byte-pointer parameter is null.
+    image[5] = 0x48;
+    image[6] = 0x89;
+    image[7] = 0xc8; // mov rax, rcx
+    image[8] = 0xeb;
+    image[9] = 0x0a; // Join after the fallback address is loaded.
+    image[10] = 0x48;
+    image[11] = 0xb8;
+    write_fixture_u64(image, 12U, empty_string_address);
+    image[20] = 0x0f;
+    image[21] = 0xb6;
+    image[22] = 0x00; // Read one byte through the merged pointer so the selected value stays visible.
+    image[23] = 0xc3;
+
+    const PrototypeDescription root =
+        make_prototype("__cdecl", "uint1", Storage{"register", 0U, 1U},
+                       {PrototypeParameterDescription{"text", "uint1 *", Storage{"register", 8U, 8U}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "empty_string_fallback", ""}},
+                      {integer_type("uint1", 1U, false), pointer_type("uint1 *", "uint1")}, {{entry, root}});
+    metadata.analysis_options.readonly_propagate = true;
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 24U, "empty_string_fallback", std::move(metadata), make_x86_64_architecture(),
+        {MemoryRangeDescription{"ram", empty_string_address, 64U}});
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "empty_string_fallback", "\"\"");
 }
 
 /// Exercises the original indirect switch shape with three real child bodies.
@@ -3988,6 +4411,74 @@ TEST(DecompilerDatatests, PortedCallReturnOverrideWithChildBody) {
     expect_excludes(result.c_source, "goto");
 }
 
+/// Preserves a terminal tail-call result when callreturn has no in-function fallthrough instruction to convert.
+TEST(DecompilerDatatests, PortedCallReturnOverrideSynthesizesTerminalReturn) {
+    const std::uint64_t entry = 0x485100;
+    const std::uint64_t child = entry + 0x10;
+    const std::vector<Instruction> instructions{
+        Instruction{
+            entry,
+            1,
+            "branch",
+            "branch",
+            {{std::to_underlying(sleigh_runtime::PcodeOpcode::branch), std::nullopt, {Storage{"ram", child, 8}}}}},
+        Instruction{
+            child,
+            1,
+            "return",
+            "return",
+            {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt,
+              {Storage{"const", 42, 4}}}}},
+    };
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    const PrototypeDescription prototype = make_prototype("__cdecl", "int32", Storage{"register", 0, 4}, {});
+    ProviderContext metadata =
+        make_metadata({{entry, "callreturn_terminal_root", ""}, {child, "callreturn_terminal_target", ""}},
+                      {integer_type("int32", 4, true)}, {{entry, prototype}, {child, prototype}});
+    metadata.flow =
+        std::make_shared<FlowTableProvider>(std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, flow}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"callreturn_terminal_target", child, child + 1}});
+    const DecompilationResult result =
+        decompile_scripted(entry, 1, instructions, "callreturn_terminal_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "callreturn_terminal_target()");
+    expect_contains(result.c_source, "return");
+    expect_excludes(result.c_source, "goto");
+}
+
+/// Uses CodeView's declared member offsets and size when the record is smaller than host-native tail padding.
+TEST(DecompilerDatatests, ProviderExplicitStructureLayoutPreservesPdbSizeAndOffsets) {
+    const std::uint64_t entry = 0x485200;
+    const std::vector<std::uint8_t> bytes{
+        0x8b, 0x41, 0x08, // Read the 32-bit tail field at its PDB-provided offset.
+        0xc3,             // Return that field.
+    };
+    TypeDescription packed_record;
+    packed_record.name = "PdbTailRecord";
+    packed_record.size = 12U;
+    packed_record.alignment = 4U;
+    packed_record.kind = TypeKind::structure;
+    packed_record.explicit_layout = true;
+    packed_record.fields = {TypeFieldDescription{"wide_value", "int64", 0U},
+                            TypeFieldDescription{"tail_value", "int32", 8U}};
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4},
+                       {PrototypeParameterDescription{"record", "PdbTailRecord *", Storage{"register", 8, 8}}});
+    const auto metadata = make_metadata(
+        {{entry, "pdb_tail_record_access", ""}},
+        {integer_type("int32", 4U, true), integer_type("int64", 8U, true), packed_record,
+         pointer_type("PdbTailRecord *", "PdbTailRecord")},
+        {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded(entry, bytes, bytes.size(), "pdb_tail_record_access", metadata);
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "pdb_tail_record_access", "record->tail_value");
+    expect_function_body_excludes(result, "pdb_tail_record_access", "WARNING");
+}
+
 /// Starts disjoint flow at the declared entry when an auxiliary reachable block sorts at a lower address.
 TEST(DecompilerDatatests, StartsDisjointFlowAtDeclaredEntry) {
     const std::uint64_t target = 0x486000;
@@ -4027,6 +4518,50 @@ TEST(DecompilerDatatests, StartsDisjointFlowAtDeclaredEntry) {
     expect_complete_analysis(result);
     expect_contains(result.c_source, "return 0x2a");
     expect_excludes(result.c_source, "Function flows out of bounds");
+}
+
+/// Follows a direct conditional edge into a known sibling body without treating that reached code as unbounded.
+/// Ghidra's FlowInfo follows explicit in-space branches across function-entry boundaries; exact child-body evidence
+/// lets the native flow graph preserve that behavior while still refusing to decode arbitrary gaps.
+TEST(DecompilerDatatests, FollowsConditionalBranchIntoKnownChildBody) {
+    const std::uint64_t child = 0x485FE0;
+    const std::uint64_t entry = 0x486000;
+    std::vector<Instruction> instructions{
+        Instruction{entry,
+                    1,
+                    "conditional branch",
+                    "conditional branch",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::cbranch), std::nullopt,
+                      {Storage{"ram", child, 8}, Storage{"register", 0, 1}}}}},
+        Instruction{entry + 1U,
+                    1,
+                    "return",
+                    "return",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt,
+                      {Storage{"const", 0, 8}}}}},
+        Instruction{child,
+                    1,
+                    "return",
+                    "return",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt,
+                      {Storage{"const", 0, 8}}}}},
+    };
+    instructions.front().flow = recode::core::DecodedFlowInfo{
+        recode::core::FlowKind::conditional_branch, Storage{"ram", child, 8}, true, false};
+    ProviderContext metadata;
+    metadata.pcode = std::make_shared<ScriptedPcodeProvider>(instructions);
+    metadata.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"conditional_tail_target", child, child + 1U}});
+    Decompiler decompiler{make_x86_64_architecture(), std::move(metadata)};
+    FunctionDescription function{"conditional_tail_root", entry, entry + 2U};
+    function.body_ranges = {{entry, entry + 2U}};
+
+    const DecompilationResult result = decompiler.decompile(function);
+
+    expect_complete_analysis(result);
+    expect_excludes(result.c_source, "Function flows out of bounds");
+    expect_excludes(result.c_source, "halt_missing()");
 }
 
 /// Exercises the call-fixup input context used by injectoverride: the payload

@@ -278,6 +278,12 @@ public:
         return *decoded;
     }
 
+    /// Preserves the language selector table when project p-code crosses into the private native architecture.
+    /// @return User-op names supplied by the canonical decoder, or an empty table when unavailable.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const override {
+        return decoder_ ? decoder_->user_operation_names() : std::vector<std::string>{};
+    }
+
     /// Returns aggregate source and fallback counts after native body decoding completes.
     /// @return A snapshot of project reuse, evidence rejection, memory read, and decoder outcomes.
     [[nodiscard]] PcodeProviderStatistics statistics() const noexcept {
@@ -549,6 +555,177 @@ struct ImportedTailCallEvidence final {
     std::size_t matching_import_slot_count{};
 };
 
+/// Determines whether a persisted assembly spelling names an unconditional x86 jump instruction.
+/// @param mnemonic Listing mnemonic or full disassembly text captured for one instruction.
+/// @return True for an omitted mnemonic or a spelling whose first token is `JMP`.
+[[nodiscard]] bool is_unconditional_jump_mnemonic(std::string_view mnemonic) {
+    if (mnemonic.empty())
+        return true;
+    const auto separator = mnemonic.find_first_of(" \t");
+    const auto token = mnemonic.substr(0U, separator);
+    return token == "JMP" || token == "jmp";
+}
+
+/// Finds one exact direct target from listing flow or a decoded direct CALL/BRANCH operation.
+/// @param instruction Project instruction restricted to the selected candidate body.
+/// @param code_space Address space whose offsets identify local function entries.
+/// @param decoded Decoder result used only when listing flow omitted a direct CALL or JMP target.
+/// @return The direct project-space target when its representation is exact; otherwise no target.
+[[nodiscard]] std::optional<core::Address> direct_transfer_target(const core::Instruction& instruction,
+                                                                  const core::AddressSpaceId& code_space,
+                                                                  const core::DecodedInstruction* decoded) {
+    // Prefer persisted listing flow because it is already resolved in the project's code space.
+    if (instruction.flow.target && instruction.flow.kind != core::FlowKind::indirect_branch &&
+        instruction.flow.kind != core::FlowKind::indirect_call) {
+        core::Address target = *instruction.flow.target;
+        // A few older snapshots preserve a direct target as a constant-space address.
+        if (target.space == "const")
+            target.space = code_space;
+        if (target.space == code_space)
+            return target;
+    }
+
+    // A computed transfer must not acquire a symbol merely because its p-code input looks numeric.
+    if (decoded == nullptr || instruction.flow.kind == core::FlowKind::indirect_branch ||
+        instruction.flow.kind == core::FlowKind::indirect_call)
+        return std::nullopt;
+    const bool direct_call = instruction.flow.kind == core::FlowKind::call ||
+                             instruction.flow.kind == core::FlowKind::conditional_call ||
+                             (instruction.mnemonic.size() >= 4U &&
+                              (instruction.mnemonic.substr(0U, 4U) == "CALL" ||
+                               instruction.mnemonic.substr(0U, 4U) == "call"));
+    const bool direct_jump = instruction.flow.kind == core::FlowKind::branch || instruction.mnemonic == "JMP" ||
+                             instruction.mnemonic == "jmp";
+    // Decode only direct transfer mnemonics so a missing listing target cannot turn an indirect JMP into an address.
+    if (!direct_call && !direct_jump)
+        return std::nullopt;
+
+    // Persisted listing flow can lack a target even when Sleigh retains a direct CALL or BRANCH input. CALLIND and
+    // BRANCHIND are deliberately excluded because their first inputs are computed runtime values.
+    for (const core::PcodeOp& operation : decoded->pcode) {
+        const bool matching_direct_transfer =
+            (direct_call && operation.opcode == core::PcodeOpcode::call) ||
+            (direct_jump && operation.opcode == core::PcodeOpcode::branch);
+        if (!matching_direct_transfer || operation.inputs.empty())
+            continue;
+        const core::StorageLocation& target_input = operation.inputs.front();
+        // Only constant-space offsets and already-resolved code offsets identify a unique local entry.
+        if (target_input.space != "const" && target_input.space != code_space)
+            continue;
+        return core::Address{code_space, target_input.offset};
+    }
+    return std::nullopt;
+}
+
+/// Resolves a named function symbol only at its exact project address and code address space.
+/// @param symbols Current symbol projection already captured from the pinned project query.
+/// @param target Exact direct-transfer target whose project function name is requested.
+/// @return A native function symbol description selected by symbol priority, or no match for aliases of another kind.
+[[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
+project_function_symbol_description(std::span<const core::Symbol> symbols, const core::Address& target) {
+    const core::Symbol* selected = nullptr;
+    for (const auto& symbol : symbols) {
+        if (symbol.kind != core::SymbolKind::function || symbol.name.empty() || !symbol.address ||
+            symbol.address->space != target.space || symbol.address->offset != target.offset)
+            continue;
+        const bool stronger_symbol =
+            selected == nullptr || std::tie(symbol.primary, symbol.source_priority) >
+                                       std::tie(selected->primary, selected->source_priority);
+        const bool stable_tie_break =
+            selected != nullptr && symbol.primary == selected->primary &&
+            symbol.source_priority == selected->source_priority &&
+            std::tie(symbol.namespace_name, symbol.name) < std::tie(selected->namespace_name, selected->name);
+        if (stronger_symbol || stable_tie_break)
+            selected = std::addressof(symbol);
+    }
+    if (selected == nullptr)
+        return std::nullopt;
+    return recode::decompiler::SymbolDescription{.address = target.offset,
+                                                  .name = selected->name,
+                                                  .namespace_name = selected->namespace_name,
+                                                  .kind = recode::decompiler::SymbolKind::function,
+                                                  .space = target.space.name()};
+}
+
+/// Converts exact raw function identity metadata into the native symbol used for direct transfers.
+/// @param function Raw project function identity, which may be present when body selection is ambiguous.
+/// @param target Exact transfer target that must match the stored function entry.
+/// @return A named function symbol for an exact nonempty identity, or no match for stale or unrelated metadata.
+[[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
+project_function_identity_symbol_description(const std::optional<core::FunctionSnapshot>& function,
+                                             const core::Address& target) {
+    if (!function || function->key.entry != target || function->name.empty())
+        return std::nullopt;
+    return recode::decompiler::SymbolDescription{.address = target.offset,
+                                                  .name = function->name,
+                                                  .namespace_name = function->namespace_name,
+                                                  .kind = recode::decompiler::SymbolKind::function,
+                                                  .space = target.space.name()};
+}
+
+/// Builds symbol entries for exact direct transfers while leaving child-body discovery to FunctionProvider.
+/// @tparam FunctionResolver Callable that resolves one exact call target to its project function snapshot.
+/// @tparam DecodedResolver Callable that returns a cached decode only for direct transfers missing a listing target.
+/// @tparam SymbolResolver Callable that resolves an exact target through the pinned project symbol snapshot.
+/// @param root_instructions Instructions already restricted to the selected function's candidate body.
+/// @param code_space Address space whose call targets can name local project functions.
+/// @param resolve_function Lookup that returns the function owning an exact call target, if present.
+/// @param resolve_decoded Lookup that decodes a root instruction only when listing flow omitted its exact target.
+/// @param resolve_symbol Lookup that supplies the exact project function symbol when no named function row exists.
+/// @return One entry-address-ordered function symbol for each distinct named direct callee or tail target.
+template <typename FunctionResolver, typename DecodedResolver, typename SymbolResolver>
+[[nodiscard]] std::vector<recode::decompiler::SymbolDescription> direct_callee_symbol_descriptions(
+    std::span<const core::Instruction* const> root_instructions, const core::AddressSpaceId& code_space,
+    FunctionResolver&& resolve_function, DecodedResolver&& resolve_decoded, SymbolResolver&& resolve_symbol) {
+    std::map<std::uint64_t, recode::decompiler::SymbolDescription> symbols_by_entry;
+    for (const core::Instruction* instruction : root_instructions) {
+        if (instruction == nullptr || instruction->flow.kind == core::FlowKind::indirect_branch ||
+            instruction->flow.kind == core::FlowKind::indirect_call) {
+            continue;
+        }
+
+        const core::DecodedInstruction* decoded = nullptr;
+        auto target = direct_transfer_target(*instruction, code_space, decoded);
+        const bool direct_call_candidate = instruction->flow.kind == core::FlowKind::call ||
+                                           instruction->flow.kind == core::FlowKind::conditional_call ||
+                                           (instruction->mnemonic.size() >= 4U &&
+                                            (instruction->mnemonic.substr(0U, 4U) == "CALL" ||
+                                             instruction->mnemonic.substr(0U, 4U) == "call"));
+        const bool direct_jump_candidate = instruction->flow.kind == core::FlowKind::branch ||
+                                           instruction->mnemonic == "JMP" || instruction->mnemonic == "jmp";
+        if (!target && (direct_call_candidate || direct_jump_candidate))
+            target = direct_transfer_target(*instruction, code_space, std::invoke(resolve_decoded, *instruction));
+        if (!target)
+            continue;
+
+        // Exact function-entry lookup excludes direct branches into the middle of a function body.
+        const std::optional<core::FunctionSnapshot> function = std::invoke(resolve_function, *target);
+        if (function && function->key.entry == *target && !function->name.empty()) {
+            symbols_by_entry.insert_or_assign(
+                target->offset,
+                recode::decompiler::SymbolDescription{.address = target->offset,
+                                                      .name = function->name,
+                                                      .namespace_name = function->namespace_name,
+                                                      .kind = recode::decompiler::SymbolKind::function,
+                                                      .space = target->space.name()});
+            continue;
+        }
+        const auto symbol = std::invoke(resolve_symbol, *target);
+        if (!symbol || symbol->address != target->offset || symbol->space != target->space.name() ||
+            symbol->kind != recode::decompiler::SymbolKind::function || symbol->name.empty())
+            continue;
+        symbols_by_entry.insert_or_assign(target->offset, *symbol);
+    }
+
+    std::vector<recode::decompiler::SymbolDescription> result;
+    result.reserve(symbols_by_entry.size());
+    for (auto& [unused, symbol] : symbols_by_entry) {
+        static_cast<void>(unused);
+        result.push_back(std::move(symbol));
+    }
+    return result;
+}
+
 /// Finds data-space slots whose values feed an unconditional indirect branch.
 /// @param instructions Root-body instructions captured from the immutable project query.
 /// @param code_space Address space shared by code and statically addressed PE data slots.
@@ -612,8 +789,18 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
     std::vector<ImportedTailCallTarget> result;
     std::set<std::pair<std::uint64_t, std::uint64_t>> observed_call_sites;
     for (const auto& instruction : instructions) {
-        if (instruction.flow.kind != core::FlowKind::indirect_branch || instruction.mnemonic.empty() ||
-            (instruction.mnemonic.front() != 'J' && instruction.mnemonic.front() != 'j'))
+        const bool has_conditional_branch = std::ranges::any_of(instruction.pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::cbranch;
+        });
+        const bool has_indirect_call = std::ranges::any_of(instruction.pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::call_ind;
+        });
+        // P-code is authoritative when persisted listing metadata omits its mnemonic or flow kind. Explicit calls,
+        // conditional transfers, and other named instructions still cannot be reinterpreted as a tail jump.
+        if (instruction.flow.kind == core::FlowKind::conditional_branch ||
+            instruction.flow.kind == core::FlowKind::conditional_call || instruction.flow.kind == core::FlowKind::call ||
+            instruction.flow.kind == core::FlowKind::indirect_call || instruction.flow.kind == core::FlowKind::return_op ||
+            has_conditional_branch || has_indirect_call || !is_unconditional_jump_mnemonic(instruction.mnemonic))
             continue;
         for (const auto& operation : instruction.pcode) {
             if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty())
@@ -631,6 +818,67 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
             if (!observed_call_sites.emplace(instruction.address, branch_target.offset).second)
                 continue;
             result.push_back(ImportedTailCallTarget{instruction.address, imported_symbol->second, false});
+        }
+    }
+    return result;
+}
+
+/// Finds named imports reached by unconditional BRANCHIND operations inside multi-instruction functions.
+/// @param instructions Root-body instruction snapshots that identify possible unconditional jump sites.
+/// @param symbols Project symbols captured from the same revision-pinned query.
+/// @param code_space Address space containing both the root body and PE import slots.
+/// @param decode_instruction Callback that decodes p-code for one persisted instruction when its snapshot omits it.
+/// @return One exact imported target per branch site, excluding computed pointers and ordinary CALLIND operations.
+template <typename DecodeInstruction>
+[[nodiscard]] std::vector<ImportedTailCallTarget>
+identify_imported_branch_calls(std::span<const core::Instruction* const> instructions,
+                               std::span<const core::Symbol> symbols,
+                               const core::AddressSpaceId& code_space, DecodeInstruction&& decode_instruction) {
+    std::map<std::uint64_t, core::Symbol> imported_symbols_by_slot;
+    for (const auto& symbol : symbols) {
+        if (symbol.kind != core::SymbolKind::external || symbol.source != core::SymbolSource::import ||
+            !symbol.address || symbol.address->space != code_space || symbol.name.empty())
+            continue;
+        imported_symbols_by_slot.try_emplace(symbol.address->offset, symbol);
+    }
+
+    std::vector<ImportedTailCallTarget> result;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> observed_call_sites;
+    for (const core::Instruction* instruction : instructions) {
+        if (instruction == nullptr || instruction->flow.kind == core::FlowKind::conditional_branch ||
+            instruction->flow.kind == core::FlowKind::conditional_call || instruction->flow.kind == core::FlowKind::call ||
+            instruction->flow.kind == core::FlowKind::indirect_call || instruction->flow.kind == core::FlowKind::return_op ||
+            !is_unconditional_jump_mnemonic(instruction->mnemonic))
+            continue;
+
+        // Durable instruction rows can omit low p-code, so inspect the same decode used by native decompilation
+        // before deciding whether the jump reaches a fixed import slot.
+        const auto* decoded = std::invoke(decode_instruction, *instruction);
+        if (decoded == nullptr || decoded->flow.kind == core::FlowKind::conditional_branch ||
+            decoded->flow.kind == core::FlowKind::conditional_call || decoded->flow.kind == core::FlowKind::call ||
+            decoded->flow.kind == core::FlowKind::indirect_call || decoded->flow.kind == core::FlowKind::return_op ||
+            !is_unconditional_jump_mnemonic(decoded->mnemonic))
+            continue;
+        const bool has_conditional_branch = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::cbranch;
+        });
+        const bool has_indirect_call = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
+            return operation.opcode == core::PcodeOpcode::call_ind;
+        });
+        if (has_conditional_branch || has_indirect_call)
+            continue;
+
+        for (const auto& operation : decoded->pcode) {
+            if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty())
+                continue;
+            const auto& branch_target = operation.inputs.front();
+            if (branch_target.space != code_space)
+                continue;
+            const auto imported_symbol = imported_symbols_by_slot.find(branch_target.offset);
+            if (imported_symbol == imported_symbols_by_slot.end() ||
+                !observed_call_sites.emplace(instruction->key.address.offset, branch_target.offset).second)
+                continue;
+            result.push_back(ImportedTailCallTarget{decoded->address, imported_symbol->second, false});
         }
     }
     return result;
@@ -732,11 +980,13 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
 
 /// Converts named project data symbols into native global symbols without assigning unsupported type identities.
 /// @param symbols Revision-pinned project symbols to consider for C output.
+/// @param data_types Canonical type descriptors used to supply declared global type and extent.
 /// @param data_objects Typed data extents that can supply a bounded storage size when one starts at a named symbol.
 /// @param address_space Address space used by the native decompiler for this image's global storage.
 /// @return One deterministic native data symbol per address, preferring the strongest primary project name.
 [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> project_data_symbol_descriptions(
-    std::span<const core::Symbol> symbols, std::span<const core::DataObject> data_objects,
+    std::span<const core::Symbol> symbols, std::span<const core::DataTypeDescriptor> data_types,
+    std::span<const core::DataObject> data_objects,
     const core::AddressSpaceId& address_space) {
     std::map<std::uint64_t, std::tuple<bool, std::int32_t, recode::decompiler::SymbolDescription>> selected;
     for (const auto& symbol : symbols) {
@@ -753,15 +1003,25 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
         description.namespace_name = symbol.namespace_name;
         description.kind = recode::decompiler::SymbolKind::data;
         description.space = symbol.address->space.name();
-        // Project symbol events can omit a type; reuse only an exact data extent and let native analysis infer its ABI.
+        // A typed PDB symbol carries its whole declared extent, allowing the native symbol table to map array slots.
+        if (symbol.data_type) {
+            description.type_name = symbol.data_type->value();
+            const auto type = std::ranges::find_if(data_types, [&](const core::DataTypeDescriptor& candidate) {
+                return candidate.id == symbol.data_type->value();
+            });
+            if (type != data_types.end())
+                description.size = type->size;
+        }
+        // Legacy project symbol events may omit type identity; reuse only an exact data object in that case.
         const auto data_object = std::ranges::find_if(data_objects, [&](const core::DataObject& candidate) {
             return candidate.range.start == *symbol.address && candidate.range.end.space == address_space &&
                    candidate.range.end.offset >= candidate.range.start.offset;
         });
-        if (data_object != data_objects.end()) {
+        if (data_object != data_objects.end() && description.type_name.empty()) {
             const std::uint64_t extent = data_object->range.end.offset - data_object->range.start.offset;
             if (extent < std::numeric_limits<std::uint32_t>::max())
                 description.size = static_cast<std::uint32_t>(extent + 1U);
+            description.type_name = data_object->type.value();
         }
 
         // Prefer the project's primary label, then its source priority; lexical fallback keeps equal aliases deterministic.
@@ -788,34 +1048,69 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
     return result;
 }
 
-/// Exposes named project data plus exact imported tail jumps and indirect calls proven by a root function.
+/// Resolves exact function entries carrying the compiler-spec CFG dispatcher identity.
+/// @param symbols Current project symbol projection used to recover compiler-spec target names.
+/// @param address_space Code address space whose exact dispatcher entries may receive the fixup.
+/// @return Sorted entry offsets whose function symbol is named `_guard_dispatch_icall`.
+[[nodiscard]] std::set<std::uint64_t>
+guard_dispatch_function_entries(std::span<const core::Symbol> symbols, const core::AddressSpaceId& address_space);
+
+/// Exposes named project data, direct callees, and exact imported transfers proven by a root function.
 class QueryImportedTailCallProvider final : public recode::decompiler::SymbolProvider {
 public:
-    /// Captures named data symbols and resolves root indirect transfers against the same immutable project query.
+    /// Captures named data and direct callees, then resolves root indirect transfers against one pinned query.
     /// @param query Project view that owns the root's instructions and PE import symbols.
     /// @param pcode Provider that supplies persisted p-code or decodes missing evidence from the root instruction.
     /// @param address_space Code/data address space used by this native x86-64 image.
     /// @param root Function snapshot whose exact body bounds restrict import resolution.
+    /// @param exception_stage Bounded request-stage label updated before each project query or recovery phase.
     QueryImportedTailCallProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
                                   std::shared_ptr<recode::decompiler::PcodeProvider> pcode,
-                                  core::AddressSpaceId address_space, core::FunctionSnapshot root)
+                                  core::AddressSpaceId address_space, core::FunctionSnapshot root,
+                                  std::string& exception_stage)
         : address_space_(std::move(address_space)) {
         if (!query)
             return;
         // Global names remain available even when this request has no p-code body to inspect for imports.
+        exception_stage = "imported_symbol_query";
         const auto project_symbols = query->symbols();
+        exception_stage = "imported_cfg_symbol_selection";
+        guard_dispatch_function_entries_ = guard_dispatch_function_entries(project_symbols, address_space_);
+        exception_stage = "imported_data_object_query";
+        const auto project_data_types = query->data_types();
         const auto project_data_objects = query->data_objects();
-        named_data_symbols_ = project_data_symbol_descriptions(project_symbols, project_data_objects, address_space_);
-        if (!pcode || root.body.empty())
-            return;
+        exception_stage = "imported_global_symbol_projection";
+        named_data_symbols_ = project_data_symbol_descriptions(
+            project_symbols, project_data_types, project_data_objects, address_space_);
+        // Keep this owned snapshot alive while the pointer view feeds direct-callee and import analysis below.
+        // The project query returns instructions by value, so keeping its temporary inside the body query block
+        // would leave every pointer dangling before either recovery pass inspects it.
+        std::vector<core::Instruction> root_body_instructions;
         std::vector<const core::Instruction*> scoped_instructions;
-        const auto body_instructions = query->instructions_in(root.body);
-        for (const auto& instruction : body_instructions) {
-            if ((!root.instruction_starts.empty() &&
-                 std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
-                     root.instruction_starts.end()))
-                continue;
-            scoped_instructions.push_back(std::addressof(instruction));
+        if (!root.body.empty()) {
+            exception_stage = "imported_root_instruction_query";
+            root_body_instructions = query->instructions_in(root.body);
+            for (const auto& instruction : root_body_instructions) {
+                if (!root.instruction_starts.empty() &&
+                    std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
+                        root.instruction_starts.end())
+                    continue;
+                scoped_instructions.push_back(std::addressof(instruction));
+            }
+        }
+        if (!pcode || scoped_instructions.empty()) {
+            exception_stage = "imported_direct_callee_projection";
+            direct_callee_symbols_ = direct_callee_symbol_descriptions(
+                std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
+                [&](core::Address target) { return query->function_at(std::move(target)); },
+                [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
+                [&](core::Address target) {
+                    if (auto identity = project_function_identity_symbol_description(
+                            query->legacy_function_at(target), target))
+                        return identity;
+                    return project_function_symbol_description(project_symbols, target);
+                });
+            return;
         }
         std::map<std::uint64_t, std::optional<core::DecodedInstruction>> decoded_instruction_cache;
         const auto decoded_instruction_at = [&](const core::Instruction& instruction)
@@ -833,6 +1128,17 @@ public:
             }
             return cached->second ? std::addressof(*cached->second) : nullptr;
         };
+        exception_stage = "imported_direct_callee_projection";
+        direct_callee_symbols_ = direct_callee_symbol_descriptions(
+            std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
+            [&](core::Address target) { return query->function_at(std::move(target)); },
+            [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); },
+            [&](core::Address target) {
+                if (auto identity =
+                        project_function_identity_symbol_description(query->legacy_function_at(target), target))
+                    return identity;
+                return project_function_symbol_description(project_symbols, target);
+            });
         evidence_.root_instruction_count = scoped_instructions.size();
         const std::optional<std::uint64_t> terminal_instruction =
             scoped_instructions.empty()
@@ -842,19 +1148,32 @@ public:
             const auto& instruction = *scoped_instructions.front();
             // The root signature is a valid import ABI only for a one-instruction IAT wrapper. Larger routines
             // preserve their independently recovered inputs instead of borrowing the export's prototype.
-            if (instruction.flow.kind == core::FlowKind::indirect_branch && !instruction.mnemonic.empty() &&
-                (instruction.mnemonic.front() == 'J' || instruction.mnemonic.front() == 'j')) {
-                ++evidence_.candidate_jump_count;
-                std::vector<core::DecodedInstruction> indirect_jumps;
-                // Project snapshots intentionally omit p-code to keep events small; decode only this wrapper jump.
-                const auto* decoded = decoded_instruction_at(instruction);
-                if (decoded != nullptr) {
+            std::vector<core::DecodedInstruction> indirect_jumps;
+            // A one-instruction body is cheap to decode and can recover BRANCHIND when persisted listing metadata
+            // retained the bytes but omitted the mnemonic or indirect-flow classification.
+            exception_stage = "imported_tail_jump_decode";
+            const auto* decoded = decoded_instruction_at(instruction);
+            if (decoded != nullptr) {
+                const bool has_branch_indirect = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
+                    return operation.opcode == core::PcodeOpcode::branch_ind && !operation.inputs.empty();
+                });
+                if (has_branch_indirect) {
+                    ++evidence_.candidate_jump_count;
                     ++evidence_.decoded_jump_count;
                     evidence_.decoded_pcode_operation_count += decoded->pcode.size();
                     indirect_jumps.push_back(*decoded);
                 }
-                targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_);
             }
+            targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_);
+        }
+
+        // Multi-instruction CRT wrappers can end one control-flow arm in a BRANCHIND to a Windows API import.
+        // Their own PDB signature must not replace that target's API prototype, so keep these sites separate from
+        // one-instruction wrappers whose exact function signature defines the forwarded tail-call ABI.
+        if (scoped_instructions.size() > 1U) {
+            branch_calls_ = identify_imported_branch_calls(
+                std::span<const core::Instruction* const>{scoped_instructions}, project_symbols, address_space_,
+                [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); });
         }
 
         // A regular CALLIND can be named without borrowing an ABI: exact CALLIND <- COPY(IAT slot) evidence
@@ -862,12 +1181,14 @@ public:
         for (const auto* instruction : scoped_instructions) {
             if (instruction->flow.kind != core::FlowKind::indirect_call)
                 continue;
+            exception_stage = "imported_indirect_call_decode";
             const auto* decoded = decoded_instruction_at(*instruction);
             if (decoded == nullptr)
                 continue;
             auto target = identify_imported_indirect_call(*decoded, project_symbols, address_space_);
             if (!target)
                 continue;
+            exception_stage = "imported_no_return_reference_query";
             target->no_return = imported_call_is_non_returning(
                 *query, instruction->key.address.offset, target->imported_symbol.address->offset, address_space_,
                 root.no_return, terminal_instruction);
@@ -875,9 +1196,9 @@ public:
         }
     }
 
-    /// Returns a provider-owned function identity at a previously verified IAT slot.
+    /// Returns a provider-owned identity at a direct callee or verified import slot.
     /// @param address Native data-space offset queried by the function loader.
-    /// @return A named project data symbol or verified imported function, or no symbol for unrelated addresses.
+    /// @return A named function or data symbol, or no symbol for unrelated addresses.
     [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
     symbol_at(std::uint64_t address) const override {
         const auto target = target_at(address);
@@ -888,6 +1209,18 @@ public:
         });
         if (call != indirect_calls_.end())
             return function_symbol(*call);
+        const auto branch_call = std::ranges::find_if(branch_calls_, [&](const ImportedTailCallTarget& candidate) {
+            return candidate.imported_symbol.address && candidate.imported_symbol.address->offset == address;
+        });
+        if (branch_call != branch_calls_.end())
+            return function_symbol(*branch_call);
+        const auto direct_callee =
+            std::lower_bound(direct_callee_symbols_.begin(), direct_callee_symbols_.end(), address,
+                             [](const auto& candidate, std::uint64_t requested_address) {
+                                 return candidate.address < requested_address;
+                             });
+        if (direct_callee != direct_callee_symbols_.end() && direct_callee->address == address)
+            return *direct_callee;
         const auto data_symbol = std::lower_bound(named_data_symbols_.begin(), named_data_symbols_.end(), address,
                                                   [](const auto& candidate, std::uint64_t requested_address) {
                                                       return candidate.address < requested_address;
@@ -897,11 +1230,15 @@ public:
                    : std::optional{*data_symbol};
     }
 
-    /// Returns named primary project data and one function symbol per verified import slot.
-    /// @return Address-ordered native symbols with only project-owned data names and root-proven imports.
+    /// Returns names for project data, direct callees, and verified import targets.
+    /// @return Address-ordered native symbols captured from the pinned project query and root call edges.
     [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> symbols() const override {
         std::vector<recode::decompiler::SymbolDescription> result = named_data_symbols_;
         std::set<std::uint64_t> seen_slots;
+        for (const auto& direct_callee : direct_callee_symbols_) {
+            seen_slots.insert(direct_callee.address);
+            result.push_back(direct_callee);
+        }
         for (const auto& target : targets_) {
             if (!target.imported_symbol.address ||
                 !seen_slots.insert(target.imported_symbol.address->offset).second)
@@ -914,16 +1251,39 @@ public:
                 continue;
             result.push_back(function_symbol(target));
         }
+        for (const auto& target : branch_calls_) {
+            if (!target.imported_symbol.address ||
+                !seen_slots.insert(target.imported_symbol.address->offset).second)
+                continue;
+            result.push_back(function_symbol(target));
+        }
         std::ranges::sort(result, [](const auto& left, const auto& right) {
             return std::tie(left.address, left.kind, left.name) < std::tie(right.address, right.kind, right.name);
         });
         return result;
     }
 
+    /// Returns how many distinct named direct callees were captured from the root body.
+    /// @return Count of local function symbols independent of child-body acceptance.
+    [[nodiscard]] std::size_t direct_callee_symbol_count() const noexcept {
+        return direct_callee_symbols_.size();
+    }
+
     /// Returns the bounded number of named project globals supplied to this native decompilation.
     /// @return Count of address-resolved semantic data symbols captured from the query.
     [[nodiscard]] std::size_t named_data_symbol_count() const noexcept {
         return named_data_symbols_.size();
+    }
+
+    /// Checks the request's pinned symbol snapshot for one exact Windows CFG dispatcher entry.
+    /// @param address Native code-space offset queried by the prototype provider.
+    /// @return True only when the project symbol snapshot names this exact function `_guard_dispatch_icall`.
+    [[nodiscard]] bool is_guard_dispatch_target(std::uint64_t address) const noexcept {
+        return guard_dispatch_function_entries_.contains(address) ||
+               std::ranges::any_of(direct_callee_symbols_, [&](const auto& symbol) {
+                   return symbol.address == address && symbol.space == address_space_.name() &&
+                          symbol.name == "_guard_dispatch_icall";
+               });
     }
 
     /// Returns the imported-tail target for one IAT slot, if the root proved that call boundary.
@@ -946,6 +1306,32 @@ public:
     /// @return Immutable call-site and import-slot mappings with analyzer no-return evidence.
     [[nodiscard]] const std::vector<ImportedTailCallTarget>& indirect_calls() const noexcept {
         return indirect_calls_;
+    }
+
+    /// Returns root-scoped BRANCHIND edges that target exact imported IAT slots in multi-instruction bodies.
+    /// @return Immutable import mappings whose prototype comes from the imported API rather than the root function.
+    [[nodiscard]] const std::vector<ImportedTailCallTarget>& branch_calls() const noexcept {
+        return branch_calls_;
+    }
+
+    /// Returns an imported branch-call edge for one exact IAT slot.
+    /// @param address Native data-space offset of the requested import slot.
+    /// @return Stable project import evidence, or null when no root branch targets this slot.
+    [[nodiscard]] const ImportedTailCallTarget* branch_call_at(std::uint64_t address) const noexcept {
+        const auto found = std::ranges::find_if(branch_calls_, [&](const ImportedTailCallTarget& target) {
+            return target.imported_symbol.address && target.imported_symbol.address->offset == address;
+        });
+        return found == branch_calls_.end() ? nullptr : std::addressof(*found);
+    }
+
+    /// Returns the exact imported CALLIND edge whose target is the requested IAT slot.
+    /// @param address Native data-space offset queried by the prototype provider.
+    /// @return Stable imported call evidence, or null when this request did not call that slot.
+    [[nodiscard]] const ImportedTailCallTarget* indirect_call_at(std::uint64_t address) const noexcept {
+        const auto found = std::ranges::find_if(indirect_calls_, [&](const ImportedTailCallTarget& target) {
+            return target.imported_symbol.address && target.imported_symbol.address->offset == address;
+        });
+        return found == indirect_calls_.end() ? nullptr : std::addressof(*found);
     }
 
     /// Checks whether an imported slot has a verified non-returning CALLIND edge in this root.
@@ -995,8 +1381,14 @@ private:
     std::vector<ImportedTailCallTarget> targets_;
     /// Root-bounded CALLIND targets whose import identity and no-return evidence were resolved independently.
     std::vector<ImportedTailCallTarget> indirect_calls_;
+    /// Internal imported BRANCHIND transfers whose call ABI must come from the API, not the root function.
+    std::vector<ImportedTailCallTarget> branch_calls_;
+    /// Named project functions reached through direct calls, even when their bodies are excluded from native flow.
+    std::vector<recode::decompiler::SymbolDescription> direct_callee_symbols_;
     /// Selected named project globals retained so native C output can use PDB, analysis, and user names.
     std::vector<recode::decompiler::SymbolDescription> named_data_symbols_;
+    /// Exact CFG dispatcher identities derived from the same pinned project symbol query, avoiding another full copy.
+    std::set<std::uint64_t> guard_dispatch_function_entries_;
     /// Aggregate evidence retained to make failed import matches diagnosable without logging binary contents.
     ImportedTailCallEvidence evidence_;
 };
@@ -1030,6 +1422,13 @@ public:
     }
 
 private:
+    /// Produces the source lookup key for a namespaced canonical declaration.
+    /// @param type Canonical descriptor whose namespace and basename form its C++ qualified-id.
+    /// @return Unqualified name for global declarations, otherwise `namespace::name`.
+    [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type) {
+        return type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
+    }
+
     /// Resolves a canonical type graph to the C++ spelling consumed by the native decompiler.
     /// Wrapper descriptors keep stable IDs for RPC mutations, but their source spelling must remain
     /// structural so generated function declarations do not reference an undeclared `Ptr_*` alias.
@@ -1041,7 +1440,7 @@ private:
             return std::string{type_id};
         const auto& type = found->second;
         if (!active.insert(type.id).second)
-            return type.name;
+            return qualified_name(type);
         if (type.kind == core::DataTypeKind::pointer) {
             const auto target = source_name(type.element_type, active);
             active.erase(type.id);
@@ -1052,7 +1451,7 @@ private:
             active.erase(type.id);
             return element + "[" + std::to_string(type.element_count) + "]";
         }
-        const auto result = type.name;
+        const auto result = qualified_name(type);
         active.erase(type.id);
         return result;
     }
@@ -1108,16 +1507,52 @@ private:
         result.element_type = source.element_type;
         result.element_count = source.element_count;
         result.declaration = source.declaration;
-        std::uint32_t ordinary_field_count = 0;
-        for (const auto& field : source.fields) {
-            if (field.bit_size != 0) {
-                result.explicit_bitfield_layout = true;
-                result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
-                                            field.offset, field.bit_offset, field.length});
-                continue;
+        // CodeView records carry authoritative member offsets and sizeof values, including packed layouts that do
+        // not match this host compiler's natural tail padding.
+        result.explicit_layout = source.source_archive == "PDB Universal" &&
+                                 source.kind == core::DataTypeKind::structure;
+        // PDB flattening can expose anonymous-union alternatives as overlapping structure members; native TypeStruct
+        // cannot represent that shape without inventing a false field identity for the shared storage.
+        bool has_unrepresentable_overlay = false;
+        if (source.kind == core::DataTypeKind::structure) {
+            for (std::size_t left = 0; left < source.fields.size() && !has_unrepresentable_overlay; ++left) {
+                const auto& left_field = source.fields[left];
+                const std::uint64_t left_end = static_cast<std::uint64_t>(left_field.offset) + left_field.length;
+                for (std::size_t right = left + 1U; right < source.fields.size(); ++right) {
+                    const auto& right_field = source.fields[right];
+                    const std::uint64_t right_end = static_cast<std::uint64_t>(right_field.offset) + right_field.length;
+                    if (left_field.offset >= right_end || right_field.offset >= left_end)
+                        continue;
+                    const bool shared_bitfield_storage = left_field.bit_size != 0U && right_field.bit_size != 0U &&
+                                                         left_field.offset == right_field.offset &&
+                                                         left_field.length == right_field.length &&
+                                                         left_field.type_id == right_field.type_id;
+                    const std::uint64_t left_bit_end =
+                        static_cast<std::uint64_t>(left_field.bit_offset) + left_field.bit_size;
+                    const std::uint64_t right_bit_end =
+                        static_cast<std::uint64_t>(right_field.bit_offset) + right_field.bit_size;
+                    const bool disjoint_bits = shared_bitfield_storage &&
+                                               (left_bit_end <= right_field.bit_offset ||
+                                                right_bit_end <= left_field.bit_offset);
+                    if (!disjoint_bits) {
+                        has_unrepresentable_overlay = true;
+                        break;
+                    }
+                }
             }
-            result.fields.push_back({field.name, field.type_id, field.offset});
-            ++ordinary_field_count;
+        }
+        std::uint32_t ordinary_field_count = 0;
+        if (!has_unrepresentable_overlay) {
+            for (const auto& field : source.fields) {
+                if (field.bit_size != 0) {
+                    result.explicit_bitfield_layout = true;
+                    result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
+                                                field.offset, field.bit_offset, field.length});
+                    continue;
+                }
+                result.fields.push_back({field.name, field.type_id, field.offset});
+                ++ordinary_field_count;
+            }
         }
         for (const auto& value : source.enum_values)
             result.enum_values.push_back({value.name, value.value});
@@ -1126,6 +1561,132 @@ private:
 
     std::shared_ptr<const ProjectTypeSnapshot> types_;
 };
+
+/// Builds the Windows x64 CFG dispatcher fixup from the processor contract's RAX storage.
+/// @param source_architecture PE language and compiler specification selected by the loader, when available.
+/// @param native_architecture Register inventory passed to the native decompiler.
+/// @return A `guard_dispatch_icall` payload only for Windows x64 with a complete eight-byte RAX register.
+[[nodiscard]] std::optional<recode::decompiler::CallFixupDescription> make_guard_dispatch_call_fixup(
+    const core::ArchitectureDescription* source_architecture,
+    const recode::decompiler::ArchitectureDescription& native_architecture) {
+    if (source_architecture == nullptr || source_architecture->compiler_spec_id != "windows" ||
+        !source_architecture->language_id.starts_with("x86:LE:64:") || native_architecture.pointer_size != 8U)
+        return std::nullopt;
+
+    // Ghidra's x86-64 Windows compiler specification defines this fixup as `call [RAX]`; do not guess a register
+    // offset when a supplied architecture omits or narrows RAX.
+    const auto rax = std::ranges::find(native_architecture.registers, "RAX",
+                                       &recode::decompiler::RegisterDescription::name);
+    if (rax == native_architecture.registers.end() || rax->location.size != native_architecture.pointer_size)
+        return std::nullopt;
+
+    recode::decompiler::CallFixupDescription fixup;
+    fixup.name = "guard_dispatch_icall";
+    fixup.operations.push_back(recode::decompiler::InjectionOperation{
+        std::to_underlying(core::PcodeOpcode::call_ind), std::nullopt,
+        {recode::decompiler::InjectionVarnode{recode::decompiler::InjectionVarnodeKind::storage, rax->location, 0U}}});
+    return fixup;
+}
+
+/// Registers the single provider-owned call-fixup used for Windows x64 CFG dispatcher thunks.
+class GuardDispatchInjectionProvider final : public recode::decompiler::InjectionProvider {
+public:
+    /// Stores the architecture-validated payload that turns the dispatcher thunk into a call through RAX.
+    /// @param fixup Exact `guard_dispatch_icall` P-code operation validated against the native RAX storage.
+    explicit GuardDispatchInjectionProvider(recode::decompiler::CallFixupDescription fixup)
+        : fixup_(std::move(fixup)) {}
+
+    /// Returns the immutable dispatcher payload before native prototypes are installed.
+    /// @return The one registered Windows x64 guard-dispatch fixup.
+    [[nodiscard]] std::vector<recode::decompiler::CallFixupDescription> call_fixups() const override {
+        return {fixup_};
+    }
+
+private:
+    /// Provider-owned p-code replacement for calls to `_guard_dispatch_icall`.
+    recode::decompiler::CallFixupDescription fixup_;
+};
+
+/// Selects exact code entries named by the Windows CFG dispatcher symbol, including labels absent from function rows.
+/// @param symbols Current project symbol projection used to recover compiler-spec target names.
+/// @param address_space Code address space whose exact dispatcher entries may receive the fixup.
+/// @return Sorted entry offsets whose function symbol is named `_guard_dispatch_icall`.
+[[nodiscard]] std::set<std::uint64_t>
+guard_dispatch_function_entries(std::span<const core::Symbol> symbols, const core::AddressSpaceId& address_space) {
+    std::set<std::uint64_t> entries;
+    for (const auto& symbol : symbols) {
+        if (symbol.kind != core::SymbolKind::function || symbol.name != "_guard_dispatch_icall" || !symbol.address ||
+            symbol.address->space != address_space)
+            continue;
+        entries.insert(symbol.address->offset);
+    }
+    return entries;
+}
+
+/// Builds the forwarding prototype required when the dispatcher symbol has no function snapshot or signature.
+/// @param enabled Whether this request registered the architecture-compatible Windows CFG call-fixup.
+/// @param exact_target Whether the queried address has the exact dispatcher symbol identity.
+/// @return A call-fixup-only variadic prototype, or no provider prototype for unrelated addresses.
+[[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
+make_guard_dispatch_fixup_only_prototype(bool enabled, bool exact_target) {
+    if (!enabled || !exact_target)
+        return std::nullopt;
+    recode::decompiler::PrototypeDescription prototype;
+    prototype.variadic = true;
+    prototype.call_fixup = "guard_dispatch_icall";
+    return prototype;
+}
+
+/// Supplies fixed Windows x64 prototypes for imported APIs whose argument lists are required by confirmed reports.
+/// @param imported_name Exact case-sensitive PE import name captured from the indirect call target.
+/// @return Complete ABI prototype for a supported API, or no value when this provider has no verified contract.
+[[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
+imported_windows_api_prototype(std::string_view imported_name) {
+    using Parameter = std::pair<std::string_view, std::string_view>;
+    const auto make = [](std::string_view return_type,
+                         std::initializer_list<Parameter> parameters) -> recode::decompiler::PrototypeDescription {
+        recode::decompiler::PrototypeDescription prototype;
+        prototype.return_type = return_type;
+        prototype.parameters.reserve(parameters.size());
+        for (const auto& [name, type] : parameters)
+            prototype.parameters.push_back({std::string{name}, std::string{type}});
+        return prototype;
+    };
+    constexpr std::string_view void_type{"type.void"};
+    constexpr std::string_view int32_type{"type.int4"};
+    constexpr std::string_view dword_type{"type.uint4"};
+    constexpr std::string_view pointer_type{"type.pdb.primitive.void_pointer"};
+    constexpr std::string_view size_type{"type.uint8"};
+
+    if (imported_name == "LoadStringW")
+        return make("type.int4", {{"hInstance", pointer_type}, {"uID", dword_type},
+                                   {"lpBuffer", pointer_type}, {"cchBufferMax", int32_type}});
+    if (imported_name == "GetSystemTimeAsFileTime")
+        return make(void_type, {{"lpSystemTimeAsFileTime", pointer_type}});
+    if (imported_name == "LocalAlloc")
+        return make(pointer_type, {{"uFlags", dword_type}, {"uBytes", size_type}});
+    if (imported_name == "RtlVirtualUnwind")
+        return make(void_type, {{"HandlerType", dword_type}, {"ImageBase", size_type}, {"ControlPc", size_type},
+                                {"FunctionEntry", pointer_type}, {"ContextRecord", pointer_type},
+                                {"HandlerData", pointer_type}, {"EstablisherFrame", pointer_type},
+                                {"ContextPointers", pointer_type}});
+    if (imported_name == "WriteFile")
+        return make(int32_type, {{"hFile", pointer_type}, {"lpBuffer", pointer_type},
+                                {"nNumberOfBytesToWrite", dword_type}, {"lpNumberOfBytesWritten", pointer_type},
+                                {"lpOverlapped", pointer_type}});
+    if (imported_name == "CloseHandle")
+        return make(int32_type, {{"hObject", pointer_type}});
+    if (imported_name == "MultiByteToWideChar")
+        return make(int32_type, {{"CodePage", dword_type}, {"dwFlags", dword_type},
+                                {"lpMultiByteStr", pointer_type}, {"cbMultiByte", int32_type},
+                                {"lpWideCharStr", pointer_type}, {"cchWideChar", int32_type}});
+    if (imported_name == "WideCharToMultiByte")
+        return make(int32_type, {{"CodePage", dword_type}, {"dwFlags", dword_type},
+                                {"lpWideCharStr", pointer_type}, {"cchWideChar", int32_type},
+                                {"lpMultiByteStr", pointer_type}, {"cbMultiByte", int32_type},
+                                {"lpDefaultChar", pointer_type}, {"lpUsedDefaultChar", pointer_type}});
+    return std::nullopt;
+}
 
 /// Exposes projected function signatures as address-keyed native prototypes.
 class QueryPrototypeProvider final : public recode::decompiler::PrototypeProvider {
@@ -1137,15 +1698,17 @@ public:
     /// @param imported_tail_calls Verified import slots whose ABI is inherited from this one-instruction wrapper.
     /// @param architecture Register inventory and pointer width used to recover omitted Windows x64 float slots.
     /// @param types Canonical type facts used to distinguish floating parameters from integer parameters.
+    /// @param guard_dispatch_fixup_enabled Whether this request registered the Windows x64 CFG call-fixup.
     QueryPrototypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
                            core::AddressSpaceId address_space, core::FunctionSnapshot root,
                            std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls = {},
                            recode::decompiler::ArchitectureDescription architecture =
                                recode::decompiler::make_x86_64_architecture(),
-                           std::shared_ptr<const ProjectTypeSnapshot> types = {})
+                           std::shared_ptr<const ProjectTypeSnapshot> types = {},
+                           bool guard_dispatch_fixup_enabled = false)
         : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
           imported_tail_calls_(std::move(imported_tail_calls)), architecture_(std::move(architecture)),
-          types_(std::move(types)) {}
+          types_(std::move(types)), guard_dispatch_fixup_enabled_(guard_dispatch_fixup_enabled) {}
 
     /// Returns the current projected signature for a function entry or a verified imported tail-call target.
     /// @param address Function entry or verified IAT slot queried by the native prototype loader.
@@ -1154,6 +1717,8 @@ public:
     prototype_at(std::uint64_t address) const override {
         const bool is_root = root_.key.entry.space == address_space_ && root_.key.entry.offset == address;
         const bool is_imported_tail_target = imported_tail_calls_ && imported_tail_calls_->target_at(address);
+        const auto* imported_call = imported_tail_calls_ ? imported_tail_calls_->indirect_call_at(address) : nullptr;
+        const auto* imported_branch_call = imported_tail_calls_ ? imported_tail_calls_->branch_call_at(address) : nullptr;
         const bool is_non_returning_import = imported_tail_calls_ && imported_tail_calls_->is_non_returning_import(address);
         // The explicit root snapshot is already revision-bound and remains usable even for standalone callers
         // without a project-wide query service. An import reached only by this root's unconditional tail jump has
@@ -1161,14 +1726,48 @@ public:
         const auto found = is_root || is_imported_tail_target
                                ? std::optional{root_}
                                : query_ ? query_->function_at(core::Address{address_space_, address}) : std::nullopt;
-        if (!found && !is_non_returning_import) {
+        // Function symbols can outlive or exist independently from FunctionSnapshot rows. Install the fixup onto
+        // the native external placeholder in that case, while keeping its inferred forwarded arguments variadic.
+        const bool is_guard_dispatch_target =
+            guard_dispatch_fixup_enabled_ &&
+            ((found && found->name == "_guard_dispatch_icall") ||
+             (imported_tail_calls_ && imported_tail_calls_->is_guard_dispatch_target(address)));
+        const core::Symbol* imported_symbol = imported_call ? std::addressof(imported_call->imported_symbol)
+                                      : imported_branch_call ? std::addressof(imported_branch_call->imported_symbol)
+                                                             : nullptr;
+        const auto imported_api = imported_symbol ? imported_windows_api_prototype(imported_symbol->name) : std::nullopt;
+        if (!found && !is_non_returning_import && !is_guard_dispatch_target && !imported_api) {
             record_prototype_query(address, std::nullopt);
             return std::nullopt;
         }
+        if (!found) {
+            const auto fixup_only = make_guard_dispatch_fixup_only_prototype(guard_dispatch_fixup_enabled_,
+                                                                            is_guard_dispatch_target);
+            if (fixup_only) {
+                record_prototype_query(address, *fixup_only);
+                return fixup_only;
+            }
+        }
         recode::decompiler::PrototypeDescription result;
         result.no_return = is_non_returning_import || (found && found->no_return);
+        // The snapshot name may be a default label; the exact function symbol preserves the compiler-spec identity.
+        if (is_guard_dispatch_target)
+            result.call_fixup = "guard_dispatch_icall";
+        if ((!found || !found->signature) && imported_api) {
+            // Unknown IAT calls otherwise have no fixed parameter list, which makes native output drop operands
+            // even when the executable's Windows API contract is unambiguous.
+            record_prototype_query(address, *imported_api);
+            return imported_api;
+        }
         // A non-returning analyzer fact remains useful without a full signature.
         if (!found || !found->signature) {
+            if (is_guard_dispatch_target) {
+                // Keep call-site register inputs available to the injected indirect transfer instead of constraining
+                // a compiler thunk with a missing or signature-free project snapshot.
+                result.variadic = true;
+                record_prototype_query(address, result);
+                return result;
+            }
             if (!result.no_return) {
                 record_prototype_query(address, std::nullopt);
                 return std::nullopt;
@@ -1345,6 +1944,8 @@ private:
     recode::decompiler::ArchitectureDescription architecture_;
     /// Revision-bound type facts used to classify and size floating parameters.
     std::shared_ptr<const ProjectTypeSnapshot> types_;
+    /// Enables the exact Windows x64 guard-dispatch target only when its payload was registered for this request.
+    bool guard_dispatch_fixup_enabled_{};
     /// Distinct parameter slots inferred from the Windows x64 positional XMM convention.
     mutable std::set<std::pair<std::uint64_t, std::size_t>> inferred_float_parameter_storage_;
     /// Serializes provider callbacks because the native engine may query call prototypes from worker threads.
@@ -1692,7 +2293,16 @@ struct IndexedTailDispatchEvidence {
     return result;
 }
 
-/// Marks bounded direct calls and verified IAT tail jumps for native flow analysis.
+/// Determines whether a decoded flow kind can safely receive a Ghidra-style CALL_RETURN override.
+/// @param kind Decoded flow classification from the canonical instruction listing.
+/// @return True only for an unconditional direct branch, which is the sole direct transfer treated as a tail call.
+[[nodiscard]] bool can_apply_direct_tail_call_override(core::FlowKind kind) noexcept {
+    return kind == core::FlowKind::branch;
+}
+
+/// Supplies root-scoped CALL_RETURN overrides for exact unconditional tail transfers and verified IAT tail jumps.
+/// Conditional branches remain conditional even when their destination is another function entry, because changing
+/// their flow class would make the native decompiler apply a call override to a CBRANCH.
 class QueryFlowProvider final : public recode::decompiler::FlowProvider {
 public:
     /// Retains the immutable query and root-scoped import evidence used to construct overrides.
@@ -1706,7 +2316,7 @@ public:
         : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
           imported_tail_calls_(std::move(imported_tail_calls)) {}
 
-    /// Returns call flow corrections for direct callees and exact imported tail-jump targets.
+    /// Returns call flow corrections for unconditional direct tails and exact imported tail-jump targets.
     /// @param address Function entry queried by the native flow loader.
     /// @return Root-scoped call targets and CALL_RETURN overrides, or no value when none apply.
     [[nodiscard]] std::optional<recode::decompiler::FlowDescription> flow_at(std::uint64_t address) const override {
@@ -1724,7 +2334,8 @@ public:
                     indirect_transfer_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
                 }
-                if (instruction.mnemonic.empty() || instruction.mnemonic.front() != 'J')
+                // Preserve Jcc as a conditional edge even when its destination is another function entry.
+                if (!can_apply_direct_tail_call_override(instruction.flow.kind))
                     continue;
                 direct_jump_candidate_count_.fetch_add(1U, std::memory_order_relaxed);
                 if (!instruction.flow.target) {
@@ -1758,6 +2369,14 @@ public:
             for (const auto& target : imported_tail_calls_->indirect_calls())
                 description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
                     target.call_address, target.imported_symbol.address->offset});
+            // An exact BRANCHIND to an IAT slot is a terminal API transfer for that control-flow arm; restoring its
+            // symbol and API ABI lets the printer retain every live argument and the returned value.
+            for (const auto& target : imported_tail_calls_->branch_calls()) {
+                description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
+                    target.call_address, target.imported_symbol.address->offset});
+                description.flow_overrides.push_back(
+                    recode::decompiler::FlowOverrideDescription{target.call_address, "callreturn"});
+            }
         }
         return description.flow_overrides.empty() && description.indirect_call_targets.empty()
                    ? std::nullopt
@@ -2105,12 +2724,14 @@ public:
                                                                 hex_offset(request.function.key.entry.offset)}});
         };
         // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
+        std::string exception_stage{"request_setup"};
         const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage,
                                                        std::string_view exception_class) {
             auto result = fallback(request, std::move(diagnostic));
             const bool fallback_returned = static_cast<bool>(result);
             span.event("native_decompiler_failed");
             span.attribute("recode.decompiler.failure_stage", failure_stage);
+            span.attribute("recode.decompiler.exception_stage", exception_stage);
             span.attribute("recode.decompiler.fallback", fallback_returned);
             if (fallback_returned) {
                 span.attribute("recode.decompiler.output_status", "failed");
@@ -2142,6 +2763,7 @@ public:
                                                                           : std::string{"ERROR"}},
                 telemetry::Field{"recode.diagnostic.recoverable", fallback_returned},
                 telemetry::Field{"recode.error.exception_class", std::string{exception_class}},
+                telemetry::Field{"recode.decompiler.exception_stage", exception_stage},
                 telemetry::Field{"recode.function.id", function_id},
                 telemetry::Field{"recode.function.address", function_address},
                 telemetry::Field{"recode.decompiler.failure_stage", std::string{failure_stage}},
@@ -2156,6 +2778,7 @@ public:
         };
 
         try {
+            exception_stage = "provider_memory_setup";
             const auto provider_memory = request.providers.memory ? request.providers.memory : memory_;
             if (!provider_memory) {
                 span.fail("Decompiler memory provider is unavailable");
@@ -2267,14 +2890,21 @@ public:
             architecture_prepare_span.attribute("recode.decompiler.architecture.register_count",
                                                   static_cast<std::int64_t>(architecture.registers.size()));
             architecture_prepare_span.result(provider_architecture_selected ? "provider_selected" : "default_selected");
+            exception_stage = "imported_symbol_recovery";
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
-                provider_project, legacy_pcode, address_space, request.function);
+                provider_project, legacy_pcode, address_space, request.function, exception_stage);
+            exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
+            span.attribute("recode.decompiler.direct_callee_symbol_count",
+                           static_cast<std::int64_t>(imported_tail_calls->direct_callee_symbol_count()));
             span.attribute("recode.decompiler.imported_tail_targets",
                            static_cast<std::int64_t>(imported_tail_calls->targets().size()));
             span.attribute("recode.decompiler.imported_indirect_call_target_count",
-                           static_cast<std::int64_t>(imported_tail_calls->indirect_calls().size()));
+                           static_cast<std::int64_t>(imported_tail_calls->indirect_calls().size() +
+                                                     imported_tail_calls->branch_calls().size()));
+            span.attribute("recode.decompiler.imported_indirect_branch_call_target_count",
+                           static_cast<std::int64_t>(imported_tail_calls->branch_calls().size()));
             // Report aggregate counts so imported call addresses do not become high-cardinality span attributes.
             const auto imported_no_return_call_count = std::ranges::count_if(
                 imported_tail_calls->indirect_calls(), [](const ImportedTailCallTarget& target) {
@@ -2313,11 +2943,20 @@ public:
             span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_ranges.size()));
             span.attribute("recode.decompiler.readonly_propagate", native_context.analysis_options.readonly_propagate);
             native_context.symbols = imported_tail_calls;
+            exception_stage = "project_type_snapshot";
             const auto project_types = project_type_snapshot();
             native_context.types = std::make_shared<QueryTypeProvider>(project_types);
+            auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
+            const bool guard_dispatch_fixup_enabled = guard_dispatch_fixup.has_value();
+            span.attribute("recode.decompiler.guard_dispatch_callfixup_enabled", guard_dispatch_fixup_enabled);
             const auto prototype_provider = std::make_shared<QueryPrototypeProvider>(
-                provider_project, address_space, request.function, imported_tail_calls, architecture, project_types);
+                provider_project, address_space, request.function, imported_tail_calls, architecture, project_types,
+                guard_dispatch_fixup_enabled);
             native_context.prototypes = prototype_provider;
+            if (guard_dispatch_fixup)
+                native_context.injections = std::make_shared<GuardDispatchInjectionProvider>(
+                    std::move(*guard_dispatch_fixup));
+            exception_stage = "function_and_flow_provider_setup";
             const auto function_provider =
                 std::make_shared<QueryFunctionProvider>(provider_project, request.function);
             native_context.functions = function_provider;
@@ -2327,6 +2966,7 @@ public:
             native_context.flow = flow_provider;
             // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
             // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
+            exception_stage = "native_architecture_initialization";
             telemetry::Span architecture_initialize_span{"decompiler.architecture.initialize",
                                                         telemetry::current_operation_id(),
                                                         telemetry::SpanKind::internal, "decompiler"};
@@ -2335,6 +2975,7 @@ public:
                                                    provider_architecture_selected ? "provider" : "default_x86_64");
             recode::decompiler::Decompiler native{architecture, native_context};
             architecture_initialize_span.result("initialized");
+            exception_stage = "native_function_range_setup";
             const auto ranges = request.function.body.ranges();
             if (ranges.empty()) {
                 span.fail("Function body is empty");
@@ -2361,7 +3002,9 @@ public:
                 native_function.body_ranges = candidate_body_ranges;
                 native_function.instruction_starts = candidate_instruction_starts;
             }
+            exception_stage = "native_function_decompilation";
             auto result = native.decompile(native_function);
+            exception_stage = "post_decompilation_recovery";
             std::vector<core::FunctionSnapshot> tail_dispatch_functions;
             IndexedTailDispatchEvidence indexed_tail_evidence;
             tail_dispatch_functions = recovered_tail_dispatch_functions(
@@ -2908,7 +3551,10 @@ private:
             }
             auto snapshot = std::make_shared<ProjectTypeSnapshot>();
             for (auto type : descriptors) {
-                snapshot->id_by_name.try_emplace(type.name, type.id);
+                const auto qualified = type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
+                snapshot->id_by_name.try_emplace(qualified, type.id);
+                if (type.namespace_name.empty())
+                    snapshot->id_by_name.try_emplace(type.name, type.id);
                 snapshot->by_id.emplace(type.id, std::move(type));
             }
             type_snapshot_revision_ = revision;

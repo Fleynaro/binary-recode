@@ -90,6 +90,13 @@ public:
 
     /// Decodes the instruction beginning at `address`.
     [[nodiscard]] virtual std::expected<Instruction, ProviderError> decode(std::uint64_t address) const = 0;
+
+    /// Returns user-defined p-code operation names in CALLOTHER selector order.
+    /// Providers without language metadata keep the empty default and retain generated fallback names.
+    /// @return User-op names indexed by the selector stored in CALLOTHER input zero.
+    [[nodiscard]] virtual std::vector<std::string> user_operation_names() const {
+        return {};
+    }
 };
 
 /// Describes a contiguous memory range with provider-defined access semantics.
@@ -254,6 +261,8 @@ struct TypeDescription {
     std::uint32_t alignment = 0;
     /// Uses exact field and bit ranges instead of native declaration-order packing.
     bool explicit_bitfield_layout = false;
+    /// Preserves provider field byte offsets and declared size instead of applying host-native struct padding.
+    bool explicit_layout = false;
 };
 
 /// Supplies primitive, typedef, array, and structure declarations.
@@ -987,6 +996,10 @@ public:
 
     /// Decodes one instruction through ReCode's Sleigh runtime.
     [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override;
+
+    /// Returns the user-op names declared by the compiled SLA associated with this provider.
+    /// @return Names indexed by the selector emitted in CALLOTHER operations.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const override;
 
 private:
     class State;

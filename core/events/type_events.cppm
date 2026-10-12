@@ -55,6 +55,7 @@ export namespace recode::core::events {
     add("id", type.id);
     add("path", type.path);
     add("name", type.name);
+    add("namespace", type.namespace_name);
     add("kind", data_type_kind_name(type.kind));
     add("size", std::to_string(type.size));
     add("alignment", std::to_string(type.alignment));

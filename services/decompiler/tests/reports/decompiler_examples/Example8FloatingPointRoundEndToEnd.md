@@ -26,7 +26,7 @@
 | Native SSA operations / Varnodes | 28 / 40 |
 | CFG blocks | 4 |
 | Decoder context | addrsize=2, opsize=1, rexprefix=0, longMode=1 |
-| C output size | 505 characters |
+| C output size | 503 characters |
 
 ### INPUT
 
@@ -142,7 +142,7 @@ Basic Block 0 0x000141500db3-0x000141500dc2
 0x000141500db3:27:	%0x00001248:4(0x000141500db3:27) = %0x00001244:4(free)
 0x000141500db3:28:	%0x0000124c:4(0x000141500db3:28) = %0x00001244:4(free)
 0x000141500db3:29:	%0x00001244:4(0x000141500db3:29) = %0x00001240:4(free)
-0x000141500db6:2a:	RAX:4(0x000141500db6:2a) = userop_162(RAX:4(free),%0x00001240:10(free))
+0x000141500db6:2a:	RAX:4(0x000141500db6:2a) = movmskps(RAX:4(free),%0x00001240:10(free))
 0x000141500db9:2b:	%0x00000200:1(0x000141500db9:2b) = #0x0:1
 0x000141500db9:2c:	%0x0000020b:1(0x000141500db9:2c) = #0x0:1
 0x000141500db9:2d:	RAX:4(0x000141500db9:2d) = RAX:4(free) & #0x1:4
@@ -628,7 +628,7 @@ void __cdecl UndefinedFunction_141500d88(undefined8 *param_1)
   if ((iVar2 != -0x80000000) && ((float4)iVar2 != axVar3._0_4_)) {
     axVar3._4_4_ = axVar3._0_4_;
     axVar3._8_8_ = 0;
-    uVar1 = userop_162((int4)(float4 *)param_1[2],axVar3);
+    uVar1 = movmskps((int4)(float4 *)param_1[2],axVar3);
     axVar3._0_4_ = (float4)(int4)(iVar2 - (uVar1 & 1));
   }
   *(int4 *)*param_1 = (int4)axVar3._0_4_;
@@ -958,7 +958,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 192 | 190 | 190 | syntax |  | yes | _none_ | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
 | 193 | 190 | 190 | op | = | yes | 42 | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
 | 194 | 190 | 190 | syntax |  | yes | _none_ | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
-| 195 | 190 | 190 | op | userop_162 | yes | 42 | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
+| 195 | 190 | 190 | op | movmskps | yes | 42 | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
 | 196 | 190 | 190 | syntax |  | yes | _none_ | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
 | 197 | 190 | 190 | syntax | ( | yes | _none_ | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
 | 198 | 190 | 190 | syntax |  | yes | _none_ | 42, 213 | _none_ |  | `0x0000000141500d88`, `0x0000000141500db6` |
@@ -1299,7 +1299,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <op opref="0x2a">=</op>
           <syntax> </syntax>
-          <op color="0x3" opref="0x2a">userop_162</op>
+          <op color="0x3" opref="0x2a">movmskps</op>
           <syntax></syntax>
           <syntax open="158">(</syntax>
           <syntax></syntax>

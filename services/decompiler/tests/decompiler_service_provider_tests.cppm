@@ -480,8 +480,9 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     const std::array symbols{pdb_global, user_global, generated_default, non_primary, secondary_fallback,
                              secondary_default, named_export, function_symbol, foreign_space};
     const std::array data_objects{data_object, secondary_data_object};
+    const std::array<core::DataTypeDescriptor, 0> data_types{};
 
-    const auto descriptions = project_data_symbol_descriptions(symbols, data_objects, ram);
+    const auto descriptions = project_data_symbol_descriptions(symbols, data_types, data_objects, ram);
 
     ASSERT_EQ(descriptions.size(), 3U);
     EXPECT_EQ(descriptions.front().address, global_address.offset);
@@ -557,6 +558,101 @@ TEST(DecompilerServicePrototypeProvider, PreservesRootSignatureStorageAndBehavio
     EXPECT_EQ((*captured)[1].function_address.offset, 0x2000U);
 }
 
+/// Associates the Ghidra Windows CFG fixup only with the exact named dispatcher function in an enabled request.
+TEST(DecompilerServicePrototypeProvider, AppliesGuardDispatchFixupToExactWindowsTarget) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"guard-dispatch-root"}, core::Address{code_space, 0x1000U}};
+    root.name = "_guard_dispatch_icall";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void_t"};
+    signature.calling_convention = core::CallingConvention{"__cdecl", "windows"};
+    root.signature = signature;
+
+    const auto architecture = recode::decompiler::make_x86_64_architecture();
+    QueryPrototypeProvider enabled{nullptr, code_space, root, {}, architecture, {}, true};
+    const auto target_prototype = enabled.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(target_prototype);
+    EXPECT_EQ(target_prototype->call_fixup, std::optional<std::string>{"guard_dispatch_icall"});
+
+    root.name = "guard_dispatch_lookalike";
+    QueryPrototypeProvider lookalike{nullptr, code_space, root, {}, architecture, {}, true};
+    const auto lookalike_prototype = lookalike.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(lookalike_prototype);
+    EXPECT_FALSE(lookalike_prototype->call_fixup);
+
+    root.name = "_guard_dispatch_icall";
+    QueryPrototypeProvider disabled{nullptr, code_space, root, {}, architecture, {}, false};
+    const auto disabled_prototype = disabled.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(disabled_prototype);
+    EXPECT_FALSE(disabled_prototype->call_fixup);
+}
+
+/// Resolves the CFG call-fixup identity from an exact code function symbol when its function snapshot is default-named.
+TEST(DecompilerServicePrototypeProvider, FindsGuardDispatchEntryByExactFunctionSymbol) {
+    const core::AddressSpaceId code_space{"ram"};
+    const core::AddressSpaceId foreign_space{"other"};
+    core::Symbol exact_target;
+    exact_target.address = core::Address{code_space, 0xB3E0U};
+    exact_target.name = "_guard_dispatch_icall";
+    exact_target.kind = core::SymbolKind::function;
+    core::Symbol wrong_name = exact_target;
+    wrong_name.address = core::Address{code_space, 0xB400U};
+    wrong_name.name = "_guard_dispatch_icall_nop";
+    core::Symbol wrong_kind = exact_target;
+    wrong_kind.address = core::Address{code_space, 0xB420U};
+    wrong_kind.kind = core::SymbolKind::data;
+    core::Symbol wrong_space = exact_target;
+    wrong_space.address = core::Address{foreign_space, 0xB3E0U};
+    const std::array symbols{exact_target, wrong_name, wrong_kind, wrong_space};
+
+    const auto entries = guard_dispatch_function_entries(symbols, code_space);
+
+    EXPECT_EQ(entries, (std::set<std::uint64_t>{0xB3E0U}));
+}
+
+/// Keeps call-fixup metadata available without a signature and leaves forwarded arguments unconstrained.
+TEST(DecompilerServicePrototypeProvider, BuildsVariadicFixupOnlyPrototypeForMissingDispatcherSnapshot) {
+    const auto prototype = make_guard_dispatch_fixup_only_prototype(true, true);
+    ASSERT_TRUE(prototype);
+    EXPECT_EQ(prototype->call_fixup, std::optional<std::string>{"guard_dispatch_icall"});
+    EXPECT_TRUE(prototype->variadic);
+    EXPECT_TRUE(prototype->parameters.empty());
+
+    EXPECT_FALSE(make_guard_dispatch_fixup_only_prototype(false, true));
+    EXPECT_FALSE(make_guard_dispatch_fixup_only_prototype(true, false));
+}
+
+/// Builds the x86-64 Windows `call [RAX]` payload and rejects incomplete or mismatched processor contracts.
+TEST(DecompilerServicePrototypeProvider, BuildsGuardDispatchPcodeOnlyForWindowsX64Rax) {
+    core::ArchitectureDescription source_architecture;
+    source_architecture.language_id = "x86:LE:64:default";
+    source_architecture.compiler_spec_id = "windows";
+    source_architecture.pointer_size = 8U;
+    auto native_architecture = recode::decompiler::make_x86_64_architecture();
+
+    const auto fixup = make_guard_dispatch_call_fixup(&source_architecture, native_architecture);
+    ASSERT_TRUE(fixup);
+    EXPECT_EQ(fixup->name, "guard_dispatch_icall");
+    ASSERT_EQ(fixup->operations.size(), 1U);
+    EXPECT_EQ(fixup->operations.front().opcode, std::to_underlying(core::PcodeOpcode::call_ind));
+    ASSERT_EQ(fixup->operations.front().inputs.size(), 1U);
+    const auto rax = std::ranges::find(native_architecture.registers, "RAX",
+                                       &recode::decompiler::RegisterDescription::name);
+    ASSERT_NE(rax, native_architecture.registers.end());
+    EXPECT_EQ(fixup->operations.front().inputs.front().storage, rax->location);
+
+    source_architecture.compiler_spec_id = "gcc";
+    EXPECT_FALSE(make_guard_dispatch_call_fixup(&source_architecture, native_architecture));
+    source_architecture.compiler_spec_id = "windows";
+    source_architecture.language_id = "x86:LE:32:default";
+    EXPECT_FALSE(make_guard_dispatch_call_fixup(&source_architecture, native_architecture));
+    source_architecture.language_id = "x86:LE:64:default";
+    native_architecture.registers.erase(
+        std::ranges::find(native_architecture.registers, "RAX", &recode::decompiler::RegisterDescription::name));
+    EXPECT_FALSE(make_guard_dispatch_call_fixup(&source_architecture, native_architecture));
+}
+
 /// Recovers scalar float register slots from the Windows x64 positional ABI when the PDB signature omits storage.
 TEST(DecompilerServicePrototypeProvider, InfersWindowsX64FloatParameterStorage) {
     const core::AddressSpaceId code_space{"ram"};
@@ -620,6 +716,101 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     EXPECT_EQ(projected->size, 4U);
 }
 
+/// Prevents flattened PDB union alternatives from invalidating prototypes that merely point at the containing type.
+TEST(DecompilerServiceTypeProvider, KeepsOverlappingPdbAggregateOpaqueForNativeLayout) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor context_type;
+    context_type.id = "type.test.context";
+    context_type.name = "_CONTEXT";
+    context_type.kind = core::DataTypeKind::structure;
+    context_type.size = 32U;
+    context_type.alignment = 8U;
+    context_type.source_archive = "PDB Universal";
+    context_type.fields = {{"context.legacy", "Legacy", "type.uint8", 0U, 16U},
+                           {"context.vector", "Vector", "type.uint8", 0U, 16U},
+                           {"context.tail", "Tail", "type.uint8", 16U, 8U}};
+    types->by_id.emplace(context_type.id, context_type);
+
+    QueryTypeProvider provider{types};
+    const auto projected = provider.type_named(context_type.id);
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->name, "_CONTEXT");
+    EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::structure);
+    EXPECT_EQ(projected->size, 32U);
+    EXPECT_TRUE(projected->explicit_layout);
+    EXPECT_TRUE(projected->fields.empty());
+    EXPECT_TRUE(projected->bitfields.empty());
+}
+
+/// Retains declared CodeView field offsets and aggregate size for a PDB structure with reduced tail alignment.
+TEST(DecompilerServiceTypeProvider, PreservesPdbStructureOffsetsAndDeclaredSize) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor record;
+    record.id = "type.test.pdb_tail_record";
+    record.name = "PdbTailRecord";
+    record.kind = core::DataTypeKind::structure;
+    record.size = 12U;
+    record.alignment = 4U;
+    record.source_archive = "PDB Universal";
+    record.fields = {{"type.test.pdb_tail_record.field.wide", "wide_value", "type.int8", 0U, 8U},
+                     {"type.test.pdb_tail_record.field.tail", "tail_value", "type.int4", 8U, 4U}};
+    types->by_id.emplace(record.id, record);
+
+    QueryTypeProvider provider{types};
+    const auto projected = provider.type_named(record.id);
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->size, 12U);
+    EXPECT_EQ(projected->alignment, 4U);
+    EXPECT_TRUE(projected->explicit_layout);
+    ASSERT_EQ(projected->fields.size(), 2U);
+    EXPECT_EQ(projected->fields[1].offset, 8U);
+}
+
+/// Preserves fixed Windows API argument and return contracts for IAT calls without project function snapshots.
+TEST(DecompilerServicePrototypeProvider, BuildsFixedWindowsApiPrototypesForImportedCalls) {
+    const auto load_string = imported_windows_api_prototype("LoadStringW");
+    ASSERT_TRUE(load_string);
+    EXPECT_EQ(load_string->return_type, "type.int4");
+    ASSERT_EQ(load_string->parameters.size(), 4U);
+    EXPECT_EQ(load_string->parameters[3].name, "cchBufferMax");
+    EXPECT_EQ(load_string->parameters[3].type_name, "type.int4");
+
+    const auto get_filetime = imported_windows_api_prototype("GetSystemTimeAsFileTime");
+    ASSERT_TRUE(get_filetime);
+    EXPECT_EQ(get_filetime->return_type, "type.void");
+    ASSERT_EQ(get_filetime->parameters.size(), 1U);
+    EXPECT_EQ(get_filetime->parameters.front().name, "lpSystemTimeAsFileTime");
+
+    const auto local_alloc = imported_windows_api_prototype("LocalAlloc");
+    ASSERT_TRUE(local_alloc);
+    EXPECT_EQ(local_alloc->return_type, "type.pdb.primitive.void_pointer");
+    ASSERT_EQ(local_alloc->parameters.size(), 2U);
+    EXPECT_EQ(local_alloc->parameters[1].name, "uBytes");
+    EXPECT_EQ(local_alloc->parameters[1].type_name, "type.uint8");
+
+    const auto virtual_unwind = imported_windows_api_prototype("RtlVirtualUnwind");
+    ASSERT_TRUE(virtual_unwind);
+    ASSERT_EQ(virtual_unwind->parameters.size(), 8U);
+    EXPECT_EQ(virtual_unwind->parameters[7].name, "ContextPointers");
+
+    const auto write_file = imported_windows_api_prototype("WriteFile");
+    ASSERT_TRUE(write_file);
+    ASSERT_EQ(write_file->parameters.size(), 5U);
+    EXPECT_EQ(write_file->parameters[4].name, "lpOverlapped");
+    EXPECT_EQ(imported_windows_api_prototype("CloseHandle")->parameters.size(), 1U);
+    const auto multi_byte = imported_windows_api_prototype("MultiByteToWideChar");
+    ASSERT_TRUE(multi_byte);
+    ASSERT_EQ(multi_byte->parameters.size(), 6U);
+    EXPECT_EQ(multi_byte->parameters[5].name, "cchWideChar");
+    const auto wide_byte = imported_windows_api_prototype("WideCharToMultiByte");
+    ASSERT_TRUE(wide_byte);
+    ASSERT_EQ(wide_byte->parameters.size(), 8U);
+    EXPECT_EQ(wide_byte->parameters[7].name, "lpUsedDefaultChar");
+    EXPECT_FALSE(imported_windows_api_prototype("UnknownImport"));
+}
+
 /// Keeps import recovery restricted to an unconditional indirect jump through an exact imported IAT slot.
 TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTailJumps) {
     const core::AddressSpaceId code_space{"ram"};
@@ -628,8 +819,8 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
 
     core::DecodedInstruction jump;
     jump.address = call_site;
-    jump.mnemonic = "JMP";
-    jump.flow.kind = core::FlowKind::indirect_branch;
+    // Durable listing snapshots can omit both fields even though provider decoding still yields exact BRANCHIND.
+    jump.flow.kind = core::FlowKind::none;
     jump.pcode.push_back(core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt,
                                        {core::StorageLocation{"ram", iat_slot, 8U}}});
 
@@ -648,17 +839,80 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
     EXPECT_EQ(targets.front().imported_symbol.address->offset, iat_slot);
     EXPECT_EQ(targets.front().imported_symbol.name, "FlsGetValue");
 
+    // Real project listings store the full assembly operands in mnemonic, so only the first token identifies JMP.
+    auto formatted_jump = jump;
+    formatted_jump.mnemonic = "JMP qword ptr [0x14000C0D8]";
+    formatted_jump.flow.kind = core::FlowKind::indirect_branch;
+    const auto formatted_targets = identify_imported_tail_calls(std::array{formatted_jump}, imports, code_space);
+    ASSERT_EQ(formatted_targets.size(), 1U);
+    EXPECT_EQ(formatted_targets.front().imported_symbol.name, "FlsGetValue");
+
     auto non_import = import;
     non_import.source = core::SymbolSource::analysis;
     EXPECT_TRUE(identify_imported_tail_calls(instructions, std::array{non_import}, code_space).empty());
 
-    auto non_jump = jump;
-    non_jump.flow.kind = core::FlowKind::indirect_call;
-    EXPECT_TRUE(identify_imported_tail_calls(std::array{non_jump}, imports, code_space).empty());
+    auto indirect_call = jump;
+    indirect_call.mnemonic = "CALL";
+    indirect_call.flow.kind = core::FlowKind::indirect_call;
+    indirect_call.pcode.front().opcode = core::PcodeOpcode::call_ind;
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{indirect_call}, imports, code_space).empty());
+
+    auto conditional_jump = jump;
+    conditional_jump.mnemonic = "JNE";
+    conditional_jump.flow.kind = core::FlowKind::conditional_branch;
+    conditional_jump.pcode.front().opcode = core::PcodeOpcode::cbranch;
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{conditional_jump}, imports, code_space).empty());
 
     auto other_space_jump = jump;
     other_space_jump.pcode.front().inputs.front().space = core::AddressSpaceId{"other"};
     EXPECT_TRUE(identify_imported_tail_calls(std::array{other_space_jump}, imports, code_space).empty());
+}
+
+/// Identifies imported BRANCHIND calls inside larger functions without borrowing their enclosing function signature.
+TEST(DecompilerServicePrototypeProvider, IdentifiesImportedBranchCallsInMultiInstructionBodies) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t call_site = 0x140004F25U;
+    constexpr std::uint64_t iat_slot = 0x14000C130U;
+
+    core::Instruction jump;
+    jump.key.address = core::Address{code_space, call_site};
+    jump.mnemonic = "JMP qword ptr [0x14000C130]";
+    jump.flow.kind = core::FlowKind::indirect_branch;
+    const std::array<const core::Instruction*, 1> instructions{&jump};
+
+    core::DecodedInstruction decoded_jump;
+    decoded_jump.address = call_site;
+    decoded_jump.mnemonic = jump.mnemonic;
+    decoded_jump.flow.kind = core::FlowKind::indirect_branch;
+    decoded_jump.pcode.push_back(core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt,
+                                               {core::StorageLocation{code_space, iat_slot, 8U}}});
+
+    core::Symbol import;
+    import.address = core::Address{code_space, iat_slot};
+    import.name = "MultiByteToWideChar";
+    import.kind = core::SymbolKind::external;
+    import.source = core::SymbolSource::import;
+    const std::array<core::Symbol, 1> imports{import};
+
+    // Persisted listings may not retain p-code, so exercise the same explicit decode callback used by the provider.
+    const auto decode = [&](const core::Instruction& instruction) -> const core::DecodedInstruction* {
+        EXPECT_EQ(instruction.key.address.offset, call_site);
+        return &decoded_jump;
+    };
+    const auto targets = identify_imported_branch_calls(instructions, imports, code_space, decode);
+    ASSERT_EQ(targets.size(), 1U);
+    EXPECT_EQ(targets.front().call_address, call_site);
+    EXPECT_EQ(targets.front().imported_symbol.name, "MultiByteToWideChar");
+
+    auto computed_target = decoded_jump;
+    computed_target.pcode.front().inputs.front().space = core::AddressSpaceId{"unique"};
+    const auto decode_computed_target = [&](const core::Instruction&) { return &computed_target; };
+    EXPECT_TRUE(identify_imported_branch_calls(instructions, imports, code_space, decode_computed_target).empty());
+
+    auto conditional_jump = decoded_jump;
+    conditional_jump.flow.kind = core::FlowKind::conditional_branch;
+    const auto decode_conditional_jump = [&](const core::Instruction&) { return &conditional_jump; };
+    EXPECT_TRUE(identify_imported_branch_calls(instructions, imports, code_space, decode_conditional_jump).empty());
 }
 
 /// Names a CALLIND only when its pointer is copied from an exact imported slot and honors its persisted no-return edge.
@@ -721,6 +975,188 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesImportedIndirectCallsAndNoRet
     auto register_indirect_call = call;
     register_indirect_call.pcode.front().inputs.front().space = core::AddressSpaceId{"register"};
     EXPECT_FALSE(identify_imported_indirect_call(register_indirect_call, imports, code_space));
+}
+
+/// Uses exact function-entry evidence when flow kind is missing while rejecting indirect and unresolved targets.
+TEST(DecompilerServiceSymbolProvider, NamesDirectCalleesWithoutAcceptingIndirectOrUnresolvedTargets) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t named_target = 0x140001290U;
+    constexpr std::uint64_t unnamed_target = 0x1400012A0U;
+    constexpr std::uint64_t unrelated_space_target = 0x1400012B0U;
+
+    core::FunctionSnapshot named_function;
+    named_function.key.entry = core::Address{code_space, named_target};
+    named_function.name = "invoke_callback";
+    named_function.namespace_name = "engine";
+    core::FunctionSnapshot unnamed_function;
+    unnamed_function.key.entry = core::Address{code_space, unnamed_target};
+
+    std::array<core::Instruction, 6> instructions{};
+    instructions[0].flow.kind = core::FlowKind::none;
+    instructions[0].flow.target = named_function.key.entry;
+    instructions[1].flow.kind = core::FlowKind::conditional_call;
+    instructions[1].flow.target = named_function.key.entry;
+    instructions[2].flow.kind = core::FlowKind::indirect_call;
+    instructions[2].flow.target = named_function.key.entry;
+    instructions[3].flow.kind = core::FlowKind::call;
+    instructions[3].flow.target = core::Address{core::AddressSpaceId{"other"}, unrelated_space_target};
+    instructions[4].flow.kind = core::FlowKind::call;
+    instructions[4].flow.target = unnamed_function.key.entry;
+    instructions[5].mnemonic = "JMP";
+    instructions[5].flow.kind = core::FlowKind::indirect_branch;
+    std::array<const core::Instruction*, 6> instruction_pointers{};
+    for (std::size_t index = 0; index < instructions.size(); ++index)
+        instruction_pointers[index] = std::addressof(instructions[index]);
+
+    std::size_t lookup_count{};
+    const auto symbols = direct_callee_symbol_descriptions(
+        std::span<const core::Instruction* const>{instruction_pointers}, code_space,
+        [&](core::Address target) -> std::optional<core::FunctionSnapshot> {
+            ++lookup_count;
+            if (target.offset == named_target)
+                return named_function;
+            if (target.offset == unnamed_target)
+                return unnamed_function;
+            return std::nullopt;
+        },
+        [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
+        [](core::Address) -> std::optional<recode::decompiler::SymbolDescription> { return std::nullopt; });
+
+    EXPECT_EQ(lookup_count, 3U);
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().address, named_target);
+    EXPECT_EQ(symbols.front().name, "invoke_callback");
+    EXPECT_EQ(symbols.front().namespace_name, "engine");
+    EXPECT_EQ(symbols.front().space, "ram");
+    EXPECT_EQ(symbols.front().kind, recode::decompiler::SymbolKind::function);
+}
+
+/// Recovers a direct call symbol from Sleigh P-code when the persisted listing flow omitted its target.
+TEST(DecompilerServiceSymbolProvider, NamesDirectCalleesFromDecodedCallPcodeWhenListingTargetIsMissing) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t instruction_address = 0x140001C98U;
+    constexpr std::uint64_t named_target = 0x140001290U;
+
+    core::FunctionSnapshot named_function;
+    named_function.key.entry = core::Address{code_space, named_target};
+    named_function.name = "invoke_callback";
+
+    core::Instruction call_instruction;
+    call_instruction.key.address = core::Address{code_space, instruction_address};
+    call_instruction.mnemonic = "CALL";
+    call_instruction.flow.kind = core::FlowKind::none;
+    std::array<const core::Instruction*, 1> instruction_pointers{std::addressof(call_instruction)};
+
+    core::DecodedInstruction decoded_call;
+    decoded_call.address = instruction_address;
+    decoded_call.mnemonic = "CALL";
+    decoded_call.pcode.push_back(core::PcodeOp{
+        core::PcodeOpcode::call, std::nullopt, {core::StorageLocation{"const", named_target, 8U}}});
+
+    std::size_t decoded_instruction_count{};
+    const auto symbols = direct_callee_symbol_descriptions(
+        std::span<const core::Instruction* const>{instruction_pointers}, code_space,
+        [&](core::Address target) -> std::optional<core::FunctionSnapshot> {
+            return target == named_function.key.entry ? std::optional{named_function} : std::nullopt;
+        },
+        [&](const core::Instruction& instruction) -> const core::DecodedInstruction* {
+            ++decoded_instruction_count;
+            return instruction.key.address.offset == instruction_address ? std::addressof(decoded_call) : nullptr;
+        },
+        [](core::Address) -> std::optional<recode::decompiler::SymbolDescription> { return std::nullopt; });
+
+    EXPECT_EQ(decoded_instruction_count, 1U);
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().address, named_target);
+    EXPECT_EQ(symbols.front().name, "invoke_callback");
+}
+
+/// Names a direct tail transfer from the pinned symbol snapshot when its target has no named function row.
+TEST(DecompilerServiceSymbolProvider, NamesDirectTargetsFromExactProjectFunctionSymbols) {
+    const core::AddressSpaceId code_space{"ram"};
+    const core::AddressSpaceId foreign_space{"other"};
+    constexpr std::uint64_t dispatcher_entry = 0x14000B3E0U;
+    core::Instruction tail_jump;
+    tail_jump.key.address = core::Address{code_space, 0x140003C7CU};
+    tail_jump.mnemonic = "JMP";
+    tail_jump.flow.kind = core::FlowKind::branch;
+    tail_jump.flow.target = core::Address{code_space, dispatcher_entry};
+    const std::array<const core::Instruction*, 1> instruction_pointers{std::addressof(tail_jump)};
+    core::Symbol dispatcher;
+    dispatcher.address = core::Address{code_space, dispatcher_entry};
+    dispatcher.name = "_guard_dispatch_icall";
+    dispatcher.kind = core::SymbolKind::function;
+    dispatcher.primary = true;
+    core::Symbol foreign_dispatcher = dispatcher;
+    foreign_dispatcher.address = core::Address{foreign_space, dispatcher_entry};
+    core::Symbol data_alias = dispatcher;
+    data_alias.kind = core::SymbolKind::data;
+    const std::array project_symbols{dispatcher, foreign_dispatcher, data_alias};
+
+    const auto symbols = direct_callee_symbol_descriptions(
+        instruction_pointers, code_space,
+        [](core::Address) -> std::optional<core::FunctionSnapshot> { return std::nullopt; },
+        [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
+        [&](core::Address target) { return project_function_symbol_description(project_symbols, target); });
+
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().address, dispatcher_entry);
+    EXPECT_EQ(symbols.front().name, "_guard_dispatch_icall");
+    EXPECT_EQ(symbols.front().space, "ram");
+    EXPECT_EQ(symbols.front().kind, recode::decompiler::SymbolKind::function);
+}
+
+/// Recovers a direct JMP target from Sleigh BRANCH p-code and durable identity when listing flow is incomplete.
+TEST(DecompilerServiceSymbolProvider, NamesDirectTailTargetsFromRawFunctionIdentity) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t dispatcher_entry = 0x14000B3E0U;
+    core::FunctionSnapshot raw_dispatcher;
+    raw_dispatcher.key.entry = core::Address{code_space, dispatcher_entry};
+    raw_dispatcher.name = "_guard_dispatch_icall";
+    core::Instruction tail_jump;
+    tail_jump.key.address = core::Address{code_space, 0x140003C7CU};
+    tail_jump.mnemonic = "JMP";
+    tail_jump.flow.kind = core::FlowKind::branch;
+    const std::array<const core::Instruction*, 1> instruction_pointers{std::addressof(tail_jump)};
+    core::DecodedInstruction decoded_jump;
+    decoded_jump.address = tail_jump.key.address.offset;
+    decoded_jump.mnemonic = "JMP";
+    decoded_jump.pcode.push_back(
+        core::PcodeOp{core::PcodeOpcode::branch, std::nullopt,
+                      {core::StorageLocation{code_space.name(), dispatcher_entry, 8U}}});
+    std::size_t decode_count{};
+
+    const auto symbols = direct_callee_symbol_descriptions(
+        instruction_pointers, code_space,
+        [](core::Address) -> std::optional<core::FunctionSnapshot> { return std::nullopt; },
+        [&](const core::Instruction& instruction) -> const core::DecodedInstruction* {
+            ++decode_count;
+            return instruction.key.address == tail_jump.key.address ? std::addressof(decoded_jump) : nullptr;
+        },
+        [&](core::Address target) {
+            return project_function_identity_symbol_description(std::optional{raw_dispatcher}, target);
+        });
+
+    EXPECT_EQ(decode_count, 1U);
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().address, dispatcher_entry);
+    EXPECT_EQ(symbols.front().name, "_guard_dispatch_icall");
+    EXPECT_EQ(symbols.front().space, "ram");
+    EXPECT_EQ(symbols.front().kind, recode::decompiler::SymbolKind::function);
+}
+
+/// Keeps conditional jumps out of call-return rewriting even when a conditional target is another function entry.
+TEST(DecompilerServiceFlowProvider, RewritesOnlyUnconditionalDirectBranchesAsTailCalls) {
+    EXPECT_TRUE(can_apply_direct_tail_call_override(core::FlowKind::branch));
+
+    // A conditional target may coincide with a known function, but the fallthrough path means it remains Jcc.
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::conditional_branch));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::conditional_call));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::call));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::indirect_branch));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::indirect_call));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::return_op));
+    EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::none));
 }
 
 /// Allows CALL_RETURN only when every exact computed-jump edge names a compatible returning function outside the root.

@@ -432,7 +432,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
     return true;
 }
 
-/// Serializes all visible fields of a symbol row so a rename or source-priority change stales a collection read.
+/// Serializes all visible fields of a symbol row so a rename, type, or source-priority change stales a collection read.
 /// @param output Canonical row bytes being built.
 /// @param symbol Symbol returned by the pinned project query.
 /// @return True when every field fits the individual row budget.
@@ -444,6 +444,8 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
         !field(output, "symbol.primary", symbol.primary ? "1" : "0") ||
         !number_field(output, "symbol.source", std::to_underlying(symbol.source)) ||
         !field(output, "symbol.source_priority", std::to_string(symbol.source_priority)) ||
+        !field(output, "symbol.data_type.present", symbol.data_type ? "1" : "0") ||
+        (symbol.data_type && !field(output, "symbol.data_type", symbol.data_type->value())) ||
         !field(output, "symbol.address.present", symbol.address ? "1" : "0"))
         return false;
     if (symbol.address && !address_fields(output, "symbol.address", *symbol.address))
@@ -512,7 +514,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
 /// @return True when every descriptor field fits the individual row budget.
 [[nodiscard]] bool data_type_fields(std::string& output, const core::DataTypeDescriptor& type) {
     if (!field(output, "data_type.id", type.id) || !field(output, "data_type.path", type.path) ||
-        !field(output, "data_type.name", type.name) ||
+        !field(output, "data_type.name", type.name) || !field(output, "data_type.namespace", type.namespace_name) ||
         !number_field(output, "data_type.kind", std::to_underlying(type.kind)) ||
         !number_field(output, "data_type.size", type.size) ||
         !number_field(output, "data_type.alignment", type.alignment) ||

@@ -20,7 +20,7 @@ Two independent project histories contain the same current functions, listings, 
 | Candidate bodies | 2 |
 | Candidate-owned names | 2 |
 | Exact forward/reverse trace equality | pass |
-| Length-framed trace SHA-256 | `c1e7b240227531393f66b77018b58309161d5551b4ed91d72ca3dc52a1f22796` |
+| Length-framed trace SHA-256 | `0f551a9228e4de9f12d3d348954731a90eb7058cc5bb1936711958a9c1c5b961` |
 
 ## 4. Decoded CFG and matching High CFG
 
@@ -42,8 +42,8 @@ Not applicable: the import fixture has no conditional evidence.
 
 | Legacy entity | Body hypothesis | Name hypothesis | Prototype hypothesis |
 |---|---|---|---|
-| `migration-order-first` | `hyp-sha256-v1-9d3cb73d0ed47eb8196fd321980728d1` | `hyp-sha256-v1-a3955629a69a1a923607023bcc94b445` | `hyp-sha256-v1-c687fd5832d12c67e3232092c055bd8a` |
-| `migration-order-second` | `hyp-sha256-v1-8e0bf9d2a28306fb46034cc1046f2ddc` | `hyp-sha256-v1-fd893e54563d2a57b2e7654628d32332` | `hyp-sha256-v1-125cb9e377f6d20c0aa28d19400bab24` |
+| `migration-order-first` | `hyp-sha256-v1-9d3cb73d0ed47eb8196fd321980728d1` | `hyp-sha256-v1-a3955629a69a1a923607023bcc94b445` | `hyp-sha256-v1-a57fbcc5082a9c607539714bfc904c3a` |
+| `migration-order-second` | `hyp-sha256-v1-8e0bf9d2a28306fb46034cc1046f2ddc` | `hyp-sha256-v1-fd893e54563d2a57b2e7654628d32332` | `hyp-sha256-v1-47a88f42638424127a244ef2c5d00930` |
 
 The two body-owned names and prototypes refer to the exact body IDs in each manifest row.
 

@@ -56,6 +56,12 @@ public:
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] virtual Result<DecodedInstruction> decode(const DecodeRequest& request) const = 0;
 
+    /// Returns language-defined p-code operation names in CALLOTHER selector order when the decoder exposes them.
+    /// @return User-op names indexed by the selector stored in CALLOTHER input zero; empty when unavailable.
+    [[nodiscard]] virtual std::vector<std::string> user_operation_names() const {
+        return {};
+    }
+
     /// Queues a bounded batch operation through the owning runtime.
     /// @param request Typed request containing the caller's inputs for this operation.
     /// @param context Operation context carrying cancellation and logical identity into this work.

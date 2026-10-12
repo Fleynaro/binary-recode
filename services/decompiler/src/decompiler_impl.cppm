@@ -2757,9 +2757,10 @@ public:
         }
     }
 
-    /// Returns no architecture-specific user operations.
+    /// Supplies language-declared names so native CALLOTHER rendering matches the loaded Sleigh specification.
+    /// @param result Receives user-op names indexed by the CALLOTHER selector.
     void getUserOpNames(std::vector<ghidra::string>& result) const override {
-        result.clear();
+        result = provider_ ? provider_->user_operation_names() : std::vector<ghidra::string>{};
     }
 
     /// Decodes only enough information to determine instruction length.
@@ -3917,6 +3918,10 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
             }
             return result;
         };
+        // Provider layouts can be authoritative even when their declared size is not rounded to native field
+        // alignment; PDB structs use this path to retain CodeView member offsets and sizeof exactly.
+        const bool explicit_layout = description.explicit_layout ||
+                                     (description.explicit_bitfield_layout && !description.bitfields.empty());
 
         std::uint64_t inferred_size = 0;
         std::uint64_t maximum_alignment = 1;
@@ -3935,21 +3940,35 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                 inferred_size = std::max(inferred_size, static_cast<std::uint64_t>(field_type->getSize()));
                 maximum_alignment = std::max(maximum_alignment, static_cast<std::uint64_t>(field_type->getAlignment()));
             }
-        } else if (description.explicit_bitfield_layout && !description.bitfields.empty()) {
+        } else if (explicit_layout) {
             auto* structure = static_cast<ghidra::TypeStruct*>(composite);
             std::uint64_t explicit_end = 0;
             const bool is_big_endian = types->getArch()->getDefaultDataSpace()->isBigEndian();
             // Exact provider offsets must survive installation; native auto-layout would repack them by declaration
             // order.
-            exact_layout_flags = ghidra::Datatype::has_bitfields;
+            if (!description.bitfields.empty())
+                exact_layout_flags = ghidra::Datatype::has_bitfields;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> ordinary_field_ranges;
             for (const TypeFieldDescription& field : description.fields) {
                 ghidra::Datatype* field_type =
                     resolve_provider_type(context, types, field.type_name, cache, pointer_size, declarations);
                 if (field_type->getSize() <= 0) {
                     throw std::invalid_argument("Provider structure field has no storage: " + effective_name);
                 }
-                explicit_end = std::max(explicit_end, static_cast<std::uint64_t>(field.offset) +
-                                                          static_cast<std::uint64_t>(field_type->getSize()));
+                const std::uint64_t field_begin = field.offset;
+                const std::uint64_t field_end = field_begin + static_cast<std::uint64_t>(field_type->getSize());
+                if (field_end < field_begin ||
+                    (description.size != 0U && field_end > static_cast<std::uint64_t>(description.size))) {
+                    throw std::invalid_argument("Provider structure field exceeds its declared size: " +
+                                                effective_name);
+                }
+                for (const auto& [existing_begin, existing_end] : ordinary_field_ranges) {
+                    if (field_begin < existing_end && existing_begin < field_end) {
+                        throw std::invalid_argument("Provider structure fields overlap: " + effective_name);
+                    }
+                }
+                ordinary_field_ranges.emplace_back(field_begin, field_end);
+                explicit_end = std::max(explicit_end, field_end);
                 maximum_alignment = std::max(maximum_alignment, static_cast<std::uint64_t>(field_type->getAlignment()));
                 fields.emplace_back(field_id++, static_cast<ghidra::int4>(field.offset), field.name, field_type);
             }
@@ -3977,6 +3996,11 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                 const auto bit_count = static_cast<ghidra::int4>(description_bitfield.bit_count);
                 explicit_end = std::max(explicit_end, static_cast<std::uint64_t>(description_bitfield.byte_offset) +
                                                           description_bitfield.storage_length);
+                if (description.size != 0U &&
+                    explicit_end > static_cast<std::uint64_t>(description.size)) {
+                    throw std::invalid_argument("Provider bitfield exceeds its declared structure size: " +
+                                                effective_name);
+                }
                 maximum_alignment = std::max(maximum_alignment, static_cast<std::uint64_t>(field_type->getAlignment()));
                 bitfields.emplace_back(static_cast<ghidra::int4>(bitfields.size()), bit_count, is_big_endian,
                                        description_bitfield.name, field_type);
@@ -4011,7 +4035,9 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
             });
             for (std::size_t index = 0; index < bitfields.size(); ++index)
                 bitfields[index].ident = static_cast<ghidra::int4>(index);
-            inferred_size = align_up(explicit_end, maximum_alignment);
+            inferred_size = description.explicit_layout && description.size != 0U
+                                ? explicit_end
+                                : align_up(explicit_end, maximum_alignment);
         } else {
             const bool has_bitfields = !description.bitfields.empty();
             std::uint64_t cursor = 0;
@@ -4120,7 +4146,7 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                         field_id++, 0, "__provider_padding",
                         types->getBase(static_cast<ghidra::int4>(description.size), ghidra::TYPE_UNKNOWN));
                 }
-            } else if (!description.explicit_bitfield_layout && description.size > inferred_size) {
+            } else if (!explicit_layout && description.size > inferred_size) {
                 const ghidra::int4 padding_size = static_cast<ghidra::int4>(description.size - inferred_size);
                 fields.emplace_back(field_id++, -1, "__provider_padding",
                                     types->getBase(padding_size, ghidra::TYPE_UNKNOWN));
@@ -4129,7 +4155,7 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
         if (is_union) {
             auto* union_type = static_cast<ghidra::TypeUnion*>(composite);
             types->assignRawFields(union_type, fields);
-        } else if (description.explicit_bitfield_layout && !description.bitfields.empty()) {
+        } else if (explicit_layout) {
             auto* structure = static_cast<ghidra::TypeStruct*>(composite);
             const std::uint64_t final_size = description.size == 0 ? inferred_size : description.size;
             const std::uint64_t final_alignment =
@@ -4785,6 +4811,12 @@ std::expected<Instruction, ProviderError> SleighPcodeProvider::decode(std::uint6
     return result;
 }
 
+/// Returns the user-operation selector table from the same SLA used for instruction decoding.
+/// @return SLA user-op names in selector order, or an empty table after the provider was moved from.
+std::vector<std::string> SleighPcodeProvider::user_operation_names() const {
+    return state_ ? state_->decoder.user_operation_names() : std::vector<std::string>{};
+}
+
 /// Initializes native identifier and capability registries before any Architecture owns option handlers.
 static void initialize_native_registries_once() {
     static std::once_flag capability_initialization;
@@ -5221,6 +5253,52 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
 
     ghidra::AddrSpace* code_space = state_->architecture->getDefaultCodeSpace();
     const ghidra::Address entry(code_space, function.entry);
+    // Ghidra follows explicit in-space branches even when the destination is another function's entry. Restrict that
+    // compatibility to exact provider bodies so a branch never grants access to unrelated bytes in an outer gap.
+    const auto owner_flow_ranges = [&](const FunctionDescription& body) {
+        ghidra::vector<ghidra::FlowRange> ranges;
+        if (body.body_ranges.empty()) {
+            ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, body.entry),
+                                               ghidra::Address(code_space, body.end)});
+            return ranges;
+        }
+        ranges.reserve(body.body_ranges.size());
+        for (const auto& range : body.body_ranges)
+            ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, range.start),
+                                               ghidra::Address(code_space, range.end_exclusive)});
+        return ranges;
+    };
+    std::map<std::uint64_t, ghidra::vector<ghidra::FlowRange>> reached_ranges_by_entry;
+    for (const FunctionDescription& owner : bodies) {
+        const auto decoded_owner = decoded_bodies.find(owner.entry);
+        if (decoded_owner == decoded_bodies.end())
+            continue;
+        std::set<std::uint64_t> reached_entries;
+        for (const Instruction& instruction : decoded_owner->second) {
+            if (!instruction.flow.target ||
+                (instruction.flow.kind != recode::core::FlowKind::branch &&
+                 instruction.flow.kind != recode::core::FlowKind::conditional_branch) ||
+                instruction.flow.target->space.name() != code_space->getName())
+                continue;
+
+            const std::uint64_t target = instruction.flow.target->offset;
+            const auto child = std::ranges::find_if(bodies, [&](const FunctionDescription& candidate) {
+                return candidate.entry == target && candidate.entry != owner.entry;
+            });
+            if (child != bodies.end())
+                reached_entries.insert(child->entry);
+        }
+        ghidra::vector<ghidra::FlowRange>& reached_ranges = reached_ranges_by_entry[owner.entry];
+        for (const std::uint64_t child_entry : reached_entries) {
+            const auto child = std::ranges::find_if(bodies, [&](const FunctionDescription& candidate) {
+                return candidate.entry == child_entry;
+            });
+            if (child == bodies.end())
+                continue;
+            const auto child_ranges = owner_flow_ranges(*child);
+            reached_ranges.insert(reached_ranges.end(), child_ranges.begin(), child_ranges.end());
+        }
+    }
     native_stage = "metadata_install";
     telemetry::Span metadata_span{"decompiler.metadata.install", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "decompiler"};
@@ -5273,6 +5351,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::uint64_t data_symbol_aliased_count{};
     std::uint64_t data_symbol_collision_renamed_count{};
     std::uint64_t data_symbol_rejected_count{};
+    std::uint64_t data_symbol_type_fallback_count{};
     std::uint64_t function_symbol_installed_count{};
     std::uint64_t function_symbol_reused_count{};
     std::uint64_t function_symbol_synthesized_external_count{};
@@ -5371,21 +5450,30 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         if (data_space == nullptr) {
             throw std::runtime_error("Provider data symbol references an unknown space: " + symbol.space);
         }
-        ghidra::Datatype* type = nullptr;
-        if (!symbol.type_name.empty()) {
-            type = detail::resolve_provider_type(state_->context, state_->architecture->types, symbol.type_name,
-                                                 state_->type_cache, state_->description.pointer_size,
-                                                 &state_->type_declarations);
-        } else {
+        const auto unknown_storage_type = [&]() {
             if (symbol.size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max())) {
                 throw std::invalid_argument("Provider data symbol has an invalid size: " + symbol.name);
             }
             const ghidra::int4 size = static_cast<ghidra::int4>(symbol.size == 0 ? 1 : symbol.size);
-            type = state_->architecture->types->getBase(size, ghidra::TYPE_UNKNOWN);
+            return state_->architecture->types->getBase(size, ghidra::TYPE_UNKNOWN);
+        };
+        ghidra::Datatype* type = nullptr;
+        if (symbol.type_name.empty()) {
+            type = unknown_storage_type();
+        } else {
+            type = detail::resolve_provider_type(state_->context, state_->architecture->types, symbol.type_name,
+                                                 state_->type_cache, state_->description.pointer_size,
+                                                 &state_->type_declarations);
+            if (type == nullptr || type->getSize() <= 0 ||
+                (symbol.size != 0 && type->getSize() != static_cast<ghidra::int4>(symbol.size))) {
+                // One inconsistent PDB layout must not force every function to listing fallback; preserve its
+                // declared storage extent and name when its native type is absent or contradicts that extent.
+                type = unknown_storage_type();
+                ++data_symbol_type_fallback_count;
+            }
         }
-        if (type == nullptr || type->getSize() <= 0 ||
-            (symbol.size != 0 && type->getSize() != static_cast<ghidra::int4>(symbol.size))) {
-            throw std::invalid_argument("Provider data symbol size does not match its type: " + symbol.name);
+        if (type == nullptr || type->getSize() <= 0) {
+            throw std::invalid_argument("Provider data symbol has no representable storage type: " + symbol.name);
         }
         if (symbol.address > data_space->getHighest() ||
             static_cast<std::uint64_t>(type->getSize()) - 1U > data_space->getHighest() - symbol.address) {
@@ -5601,6 +5689,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                             static_cast<std::int64_t>(data_symbol_collision_renamed_count));
     metadata_span.attribute("recode.decompiler.metadata.data_symbol_rejected_count",
                             static_cast<std::int64_t>(data_symbol_rejected_count));
+    metadata_span.attribute("recode.decompiler.metadata.data_symbol_type_fallback_count",
+                            static_cast<std::int64_t>(data_symbol_type_fallback_count));
     metadata_span.attribute("recode.decompiler.metadata.native_function_count",
                             static_cast<std::int64_t>(native_functions.size()));
     metadata_span.attribute("recode.decompiler.metadata.function_symbol_installed_count",
@@ -5635,7 +5725,15 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                             static_cast<std::int64_t>(applied_flow_overrides.force_goto_count));
     metadata_span.attribute("recode.decompiler.metadata.type_accept_count",
                             static_cast<std::int64_t>(state_->type_cache.size()));
-    metadata_span.result("installed");
+    metadata_span.result(data_symbol_type_fallback_count == 0U ? "installed" : "installed_with_type_fallbacks");
+    if (data_symbol_type_fallback_count != 0U) {
+        telemetry::log(telemetry::Severity::warning, "decompiler",
+                       "Provider data symbols kept their names with unknown storage types",
+                       std::array{telemetry::Field{"recode.function.address",
+                                                    static_cast<std::int64_t>(function.entry)},
+                                  telemetry::Field{"recode.decompiler.metadata.data_symbol_type_fallback_count",
+                                                   static_cast<std::int64_t>(data_symbol_type_fallback_count)}});
+    }
     if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
         telemetry::log(
             telemetry::Severity::trace, "decompiler", "Provider symbols, prototypes, and flow metadata installed",
@@ -5668,19 +5766,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             cache_id, State::CachedHighPcode{data, root_provider_prototype, function, {cache_token}});
         result.high_pcode_cache = std::move(cache_token);
     };
-    const auto follow_body = [&](ghidra::Funcdata& body_data, const FunctionDescription& body) {
-        if (body.body_ranges.empty()) {
-            body_data.followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
-            return;
-        }
+    // The body owns its own intervals; directly reached child intervals remain edge-only and are never seeded.
+    const auto follow_body = [&](ghidra::Funcdata& body_data, const FunctionDescription& body,
+                                 const ghidra::vector<ghidra::FlowRange>& reached_ranges) {
         // Start at the declared entry even when an auxiliary tail-dispatch block sorts before it; exact ranges still
         // permit reachable cross-region flow while preventing the lower-address block from becoming a false entry.
-        ghidra::vector<ghidra::FlowRange> native_ranges;
-        native_ranges.reserve(body.body_ranges.size());
-        for (const auto& range : body.body_ranges)
-            native_ranges.push_back(ghidra::FlowRange{ghidra::Address(code_space, range.start),
-                                                       ghidra::Address(code_space, range.end_exclusive)});
-        body_data.followFlow(ghidra::Address(code_space, body.entry), native_ranges.back().end_exclusive, native_ranges);
+        const auto native_ranges = owner_flow_ranges(body);
+        body_data.followFlow(ghidra::Address(code_space, body.entry), native_ranges.back().end_exclusive,
+                             native_ranges, reached_ranges);
     };
 
     {
@@ -5704,9 +5797,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 if (body.entry == function.entry) {
                     continue;
                 }
-                follow_body(*native_functions.at(body.entry)->getFunction(), body);
+                follow_body(*native_functions.at(body.entry)->getFunction(), body,
+                            reached_ranges_by_entry.at(body.entry));
             }
-            follow_body(*data, function);
+            follow_body(*data, function, reached_ranges_by_entry.at(function.entry));
             // Keep native jump-table destinations structured so analyzer callers can repair omitted case blocks
             // without parsing rendered C or guessing targets from instruction shapes.
             for (ghidra::int4 table_index = 0; table_index < data->numJumpTables(); ++table_index) {
@@ -5862,7 +5956,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         // the normal decompiler action can still produce C output without
         // contaminating the already-captured signature snapshot.
         data->clear();
-        follow_body(*data, function);
+        follow_body(*data, function, reached_ranges_by_entry.at(function.entry));
     }
     if (action != nullptr) {
     native_stage = "native_action_pipeline";

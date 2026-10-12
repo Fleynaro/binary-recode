@@ -158,7 +158,7 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     EXPECT_EQ(projection.references_from(call_source).size(), 2U);
 }
 
-/// Verifies a durable function snapshot keeps hot/cold ranges separate through projection replay.
+/// Verifies a function's durable identity remains queryable while its hot/cold ranges survive projection replay.
 TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcrossReplay) {
     const auto project = core::ProjectId{"discontiguous-function-project"};
     const auto ram = core::AddressSpaceId{"ram"};
@@ -166,6 +166,7 @@ TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcross
     core::FunctionSnapshot function;
     function.key = core::FunctionKey{core::EntityId{"discontiguous-function"}, entry};
     function.name = "qsort";
+    function.namespace_name = "std::internal";
     function.body.add(core::AddressRange{entry, core::Address{ram, 0x244bU}});
     function.body.add(core::AddressRange{core::Address{ram, 0x2450U}, core::Address{ram, 0x2597U}});
 
@@ -182,13 +183,20 @@ TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcross
     const std::vector<core::events::EventEnvelope> history{event};
     recode::runtime::projections::SoftwareModelProjection projection{project};
     ASSERT_TRUE(projection.apply(history.front()));
+    const core::contracts::IProjectQuery& query = projection;
+    const auto identity = query.legacy_function_at(entry);
+    ASSERT_TRUE(identity.has_value());
+    EXPECT_EQ(identity->key.entry, entry);
+    EXPECT_EQ(identity->name, "qsort");
     const auto projected = projection.function_at(entry);
     ASSERT_TRUE(projected.has_value());
+    EXPECT_EQ(projected->namespace_name, "std::internal");
     EXPECT_EQ(projected->body.ranges(), function.body.ranges());
     EXPECT_FALSE(projected->body.contains(core::Address{ram, 0x244cU}));
     ASSERT_TRUE(projection.rebuild(history));
     const auto replayed = projection.function_at(entry);
     ASSERT_TRUE(replayed.has_value());
+    EXPECT_EQ(replayed->namespace_name, "std::internal");
     EXPECT_EQ(replayed->body.ranges(), function.body.ranges());
     EXPECT_FALSE(replayed->body.contains(core::Address{ram, 0x244cU}));
 }

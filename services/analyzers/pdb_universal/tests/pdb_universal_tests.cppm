@@ -1,5 +1,5 @@
-// Module purpose: Validates the native PDB Universal reader and names-only application contract against a repository
-// fixture, including malformed-input handling and the function/global records used by the analyzer.
+// Module purpose: Validates the native PDB Universal reader and type/symbol application contract against compact and
+// production integration fixtures, including aggregate fields, aliases, function prototypes, and malformed inputs.
 module;
 
 #include <gtest/gtest.h>
@@ -20,6 +20,23 @@ namespace {
     return std::filesystem::path(ANALYZER_FIXTURE_DIR) / "pdb_universal" / "tests" / "data" / "test_pdb_universal.pdb";
 }
 
+/// Resolves a parsed CodeView procedure's section offset to the preferred-image virtual address.
+/// @param image Loaded PE image whose section table defines the PDB procedure coordinates.
+/// @param procedure Parsed CodeView procedure record whose one-based section and offset are validated.
+/// @return Preferred-image virtual address for the procedure entry.
+/// @throws std::runtime_error when the PDB procedure references an invalid section or unmapped RVA.
+[[nodiscard]] std::uint64_t procedure_va(const pe::LoadedPeImage& image,
+                                         const recode::pdb::universal::PdbSymbol& procedure) {
+    if (procedure.section == 0U || procedure.section > image.sections().size())
+        throw std::runtime_error("Fixture PDB procedure section is invalid");
+    const auto& section = image.sections()[procedure.section - 1U];
+    const auto rva = static_cast<std::uint64_t>(section.virtual_address) + procedure.offset;
+    const auto address = image.rva_to_va(static_cast<pe::Rva>(rva));
+    if (!address)
+        throw std::runtime_error("Fixture PDB procedure address is not mapped by its PE image");
+    return *address;
+}
+
 } // namespace
 
 /// Verifies identity, named records, procedure symbols, and global data symbols from the real fixture.
@@ -38,6 +55,14 @@ TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     EXPECT_EQ(record->fields[0].first, "identifier");
     EXPECT_EQ(record->fields[1].first, "quantity");
     EXPECT_EQ(record->fields[2].first, "label");
+    const auto graph_record = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == record->index && !type.forward_reference;
+    });
+    ASSERT_NE(graph_record, parsed->type_records.end());
+    EXPECT_EQ(graph_record->kind, "struct");
+    ASSERT_EQ(graph_record->fields.size(), 3U);
+    EXPECT_EQ(graph_record->fields[0].name, "identifier");
+    EXPECT_EQ(graph_record->fields[0].offset, 0U);
     const auto function = std::find_if(parsed->symbols.begin(), parsed->symbols.end(),
                                        [](const auto& symbol) { return symbol.name == "pdb_universal_compute"; });
     ASSERT_NE(function, parsed->symbols.end());
@@ -53,6 +78,44 @@ TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     EXPECT_EQ(global->kind, "data");
     EXPECT_EQ(global->section, 3U);
     EXPECT_EQ(global->offset, 0U);
+}
+
+/// Verifies the production integration PDB retains namespaced structure members, typedefs, and function prototypes.
+TEST(PdbUniversal, ParsesIntegrationFixtureTypesAndNamespaces) {
+    const auto parsed = recode::pdb::universal::PdbReader::parse(
+        std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+
+    const auto ped = std::ranges::find_if(parsed->type_records, [](const auto& type) {
+        return type.name == "Ped" && type.namespace_name == "engine" && type.kind == "struct" &&
+               !type.forward_reference;
+    });
+    ASSERT_NE(ped, parsed->type_records.end()) << "the complete engine::Ped TPI record is needed for member recovery";
+    const auto health = std::ranges::find_if(ped->fields, [](const auto& field) { return field.name == "health"; });
+    ASSERT_NE(health, ped->fields.end());
+    EXPECT_EQ(health->offset, 24U);
+    EXPECT_FALSE(health->base_class);
+
+    const auto function = std::ranges::find(parsed->symbols, std::string{"snapshot_damage"},
+                                            &recode::pdb::universal::PdbSymbol::name);
+    ASSERT_NE(function, parsed->symbols.end());
+    const auto prototype = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == function->type_index;
+    });
+    ASSERT_NE(prototype, parsed->type_records.end());
+    EXPECT_EQ(prototype->kind, "procedure");
+    ASSERT_EQ(prototype->parameter_type_indices.size(), 2U);
+    const auto parameter_pointer = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == prototype->parameter_type_indices.front();
+    });
+    ASSERT_NE(parameter_pointer, parsed->type_records.end());
+    EXPECT_EQ(parameter_pointer->kind, "pointer");
+    const auto parameter_target = std::ranges::find_if(parsed->type_records, [&](const auto& type) {
+        return type.type_index == parameter_pointer->element_type_index;
+    });
+    ASSERT_NE(parameter_target, parsed->type_records.end());
+    EXPECT_EQ(parameter_target->name, "Ped");
+    EXPECT_EQ(parameter_target->namespace_name, "engine");
 }
 
 /// Builds one validated debug-directory fixture so the public identity checker receives the same value shape as PE parsing.
@@ -209,10 +272,10 @@ TEST(PdbUniversal, ParsesImportedCrtWrapperProcedureAbi) {
         std::size_t parameter_count;
     };
     constexpr std::array<ExpectedWrapperSignature, 3> wrappers{{
-        {"__acrt_FlsGetValue", "void *", {"unsigned __int64", {}, {}}, 1U},
-        {"__acrt_FlsSetValue", "int", {"unsigned __int64", "void *", {}}, 2U},
+        {"__acrt_FlsGetValue", "void *", {"unsigned long", {}, {}}, 1U},
+        {"__acrt_FlsSetValue", "int", {"unsigned long", "void *", {}}, 2U},
         {"__acrt_InitializeCriticalSectionEx", "int",
-         {"_RTL_CRITICAL_SECTION *", "unsigned __int64", "unsigned __int64"}, 3U},
+         {"_RTL_CRITICAL_SECTION *", "unsigned long", "unsigned long"}, 3U},
     }};
     for (const auto& expected : wrappers) {
         const auto symbol = std::ranges::find_if(parsed->symbols, [&](const auto& candidate) {
@@ -228,6 +291,54 @@ TEST(PdbUniversal, ParsesImportedCrtWrapperProcedureAbi) {
         EXPECT_EQ(signature->calling_convention, "__cdecl") << expected.name;
         EXPECT_FALSE(signature->variadic) << expected.name;
     }
+
+    /// Identifies the imported runtime signatures whose missing primitive pointers or function-pointer returns broke
+    /// project promotion and erased live wrapper arguments.
+    struct ExpectedRuntimeSignature {
+        /// PDB function symbol spelling, including its namespace when the CRT owns one.
+        std::string_view name;
+        /// Number of explicit TPI argument entries in the procedure record.
+        std::size_t parameter_count;
+        /// Whether the CodeView return is void rather than an observable result.
+        bool returns_void;
+    };
+    constexpr std::array<ExpectedRuntimeSignature, 8> runtime_signatures{{
+        {"_invalid_parameter", 5U, true},
+        {"__acrt_MultiByteToWideChar", 6U, false},
+        {"__acrt_WideCharToMultiByte", 8U, false},
+        {"__C_specific_handler_noexcept", 4U, false},
+        {"CatchIt<__FrameHandler3>", 12U, true},
+        {"__InternalCxxFrameHandler<__FrameHandler3>", 8U, false},
+        {"__InternalCxxFrameHandlerWrapper<__FrameHandler3>", 8U, false},
+        {"__crt_mbstring::__mbrtowc_utf8", 5U, false},
+    }};
+    for (const auto& expected : runtime_signatures) {
+        const auto symbol = std::ranges::find_if(parsed->symbols, [&](const auto& candidate) {
+            return candidate.function && candidate.name == expected.name;
+        });
+        ASSERT_NE(symbol, parsed->symbols.end()) << expected.name;
+        const auto signature = parsed->procedure_abi_signature(symbol->type_index);
+        ASSERT_TRUE(signature) << expected.name;
+        ASSERT_EQ(signature->parameter_types.size(), expected.parameter_count) << expected.name;
+        EXPECT_EQ(signature->return_type == "void", expected.returns_void) << expected.name << ": "
+                                                                               << signature->return_type;
+        EXPECT_EQ(signature->return_type.find("type_0x"), std::string::npos) << expected.name;
+        for (const auto& parameter_type : signature->parameter_types) {
+            EXPECT_EQ(parameter_type.find("type_0x"), std::string::npos) << expected.name << ": " << parameter_type;
+            EXPECT_NE(parameter_type, "unknown") << expected.name;
+        }
+    }
+
+    // The setter overload returns a function pointer; its declarator must remain observable instead of degrading to
+    // an unknown type or a void result in project reports.
+    const auto new_handler = std::ranges::find_if(parsed->symbols, [](const auto& candidate) {
+        return candidate.function && candidate.name == "_set_new_handler";
+    });
+    ASSERT_NE(new_handler, parsed->symbols.end());
+    const auto new_handler_signature = parsed->procedure_abi_signature(new_handler->type_index);
+    ASSERT_TRUE(new_handler_signature);
+    ASSERT_EQ(new_handler_signature->parameter_types.size(), 1U);
+    EXPECT_NE(new_handler_signature->return_type.find('*'), std::string::npos);
 }
 
 /// Verifies CodeView procedure flags retain explicit non-returning metadata for the six oracle-disputed runtime entries.
@@ -262,7 +373,102 @@ TEST(PdbUniversal, RejectsNonPdbInput) {
     EXPECT_NE(parsed.error().message.find("not a Microsoft PDB"), std::string::npos);
 }
 
-/// Verifies that PDB application imports names and ordinary procedure ABI facts without importing aggregate layouts.
+/// Verifies readable PDB labels replace decorated aliases, preserve C++ namespaces, and normalize invalid spaces.
+TEST(PdbUniversal, PromotesReadableProcedureNameOverMangledImportedLabel) {
+    constexpr std::uint64_t expected_entry = 0x140002C18ULL;
+    constexpr std::string_view decorated_name = "?construct_ptd_array@@YAXQEAU__acrt_ptd@@@Z";
+    const auto parsed =
+        recode::pdb::universal::PdbReader::parse(std::filesystem::path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH});
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    const auto image_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image) << image.error().message;
+
+    const auto procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "construct_ptd_array";
+    });
+    ASSERT_NE(procedure, parsed->symbols.end());
+    const auto entry = procedure_va(*image, *procedure);
+    ASSERT_EQ(entry, expected_entry);
+
+    const auto member_procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "demangle_fixture::Calculator::add";
+    });
+    const auto delete_procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "operator delete";
+    });
+    const auto destructor_procedure = std::ranges::find_if(parsed->symbols, [](const auto& symbol) {
+        return symbol.function && symbol.name == "std::bad_exception::`scalar deleting destructor'";
+    });
+    ASSERT_NE(member_procedure, parsed->symbols.end());
+    ASSERT_NE(delete_procedure, parsed->symbols.end());
+    ASSERT_NE(destructor_procedure, parsed->symbols.end());
+    const auto member_entry = procedure_va(*image, *member_procedure);
+    const auto delete_entry = procedure_va(*image, *delete_procedure);
+    const auto destructor_entry = procedure_va(*image, *destructor_procedure);
+    ASSERT_EQ(member_entry, 0x140001070ULL);
+    ASSERT_EQ(delete_entry, 0x1400090ACULL);
+    ASSERT_EQ(destructor_entry, 0x140008204ULL);
+
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().pdb_universal = true;
+    context.options().pdb_path = ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH;
+    context.options().pdb_function_rvas = {entry - 0x140000000ULL, member_entry - 0x140000000ULL,
+                                           delete_entry - 0x140000000ULL, destructor_entry - 0x140000000ULL};
+    ASSERT_TRUE(context.disassemble_flow(entry));
+    ASSERT_TRUE(context.create_function(entry, std::string{decorated_name}));
+    ASSERT_TRUE(context.set_function_name(entry, std::string{decorated_name},
+                                          recode::analyzer::SymbolSource::imported));
+    ASSERT_TRUE(context.add_symbol(recode::analyzer::SymbolRecord{entry, std::string{decorated_name},
+                                                                  std::string{decorated_name}, {}, "function", false,
+                                                                  true, recode::analyzer::SymbolSource::imported}));
+
+    recode::analyzer::PdbUniversalAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "construct_ptd_array");
+    EXPECT_TRUE(function->namespace_name.empty());
+    EXPECT_EQ(function->name_source, recode::analyzer::SymbolSource::imported);
+    const auto readable_symbol = std::ranges::find_if(context.symbols(), [entry](const auto& symbol) {
+        return symbol.address == entry && symbol.demangled_name == "construct_ptd_array" && symbol.primary &&
+               symbol.source == recode::analyzer::SymbolSource::imported;
+    });
+    ASSERT_NE(readable_symbol, context.symbols().end());
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [entry, decorated_name](const auto& symbol) {
+        return symbol.address == entry && symbol.mangled_name == decorated_name && !symbol.primary;
+    }));
+
+    const auto* member = context.function_at(member_entry);
+    ASSERT_NE(member, nullptr);
+    EXPECT_EQ(member->name, "add");
+    EXPECT_EQ(member->namespace_name, "demangle_fixture::Calculator");
+    const auto member_record = std::ranges::find_if(context.pdb_symbols(), [member_entry](const auto& symbol) {
+        return symbol.address == member_entry && symbol.function;
+    });
+    ASSERT_NE(member_record, context.pdb_symbols().end());
+    EXPECT_EQ(member_record->name, "demangle_fixture::Calculator::add");
+    EXPECT_EQ(member_record->namespace_name, "demangle_fixture::Calculator");
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [member_entry](const auto& symbol) {
+        return symbol.address == member_entry && symbol.demangled_name == "add" &&
+               symbol.namespace_name == "demangle_fixture::Calculator" && symbol.primary;
+    }));
+
+    const auto* deleting_operator = context.function_at(delete_entry);
+    ASSERT_NE(deleting_operator, nullptr);
+    EXPECT_EQ(deleting_operator->name, "operator_delete");
+    EXPECT_TRUE(deleting_operator->namespace_name.empty());
+
+    const auto* scalar_destructor = context.function_at(destructor_entry);
+    ASSERT_NE(scalar_destructor, nullptr);
+    EXPECT_EQ(scalar_destructor->name, "`scalar_deleting_destructor'");
+    EXPECT_EQ(scalar_destructor->namespace_name, "std::bad_exception");
+}
+
+/// Verifies PDB application imports TPI type graph nodes, names, and ordinary procedure ABI facts together.
 TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     auto context = recode::analyzer::tests::load_fixture("pdb_universal");
     context.options().pdb_universal = true;
@@ -276,6 +482,7 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_EQ(function->name, "pdb_universal_compute");
     ASSERT_TRUE(function->signature_committed);
     EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::imported);
+    ASSERT_TRUE(function->pdb_signature_type_index);
     EXPECT_EQ(function->calling_convention, "__cdecl");
     EXPECT_EQ(function->return_type, "__int64");
     ASSERT_EQ(function->parameters.size(), 2U);
@@ -283,12 +490,16 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_EQ(function->parameters[0].type, "PdbUniversalRecord *");
     EXPECT_EQ(function->parameters[1].name, "param_2");
     EXPECT_EQ(function->parameters[1].type, "PdbUniversalMode");
-    EXPECT_TRUE(context.pdb_types().empty());
+    EXPECT_FALSE(context.pdb_types().empty());
+    EXPECT_TRUE(std::ranges::any_of(context.pdb_types(), [](const auto& type) {
+        return type.name == "PdbUniversalRecord" && type.kind == "struct" && type.fields.size() == 3U;
+    }));
     const auto global = std::ranges::find_if(context.pdb_symbols(),
                                              [](const auto& symbol) { return symbol.name == "pdb_universal_global"; });
     ASSERT_NE(global, context.pdb_symbols().end());
     EXPECT_FALSE(global->function);
     EXPECT_EQ(global->address, 0x140003000ULL);
+    EXPECT_NE(global->type_index, 0U);
     ASSERT_FALSE(context.bookmarks().empty());
     EXPECT_NE(context.bookmarks().back().comment.find("PDB Loaded: 4d1a0d5b"), std::string::npos);
 }

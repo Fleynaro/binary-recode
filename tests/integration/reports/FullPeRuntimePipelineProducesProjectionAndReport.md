@@ -1061,7 +1061,7 @@ void abort_path_one(void)
 
   if (engine_selector == -1) {
     engine_abort();
-    pcVar1 = (code *)userop_16(3);
+    pcVar1 = (code *)swi(3);
     (*pcVar1)();
     return;
   }

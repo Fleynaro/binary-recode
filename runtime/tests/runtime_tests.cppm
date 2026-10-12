@@ -2857,6 +2857,19 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     const auto event = make_projection_test_envelope(draft, 1U, "symbol-import-v2");
     auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
     ASSERT_TRUE(projection->apply(event));
+    core::Symbol typed_global;
+    typed_global.id = core::EntityId{"pdb-global-array"};
+    typed_global.address = core::Address{core::AddressSpaceId{"ram"}, 0x14001A000U};
+    typed_global.name = "function_pointers";
+    typed_global.kind = core::SymbolKind::data;
+    typed_global.primary = true;
+    typed_global.source = core::SymbolSource::pdb;
+    typed_global.source_priority = 3;
+    typed_global.data_type = core::DataTypeId{"type.pdb.node.5910"};
+    const auto typed_global_draft = core::events::symbol_state_changed(
+        project_id, typed_global, core::CorrelationId{"symbol-event-replay-correlation"});
+    const auto typed_global_event = make_projection_test_envelope(typed_global_draft, 2U, "symbol-pdb-array-v3");
+    ASSERT_TRUE(projection->apply(typed_global_event));
     const auto projected_symbols = projection->symbols();
     const auto projected = std::ranges::find_if(projected_symbols, [](const core::Symbol& symbol) {
         return symbol.id == core::EntityId{"import-17"};
@@ -2871,10 +2884,15 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     EXPECT_EQ(projected->source, imported.source);
     EXPECT_EQ(projected->source_priority, imported.source_priority);
     EXPECT_EQ(projected->supersedes_symbol_id, imported.supersedes_symbol_id);
+    const auto projected_global = std::ranges::find_if(projected_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"pdb-global-array"};
+    });
+    ASSERT_NE(projected_global, projected_symbols.end());
+    EXPECT_EQ(projected_global->data_type, typed_global.data_type);
 
     // Rebuilding from the durable envelope is the path used after project reopen, so it must keep the same contract.
     auto replayed = std::make_shared<projections::SoftwareModelProjection>(project_id);
-    const std::array replay_events{event};
+    const std::array replay_events{event, typed_global_event};
     ASSERT_TRUE(replayed->rebuild(replay_events));
     const auto replayed_symbols = replayed->symbols();
     const auto replayed_import = std::ranges::find_if(replayed_symbols, [](const core::Symbol& symbol) {
@@ -2886,6 +2904,11 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     EXPECT_EQ(replayed_import->address, imported.address);
     EXPECT_EQ(replayed_import->external_identity, imported.external_identity);
     EXPECT_EQ(replayed_import->supersedes_symbol_id, imported.supersedes_symbol_id);
+    const auto replayed_global = std::ranges::find_if(replayed_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"pdb-global-array"};
+    });
+    ASSERT_NE(replayed_global, replayed_symbols.end());
+    EXPECT_EQ(replayed_global->data_type, typed_global.data_type);
 
     // Existing project logs use v1 payloads without classification; the stable PE import ID recovers its known role.
     core::events::EventDraft legacy_draft = draft;

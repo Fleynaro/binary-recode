@@ -433,6 +433,12 @@ private:
             const auto& token = tokens[index];
             if (token.kind != TokenKind::identifier || token.text == function.function_name)
                 continue;
+            // Qualified type names and member names are already bound by their C++ declaration and must not be
+            // mistaken for same-spelled global function/data symbols from the binary's address map.
+            if (index > definition->open_brace + 1U &&
+                (tokens[index - 1U].text == "::" || tokens[index - 1U].text == "." ||
+                 tokens[index - 1U].text == "->"))
+                continue;
             if (const auto absolute = function_address(function, token.text)) {
                 if (*absolute < function.preferred_image_base)
                     throw RpcError{-32001, "Function reference " + token.text +

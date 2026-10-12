@@ -296,7 +296,12 @@ public:
         };
         for (const auto& function : context_.functions) {
             const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-            if ((filter == "all" || filter == "functions") && query_matches(name))
+            const auto qualified_name = function.namespace_name.empty()
+                                            ? name
+                                            : function.namespace_name + "::" + name;
+            // Keep the returned basename canonical while allowing source-level searches to include its PDB namespace.
+            if ((filter == "all" || filter == "functions") &&
+                (query_matches(name) || query_matches(qualified_name)))
                 add_result(object(
                     {{"id", function.key.entity.value()},
                      {"kind", "functions"},

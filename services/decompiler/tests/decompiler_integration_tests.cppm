@@ -3851,8 +3851,7 @@ TEST(DecompilerExamples, Example8FloatingPointRoundEndToEnd) {
                                        "Example 8: the floating-point rounding helper and global constant access.",
                                        "addrsize=2, opsize=1, rexprefix=0, longMode=1", entry, function_bytes, metadata,
                                        result);
-        // MOVMSKPS is exposed by the minimal architecture as an unknown
-        // user-op, so the safe fallback name userop_162 is retained here.
+        // Keep the SLEIGH operation name in generated code so this unsupported vector instruction remains explicit.
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {

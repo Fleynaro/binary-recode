@@ -281,12 +281,6 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     const auto unique_end = std::unique(entries.begin(), entries.end());
     duplicate_candidates = static_cast<std::size_t>(entries.end() - unique_end);
     entries.erase(unique_end, entries.end());
-    std::vector<Address> indirect_branch_addresses;
-    for (const auto& [address, record] : context.instructions()) {
-        if (record.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch) {
-            indirect_branch_addresses.push_back(address);
-        }
-    }
     telemetry::Span decompile_span{"analyzer.decompiler_switch_analysis.decompile", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "analyzer"};
     decompile_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
@@ -298,88 +292,80 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         const auto* function = context.function_at(entry);
         if (!function)
             continue;
-        const auto body_end = end_of(*function);
-        // Only analyze a listed branch owned by this body; unrelated entry points in an enclosing address span are
-        // not evidence that the candidate itself contains a switch.
-        const auto branch_start = std::lower_bound(indirect_branch_addresses.begin(), indirect_branch_addresses.end(),
-                                                   entry);
-        const auto branch = std::find_if(branch_start, indirect_branch_addresses.end(), [&](Address candidate) {
-            return body_end && candidate < *body_end &&
-                   (function->body.empty() || function->body.contains(candidate));
-        });
-        if (branch == indirect_branch_addresses.end()) {
-            ++no_indirect_branch_evidence_exclusions;
-            continue;
-        }
-        try {
-            ++decompile_attempts;
-            const auto result = decompile(context, *function, *branch);
-            if (!result) {
-                ++decompile_unavailable;
-                continue;
+        // Analyze every listed indirect branch in the exact body. A prior table can repair the body and mark the
+        // function recovered, but that completion flag must not hide later dispatch tables in the same function.
+        std::set<Address> processed_branches;
+        bool recovered_function = false;
+        bool candidate_failed = false;
+        while (true) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
             }
-            // A table can be structurally recovered even when incomplete provider-body evidence prevents the C
-            // printer from turning its indirect branch into a switch statement.
-            if (result->c_source.find("switch") == std::string::npos && result->recovered_jump_tables.empty()) {
-                ++no_switch_results;
-                continue;
-            }
-            for (const auto& instruction : result->raw_instructions) {
-                if (instruction.address == 0U)
+            function = context.function_at(entry);
+            if (!function)
+                break;
+            const auto next_branch = std::ranges::find_if(context.instructions(), [&](const auto& instruction) {
+                return instruction.second.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch &&
+                       function->body.contains(instruction.first) && !processed_branches.contains(instruction.first);
+            });
+            if (next_branch == context.instructions().end())
+                break;
+            const Address branch = next_branch->first;
+            processed_branches.insert(branch);
+            ++indirect_branches;
+            try {
+                ++decompile_attempts;
+                const auto result = decompile(context, *function, branch);
+                if (!result) {
+                    ++decompile_unavailable;
                     continue;
-                const auto decoded = context.instructions().find(instruction.address);
-                if (decoded == context.instructions().end() ||
-                    decoded->second.instruction.flow.kind != sleigh_runtime::FlowKind::indirect_branch)
+                }
+                // Printed switch labels belong to the whole function and can describe another dispatch. Only a
+                // structured table tied to this exact BRANCHIND is evidence for recovering this branch's cases.
+                const auto recovered_table = std::ranges::find_if(
+                    result->recovered_jump_tables,
+                    [branch](const auto& table) { return table.branch_address == branch; });
+                if (recovered_table == result->recovered_jump_tables.end()) {
+                    ++no_switch_results;
                     continue;
-                ++indirect_branches;
-                const auto expected_case_count = [&] {
-                    std::size_t count = 0;
-                    for (std::size_t position = result->c_source.find("case "); position != std::string::npos;
-                         position = result->c_source.find("case ", position + 5U))
-                        ++count;
-                    if (count == 0U) {
-                        const std::regex dense_range(R"([<]\s*([0-9]+))");
-                        std::smatch match;
-                        const std::string source(result->c_source);
-                        if (std::regex_search(source, match, dense_range)) {
-                            std::size_t value = 0;
-                            const auto text = match[1].str();
-                            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, 10);
-                            if (parsed.ec == std::errc{})
-                                count = value;
-                        }
-                    }
-                    return count;
-                }();
-                const auto targets =
-                    switch_targets(context, *function, *result, instruction.address, expected_case_count);
+                }
+                const auto targets = switch_targets(context, *function, *result, branch, 0U);
                 for (const Address target : targets) {
                     ++resolved_switch_targets;
-                    // The decompiler's temporary flow view may know case bytes that the listing has not decoded yet.
+                    // The native flow view may know case bytes that the listing has not decoded yet; disassemble
+                    // each validated destination before its computed reference expands the owning function.
                     switch_instructions_decoded += context.disassemble_flow(target);
                     references_added += context.add_reference(
-                                            Reference{instruction.address, target, ReferenceKind::computed_jump,
-                                                      std::nullopt, std::nullopt, FlowOverride::none, true,
-                                                      std::nullopt, std::nullopt, std::nullopt})
+                                            Reference{branch, target, ReferenceKind::computed_jump, std::nullopt,
+                                                      std::nullopt, FlowOverride::none, true, std::nullopt, std::nullopt,
+                                                      std::nullopt})
                                             ? 1U
                                             : 0U;
                 }
                 if (!targets.empty()) {
-                    static_cast<void>(
-                        context.add_symbol(SymbolRecord{instruction.address, {}, "switchD", {}, "label", false, true}));
-                    // The switch references are body evidence; rebuild now so exact provider ranges include case
-                    // blocks before the decompiler consumes this function again.
+                    static_cast<void>(context.add_symbol(
+                        SymbolRecord{branch, {}, "switchD", {}, "label", false, true}));
+                    // Rebuild after each table so later branch probes use the newly authoritative body fragments.
                     bodies_repaired += context.rebuild_function_body(entry) ? 1U : 0U;
-                    recovered_functions += context.set_switch_recovered(entry) ? 1U : 0U;
+                    recovered_function = true;
                 }
-                break;
+            } catch (...) {
+                // One unsupported table must not prevent independent dispatches in the same function from running.
+                candidate_failed = true;
             }
-        } catch (...) {
-            // Native decompilation is intentionally best-effort. Unsupported
-            // bodies are skipped without aborting later switch candidates.
-            ++failed_candidates;
-            continue;
         }
+        if (candidate_failed)
+            ++failed_candidates;
+        // Preserve the one-time-analysis contract only when every known branch completed without cancellation or
+        // exception; otherwise a later event must be able to retry the remaining dispatches.
+        if (recovered_function && !candidate_failed && !cancelled)
+            recovered_functions += context.set_switch_recovered(entry) ? 1U : 0U;
+        if (processed_branches.empty()) {
+            ++no_indirect_branch_evidence_exclusions;
+        }
+        if (cancelled)
+            break;
     }
     decompile_span.attribute("recode.analyzer.decompile_attempt_count", static_cast<std::int64_t>(decompile_attempts));
     decompile_span.attribute("recode.analyzer.decompile_unavailable_count",

@@ -10,7 +10,7 @@ import recode.core.symbol;
 export namespace recode::core::events {
 
 /// Current durable schema for SymbolStateChanged payloads.
-inline constexpr std::uint32_t symbol_event_schema_version{2};
+inline constexpr std::uint32_t symbol_event_schema_version{3};
 
 /// Converts a symbol kind to its stable descriptive event token.
 /// @param kind Semantic category assigned to the symbol by its producer.
@@ -118,6 +118,7 @@ inline constexpr std::uint32_t symbol_event_schema_version{2};
                                      {"primary", symbol.primary ? "1" : "0"},
                                      {"source", std::string{symbol_source_key(symbol.source)}},
                                      {"priority", std::to_string(symbol.source_priority)},
+                                     {"data_type", symbol.data_type ? symbol.data_type->value() : ""},
                                      {"supersedes", symbol.supersedes_symbol_id
                                                           ? symbol.supersedes_symbol_id->value()
                                                           : ""}})};
