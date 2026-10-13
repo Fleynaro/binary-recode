@@ -2701,6 +2701,32 @@ TEST(GlobalDfgBoundaryIntegration, OneCallsiteRetainsTwoGuardedInputAlternatives
     ASSERT_NE(alternative_count, query_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(alternative_count->value));
     EXPECT_EQ(std::get<std::int64_t>(alternative_count->value), 2);
+
+    // Preserve the two branch definitions and their shared call join as a reviewable local/interprocedural report.
+    const auto first_source = sources_by_constant.at(0x111100U);
+    const std::vector<report::GlobalDfgCallInputReportObservation> call_input_observations{
+        {"guarded_shared_callsite -> guarded_shared_callee", "guarded_shared_callee",
+         GlobalDfgLocation{rcx, false, {}}, *incoming, std::nullopt}};
+    report::verify_function_report(
+        service, "OneCallsiteRetainsTwoGuardedInputAlternatives",
+        "Two mutually exclusive RCX definitions reach one callsite. The call-input result preserves both values and "
+        "the disjunction of their path guards, while forward slices keep each source separate.",
+        {{caller_input, *caller_graph,
+          {{"register:0x8:8", "RCX_input"}, {"register:0x80:1", "alternate_condition"}},
+          R"c(uint64_t guarded_shared_callsite(bool alternate) {
+    const uint64_t input = alternate ? 0x222200 : 0x111100;
+    return guarded_shared_callee(input);
+})c"},
+         {callee_input, *callee_graph,
+          {{"register:0x0:8", "RAX_return"}, {"register:0x8:8", "RCX_input"}},
+          R"c(uint64_t guarded_shared_callee(uint64_t input) {
+    return input;
+})c"}},
+        {"resolve_call_input returns both guarded RCX sources at the single callsite.",
+         "The joined call guard contains both exact branch predicates, and traversal from either definition excludes "
+         "the sibling definition."},
+        false, {}, call_input_observations,
+        {GlobalDfgSliceOrigin{caller_input.function.key, first_source.id, false, (*caller_graph)->graph_version}});
 }
 
 /// Verifies call-output resolution composes an EAX zero-extension rule and widens an unsupported partial result.
@@ -2813,6 +2839,39 @@ TEST(GlobalDfgBoundaryIntegration, PartialEaxCallOutputNeedsExplicitWriteRule) {
         return alternative.value.function == std::optional<FunctionKey>{caller.function.key} &&
                alternative.value.value_id == stale_seed_operation->output;
     })) << "The caller's stale 64-bit seed is not a valid exact post-call value.";
+
+    // Show the explicit EAX-to-RAX rule beside the unsupported partial write and the stale caller seed.
+    report::verify_function_report(
+        service, "PartialEaxCallOutputNeedsExplicitWriteRule",
+        "A modeled x64 zero-extension rule composes a four-byte EAX write into a complete RAX call result. The "
+        "otherwise identical callee without that rule retains an unknown upper-half alternative and cannot reuse "
+        "the caller's stale RAX value.",
+        {{zero_extend_callee, *zero_graph,
+          {{"register:0x0:4", "EAX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t eax_zero_extend_callee(void) {
+    const uint32_t low_result = 0xa1b2c3d4;
+    return (uint64_t)low_result;
+})c"},
+         {unspecified_callee, *unspecified_graph,
+          {{"register:0x0:4", "EAX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t eax_unspecified_callee(void) {
+    const uint32_t low_result = 0xa1b2c3d4;
+    return observe_full_RAX_after_partial_write(low_result);
+})c"},
+         {caller, *caller_graph,
+          {{"register:0x0:4", "EAX"}, {"register:0x0:8", "RAX"}},
+          R"c(void partial_eax_call_output(void) {
+    RAX = 0x1122334455667788;
+    eax_zero_extend_callee();
+    RAX = 0x1122334455667788;
+    eax_unspecified_callee();
+})c"}},
+        {"The explicit callee profile maps EAX writes to a zero-extended full RAX value.",
+         "Without an EAX write rule, the upper RAX bytes remain unknown and the caller's pre-call seed is not "
+         "reported as an exact result."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{zero_extend_callee.function.key, composition->id, false,
+                              (*zero_graph)->graph_version}});
 }
 
 /// Verifies pointer-chase resolution stops at the configured dereference limit and succeeds when the budget grows.
@@ -2891,6 +2950,25 @@ TEST(GlobalDfgBoundaryIntegration, PointerChaseReportsDereferenceBudgetExhaustio
                });
     });
     ASSERT_NE(budget_span, spans.spans().end());
+
+    // Report both query policies together so the bounded unknown frontier can be compared with the resolved LOAD chain.
+    report::verify_function_report(
+        service, "PointerChaseReportsDereferenceBudgetExhaustion",
+        "A nested pointer read is queried with a zero-dereference budget and again with a sufficient budget. The "
+        "first query preserves an explicit incomplete frontier; the second reaches the stored field constant through "
+        "both pointer LOADs.",
+        {{input, *graph, {{"register:0x8:8", "object_pointer"}},
+          R"c(uint32_t pointer_chase_budget(void) {
+    struct Root *object = (struct Root *)0x4000;
+    struct Child *child = object->field_0x20;
+    return child->field_0x8;
+})c"}},
+        {"With maximum_pointer_dereference_depth = 0, resolution reports pointer_dereference_depth_budget and an "
+         "Unknown alternative.",
+         "With maximum_pointer_dereference_depth = 4, the same memory-content query resolves to constant 0x66 and "
+         "retains the pointer-producing LOAD in provenance."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{input.function.key, *first_load->output, false, (*graph)->graph_version}});
 }
 
 /// Verifies an explicit fifth stack argument is loaded in B, stored into B's outgoing area, and consumed in C.
@@ -3038,6 +3116,40 @@ TEST(GlobalDfgBoundaryIntegration, FifthStackPointerTransitsAcrossThreeFunctions
     EXPECT_TRUE(std::ranges::any_of(backwards.nodes, [&](const auto& node) {
         return node.function == function_a.function.key;
     })) << "The full transit path must reach A's original fifth-argument STORE.";
+
+    ASSERT_TRUE(b_loaded_pointer->defining_operation);
+    ASSERT_TRUE(c_loaded_pointer->defining_operation);
+    const GlobalDfgNodeRef b_fifth_load{function_b.function.key, (*graph_b)->graph_version,
+                                        *b_loaded_pointer->defining_operation, true};
+    const GlobalDfgNodeRef c_fifth_load{function_c.function.key, (*graph_c)->graph_version,
+                                        *c_loaded_pointer->defining_operation, true};
+    const GlobalDfgLocation fifth_stack_slot{storage("stack", 0x28U, 8U), false, {}};
+    const std::vector<report::GlobalDfgCallInputReportObservation> stack_input_observations{
+        {"stack_transit_A -> stack_transit_B", "stack_transit_B", fifth_stack_slot, *a_to_b, b_fifth_load},
+        {"stack_transit_B -> stack_transit_C", "stack_transit_C", fifth_stack_slot, *b_to_c, c_fifth_load}};
+    // Include the complete A/B/C path so the report exposes both stack loads, the intermediate STORE, and field read.
+    report::verify_function_report(
+        service, "FifthStackPointerTransitsAcrossThreeFunctions",
+        "A fifth pointer argument is stored in A's outgoing stack area, loaded and re-stored by B, then loaded by C "
+        "before C reads a field at offset 0x30. Each edge uses explicit return-address and stack-pointer facts.",
+        {{function_a, *graph_a, {{"register:0x18:8", "RSP"}},
+          R"c(void stack_transit_A(uint64_t a, uint64_t b, uint64_t c, uint64_t d, Payload *p) {
+    stack_transit_B(a, b, c, d, p);
+})c"},
+         {function_b, *graph_b, {{"register:0x18:8", "RSP"}},
+          R"c(void stack_transit_B(uint64_t a, uint64_t b, uint64_t c, uint64_t d, Payload *p) {
+    stack_transit_C(a, b, c, d, p);
+})c"},
+         {function_c, *graph_c, {{"register:0x18:8", "RSP"}, {"register:0x0:4", "EAX"}},
+          R"c(uint32_t stack_transit_C(uint64_t a, uint64_t b, uint64_t c, uint64_t d, Payload *p) {
+    return p->field_0x30;
+})c"}},
+        {"A's caller STORE resolves as stack slot RSP+0x20 and reaches B's entry slot RSP+0x28.",
+         "B's entry LOAD is explicitly stored at B's outgoing RSP+0x20 and resolves to C's incoming RSP+0x28.",
+         "C reads a four-byte field at offset 0x30 through the pointer received as its fifth stack argument."},
+        false, {}, stack_input_observations,
+        {GlobalDfgSliceOrigin{function_c.function.key, c_loaded_pointer->id, false,
+                              (*graph_c)->graph_version}});
 }
 
 /// Verifies contextual field search keeps a known indirect caller when its target set still has a residual target.
@@ -3109,6 +3221,32 @@ TEST(GlobalDfgBoundaryIntegration, ContextSearchRetainsKnownAccessBesideResidual
                std::holds_alternative<std::string>(attribute.value) &&
                std::get<std::string>(attribute.value) == "context_residual_target";
     }));
+
+    const auto indirect_target_value = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.storage == indirect_target && value.kind == GlobalDfgValueKind::operation_output;
+    });
+    ASSERT_NE(indirect_target_value, (*caller_graph)->values.end());
+    // Keep the known field-access context visible alongside the residual-target uncertainty in the report.
+    report::verify_function_report(
+        service, "ContextSearchRetainsKnownAccessBesideResidualTarget",
+        "An indirect caller has one installed known target and an unresolved residual target. Context search retains "
+        "the known field access while returning an incomplete result and marking that context unresolved.",
+        {{target, *target_graph, {{"register:0x8:8", "object_pointer"}},
+          R"c(uint32_t residual_context_target(Object *object) {
+    return object->field_0x30;
+})c"},
+         {caller, *caller_graph, {{"register:0x8:8", "object_pointer"}},
+          R"c(void residual_context_caller(void) {
+    Object *object = (Object *)0x7000;
+    Function target = residual_context_target;
+    target(object);
+})c"}},
+        {"The known indirect target contributes one caller context for the target's field LOAD.",
+         "The unresolved residual target remains present, so both the overall context search and retained context "
+         "report context_residual_target as incomplete."},
+        false, {{"Known field access beside the residual target", *contexts}}, {},
+        {GlobalDfgSliceOrigin{caller.function.key, indirect_target_value->id, false,
+                              (*caller_graph)->graph_version}});
 }
 
 } // namespace recode::services::global_dfg::tests

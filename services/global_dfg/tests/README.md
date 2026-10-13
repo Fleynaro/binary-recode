@@ -41,6 +41,10 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   cycle and returned value in both directions with explicit bounded frontiers; the fastcall
   case includes both callee entry binding and returned call-effect flow; the diamond and
   loop cases assert that every selected PHI input reaches the backward graph.
+  The five `GlobalDfgBoundaryIntegration` cases also generate checked-in reports for guarded alternatives at one
+  callsite, explicit versus unspecified EAX/RAX effects, pointer-dereference budget exhaustion, fifth stack-pointer
+  transit across A/B/C, and a known access retained beside an unresolved indirect target. Each report includes the
+  participating local graphs and bounded DFG traversal diagrams.
 - [class_recovery_integration_tests.cppm](class_recovery_integration_tests.cppm) builds one large, independent Low P-code fixture for the class-recovery analyzer. Its source-model oracle covers two tagged hierarchies, two untagged structures, a shared nested pointee layout, caller-provided discriminator guards, a fifth stack pointer argument, parameter and return relays, bounded implicit recursion, and indexed field access. It verifies recovered offsets, widths, variant ownership, nested pointer relationships, array stride, traversal provenance, completion status, and analyzer telemetry. The test generates and compares both [InterproceduralClassRecoveryGlobalDfg.md](reports/InterproceduralClassRecoveryGlobalDfg.md), rendered by `verify_function_report`, and [InterproceduralClassRecovery.md](reports/InterproceduralClassRecovery.md), which compares every required source-model field against analyzer evidence.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
