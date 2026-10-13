@@ -17,7 +17,7 @@ This document describes current behavior as implemented. Optimization ideas are 
 
 5. **Constant propagation is a transient analysis service, not a durable decompiler input today.** It computes register/memory ConstantFact values over a function CFG. Reference-related analyzers consume those facts and may turn them into DATA references. The legacy adapter does not publish the fact set itself, and the project decompiler does not read ConstantFact rows from the database.
 
-6. **Switch analysis persists destinations indirectly, not a switch-table object.** It asks the native decompiler for a structured jump table tied to an exact indirect branch, decodes validated case destinations, adds computed_jump references, and repairs the temporary function body. On a complete promoted legacy run, analyzer-owned references and body/candidate evidence can be committed. There is no dedicated durable switch-table record or serialized switch_recovered bit in the adapter path. The later decompiler has its own native jump-table pipeline; the source does not show it loading a prior legacy switch table as a stored object.
+6. **Switch analysis persists destinations indirectly, not a switch-table object.** It asks the native decompiler for a structured jump table tied to an exact indirect branch, decodes validated case destinations, adds computed_jump references, and repairs the temporary function body. Only a complete legacy run with promotion enabled publishes the analyzer-owned references, grouped with other analyzer references in one producer-owned replacement event; promotion is off by default. The references project to SQLite `references_projection` and are queryable by source address, but the current project decompiler does not read these computed-jump rows as switch input. It has its own native jump-table pipeline. There is no dedicated durable switch-table record or serialized switch_recovered bit in the adapter path.
 
 ## 1. Components and meaning of “analyzer”
 
@@ -613,15 +613,31 @@ The adapter has no switch-table event or jump-table SQLite table. It also does n
 
 With complete legacy promotion enabled:
 
-- the analyzer-owned computed_jump references are eligible for the complete AnalyzerReferenceSetStateChanged publication;
+- the analyzer-owned computed_jump references are included in one complete `AnalyzerReferenceSetStateChanged` event together with the other analyzer-owned references from the whole legacy profile; they are not published as one event per switch or per analyzer;
 - newly decoded case instructions are serialized as ordinary ListingStateChanged events;
 - repaired function body ranges, instruction starts and basic blocks can be promoted through function state, or represented as candidate/hypothesis body evidence if the project’s body semantic authority is hypothesis-owned.
 
 With the default promote_legacy_analysis=false, the switch results in the temporary context do not become project rows. The analysis-run lifecycle still records the run.
 
+### Where a computed-jump reference lives
+
+The switch analyzer adds a legacy `Reference` to `AnalysisContext::references()` with the dispatch instruction as `source`, one validated case destination as `target`, kind `computed_jump`, and `analysis_source=true`. This is still temporary context state. `AnalysisContext::add_reference` deduplicates identical relations and emits a `reference_added` event when it adds one; that event can wake other legacy callbacks in the same run.
+
+The adapter publishes references only when both gates hold: `promote_legacy_analysis` is enabled, and the caller ran the complete profile rather than a selected subset. It filters the full context vector to `analysis_source` rows and places all those rows under the shared producer ID `legacy.data-scalar-reference-profile` and the primary-artifact scope. Consequently, the durable row is marked as analyzer-produced, but its provenance does not retain a per-analyzer label saying “Decompiler Switch Analysis.”
+
+The publication is one `AnalyzerReferenceSetStateChanged` event, not a separate `ReferenceAdded` event per relation. Its payload includes the scope, producer ID/version, input read-set fingerprint, row count, and each normalized reference’s identity, source/target, kind, and optional typed metadata. For a switch edge the important row facts are source branch, target case address, and kind `computed_jump`; legacy `analysis_source` becomes producer provenance, and the adapter sets `primary=false`. The event builder caps a set at 100,000 rows and 32 MiB.
+
+The append-only event log is authoritative. The SQLite materialized view stores the rows in `references_projection` with source/target spaces and addresses, kind, stable entity ID, producer/scope/version, read-set fingerprint, provenance, and the optional reference metadata columns. `persist_analyzer_reference_set` replaces rows only for this exact producer/resource scope inside the caller’s event transaction; an empty complete set withdraws the prior rows. The in-memory [`SoftwareModelProjection`](../../runtime/projections/software_model_projection.cppm) applies the same scoped replacement while preserving listing-derived flow edges and other producers’ references. Its [`references_from`](../../runtime/projections/software_model/query.cppm) implementation is exposed through [`IProjectQuery`](../../core/contracts/project_query.cppm) as `references_from(address)`, which returns all durable references whose source is that address.
+
+If legacy promotion is off (the project default), or the run is a selected analyzer subset, no complete reference-set event is emitted. In that case the switch references disappear with the temporary legacy context; they are not in `references_projection` and cannot be queried after the run.
+
 ### How a later decompilation benefits
 
-The project decompiler reads function snapshots, body ranges, instruction starts, persisted listing flow/operands and provider-backed PE bytes. It re-decodes p-code through Sleigh when needed; the listing event only records a p-code operation count. A promoted computed-jump reference and expanded body help the project’s function/CFG view and expose the case destinations. The native decompiler has its own jump-table recovery pipeline; the source does not demonstrate it consuming a serialized switch_recovered flag or a prior legacy table object. Therefore, the precise stored output that survives is the ordinary reference/body/listing evidence, not a first-class switch-case table.
+The persisted computed-jump references are visible to project query consumers, but the current `DecompilerService` does **not** load them as switch input. Its only `IProjectQuery::references_from` call is for classifying imported calls using an exact `call_return` flow override; a `computed_jump` edge has no such override and does not satisfy that check. The service’s own indirect-tail-dispatch helpers create temporary `computed_jump` values from the jump-table targets returned by the current native decompilation, then use them to decide whether target functions can safely be included as returning tail-dispatch blocks. Those temporary values are derived from the fresh native result, not read from the stored legacy reference set.
+
+What can carry across a promoted run is the expanded function body and ordinary listing/instruction evidence, which bound the function supplied to a later decompilation. The native decompiler then performs its own jump-table recovery. The source does not show it consuming a serialized `switch_recovered` flag, a prior legacy table object, or the persisted legacy `computed_jump` rows as switch cases. Thus those durable rows are useful as project cross-reference/query facts and for legacy passes within the producing run, while later switch reconstruction is independent.
+
+Within the legacy pipeline, `computed_jump` is also treated as a control-flow relation: non-returning analysis excludes such destinations from ordinary intra-function CFG traversal, and scalar-operand analysis suppresses a duplicate scalar edge when a flow reference already covers the same source/target. `Shared Return Calls` inspects jump-reference kinds, including computed jumps, as candidate jump relations. These are consumers of the temporary context reference vector during the same legacy run.
 
 ### Optimization opportunities
 
