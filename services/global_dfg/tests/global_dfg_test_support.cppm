@@ -3,6 +3,7 @@
 export module global_dfg.test_support;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.flow;
 import recode.core.function;
@@ -11,8 +12,74 @@ import recode.core.pcode;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.core.contracts.global_dfg;
+import recode.core.diagnostics;
 
 export namespace recode::services::global_dfg::tests {
+
+/// Builds the complete Windows x64 ABI profile from a deterministic fixture register map.
+/// The shared map keeps profile-driven integration fixtures aligned on RCX/RDX/R8/R9, XMM aliases, returns, and
+/// nonvolatile ranges without embedding guessed register offsets into service code.
+/// @return Validated Windows x64 profile, unavailable profile, or diagnostic returned by the core factory.
+[[nodiscard]] recode::core::Result<std::optional<recode::core::AbiCallingConventionProfile>>
+microsoft_x64_test_profile() {
+    using recode::core::StorageLocation;
+    std::map<std::string, StorageLocation, std::less<>> registers{
+        {"RAX", StorageLocation{"register", 0x00U, 8U}}, {"RCX", StorageLocation{"register", 0x08U, 8U}},
+        {"RDX", StorageLocation{"register", 0x10U, 8U}}, {"RBX", StorageLocation{"register", 0x18U, 8U}},
+        {"RSP", StorageLocation{"register", 0x20U, 8U}}, {"RBP", StorageLocation{"register", 0x28U, 8U}},
+        {"RSI", StorageLocation{"register", 0x30U, 8U}}, {"RDI", StorageLocation{"register", 0x38U, 8U}},
+        {"R8", StorageLocation{"register", 0x40U, 8U}},   {"R9", StorageLocation{"register", 0x48U, 8U}},
+        {"R12", StorageLocation{"register", 0x60U, 8U}}, {"R13", StorageLocation{"register", 0x68U, 8U}},
+        {"R14", StorageLocation{"register", 0x70U, 8U}}, {"R15", StorageLocation{"register", 0x78U, 8U}},
+    };
+    for (std::uint64_t ordinal = 0U; ordinal < 4U; ++ordinal) {
+        const auto offset = 0x100U + ordinal * 8U;
+        registers.emplace("XMM" + std::to_string(ordinal) + "_Qa", StorageLocation{"register", offset, 8U});
+        registers.emplace("XMM" + std::to_string(ordinal), StorageLocation{"register", offset, 16U});
+    }
+    for (std::uint64_t ordinal = 6U; ordinal < 16U; ++ordinal)
+        registers.emplace("XMM" + std::to_string(ordinal),
+                          StorageLocation{"register", 0x100U + ordinal * 8U, 16U});
+
+    /// Resolves only names declared in this fixture so the core factory fails closed on missing aliases.
+    /// @param name Exact processor register alias requested by the ABI profile factory.
+    /// @return Language-resolved storage bytes, or no value when the fixture does not declare the alias.
+    const auto resolver = [registers = std::move(registers)](std::string_view name)
+        -> std::optional<StorageLocation> {
+        const auto found = registers.find(name);
+        return found == registers.end() ? std::nullopt : std::optional<StorageLocation>{found->second};
+    };
+    return recode::core::make_microsoft_x64_abi_profile(resolver);
+}
+
+/// Names the exact Windows x64 register byte ranges rendered by ABI-oriented integration reports.
+/// The mapping is fixture metadata rather than a source of ABI behavior: the profile factory still owns argument,
+/// return, stack, and preservation semantics, while these labels make its resolved ranges readable in Markdown.
+/// @return Stable aliases keyed by provider-relative storage identity, including scalar lanes and full XMM ranges.
+[[nodiscard]] std::map<std::string, std::string> microsoft_x64_report_register_names() {
+    std::map<std::string, std::string> names{
+        {"register:0x0:8", "RAX"},  {"register:0x8:8", "RCX"},  {"register:0x10:8", "RDX"},
+        {"register:0x18:8", "RBX"}, {"register:0x20:8", "RSP"},  {"register:0x28:8", "RBP"},
+        {"register:0x30:8", "RSI"}, {"register:0x38:8", "RDI"},  {"register:0x40:8", "R8"},
+        {"register:0x48:8", "R9"},  {"register:0x60:8", "R12"}, {"register:0x68:8", "R13"},
+        {"register:0x70:8", "R14"}, {"register:0x78:8", "R15"},
+    };
+    for (std::uint64_t ordinal = 0U; ordinal < 4U; ++ordinal) {
+        const auto suffix = std::to_string(ordinal);
+        const auto offset = 0x100U + ordinal * 8U;
+        const auto range = "register:0x" + std::format("{:x}", offset);
+        names.emplace(range + ":8", "XMM" + suffix + "_Qa");
+        if (ordinal == 0U)
+            names.emplace(range + ":16", "XMM0_vector");
+    }
+    for (std::uint64_t ordinal = 6U; ordinal < 16U; ++ordinal) {
+        const auto offset = 0x100U + ordinal * 8U;
+        names.emplace("register:0x" + std::format("{:x}", offset) + ":16", "XMM" + std::to_string(ordinal));
+    }
+    names.insert_or_assign("register:0x100:4", "XMM0");
+    names.insert_or_assign("register:0x108:4", "XMM1");
+    return names;
+}
 
 /// Creates one stable byte or register storage slice for a hand-authored fixture.
 /// @param space Address-space name used by the Low P-code varnode.

@@ -8,6 +8,7 @@ module;
 export module global_dfg.boundary_integration_tests;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.contracts.global_dfg;
 import recode.core.flow;
@@ -529,6 +530,308 @@ TEST(GlobalDfgBoundaryIntegration, OutParameterWritesRespectKnownAndUnknownAlias
         false, {}, {},
         {{alias.function.key, alias_value->id, false, (*alias_graph)->graph_version},
          {disjoint.function.key, disjoint_value->id, false, (*disjoint_graph)->graph_version}});
+}
+
+/// Verifies a Windows x64 aggregate return is implemented through a hidden RCX pointer to caller stack storage.
+/// The callee writes a 12-byte Ped through that pointer and returns the same address in RAX; the caller then reads
+/// the stack-local fields as a value object, while query results preserve the distinction between pointer ABI state
+/// and the source-level structure value.
+TEST(GlobalDfgBoundaryIntegration, FastcallReturnsPedIntoCallerStackBuffer) {
+    constexpr std::uint64_t caller_entry = 0x1c800U;
+    constexpr std::uint64_t callee_entry = 0x1c900U;
+    constexpr std::uint64_t frame_reservation = 0x38U;
+    constexpr std::uint64_t shadow_space_size = 0x20U;
+    constexpr std::uint64_t ped_stack_offset = 0x20U;
+    static_assert(ped_stack_offset == shadow_space_size,
+                  "The returned Ped begins immediately after the caller-reserved Win64 shadow-space range.");
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rsp = storage("register", 0x20U, 8U);
+    const auto sret_address = storage("unique", 0x20U, 8U);
+    const auto ped_type_address = storage("unique", 0x28U, 8U);
+    const auto ped_health_address = storage("unique", 0x30U, 8U);
+    const auto ped_flags_address = storage("unique", 0x38U, 8U);
+    const auto type_value = storage("unique", 0x40U, 4U);
+    const auto health_value = storage("unique", 0x48U, 4U);
+    const auto flags_value = storage("unique", 0x50U, 4U);
+    const auto first_sum = storage("unique", 0x58U, 4U);
+    const auto final_sum = storage("unique", 0x60U, 4U);
+
+    const auto abi_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(abi_result) << (abi_result ? "" : abi_result.error().message);
+    ASSERT_TRUE(abi_result->has_value());
+    auto abi_profile = abi_result->value();
+    GlobalDfgServiceOptions service_options;
+    service_options.default_calling_convention_profile = abi_profile;
+
+    // Both snapshots identify RSP as their stack coordinate and use the same ABI-preserved register facts.
+    GlobalDfgMachineEffectProfile stack_effects;
+    stack_effects.id = "microsoft-x64-sret-stack-frame-fixture";
+    stack_effects.return_address_size = 8U;
+    stack_effects.stack_pointer = rsp;
+    stack_effects.preserved_storage = abi_profile.callee_preserved_registers;
+    stack_effects.convention_is_established = true;
+
+    const std::string callee_name{"create_ped"};
+    const auto callee = function_input(
+        callee_name, "ram", callee_entry,
+        {one_operation_instruction(callee_name, "ram", callee_entry,
+                                   operation(PcodeOpcode::int_add, ped_type_address,
+                                             {rcx, storage("const", 0U, 8U)})),
+         one_operation_instruction(callee_name, "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), ped_type_address, storage("const", 2U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction(callee_name, "ram", callee_entry + 2U,
+                                   operation(PcodeOpcode::int_add, ped_health_address,
+                                             {rcx, storage("const", 4U, 8U)})),
+         one_operation_instruction(callee_name, "ram", callee_entry + 3U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), ped_health_address,
+                                              storage("const", 100U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction(callee_name, "ram", callee_entry + 4U,
+                                   operation(PcodeOpcode::int_add, ped_flags_address,
+                                             {rcx, storage("const", 8U, 8U)})),
+         one_operation_instruction(callee_name, "ram", callee_entry + 5U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), ped_flags_address,
+                                              storage("const", 0x15U, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction(callee_name, "ram", callee_entry + 6U,
+                                   operation(PcodeOpcode::copy, rax, {rcx})),
+         return_instruction(callee_name, callee_entry + 7U)},
+        stack_effects);
+
+    const std::string caller_name{"ped_value_caller"};
+    const auto caller = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::int_sub, rsp, {rsp, storage("const", frame_reservation, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::int_add, sret_address,
+                                             {rsp, storage("const", ped_stack_offset, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::copy, rcx, {sret_address})),
+         call_instruction(caller_name, caller_entry + 3U, callee_entry),
+         one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+                                   operation(PcodeOpcode::int_add, ped_type_address,
+                                             {rsp, storage("const", ped_stack_offset, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+                                   operation(PcodeOpcode::load, type_value,
+                                             {storage("const", 1U), ped_type_address}, memory_space("ram"))),
+         one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+                                   operation(PcodeOpcode::int_add, ped_health_address,
+                                             {rsp, storage("const", ped_stack_offset + 4U, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 7U,
+                                   operation(PcodeOpcode::load, health_value,
+                                             {storage("const", 1U), ped_health_address}, memory_space("ram"))),
+         one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+                                   operation(PcodeOpcode::int_add, ped_flags_address,
+                                             {rsp, storage("const", ped_stack_offset + 8U, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 9U,
+                                   operation(PcodeOpcode::load, flags_value,
+                                             {storage("const", 1U), ped_flags_address}, memory_space("ram"))),
+         one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+                                   operation(PcodeOpcode::int_add, first_sum, {type_value, health_value})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 11U,
+                                   operation(PcodeOpcode::int_add, final_sum, {first_sum, flags_value})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 12U,
+                                   operation(PcodeOpcode::copy, rax, {final_sum})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 13U,
+                                   operation(PcodeOpcode::int_add, rsp, {rsp, storage("const", frame_reservation, 8U)})),
+         return_instruction(caller_name, caller_entry + 14U)},
+        stack_effects);
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service{std::move(service_options)};
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph);
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE((*caller_graph)->calling_convention_profile);
+    ASSERT_TRUE((*callee_graph)->calling_convention_profile);
+    ASSERT_EQ((*caller_graph)->calling_convention_profile->id, "microsoft-x64.windows.v1");
+    ASSERT_EQ((*callee_graph)->calling_convention_profile->id, "microsoft-x64.windows.v1");
+    const auto* call = find_call(**caller_graph, callee_entry);
+    ASSERT_NE(call, nullptr);
+
+    const auto sret_input = service.resolve_call_input(call->id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(sret_input);
+    ASSERT_FALSE(sret_input->has_unresolved_remainder) << sret_input->incomplete_reason;
+    ASSERT_EQ(sret_input->alternatives.size(), 1U);
+    ASSERT_EQ(sret_input->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(sret_input->alternatives.front().value.function,
+              std::optional<FunctionKey>{caller.function.key});
+    ASSERT_TRUE(sret_input->alternatives.front().value.value_id);
+    const auto incoming_register_write = std::ranges::find_if((*caller_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.output == std::optional<StorageLocation>{rcx} &&
+               item.low_pcode.inputs == std::vector<StorageLocation>{sret_address};
+    });
+    ASSERT_NE(incoming_register_write, (*caller_graph)->operations.end());
+    const auto caller_stack_address = find_output(**caller_graph, sret_address);
+    ASSERT_NE(caller_stack_address, (*caller_graph)->values.end());
+    ASSERT_TRUE(caller_stack_address->defining_operation);
+    const auto stack_address_operation = std::ranges::find(
+        (*caller_graph)->operations, *caller_stack_address->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(stack_address_operation, (*caller_graph)->operations.end());
+    EXPECT_EQ(stack_address_operation->low_pcode.opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(stack_address_operation->low_pcode.inputs.front(), rsp);
+    EXPECT_EQ(stack_address_operation->low_pcode.inputs.back().offset, ped_stack_offset);
+
+    const auto pointer_return = service.resolve_call_output(call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(pointer_return);
+    ASSERT_FALSE(pointer_return->has_unresolved_remainder) << pointer_return->incomplete_reason;
+    ASSERT_EQ(pointer_return->alternatives.size(), 1U);
+    ASSERT_EQ(pointer_return->alternatives.front().value.function,
+              std::optional<FunctionKey>{callee.function.key});
+    ASSERT_TRUE(pointer_return->alternatives.front().value.value_id);
+    const auto returned_pointer = std::ranges::find(
+        (*callee_graph)->values, *pointer_return->alternatives.front().value.value_id, &GlobalDfgValue::id);
+    ASSERT_NE(returned_pointer, (*callee_graph)->values.end());
+    ASSERT_TRUE(returned_pointer->defining_operation);
+    const auto pointer_copy = std::ranges::find((*callee_graph)->operations, *returned_pointer->defining_operation,
+                                                &GlobalDfgOperation::id);
+    ASSERT_NE(pointer_copy, (*callee_graph)->operations.end());
+    EXPECT_EQ(pointer_copy->low_pcode.opcode, PcodeOpcode::copy);
+    ASSERT_EQ(pointer_copy->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(pointer_copy->low_pcode.inputs.front(), rcx)
+        << "The ABI returns the hidden structure-result address in RAX; it is not a source-level pointer result.";
+
+    // Query fields through the hidden callee-entry pointer so each assertion checks a real interprocedural STORE.
+    const std::array ped_fields{
+        std::tuple{std::int64_t{0}, std::uint64_t{2U}},
+        std::tuple{std::int64_t{4}, std::uint64_t{100U}},
+        std::tuple{std::int64_t{8}, std::uint64_t{0x15U}},
+    };
+    std::vector<std::string> field_observations;
+    for (const auto& [offset, expected] : ped_fields) {
+        GlobalDfgLocation field_contents{storage("const", 0U, 4U), true, memory_space("ram")};
+        field_contents.memory_base = rcx;
+        field_contents.memory_offset = offset;
+        const auto field_value = service.resolve_call_output(call->id, field_contents);
+        ASSERT_TRUE(field_value) << "Failed to resolve Ped field at byte offset " << offset;
+        ASSERT_FALSE(field_value->has_unresolved_remainder)
+            << "Ped field at byte offset " << offset << " remained unresolved: " << field_value->incomplete_reason;
+        EXPECT_TRUE(has_constant(*field_value, expected)) << "Ped field offset " << offset;
+        field_observations.push_back("The sret memory effect resolves Ped+" + std::to_string(offset) + " to " +
+                                     std::to_string(expected) + " from create_ped's STORE.");
+    }
+
+    const auto caller_type_load = std::ranges::find_if((*caller_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load && item.low_pcode.output == type_value;
+    });
+    const auto caller_health_load = std::ranges::find_if((*caller_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load && item.low_pcode.output == health_value;
+    });
+    const auto caller_flags_load = std::ranges::find_if((*caller_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load && item.low_pcode.output == flags_value;
+    });
+    ASSERT_NE(caller_type_load, (*caller_graph)->operations.end());
+    ASSERT_NE(caller_health_load, (*caller_graph)->operations.end());
+    ASSERT_NE(caller_flags_load, (*caller_graph)->operations.end());
+    EXPECT_EQ(caller_type_load->instruction_address.offset, caller_entry + 5U);
+    EXPECT_EQ(caller_health_load->instruction_address.offset, caller_entry + 7U);
+    EXPECT_EQ(caller_flags_load->instruction_address.offset, caller_entry + 9U);
+
+    // Match each caller-side LOAD address to the same local Ped range passed as the hidden result destination.
+    const std::array caller_field_loads{
+        std::pair{&*caller_type_load, ped_stack_offset},
+        std::pair{&*caller_health_load, ped_stack_offset + 4U},
+        std::pair{&*caller_flags_load, ped_stack_offset + 8U},
+    };
+    for (const auto& [load, expected_stack_offset] : caller_field_loads) {
+        ASSERT_GE(load->low_pcode.inputs.size(), 2U);
+        const auto load_address = find_output(**caller_graph, load->low_pcode.inputs[1]);
+        ASSERT_NE(load_address, (*caller_graph)->values.end());
+        ASSERT_TRUE(load_address->defining_operation);
+        const auto address_operation = std::ranges::find(
+            (*caller_graph)->operations, *load_address->defining_operation, &GlobalDfgOperation::id);
+        ASSERT_NE(address_operation, (*caller_graph)->operations.end());
+        ASSERT_EQ(address_operation->low_pcode.opcode, PcodeOpcode::int_add);
+        ASSERT_EQ(address_operation->low_pcode.inputs.size(), 2U);
+        EXPECT_EQ(address_operation->low_pcode.inputs[0], rsp);
+        EXPECT_EQ(address_operation->low_pcode.inputs[1].space.name(), "const");
+        EXPECT_EQ(address_operation->low_pcode.inputs[1].offset, expected_stack_offset);
+    }
+
+    const auto caller_sret_value = find_output(**caller_graph, sret_address);
+    const auto callee_receiver_entry = std::ranges::find_if((*callee_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
+    });
+    ASSERT_NE(caller_sret_value, (*caller_graph)->values.end());
+    ASSERT_NE(callee_receiver_entry, (*callee_graph)->values.end());
+    const auto caller_sret_origin = GlobalDfgSliceOrigin{
+        caller.function.key, caller_sret_value->id, false, (*caller_graph)->graph_version};
+    const auto callee_receiver_origin = GlobalDfgSliceOrigin{
+        callee.function.key, callee_receiver_entry->id, false, (*callee_graph)->graph_version};
+    const auto caller_pointer_forward = service.forward_slice(caller_sret_origin);
+    const auto callee_pointer_backward = service.backward_slice(callee_receiver_origin);
+    EXPECT_TRUE(std::ranges::any_of(caller_pointer_forward.edges, [](const auto& edge) {
+        return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "The caller's stack-buffer address must cross the hidden RCX argument boundary.";
+    EXPECT_TRUE(std::ranges::any_of(callee_pointer_backward.edges, [](const auto& edge) {
+        return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "The callee's hidden result pointer must lead back to the caller's stack allocation.";
+
+    const auto call_input_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_input" && span.outcome == "ok";
+    });
+    EXPECT_NE(call_input_span, spans.spans().end());
+    const auto call_output_spans = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_output" && span.outcome == "ok";
+    });
+    EXPECT_GE(call_output_spans, 4U)
+        << "One pointer return and the three structure fields should each cross the call-effect boundary.";
+
+    std::vector<report::GlobalDfgCallInputReportObservation> call_inputs{
+        report::GlobalDfgCallInputReportObservation{
+            call->id, callee_name, GlobalDfgLocation{rcx, false, {}}, *sret_input, std::nullopt}};
+    std::vector<std::string> observations{
+        "create_ped's RCX input resolves to the caller's RSP-derived stack address at local offset +0x20.",
+        "The returned RAX value is the exact hidden result-buffer address and does not turn the source signature into a pointer return.",
+        "The caller's three four-byte LOADs address the same Ped stack object at offsets +0, +4, and +8. Their local memory facts remain separate from the query-time callee effect results; the report does not claim a direct LOAD-to-STORE SSA edge."};
+    observations.insert(observations.end(), std::make_move_iterator(field_observations.begin()),
+                        std::make_move_iterator(field_observations.end()));
+    auto sret_report_register_names = microsoft_x64_report_register_names();
+    // Keep ABI alternatives named in the report, but do not declare scalar low lanes that this graph never reads.
+    sret_report_register_names.erase("register:0x100:4");
+    sret_report_register_names.erase("register:0x108:4");
+    report::verify_function_report(
+        service, "FastcallReturnsPedIntoCallerStackBuffer",
+        "ped_value_caller evaluates `Ped ped = create_ped()` under the standard Windows x64 fastcall ABI. Ped is a "
+        "12-byte value object allocated at caller RSP+0x20, after the 32-byte shadow area. The hidden result-buffer "
+        "pointer is passed in RCX; create_ped writes three fields through it and returns that same address in RAX.",
+        {{caller, *caller_graph,
+          sret_report_register_names,
+          R"c(#include <stdint.h>
+
+typedef struct Ped { uint32_t type; uint32_t health; uint32_t flags; } Ped;
+
+Ped create_ped(void);
+
+uint32_t ped_value_caller(void) {
+    // The compiler reserves shadow space and a 12-byte local Ped in its aligned stack frame.
+    Ped ped = create_ped();
+    return ped.type + ped.health + ped.flags;
+})c"},
+         {callee, *callee_graph,
+          sret_report_register_names,
+          R"c(#include <stdint.h>
+
+typedef struct Ped { uint32_t type; uint32_t health; uint32_t flags; } Ped;
+
+Ped create_ped(void) {
+    // RCX is the ABI-hidden destination, not an explicit source-level pointer parameter.
+    extern uintptr_t RCX;
+    Ped *hidden_result = (Ped *)RCX;
+    hidden_result->type = 2;
+    hidden_result->health = 100;
+    hidden_result->flags = 0x15;
+    return *hidden_result;
+})c"}},
+        std::move(observations), false, {}, std::move(call_inputs),
+        {caller_sret_origin, callee_receiver_origin});
 }
 
 /// Verifies a one-branch RAX write does not erase the separate exit that preserves the caller's entry value.

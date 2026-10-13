@@ -56,11 +56,15 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   callsite, explicit versus unspecified EAX/RAX effects, pointer-dereference budget exhaustion, fifth stack-pointer
   transit across A/B/C, and a known access retained beside an unresolved indirect target. Each report includes the
   participating local graphs and bounded DFG traversal diagrams.
-- [global_dfg_boundary_integration_tests.cppm](global_dfg_boundary_integration_tests.cppm) adds eight Low P-code
+- [global_dfg_boundary_integration_tests.cppm](global_dfg_boundary_integration_tests.cppm) adds nine Low P-code
   boundary fixtures: repeated same-callee callsites, unreachable callee exits, pointer-based output parameters,
   conditional return-register preservation, partial AL writes, reused RBP-based fifth-argument slots, adjustor tail
-  thunks, and loop-carried callee memory updates. Each fixture asserts resolver behavior and emits CFG/DFG and
-  two-way traversal diagrams.
+  thunks, loop-carried callee memory updates, and a Windows x64 fastcall structure return into caller-owned stack
+  storage. The aggregate-return case uses a hidden RCX result pointer, checks the returned address in RAX, queries
+  all three callee-written Ped fields, and confirms that the caller materializes and reads the stack-local value.
+  Each fixture asserts resolver behavior and emits CFG/DFG and two-way traversal diagrams.
+- [global_dfg_test_support.cppm](global_dfg_test_support.cppm) centralizes the deterministic complete Microsoft x64
+  ABI profile and its exact report aliases so profile-driven fixtures use one shared register map.
 - [class_recovery_integration_tests.cppm](class_recovery_integration_tests.cppm) builds one large, independent Low P-code fixture for the class-recovery analyzer. Its source-model oracle covers two tagged hierarchies, two untagged structures, a shared nested pointee layout, caller-provided discriminator guards, a fifth stack pointer argument, parameter and return relays, bounded implicit recursion, and indexed field access. It verifies recovered offsets, widths, variant ownership, nested pointer relationships, array stride, traversal provenance, completion status, and analyzer telemetry. The test generates and compares both [InterproceduralClassRecoveryGlobalDfg.md](reports/InterproceduralClassRecoveryGlobalDfg.md), rendered by `verify_function_report`, and [InterproceduralClassRecovery.md](reports/InterproceduralClassRecovery.md), which compares every required source-model field against analyzer evidence.
 - [class_recovery_boundary_integration_tests.cppm](class_recovery_boundary_integration_tests.cppm) adds two analyzer
   boundaries: a self-link overwritten before dereference, and incompatible nested layouts reached through one opaque

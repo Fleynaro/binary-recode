@@ -40,64 +40,6 @@ namespace telemetry = recode::runtime::telemetry;
     return found == graph.call_boundaries.end() ? nullptr : &*found;
 }
 
-/// Creates a deterministic language-register resolver for the Windows x64 calling-convention integration fixture.
-/// @return Resolver for every GP, preserved, scalar-XMM, and vector-XMM alias required by the profile factory.
-[[nodiscard]] static AbiRegisterStorageResolver microsoft_x64_register_resolver() {
-    std::map<std::string, StorageLocation, std::less<>> registers{
-        {"RAX", storage("register", 0x00U, 8U)}, {"RCX", storage("register", 0x08U, 8U)},
-        {"RDX", storage("register", 0x10U, 8U)}, {"RBX", storage("register", 0x18U, 8U)},
-        {"RSP", storage("register", 0x20U, 8U)}, {"RBP", storage("register", 0x28U, 8U)},
-        {"RSI", storage("register", 0x30U, 8U)}, {"RDI", storage("register", 0x38U, 8U)},
-        {"R8", storage("register", 0x40U, 8U)},   {"R9", storage("register", 0x48U, 8U)},
-        {"R12", storage("register", 0x60U, 8U)},  {"R13", storage("register", 0x68U, 8U)},
-        {"R14", storage("register", 0x70U, 8U)},  {"R15", storage("register", 0x78U, 8U)},
-    };
-    for (std::uint64_t ordinal = 0U; ordinal < 4U; ++ordinal) {
-        const auto suffix = std::to_string(ordinal);
-        const auto offset = 0x100U + ordinal * 8U;
-        registers.emplace("XMM" + suffix + "_Qa", storage("register", offset, 8U));
-        registers.emplace("XMM" + suffix, storage("register", offset, 16U));
-    }
-    for (std::uint64_t ordinal = 6U; ordinal < 16U; ++ordinal) {
-        const auto offset = 0x100U + ordinal * 8U;
-        registers.emplace("XMM" + std::to_string(ordinal), storage("register", offset, 16U));
-    }
-    /// Resolves only exact aliases declared in this provider-map fixture.
-    /// @param name Profile register alias requested by the convention factory.
-    /// @return Exact mapped byte range, or no value when the language does not declare the alias.
-    return [registers = std::move(registers)](std::string_view name) -> std::optional<StorageLocation> {
-        const auto found = registers.find(name);
-        return found == registers.end() ? std::nullopt : std::optional<StorageLocation>{found->second};
-    };
-}
-
-/// Names every register range shown by the Windows x64 profile and the Low P-code operations in its report.
-/// @return Fixture labels keyed by exact provider-relative byte ranges; each alias is unique within one report.
-[[nodiscard]] static std::map<std::string, std::string> microsoft_x64_report_register_names() {
-    std::map<std::string, std::string> names{
-        {"register:0x0:8", "RAX"},  {"register:0x8:8", "RCX"},  {"register:0x10:8", "RDX"},
-        {"register:0x18:8", "RBX"}, {"register:0x20:8", "RSP"},  {"register:0x28:8", "RBP"},
-        {"register:0x30:8", "RSI"}, {"register:0x38:8", "RDI"},  {"register:0x40:8", "R8"},
-        {"register:0x48:8", "R9"},  {"register:0x60:8", "R12"},  {"register:0x68:8", "R13"},
-        {"register:0x70:8", "R14"}, {"register:0x78:8", "R15"},
-    };
-    for (std::uint64_t ordinal = 0U; ordinal < 4U; ++ordinal) {
-        const auto suffix = std::to_string(ordinal);
-        const auto offset = 0x100U + ordinal * 8U;
-        names.emplace("register:0x" + std::format("{:x}", offset) + ":8", "XMM" + suffix + "_Qa");
-        // The default ABI has scalar-XMM argument slots; only XMM0's full range is a vector return location.
-        if (ordinal == 0U)
-            names.emplace("register:0x" + std::format("{:x}", offset) + ":16", "XMM0_vector");
-    }
-    for (std::uint64_t ordinal = 6U; ordinal < 16U; ++ordinal) {
-        const auto offset = 0x100U + ordinal * 8U;
-        names.emplace("register:0x" + std::format("{:x}", offset) + ":16", "XMM" + std::to_string(ordinal));
-    }
-    names.insert_or_assign("register:0x100:4", "XMM0");
-    names.insert_or_assign("register:0x108:4", "XMM1");
-    return names;
-}
-
 /// Assembles deterministic, one-operation-per-instruction Low P-code fixtures with symbolic branch labels.
 /// The helper exists to keep the sizeable control-flow fixtures readable while emitting the same canonical core
 /// instruction records consumed by production graph construction.
@@ -1854,7 +1796,7 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     callee.return_from_function();
     const auto callee_input = callee.finish();
 
-    const auto convention_result = make_microsoft_x64_abi_profile(microsoft_x64_register_resolver());
+    const auto convention_result = microsoft_x64_test_profile();
     ASSERT_TRUE(convention_result) << (convention_result ? "" : convention_result.error().message);
     ASSERT_TRUE(convention_result->has_value());
     GlobalDfgServiceOptions service_options;
