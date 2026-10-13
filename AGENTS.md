@@ -168,9 +168,10 @@ The project uses environment variables. Keep this table up to date.
 
 ### Markdown Golden Reports
 
-- Integration tests may use a generated Markdown report as a golden contract. Keep the checked-in baseline under the owning test's `reports/` directory and compare the complete generated text with it, using deterministic ordering and repository-relative paths.
-- When a golden Markdown comparison fails, first inspect the generated-versus-fixed diff and determine whether it demonstrates a logic, ordering, serialization, or runtime behavior regression. Do not blindly replace the baseline.
-- If the difference is expected and does not demonstrate a program-logic violation, update the fixed Markdown report deliberately, rerun the owning integration test, and document the reason in the change.
+- Use the shared test snapshot module in [`tests/report_snapshots.cppm`](tests/report_snapshots.cppm) for checked-in Markdown report snapshots across decompiler, runtime, RPC, project, and architecture integration tests. Write generated artifacts under the build tree and keep reviewed baselines beside the owning test in `reports/`.
+- `RECODE_TEST_SNAPSHOT_MODE` is the CMake cache setting. `VERIFY` is the default: compare the complete generated Markdown to an existing baseline, and create a missing baseline on first use. `REWRITE` deliberately replaces baselines with generated output. Normalize line endings but preserve all other report content.
+- Select the mode with `cmake -S . -B build -DBUILD_TESTING=ON -DRECODE_TEST_SNAPSHOT_MODE=VERIFY` or `...=REWRITE`. `build.bat` defaults to `VERIFY`; use `build.bat <mode> --test --snapshot-mode=rewrite` to refresh baselines, then omit the option or pass `--snapshot-mode=verify` to return to verification. The wrapper reconfigures when its requested mode differs from the CMake cache; see [`tests/README.md`](tests/README.md) for details.
+- When verification fails, inspect the generated-versus-fixed diff and determine whether it demonstrates a logic, ordering, serialization, or runtime behavior regression. Do not blindly switch to rewrite. If a change is expected, review it and rerun the owning test in rewrite mode.
 
 ## Review Report Files
 

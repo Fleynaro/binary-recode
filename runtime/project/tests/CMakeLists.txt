@@ -30,7 +30,7 @@ if(BUILD_TESTING)
             project_migration_tests.cppm
             software_model_reference_tests.cppm
     )
-    target_link_libraries(recode_project_tests PRIVATE ReCode::RuntimeProject GTest::gtest_main)
+    target_link_libraries(recode_project_tests PRIVATE ReCode::RuntimeProject ReCode::TestReportSnapshots GTest::gtest_main)
     target_compile_features(recode_project_tests PRIVATE cxx_std_23)
     target_compile_definitions(recode_project_tests PRIVATE
         RECODE_PROJECT_FIXTURE_DIR="${CMAKE_SOURCE_DIR}"

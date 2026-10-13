@@ -25,3 +25,4 @@ ownership, and retry behavior remain in the project and analysis modules rather 
 Project integration coverage lives in [`tests/README.md`](tests/README.md), with target registration in
 [`tests/CMakeLists.txt`](tests/CMakeLists.txt). The parent runtime and its build workflow are documented in
 [`../README.md`](../README.md) and [`../../build.bat`](../../build.bat).
+Markdown contract reports use the shared snapshot policy described in [`../../tests/README.md`](../../tests/README.md).

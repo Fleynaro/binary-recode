@@ -46,6 +46,10 @@ set "GTEST_FILTER="
 set "GTEST_FILTER_SPECIFIED="
 set "GTEST_FILTER_PARSE_ERROR="
 set "GTEST_FILTER_SKIP_NEXT="
+set "SNAPSHOT_MODE=VERIFY"
+set "SNAPSHOT_MODE_SPECIFIED="
+set "SNAPSHOT_MODE_ERROR="
+set "SNAPSHOT_MODE_SKIP_NEXT="
 
 if /I "%MODE%"=="all" (
     set "FULL_BUILD=1"
@@ -349,6 +353,14 @@ if defined BUILD_CONFIG_ERROR (
     echo ERROR: %BUILD_CONFIG_ERROR%
     exit /b 2
 )
+if defined SNAPSHOT_MODE_ERROR (
+    echo ERROR: %SNAPSHOT_MODE_ERROR%
+    exit /b 2
+)
+if defined SNAPSHOT_MODE_SPECIFIED if "%RUN_TESTS%"=="0" (
+    echo ERROR: --snapshot-mode requires a test-enabled build mode and --test.
+    exit /b 2
+)
 if /I "%BUILD_CONFIG%"=="Debug" set "NORMALIZED_BUILD_CONFIG=Debug"
 if /I "%BUILD_CONFIG%"=="Release" set "NORMALIZED_BUILD_CONFIG=Release"
 if /I "%BUILD_CONFIG%"=="RelWithDebInfo" set "NORMALIZED_BUILD_CONFIG=RelWithDebInfo"
@@ -484,6 +496,10 @@ if exist "%BUILD_DIR%\build.ninja" if exist "%BUILD_DIR%\CMakeCache.txt" (
     powershell -NoProfile -File "%SCRIPT_DIR%scripts\cmake_build_cache_matches.ps1"
     if not errorlevel 1 set "NEEDS_CMAKE_CONFIGURE=0"
 )
+rem The wrapper's default is VERIFY; reconfigure only when the persistent cache does not match this invocation.
+set "CACHED_SNAPSHOT_MODE="
+if exist "%BUILD_DIR%\CMakeCache.txt" for /f "tokens=1,* delims==" %%A in ('findstr /B /C:"RECODE_TEST_SNAPSHOT_MODE:" "%BUILD_DIR%\CMakeCache.txt"') do set "CACHED_SNAPSHOT_MODE=%%B"
+if /I not "%CACHED_SNAPSHOT_MODE%"=="%SNAPSHOT_MODE%" set "NEEDS_CMAKE_CONFIGURE=1"
 
 if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
     echo CMake build configuration: %BUILD_CONFIG%
@@ -492,6 +508,7 @@ if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
         -DVCPKG_TARGET_TRIPLET=x64-windows ^
         -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
         -DBUILD_TESTING=%RUN_TESTS% ^
+        -DRECODE_TEST_SNAPSHOT_MODE=%SNAPSHOT_MODE% ^
         -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
         "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
         "-DRECODE_VTUNE_TEST_FILTER=%TEST_FILTER%" ^
@@ -663,6 +680,10 @@ if defined BUILD_CONFIG_SKIP_NEXT (
     set "BUILD_CONFIG_SKIP_NEXT="
     exit /b 0
 )
+if defined SNAPSHOT_MODE_SKIP_NEXT (
+    set "SNAPSHOT_MODE_SKIP_NEXT="
+    exit /b 0
+)
 set "BUILD_ARGUMENT=%~1"
 if /I "%BUILD_ARGUMENT%"=="--config" (
     if defined BUILD_CONFIG_SPECIFIED (
@@ -685,6 +706,23 @@ if /I "%BUILD_ARGUMENT:~0,9%"=="--config=" (
         if not defined BUILD_CONFIG set "BUILD_CONFIG_ERROR=The --config option requires a configuration value."
     )
 )
+if /I "%BUILD_ARGUMENT:~0,15%"=="--snapshot-mode" (
+    if defined SNAPSHOT_MODE_SPECIFIED (
+        set "SNAPSHOT_MODE_ERROR=The --snapshot-mode option may only be specified once."
+    ) else if /I "%BUILD_ARGUMENT%"=="--snapshot-mode" (
+        if "%~2"=="" (
+            set "SNAPSHOT_MODE_ERROR=Use --snapshot-mode verify or --snapshot-mode rewrite."
+        ) else (
+            set "SNAPSHOT_MODE=%~2"
+            set "SNAPSHOT_MODE_SKIP_NEXT=1"
+            set "SNAPSHOT_MODE_SPECIFIED=1"
+        )
+    ) else (
+        set "SNAPSHOT_MODE=%BUILD_ARGUMENT:~16%"
+        set "SNAPSHOT_MODE_SPECIFIED=1"
+    )
+    if /I not "%SNAPSHOT_MODE%"=="VERIFY" if /I not "%SNAPSHOT_MODE%"=="REWRITE" set "SNAPSHOT_MODE_ERROR=--snapshot-mode must be verify or rewrite."
+)
 if /I "%~1"=="--test" set "RUN_TESTS=1"
 if /I "%~1"=="--profile" set "PROFILE_TESTS=1"
 if /I "%~1"=="--clean" set "CLEAN_BUILD=1"
@@ -692,12 +730,13 @@ call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_analysis^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [mode] [--config=Debug^|Release^|RelWithDebInfo^|MinSizeRel] [--test] [--snapshot-mode=verify^|rewrite] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Default configuration: RelWithDebInfo. It uses optimized code and keeps debug information.
 echo Use --config=Release for maximum MSVC optimization, or --config=Debug for unoptimized debugging.
 echo Tests are disabled by default; add --test to run the selected registered tests.
+echo Markdown snapshots default to verify mode; use --snapshot-mode=rewrite with --test to update reviewed baselines.
 echo Use a module mode to build only that module.
 echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.

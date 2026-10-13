@@ -32,6 +32,7 @@ import recode.runtime.storage.projection;
 import recode.runtime.storage.retained_blob_store;
 import recode.runtime.telemetry;
 import recode.runtime.workers.pool;
+import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::tests {
@@ -200,36 +201,19 @@ namespace {
     return report;
 }
 
-/// Loads a reviewed semantic report for comparison without preserving checkout-specific newline bytes.
-/// @param report_name Relative report filename under the runtime test reports directory.
-/// @return UTF-8 Markdown text with platform newline conversion applied, or no value after a file-open failure.
-[[nodiscard]] std::optional<std::string> read_hypothesis_report(std::string_view report_name) {
-    const auto path = std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / report_name;
-    // Text mode maps Git's Windows CRLF checkout form back to the LF form emitted by report renderers.
-    std::ifstream input(path);
-    if (!input)
-        return std::nullopt;
-    return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-}
-
-/// Writes generated test output under the build tree without changing a reviewed source baseline.
+/// Writes generated test output and applies the build-selected snapshot policy to its source baseline.
 /// @param report_name Safe fixture filename below the configured hypothesis report output directory.
 /// @param contents Canonical UTF-8 report bytes produced by the owning scenario.
-/// @return Error text if directory creation, file creation, writing, or flushing fails; otherwise no value.
+/// @return Error text if output persistence or snapshot verification/rewrite fails; otherwise no value.
 [[nodiscard]] std::optional<std::string> write_hypothesis_report(std::string_view report_name,
                                                                  std::string_view contents) {
-    const auto path = std::filesystem::path{RECODE_HYPOTHESIS_TEST_REPORT_DIR} / report_name;
-    std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
-        return "Unable to create the generated hypothesis report directory: " + error.message();
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output)
-        return "Unable to open the generated hypothesis report file for writing.";
-    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-    output.flush();
-    if (!output)
-        return "Unable to write or flush the generated hypothesis report.";
+    const auto generated_path = std::filesystem::path{RECODE_HYPOTHESIS_TEST_REPORT_DIR} / report_name;
+    const auto snapshot_path = std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / report_name;
+    const auto result = recode::tests::report_snapshots::verify_or_rewrite(generated_path, snapshot_path, contents);
+    if (!result.success)
+        return result.message;
+    if (result.snapshot_written)
+        std::cout << result.message << '\n';
     return std::nullopt;
 }
 
@@ -254,37 +238,6 @@ struct ResolutionReportSpec {
     /// Optional identity from a second identical query, proving deterministic no-event resolution.
     std::optional<core::HypothesisId> repeated_resolution_id;
 };
-
-/// Identifies the first readable section and line where a full hypothesis report diverges from its baseline.
-/// Both documents remain available in source/build report directories for a complete external diff.
-[[nodiscard]] std::pair<std::size_t, std::string> first_hypothesis_report_difference(std::string_view expected,
-                                                                                     std::string_view actual) {
-    // Retain source views instead of copying large future graph tables while locating the first semantic section.
-    const auto split_lines = [](std::string_view document) {
-        std::vector<std::string_view> lines;
-        while (true) {
-            const auto ending = document.find('\n');
-            lines.push_back(document.substr(0, ending));
-            if (ending == std::string_view::npos)
-                break;
-            document.remove_prefix(ending + 1U);
-        }
-        return lines;
-    };
-    const auto expected_lines = split_lines(expected);
-    const auto actual_lines = split_lines(actual);
-    const auto line_count = std::max(expected_lines.size(), actual_lines.size());
-    std::string current_section;
-    for (std::size_t index = 0; index < line_count; ++index) {
-        const auto expected_line = index < expected_lines.size() ? expected_lines[index] : std::string_view{};
-        const auto actual_line = index < actual_lines.size() ? actual_lines[index] : std::string_view{};
-        if (expected_line != actual_line)
-            return {index + 1U, current_section.empty() ? std::string{"document header"} : current_section};
-        if (expected_line.starts_with("## "))
-            current_section = std::string{expected_line};
-    }
-    return {0, "no difference"};
-}
 
 /// Returns a readable stable identity followed by its full exact ID for report tables.
 /// @param id Stable immutable candidate identity being rendered.
@@ -496,7 +449,7 @@ struct ResolutionReportSpec {
     return report;
 }
 
-/// Compares semantic expectations and the complete generated report to a fixed baseline.
+/// Checks semantic expectations and applies the shared snapshot policy to the complete generated report.
 /// @param report_name Fixture-specific baseline under the runtime hypothesis reports directory.
 /// @param store Registry whose read-only state and support tags are rendered.
 /// @param request Exact resolver request from the fixture.
@@ -509,22 +462,10 @@ void expect_resolution_report(std::string_view report_name, const hypotheses::Hy
                               const hypotheses::ResolutionResult& resolution, const ResolutionReportSpec& spec,
                               const std::map<core::HypothesisId, std::string>& hypothesis_labels,
                               const std::map<core::DerivationId, std::string>& recipe_labels) {
-    const auto expected = read_hypothesis_report(report_name);
     const auto actual = render_resolution_report(store, request, resolution, spec, hypothesis_labels, recipe_labels);
     EXPECT_TRUE(resolution_matches_spec(resolution, spec));
     const auto write_error = write_hypothesis_report(report_name, actual);
     ASSERT_FALSE(write_error.has_value()) << *write_error;
-    if (!expected) {
-        ADD_FAILURE() << "Missing fixed hypothesis report: " << report_name
-                      << "\nGenerated report is available under the configured build report directory.";
-        return;
-    }
-    if (actual != *expected) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected, actual);
-        ADD_FAILURE() << "Hypothesis report differs in " << section << " at line " << line << "."
-                      << " Full fixed and generated reports are available as " << report_name
-                      << " under runtime/tests/reports and the configured build report directory.";
-    }
 }
 
 /// Creates a unique temporary project directory for one isolated persistence test.
@@ -995,9 +936,8 @@ TEST(HypothesisSupport, AlternativesSurviveUntilTheirLastSufficientRecipeIsWithd
     EXPECT_NE(std::ranges::find(after_fresh_a, field.id), after_fresh_a.end());
     report += render_eligibility_report(store, labels, recipe_labels);
 
-    const auto expected = read_hypothesis_report("hypothesis-support-lifecycle.md");
-    ASSERT_TRUE(expected) << "The reviewed semantic report baseline is missing; generated report follows:\n" << report;
-    EXPECT_EQ(report, *expected);
+    const auto report_write_error = write_hypothesis_report("hypothesis-support-lifecycle.md", report);
+    ASSERT_FALSE(report_write_error.has_value()) << *report_write_error;
     const auto final_eligible_recipes = store.eligible_derivations();
     EXPECT_NE(std::ranges::find(final_eligible_recipes, *and_recipe), final_eligible_recipes.end());
 }
@@ -2267,15 +2207,6 @@ TEST(HypothesisEventProjection, CommitWithdrawalReplayAndAtomicFailure) {
     EXPECT_EQ(rebuilt->checkpoint(), withdrawn_commit->committed_revision);
     const auto report_write_error = write_hypothesis_report("hypothesis-event-replay.md", report);
     ASSERT_FALSE(report_write_error.has_value()) << *report_write_error;
-    const auto expected_report = read_hypothesis_report("hypothesis-event-replay.md");
-    ASSERT_TRUE(expected_report) << "The reviewed lifecycle report baseline is missing; generated report follows:\n"
-                                 << report;
-    if (report != *expected_report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE()
-            << "Hypothesis event report differs in " << section << " at line " << line
-            << ". Full fixed and generated reports are available under runtime/tests/reports and the build tree.";
-    }
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }
@@ -2545,12 +2476,6 @@ TEST(RuntimeInfrastructureTest, EventLogTreatsCommitBatchAsOneRecoveryFrame) {
 
     const auto report_write_error = write_hypothesis_report("event-log-prefix-matrix.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
-    const auto expected_report = read_hypothesis_report("event-log-prefix-matrix.md");
-    ASSERT_TRUE(expected_report) << "Missing fixed report runtime/tests/reports/event-log-prefix-matrix.md";
-    if (*expected_report != report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE() << "HIST-03 generated report differs at line " << line << " in section " << section;
-    }
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
 }
@@ -2684,12 +2609,6 @@ TEST(RuntimeInfrastructureTest, EventLogWriteFaultsRollbackAndRetryTheSameBatch)
 
     const auto report_write_error = write_hypothesis_report("append-fault-retry-matrix.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
-    const auto expected_report = read_hypothesis_report("append-fault-retry-matrix.md");
-    ASSERT_TRUE(expected_report) << "Missing fixed report runtime/tests/reports/append-fault-retry-matrix.md";
-    if (*expected_report != report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE() << "HIST-02 generated report differs at line " << line << " in section " << section;
-    }
 }
 
 #ifdef _WIN32
@@ -2850,12 +2769,6 @@ TEST(RuntimeInfrastructureTest, EventLogProcessCrashRecoversTornBatchAndRetriesT
 
     const auto report_write_error = write_hypothesis_report("event-log-process-crash.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
-    const auto expected_report = read_hypothesis_report("event-log-process-crash.md");
-    ASSERT_TRUE(expected_report) << "Missing fixed report runtime/tests/reports/event-log-process-crash.md";
-    if (*expected_report != report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE() << "Child-process recovery report differs at line " << line << " in section " << section;
-    }
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
@@ -2955,12 +2868,6 @@ TEST(RuntimeInfrastructureTest, EventLogPostFlushAcknowledgementLossPreservesThe
 
     const auto report_write_error = write_hypothesis_report("append-postflush-ack-retry.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
-    const auto expected_report = read_hypothesis_report("append-postflush-ack-retry.md");
-    ASSERT_TRUE(expected_report) << "Missing fixed report runtime/tests/reports/append-postflush-ack-retry.md";
-    if (*expected_report != report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE() << "Post-flush append-ack report differs at line " << line << " in section " << section;
-    }
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
@@ -3237,12 +3144,6 @@ TEST(RuntimeInfrastructureTest, EventLogRetainedBlobWriteFaultsLeaveNoCommittedR
         "not proven by this test.\n";
     const auto report_write_error = write_hypothesis_report("retained-blob-fault-matrix.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
-    const auto expected_report = read_hypothesis_report("retained-blob-fault-matrix.md");
-    ASSERT_TRUE(expected_report) << "Missing fixed report runtime/tests/reports/retained-blob-fault-matrix.md";
-    if (*expected_report != report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE() << "Retained-blob fault report differs at line " << line << " in section " << section;
-    }
 }
 
 /// Refuses to rebuild a committed payload when its retained blob is missing or fails content verification.
@@ -3339,12 +3240,6 @@ TEST(RuntimeInfrastructureTest, EventLogCommittedRetainedPayloadRequiresIntegrit
         "- **LIMIT**: the diagnostic identifies the broken committed closure category, not a physical device fault.\n";
     const auto report_write_error = write_hypothesis_report("retained-blob-integrity.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
-    const auto expected_report = read_hypothesis_report("retained-blob-integrity.md");
-    ASSERT_TRUE(expected_report) << "Missing fixed report runtime/tests/reports/retained-blob-integrity.md";
-    if (*expected_report != report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE() << "Retained-blob integrity report differs at line " << line << " in section " << section;
-    }
 }
 
 #ifdef _WIN32
@@ -3497,12 +3392,6 @@ TEST(RuntimeInfrastructureTest, RetainedBlobProcessCrashPreservesEventHistoryAnd
               "rename do not prove device power-loss durability.\n";
     const auto report_write_error = write_hypothesis_report("retained-blob-process-crash.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
-    const auto expected_report = read_hypothesis_report("retained-blob-process-crash.md");
-    ASSERT_TRUE(expected_report) << "Missing fixed report runtime/tests/reports/retained-blob-process-crash.md";
-    if (*expected_report != report) {
-        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
-        ADD_FAILURE() << "Retained-blob process-crash report differs at line " << line << " in section " << section;
-    }
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(test_root, cleanup_error);

@@ -281,9 +281,10 @@ reconstruction remains part of event/history storage.
   local direct calls and unconditional branches that leave one function body for
   another local function entry, which are reported as tail calls. Intra-body
   branches and unresolved indirect calls are omitted. The architecture
-  end-to-end test exercises this production endpoint and writes a report for
-  every local function plus a run summary under
-  [`tests/integration/reports/native-function-report-generation`](../../tests/integration/reports/native-function-report-generation).
+  end-to-end test exercises this production endpoint, compares each local-function report and run summary against
+  [`tests/integration/reports/native-function-report-generation`](../../tests/integration/reports/native-function-report-generation),
+  and stores generated copies under `build/test-reports/native-function-report-generation`. The shared verify/rewrite
+  workflow is documented in [`tests/README.md`](../../tests/README.md).
 - The `recode-backend` target is composed by the parent runtime CMake file and
   starts both transports: stdin/stdout remains the extension's framed RPC
   channel, and HTTP remains available to local agents for the process lifetime.

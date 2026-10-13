@@ -17,6 +17,7 @@ import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.runtime_core;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
+import recode.test_report_snapshots;
 import analyzer;
 import std;
 
@@ -2009,23 +2010,14 @@ TEST(ProjectRuntimeTest, UserSelectionAndRenameAreOwnedAndReplayed) {
                                                      *selected_function, *renamed_function, legacy_update,
                                                      *after_legacy_write, *replayed_function, report_facts);
     const auto report_directory = std::filesystem::path{RECODE_PROJECT_TEST_OUTPUT_DIR};
-    std::filesystem::create_directories(report_directory, filesystem_error);
-    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
     const auto generated_report_path = report_directory / "function-selection-rename.generated.md";
-    std::ofstream generated_report(generated_report_path, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(generated_report) << "Could not write generated report " << generated_report_path.string();
-    generated_report.write(report.data(), static_cast<std::streamsize>(report.size()));
-    generated_report.close();
-    ASSERT_TRUE(generated_report) << "Could not finish generated report " << generated_report_path.string();
     const auto golden_report_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / "function-selection-rename.md";
-    // This report is text: normalize Git's Windows checkout line endings before comparing it with renderer output.
-    std::ifstream golden_report(golden_report_path);
-    ASSERT_TRUE(golden_report) << "Reviewed Markdown baseline is missing: " << golden_report_path.string()
-                               << "; generated report: " << generated_report_path.string();
-    const std::string expected_report{std::istreambuf_iterator<char>{golden_report}, std::istreambuf_iterator<char>{}};
-    EXPECT_EQ(report, expected_report) << "Complete hypothesis report differs from its reviewed baseline. "
-                                       << "Generated report: " << generated_report_path.string();
+    const auto report_comparison =
+        recode::tests::report_snapshots::verify_or_rewrite(generated_report_path, golden_report_path, report);
+    EXPECT_TRUE(report_comparison.success) << report_comparison.message;
+    if (report_comparison.snapshot_written)
+        std::cout << report_comparison.message << '\n';
     reopened_facade->close();
     reopened_runtime->shutdown();
     reopened_facade.reset();

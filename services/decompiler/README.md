@@ -43,3 +43,5 @@ The native engine is a separate layer from the provider frontend. Its public `re
 For source-format maintenance, [`../../scripts/remove_decompiler_function_brace_blank_lines.ps1`](../../scripts/remove_decompiler_function_brace_blank_lines.ps1) provides a dry-run-first cleanup of blank lines between C++ function signatures and standalone opening braces under `services/decompiler`. It excludes raw string literals so generated-output golden data is preserved.
 
 [`CMakeLists.txt`](CMakeLists.txt) owns the module file set and build dependencies. [`DECOMPILER_MODULE_REFACTOR.md`](DECOMPILER_MODULE_REFACTOR.md) tracks source-group ownership, migration batches, import dependencies, line/class/member counts, and per-batch verification. The native contract and existing test coverage are documented in [`GHIDRA_PORT.md`](GHIDRA_PORT.md) and [`tests/README.md`](tests/README.md).
+
+Decompiler Markdown regression reports use the shared `VERIFY`/`REWRITE` snapshot workflow documented in [`../../tests/README.md`](../../tests/README.md); select the mode through [`../../build.bat`](../../build.bat) or the CMake cache setting.

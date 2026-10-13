@@ -10,6 +10,7 @@ export module recode.runtime.hypothesis_report_contract_tests;
 import std;
 import recode.core;
 import recode.runtime.hypotheses.store;
+import recode.test_report_snapshots;
 
 namespace recode::runtime::tests {
 namespace {
@@ -374,38 +375,7 @@ struct ReportModel {
     return ReportModel{std::move(case_id), std::move(title), {}, {}, {}, {}, {}, {}, {}};
 }
 
-/// Resolves the first differing report line to a section and a compact unified-diff-style diagnostic.
-/// @param expected Reviewed source baseline bytes.
-/// @param actual Newly rendered report bytes.
-/// @return Difference line, current Markdown section, and the differing old/new text.
-[[nodiscard]] std::tuple<std::size_t, std::string, std::string> report_difference(std::string_view expected,
-                                                                                  std::string_view actual) {
-    const auto lines = [](std::string_view document) {
-        std::vector<std::string_view> result;
-        while (true) {
-            const auto newline = document.find('\n');
-            result.push_back(document.substr(0, newline));
-            if (newline == std::string_view::npos)
-                return result;
-            document.remove_prefix(newline + 1U);
-        }
-    };
-    const auto expected_lines = lines(expected);
-    const auto actual_lines = lines(actual);
-    std::string section{"document heading"};
-    for (std::size_t index = 0; index < std::max(expected_lines.size(), actual_lines.size()); ++index) {
-        const auto old_line = index < expected_lines.size() ? expected_lines[index] : std::string_view{};
-        const auto new_line = index < actual_lines.size() ? actual_lines[index] : std::string_view{};
-        if (old_line != new_line)
-            return {index + 1U, section,
-                    "--- fixed\n- " + std::string{old_line} + "\n+++ generated\n+ " + std::string{new_line}};
-        if (old_line.starts_with("## ") || old_line.starts_with("### "))
-            section = std::string{old_line};
-    }
-    return {0U, "identical", ""};
-}
-
-/// Compares a generated report to its fixed source baseline and retains the generated artifact under the build tree.
+/// Applies the shared snapshot policy and retains the generated artifact under the build tree.
 /// @param report_name Safe fixed filename in the report-contracts directory.
 /// @param actual Complete generated report to write and compare as canonical Markdown text.
 void expect_fixed_report(std::string_view report_name, std::string_view actual) {
@@ -413,27 +383,10 @@ void expect_fixed_report(std::string_view report_name, std::string_view actual) 
         std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / "report-contracts" / report_name;
     const auto generated_path =
         std::filesystem::path{RECODE_HYPOTHESIS_TEST_REPORT_DIR} / "report-contracts" / report_name;
-    std::error_code filesystem_error;
-    std::filesystem::create_directories(generated_path.parent_path(), filesystem_error);
-    ASSERT_FALSE(filesystem_error) << "Unable to create report output directory: " << filesystem_error.message();
-    {
-        std::ofstream output(generated_path, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(output) << "Unable to open generated report: " << generated_path.string();
-        output.write(actual.data(), static_cast<std::streamsize>(actual.size()));
-        output.flush();
-        ASSERT_TRUE(output) << "Unable to write generated report: " << generated_path.string();
-    }
-    // Text mode removes checkout-only CRLF conversion so the golden protects report content across platforms.
-    std::ifstream input(source_path);
-    ASSERT_TRUE(input) << "Missing reviewed report baseline: " << source_path.string()
-                       << "; generated output is available under the build report directory.";
-    const std::string expected{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    if (actual != expected) {
-        const auto [line, section, difference] = report_difference(expected, actual);
-        ADD_FAILURE() << "Report differs in " << section << " at line " << line << ".\n"
-                      << difference << "\nFixed: " << source_path.string()
-                      << "\nGenerated: " << generated_path.string();
-    }
+    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, source_path, actual);
+    EXPECT_TRUE(comparison.success) << comparison.message;
+    if (comparison.snapshot_written)
+        std::cout << comparison.message << '\n';
 }
 
 /// Reads one existing baseline for mutation checks without regenerating or replacing it.

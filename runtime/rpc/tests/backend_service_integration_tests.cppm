@@ -25,6 +25,7 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -150,46 +151,18 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
     }
 }
 
-/// Writes one generated semantic scenario report and compares its complete text with the reviewed RPC golden after
-/// normalizing platform line endings.
+/// Writes one generated semantic scenario and applies the shared snapshot policy to its reviewed RPC report.
 /// @param report_name Stable report filename stem without a directory or extension.
 /// @param report Complete deterministic English Markdown generated from the production endpoint result.
 void expect_hypothesis_rpc_report(std::string_view report_name, const std::string& report) {
-    const auto generated_directory = std::filesystem::path{RECODE_RUNTIME_RPC_TEST_OUTPUT_DIR};
-    std::error_code filesystem_error;
-    std::filesystem::create_directories(generated_directory, filesystem_error);
-    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
-    const auto generated_path = generated_directory / (std::string{report_name} + ".md");
-    std::ofstream generated(generated_path, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(generated) << "Could not write generated RPC report " << generated_path.string();
-    generated.write(report.data(), static_cast<std::streamsize>(report.size()));
-    generated.close();
-    ASSERT_TRUE(generated) << "Could not finish generated RPC report " << generated_path.string();
-
+    const auto filename = std::string{report_name} + ".md";
+    const auto generated_path = std::filesystem::path{RECODE_RUNTIME_RPC_TEST_OUTPUT_DIR} / filename;
     const auto golden_path =
-        std::filesystem::path{RECODE_RUNTIME_RPC_TEST_SOURCE_DIR} / "reports" / (std::string{report_name} + ".md");
-    std::ifstream golden(golden_path, std::ios::binary);
-    ASSERT_TRUE(golden) << "Reviewed hypothesis RPC report is missing: " << golden_path.string();
-    const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
-    /// Converts CRLF and lone CR delimiters to LF while preserving every Markdown content character.
-    /// @param text Complete generated or reviewed Markdown text to compare.
-    /// @return The same full text with platform-dependent line delimiters normalized to LF.
-    const auto normalize_line_endings = [](std::string_view text) {
-        std::string normalized;
-        normalized.reserve(text.size());
-        for (std::size_t index = 0; index < text.size(); ++index) {
-            if (text[index] == '\r') {
-                if (index + 1U < text.size() && text[index + 1U] == '\n')
-                    ++index;
-                normalized.push_back('\n');
-            } else {
-                normalized.push_back(text[index]);
-            }
-        }
-        return normalized;
-    };
-    EXPECT_EQ(normalize_line_endings(report), normalize_line_endings(expected))
-        << "Complete hypothesis RPC report differs from its reviewed baseline. Generated: " << generated_path.string();
+        std::filesystem::path{RECODE_RUNTIME_RPC_TEST_SOURCE_DIR} / "reports" / filename;
+    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, report);
+    EXPECT_TRUE(comparison.success) << comparison.message;
+    if (comparison.snapshot_written)
+        std::cout << comparison.message << '\n';
 }
 
 /// Returns the first generated type summary with the requested stable ID.

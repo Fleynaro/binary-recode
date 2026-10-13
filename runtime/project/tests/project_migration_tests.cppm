@@ -11,6 +11,7 @@ import recode.runtime.api.project;
 import recode.runtime.event_store.log;
 import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
+import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::project::migration_tests {
@@ -166,30 +167,18 @@ void inspect_migration_project(const project::ProjectConfig& config,
     runtime->shutdown();
 }
 
-/// Writes a stable Markdown contract below the configured build report directory and compares its full source golden.
+/// Writes a stable Markdown contract below the build tree and applies the shared policy to its complete source snapshot.
 /// @param case_name Test-plan case slug used for the generated and fixed report filenames.
 /// @param report Complete deterministic English report text for the scenario.
 void compare_report(std::string_view case_name, const std::string& report) {
     const auto output = std::filesystem::path{RECODE_PROJECT_TEST_OUTPUT_DIR};
-    std::error_code error;
-    std::filesystem::create_directories(output, error);
-    ASSERT_FALSE(error) << error.message();
     const auto generated_path = output / (std::string{case_name} + ".md");
-    std::ofstream generated(generated_path, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(generated) << "Could not write generated report " << generated_path.string();
-    generated.write(report.data(), static_cast<std::streamsize>(report.size()));
-    generated.close();
-    ASSERT_TRUE(generated) << "Could not finish generated report " << generated_path.string();
-
     const auto golden_path =
         std::filesystem::path{RECODE_PROJECT_TEST_SOURCE_DIR} / "reports" / (std::string{case_name} + ".md");
-    // Migration reports are text contracts; text mode removes Git's Windows CRLF checkout conversion.
-    std::ifstream golden(golden_path);
-    ASSERT_TRUE(golden) << "Reviewed report baseline is missing: " << golden_path.string()
-                        << "; generated report: " << generated_path.string();
-    const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
-    EXPECT_EQ(report, expected) << "Complete migration report differs from its reviewed baseline. Generated report: "
-                                << generated_path.string();
+    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, report);
+    EXPECT_TRUE(comparison.success) << comparison.message;
+    if (comparison.snapshot_written)
+        std::cout << comparison.message << '\n';
 }
 
 /// Counts and retains current-function migration manifests so tests can inspect the complete replay trace.

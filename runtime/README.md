@@ -13,3 +13,5 @@ Runtime owns lifecycle and infrastructure while core owns values/contracts/event
 - [`event_bus`](event_bus/README.md) publishes committed envelopes at least once after projection application and returns a typed retry outcome when subscriber delivery fails.
 
 Services never write `events.log` or SQLite directly. [`project`](project/README.md) and [`dispatcher`](dispatcher/README.md) compose these components into one project commit lane. Runtime coverage, including operation identity and queued trace-context propagation, is registered in [`tests/CMakeLists.txt`](tests/CMakeLists.txt).
+
+Runtime Markdown snapshot tests share the verification and rewrite policy documented in [`../tests/README.md`](../tests/README.md); their generated copies remain under the build tree.

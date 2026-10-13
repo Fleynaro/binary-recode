@@ -11,6 +11,7 @@ import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.project.state;
 import recode.runtime.workers.pool;
+import recode.test_report_snapshots;
 import std;
 
 namespace recode::tests::integration::report {
@@ -206,21 +207,6 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
     result.analysis_runs = std::move(*analysis_runs);
     result.references = std::move(*references);
     result.data_objects = std::move(*data_objects);
-    return result;
-}
-
-/// Reads a generated or checked-in Markdown artifact after normalizing it to
-/// canonical LF line endings for platform-independent golden comparisons.
-export [[nodiscard]] std::expected<std::string, std::string> read_text_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return std::unexpected("Unable to open Markdown artifact: " + path.string());
-    std::ostringstream contents;
-    contents << input.rdbuf();
-    if (!input.good() && !input.eof())
-        return std::unexpected("Unable to read Markdown artifact: " + path.string());
-    auto result = contents.str();
-    result.erase(std::remove(result.begin(), result.end(), '\r'), result.end());
     return result;
 }
 
@@ -643,29 +629,8 @@ export [[nodiscard]] std::expected<std::string, std::string> generate_report(con
     return text;
 }
 
-/// Generates and writes one canonical LF Markdown report artifact.
-export [[nodiscard]] std::expected<void, std::string>
-write_report(const std::filesystem::path& path, const ReportInput& input, const ReportLimits& limits) {
-    const auto generated = generate_report(input, limits);
-    if (!generated)
-        return std::unexpected(generated.error());
-    std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
-        return std::unexpected("Unable to create report directory: " + error.message());
-    std::ofstream output(path, std::ios::trunc | std::ios::binary);
-    if (!output)
-        return std::unexpected("Unable to create Markdown report: " + path.string());
-    output.write(generated->data(), static_cast<std::streamsize>(generated->size()));
-    output.flush();
-    if (!output)
-        return std::unexpected("Unable to flush Markdown report: " + path.string());
-    return {};
-}
-
-/// Executes the reusable PE facade pipeline and verifies its complete golden
-/// report contract, keeping GTest-specific boilerplate out of this module's
-/// callers so future integration tests can reuse the same workflow.
+/// Executes the reusable PE facade pipeline and applies the shared snapshot policy to its complete report.
+/// Keeping GTest-specific boilerplate out lets future integration cases reuse the same workflow.
 export [[nodiscard]] std::expected<void, std::string>
 run_full_pipeline_report(const std::filesystem::path& root, const std::filesystem::path& report_path,
                          const std::filesystem::path& golden_path) {
@@ -779,17 +744,12 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
                             query,
                             *sqlite,
                             std::move(decompilations)};
-    const auto written = write_report(report_path, input, limits);
-    if (!written)
-        return std::unexpected(written.error());
-    const auto generated_text = read_text_file(report_path);
-    const auto golden_text = read_text_file(golden_path);
+    const auto generated_text = generate_report(input, limits);
     if (!generated_text)
         return std::unexpected(generated_text.error());
-    if (!golden_text)
-        return std::unexpected(golden_text.error());
-    if (*generated_text != *golden_text)
-        return std::unexpected("Generated Markdown differs from golden report: " + golden_path.string());
+    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(report_path, golden_path, *generated_text);
+    if (!comparison.success)
+        return std::unexpected(comparison.message);
     return {};
 }
 

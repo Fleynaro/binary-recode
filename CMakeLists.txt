@@ -17,6 +17,16 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(CTest)
 
+set(RECODE_TEST_SNAPSHOT_MODE "VERIFY" CACHE STRING
+    "Test Markdown snapshot behavior: VERIFY creates missing baselines and compares existing ones; REWRITE replaces baselines"
+)
+set_property(CACHE RECODE_TEST_SNAPSHOT_MODE PROPERTY STRINGS VERIFY REWRITE)
+string(TOUPPER "${RECODE_TEST_SNAPSHOT_MODE}" RECODE_TEST_SNAPSHOT_MODE_NORMALIZED)
+if(NOT RECODE_TEST_SNAPSHOT_MODE_NORMALIZED STREQUAL "VERIFY" AND
+   NOT RECODE_TEST_SNAPSHOT_MODE_NORMALIZED STREQUAL "REWRITE")
+    message(FATAL_ERROR "RECODE_TEST_SNAPSHOT_MODE must be VERIFY or REWRITE; got '${RECODE_TEST_SNAPSHOT_MODE}'.")
+endif()
+
 option(RECODE_ENABLE_VTUNE_PROFILING
     "Enable Intel VTune Profiler support for the selected CTest suite"
     OFF
@@ -64,6 +74,21 @@ if(RECODE_ENABLE_VTUNE_PROFILING)
 endif()
 
 add_subdirectory(core)
+if(BUILD_TESTING)
+    # A single test-only module owns report writing and golden comparison semantics across test targets.
+    add_library(recode_test_report_snapshots STATIC)
+    add_library(ReCode::TestReportSnapshots ALIAS recode_test_report_snapshots)
+    target_sources(recode_test_report_snapshots PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES FILES tests/report_snapshots.cppm
+    )
+    target_link_libraries(recode_test_report_snapshots PUBLIC ReCode::Std)
+    target_compile_features(recode_test_report_snapshots PUBLIC cxx_std_23)
+    if(RECODE_TEST_SNAPSHOT_MODE_NORMALIZED STREQUAL "REWRITE")
+        target_compile_definitions(recode_test_report_snapshots PRIVATE RECODE_TEST_SNAPSHOT_MODE_REWRITE=1)
+    else()
+        target_compile_definitions(recode_test_report_snapshots PRIVATE RECODE_TEST_SNAPSHOT_MODE_REWRITE=0)
+    endif()
+endif()
 if(WIN32)
     # Build the user SDK as an independent Windows target; backend targets do not link it.
     add_subdirectory(sdk/patch)

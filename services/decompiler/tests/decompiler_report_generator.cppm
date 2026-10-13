@@ -8,6 +8,7 @@ module;
 export module decompiler.report.generator;
 
 import decompiler;
+import recode.test_report_snapshots;
 import std;
 
 namespace recode::decompiler::report {
@@ -1079,40 +1080,7 @@ static void write_signature_summary(std::ostream& output, const DecompilationRes
     return canonical_text(output.str());
 }
 
-/// Reads a Markdown artifact as bytes and normalizes Windows line endings.
-[[nodiscard]] static std::expected<std::string, std::string> read_text_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return std::unexpected("Unable to open Markdown artifact: " + path.string());
-    std::ostringstream contents;
-    contents << input.rdbuf();
-    if (!input.good() && !input.eof())
-        return std::unexpected("Unable to read Markdown artifact: " + path.string());
-    std::string text = contents.str();
-    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
-    if (text.starts_with("\xef\xbb\xbf"))
-        text.erase(0, 3);
-    return text;
-}
-
-/// Writes one canonical report to the build's test-report directory.
-[[nodiscard]] static std::expected<void, std::string> write_report_file(const std::filesystem::path& path,
-                                                                        std::string_view report) {
-    std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
-        return std::unexpected("Unable to create report directory: " + error.message());
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output)
-        return std::unexpected("Unable to create Markdown report: " + path.string());
-    output.write(report.data(), static_cast<std::streamsize>(report.size()));
-    output.flush();
-    if (!output)
-        return std::unexpected("Unable to flush Markdown report: " + path.string());
-    return {};
-}
-
-/// Generates, persists, and golden-compares the complete report for one decompiler integration case.
+/// Generates and persists one decompiler report, then applies the shared snapshot policy to its complete text.
 /// @param test_name Stable report filename stem and visible case name.
 /// @param description Human-readable behavior covered by the integration case.
 /// @param decoder_context Processor context or direct-provider description for the input.
@@ -1143,12 +1111,10 @@ export void verify_function_report(std::string test_name, std::string descriptio
     } catch (const std::exception& error) {
         generated = "# Report generation failed\n\n" + std::string(error.what()) + "\n";
     }
-    const auto write_result = write_report_file(generated_path, generated);
-    ASSERT_TRUE(write_result) << write_result.error();
-    const auto golden = read_text_file(golden_path);
-    ASSERT_TRUE(golden) << golden.error();
-    EXPECT_EQ(generated, *golden) << "Generated report: " << generated_path.string()
-                                  << "\nGolden report: " << golden_path.string();
+    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, generated);
+    EXPECT_TRUE(comparison.success) << comparison.message;
+    if (comparison.snapshot_written)
+        std::cout << comparison.message << '\n';
 }
 
 } // namespace recode::decompiler::report
