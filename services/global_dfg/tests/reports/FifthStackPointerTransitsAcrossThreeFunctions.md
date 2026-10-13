@@ -2,6 +2,25 @@
 
 A fifth pointer argument is stored in A's outgoing stack area, loaded and re-stored by B, then loaded by C before C reads a field at offset 0x30. Each edge uses explicit return-address and stack-pointer facts.
 
+## Call graph
+
+Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, or otherwise unresolved targets. A direct target outside this report is shown as an address node.
+
+```mermaid
+flowchart TD
+CALL_F0(["stack_transit_A<br/>ram:0x18000"])
+CALL_F1(["stack_transit_B<br/>ram:0x18100"])
+CALL_F2(["stack_transit_C<br/>ram:0x18200"])
+CALL_F0 -->|O3 at ram:0x18002 / direct| CALL_F1
+CALL_F1 -->|O5 at ram:0x18104 / direct| CALL_F2
+classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
+classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
+classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class CALL_F0 reportFunction;
+class CALL_F1 reportFunction;
+class CALL_F2 reportFunction;
+```
+
 ## Analysis boundary
 
 Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.

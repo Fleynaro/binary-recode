@@ -2,6 +2,24 @@
 
 An indirect caller has one installed known target and an unresolved residual target. Context search retains the known field access while returning an incomplete result and marking that context unresolved.
 
+## Call graph
+
+Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, or otherwise unresolved targets. A direct target outside this report is shown as an address node.
+
+```mermaid
+flowchart TD
+CALL_F0(["residual_context_target<br/>ram:0x19000"])
+CALL_F1(["residual_context_caller<br/>ram:0x19100"])
+CALL_UNKNOWN_F1_C0{{"Indirect target unresolved"}}
+CALL_F1 -.->|O3 at ram:0x19102 / indirect| CALL_UNKNOWN_F1_C0
+classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
+classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
+classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class CALL_F0 reportFunction;
+class CALL_F1 reportFunction;
+class CALL_UNKNOWN_F1_C0 unresolvedTarget;
+```
+
 ## Analysis boundary
 
 Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.

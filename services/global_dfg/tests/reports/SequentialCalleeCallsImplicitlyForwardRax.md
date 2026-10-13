@@ -2,6 +2,25 @@
 
 sequence_caller calls constant_X and then increment_Y with adjacent CALL instructions. constant_X returns 0x41 in RAX; increment_Y receives that value through its implicit RAX entry, adds one, returns 0x42 in RAX, and the caller reads the result.
 
+## Call graph
+
+Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, or otherwise unresolved targets. A direct target outside this report is shown as an address node.
+
+```mermaid
+flowchart TD
+CALL_F0(["constant_X<br/>ram:0x12300"])
+CALL_F1(["increment_Y<br/>ram:0x12400"])
+CALL_F2(["sequence_caller<br/>ram:0x12500"])
+CALL_F2 -->|O1 at ram:0x12500 / direct| CALL_F0
+CALL_F2 -->|O2 at ram:0x12501 / direct| CALL_F1
+classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
+classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
+classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class CALL_F0 reportFunction;
+class CALL_F1 reportFunction;
+class CALL_F2 reportFunction;
+```
+
 ## Analysis boundary
 
 Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.

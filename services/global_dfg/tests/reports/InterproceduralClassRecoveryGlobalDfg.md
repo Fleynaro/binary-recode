@@ -2,6 +2,92 @@
 
 A large hand-authored Low P-code program exercises constructor-linked nested XXX fields across two discriminator families, a recursive Vehicle pointer, untagged layouts, an indexed field array, a fifth stack pointer argument, parameter and return relays, and a terminating recursive call cycle.
 
+## Call graph
+
+Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, or otherwise unresolved targets. A direct target outside this report is shown as an address node.
+
+```mermaid
+flowchart TD
+CALL_F0(["xxx_constructor<br/>ram:0x16000"])
+CALL_F1(["entity_constructor<br/>ram:0x16100"])
+CALL_F2(["vehicle_constructor<br/>ram:0x16200"])
+CALL_F3(["actor_constructor<br/>ram:0x26000"])
+CALL_F4(["player_constructor<br/>ram:0x26100"])
+CALL_F5(["entity_access_X<br/>ram:0x10000"])
+CALL_F6(["entity_nested_writer<br/>ram:0x15000"])
+CALL_F7(["actor_access_X<br/>ram:0x20000"])
+CALL_F8(["actor_nested_writer<br/>ram:0x25000"])
+CALL_F9(["entity_return_C<br/>ram:0x14000"])
+CALL_F10(["camera_sample<br/>ram:0x30000"])
+CALL_F11(["configuration_read_write<br/>ram:0x31000"])
+CALL_F12(["fifth_argument_method<br/>ram:0x40000"])
+CALL_F13(["recursive_A<br/>ram:0x50000"])
+CALL_F14(["recursive_B<br/>ram:0x50100"])
+CALL_F15(["recursive_C<br/>ram:0x50200"])
+CALL_F16(["recursion_driver<br/>ram:0x50300"])
+CALL_F17(["handle_vehicle<br/>ram:0x11000"])
+CALL_F18(["handle_ped<br/>ram:0x12000"])
+CALL_F19(["actor_player_guard<br/>ram:0x21000"])
+CALL_F20(["actor_npc_guard<br/>ram:0x22000"])
+CALL_F21(["construct_vehicle_guarded<br/>ram:0x17000"])
+CALL_F22(["construct_player_guarded<br/>ram:0x27000"])
+CALL_F23(["entity_parameter_B<br/>ram:0x13000"])
+CALL_F24(["entity_parameter_A<br/>ram:0x13100"])
+CALL_F25(["entity_return_B<br/>ram:0x14100"])
+CALL_F26(["entity_return_A<br/>ram:0x14200"])
+CALL_F27(["fifth_argument_caller<br/>ram:0x40100"])
+CALL_F1 -->|O3 at ram:0x16102 / direct| CALL_F0
+CALL_F2 -->|O5 at ram:0x16204 / direct| CALL_F1
+CALL_F3 -->|O3 at ram:0x26002 / direct| CALL_F0
+CALL_F4 -->|O5 at ram:0x26104 / direct| CALL_F3
+CALL_F13 -->|O6 at ram:0x50005 / direct| CALL_F14
+CALL_F14 -->|O1 at ram:0x50100 / direct| CALL_F15
+CALL_F15 -->|O1 at ram:0x50200 / direct| CALL_F13
+CALL_F16 -->|O1 at ram:0x50300 / direct| CALL_F13
+CALL_F17 -->|O6 at ram:0x11005 / direct| CALL_F5
+CALL_F18 -->|O6 at ram:0x12005 / direct| CALL_F5
+CALL_F19 -->|O6 at ram:0x21005 / direct| CALL_F7
+CALL_F20 -->|O6 at ram:0x22005 / direct| CALL_F7
+CALL_F21 -->|O6 at ram:0x17005 / direct| CALL_F2
+CALL_F22 -->|O6 at ram:0x27005 / direct| CALL_F4
+CALL_F23 -->|O1 at ram:0x13000 / direct| CALL_F5
+CALL_F24 -->|O1 at ram:0x13100 / direct| CALL_F23
+CALL_F25 -->|O1 at ram:0x14100 / direct| CALL_F9
+CALL_F26 -->|O1 at ram:0x14200 / direct| CALL_F25
+CALL_F27 -->|O4 at ram:0x40103 / direct| CALL_F12
+classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
+classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
+classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class CALL_F0 reportFunction;
+class CALL_F1 reportFunction;
+class CALL_F2 reportFunction;
+class CALL_F3 reportFunction;
+class CALL_F4 reportFunction;
+class CALL_F5 reportFunction;
+class CALL_F6 reportFunction;
+class CALL_F7 reportFunction;
+class CALL_F8 reportFunction;
+class CALL_F9 reportFunction;
+class CALL_F10 reportFunction;
+class CALL_F11 reportFunction;
+class CALL_F12 reportFunction;
+class CALL_F13 reportFunction;
+class CALL_F14 reportFunction;
+class CALL_F15 reportFunction;
+class CALL_F16 reportFunction;
+class CALL_F17 reportFunction;
+class CALL_F18 reportFunction;
+class CALL_F19 reportFunction;
+class CALL_F20 reportFunction;
+class CALL_F21 reportFunction;
+class CALL_F22 reportFunction;
+class CALL_F23 reportFunction;
+class CALL_F24 reportFunction;
+class CALL_F25 reportFunction;
+class CALL_F26 reportFunction;
+class CALL_F27 reportFunction;
+```
+
 ## Analysis boundary
 
 Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches are explanatory fixture context only; they do not participate in graph construction. No decompiler High P-code, source type, or recovered prototype participates in the graph. Function-local graphs are rendered separately; call relations remain query-time links.

@@ -1,6 +1,7 @@
 // Module purpose: This module renders complete, deterministic Markdown evidence for Global DFG integration tests.
-// It presents raw Low P-code beside stable local DFG/CFG records, per-edge PHIs, local entry facts, call boundaries,
-// memory effects, guards, traversal paths, and query observations so graph behavior can be reviewed without relying on printer text.
+// It presents a report-level call graph, raw Low P-code beside stable local DFG/CFG records, per-edge PHIs, local entry
+// facts, call boundaries, memory effects, guards, traversal paths, and query observations so graph behavior can be
+// reviewed without relying on printer text.
 // Its read tables retain byte-accurate provenance while translating provider-relative register offsets into readable
 // fixture aliases where possible, making partial-register behavior auditable without guessing an ABI register map.
 module;
@@ -1228,6 +1229,108 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
     output << std::string(3, static_cast<char>(96)) << "\n\n";
 }
 
+/// Renders relationships between the report's functions without implying that unresolved targets are known callees.
+/// @param output Destination Markdown stream owned by the complete report generator.
+/// @param functions Ordered function snapshots included in this report; their order defines stable Mermaid IDs.
+/// @return No value; appends a Mermaid call graph with explicit out-of-report and unresolved target nodes.
+/// @note A direct edge is linked to a report function only when exactly one included function has the target entry offset.
+void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgReportFunction> functions) {
+    using recode::core::contracts::GlobalDfgCallKind;
+    output << "## Call graph\n\n";
+    output << "Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, "
+              "or otherwise unresolved targets. A direct target outside this report is shown as an address node.\n\n";
+    output << std::string(3, static_cast<char>(96)) << "mermaid\nflowchart TD\n";
+    for (std::size_t index = 0; index < functions.size(); ++index) {
+        const auto label = functions[index].input.function.name + "\n" +
+                           address_text(functions[index].graph->function.entry);
+        output << "CALL_F" << index << "([\"" << mermaid_label(label) << "\"])\n";
+    }
+    for (std::size_t caller_index = 0; caller_index < functions.size(); ++caller_index) {
+        const auto& caller = functions[caller_index];
+        for (std::size_t call_index = 0; call_index < caller.graph->call_boundaries.size(); ++call_index) {
+            const auto& call = caller.graph->call_boundaries[call_index];
+            const auto operation = std::ranges::find(caller.graph->operations, call.operation,
+                                                     &recode::core::contracts::GlobalDfgOperation::id);
+            std::string edge_label = "O" + std::to_string(call.operation);
+            if (operation != caller.graph->operations.end())
+                edge_label += " at " + address_text(operation->instruction_address);
+            std::string target_id;
+            bool target_is_proven = false;
+            if (call.direct_target) {
+                std::optional<std::size_t> matching_function;
+                bool ambiguous_target = false;
+                for (std::size_t candidate_index = 0; candidate_index < functions.size(); ++candidate_index) {
+                    if (functions[candidate_index].graph->function.entry.offset != *call.direct_target)
+                        continue;
+                    if (matching_function) {
+                        ambiguous_target = true;
+                        break;
+                    }
+                    matching_function = candidate_index;
+                }
+                if (matching_function && !ambiguous_target) {
+                    target_id = "CALL_F" + std::to_string(*matching_function);
+                    edge_label += call.kind == GlobalDfgCallKind::tail ? " / tail direct" : " / direct";
+                    target_is_proven = true;
+                } else {
+                    target_id = "CALL_OUTSIDE_F" + std::to_string(caller_index) + "_C" +
+                                std::to_string(call_index);
+                    const auto target_label = ambiguous_target
+                                                  ? "Ambiguous report entry for direct target 0x" +
+                                                        std::format("{:x}", *call.direct_target)
+                                                  : "Direct target outside this report\n0x" +
+                                                        std::format("{:x}", *call.direct_target);
+                    output << target_id << "[\"" << mermaid_label(target_label) << "\"]\n";
+                    edge_label += ambiguous_target ? " / ambiguous direct"
+                                                   : call.kind == GlobalDfgCallKind::tail ? " / tail direct"
+                                                                                         : " / direct";
+                    target_is_proven = !ambiguous_target;
+                }
+            } else {
+                target_id = "CALL_UNKNOWN_F" + std::to_string(caller_index) + "_C" +
+                            std::to_string(call_index);
+                std::string target_label = call.kind == GlobalDfgCallKind::indirect
+                                               ? "Indirect target unresolved"
+                                           : call.kind == GlobalDfgCallKind::tail
+                                               ? "Tail target unresolved"
+                                               : "Call target unresolved";
+                output << target_id << "{{\"" << mermaid_label(target_label) << "\"}}\n";
+                edge_label += call.kind == GlobalDfgCallKind::indirect ? " / indirect" : " / unresolved";
+            }
+            output << "CALL_F" << caller_index << (target_is_proven ? " -->|" : " -.->|")
+                   << mermaid_label(edge_label) << "| " << target_id << "\n";
+        }
+    }
+    output << "classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;\n";
+    output << "classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;\n";
+    output << "classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;\n";
+    for (std::size_t index = 0; index < functions.size(); ++index)
+        output << "class CALL_F" << index << " reportFunction;\n";
+    for (std::size_t caller_index = 0; caller_index < functions.size(); ++caller_index) {
+        const auto& graph = *functions[caller_index].graph;
+        for (std::size_t call_index = 0; call_index < graph.call_boundaries.size(); ++call_index) {
+            const auto& call = graph.call_boundaries[call_index];
+            if (call.direct_target) {
+                const auto matches = std::ranges::count_if(functions, [&](const auto& candidate) {
+                    return candidate.graph->function.entry.offset == *call.direct_target;
+                });
+                if (matches == 1)
+                    continue;
+                if (matches == 0)
+                    output << "class CALL_OUTSIDE_F" << caller_index << "_C" << call_index
+                           << " externalTarget;\n";
+                else
+                    output << "class CALL_OUTSIDE_F" << caller_index << "_C" << call_index
+                           << " unresolvedTarget;\n";
+            } else {
+                output << "class CALL_UNKNOWN_F" << caller_index << "_C" << call_index
+                       << " unresolvedTarget;\n";
+            }
+        }
+    }
+    output << std::string(3, static_cast<char>(96)) << "\n\n";
+}
+
 /// Produces the complete deterministic Markdown report for one or more local graphs.
 /// @param test_name Stable report and integration-case identity.
 /// @param description Behavior represented by the input functions.
@@ -1246,6 +1349,7 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
     using recode::core::contracts::GlobalDfgRegisterWriteMode;
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
+    write_call_graph(output, functions);
     output << "## Analysis boundary\n\n";
     output << "Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches "
               "are explanatory fixture context only; they do not participate in graph construction. No decompiler "
@@ -1527,6 +1631,43 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     EXPECT_NE(generated.find("## DFG traversal"), std::string::npos);
     EXPECT_NE(generated.find("#### Backward traversal"), std::string::npos);
     EXPECT_NE(generated.find("#### Forward traversal"), std::string::npos);
+    const auto call_graph_begin = generated.find("## Call graph");
+    const auto analysis_boundary_begin = generated.find("## Analysis boundary");
+    ASSERT_NE(call_graph_begin, std::string::npos);
+    ASSERT_NE(analysis_boundary_begin, std::string::npos);
+    EXPECT_LT(call_graph_begin, analysis_boundary_begin)
+        << "The call graph must appear before the local analysis details at the beginning of each DFG report.";
+    for (std::size_t caller_index = 0; caller_index < functions.size(); ++caller_index) {
+        const auto& caller_graph = *functions[caller_index].graph;
+        EXPECT_NE(generated.find("CALL_F" + std::to_string(caller_index) + "([\""), std::string::npos)
+            << "Every function in the report must have one call-graph vertex.";
+        for (const auto& call : caller_graph.call_boundaries) {
+            const auto direct_target = call.direct_target;
+            std::optional<std::size_t> target_index;
+            bool ambiguous_target = false;
+            if (direct_target) {
+                for (std::size_t candidate_index = 0; candidate_index < functions.size(); ++candidate_index) {
+                    if (functions[candidate_index].graph->function.entry.offset != *direct_target)
+                        continue;
+                    if (target_index) {
+                        ambiguous_target = true;
+                        break;
+                    }
+                    target_index = candidate_index;
+                }
+            }
+            const bool direct_address_is_unambiguous = direct_target && !ambiguous_target;
+            const auto edge_prefix = "CALL_F" + std::to_string(caller_index) +
+                                     (direct_address_is_unambiguous ? " -->|O" : " -.->|O") +
+                                     std::to_string(call.operation);
+            EXPECT_NE(generated.find(edge_prefix), std::string::npos)
+                << "Each call boundary must be represented with certainty appropriate to its target.";
+            if (target_index && !ambiguous_target)
+                EXPECT_NE(generated.find("| CALL_F" + std::to_string(*target_index),
+                                         generated.find(edge_prefix)), std::string::npos)
+                    << "A direct target within the report must link to its function vertex.";
+        }
+    }
     const auto traversal_begin = generated.find("## DFG traversal");
     const auto last_function_section = generated.rfind("\n## Function ");
     ASSERT_NE(last_function_section, std::string::npos);
