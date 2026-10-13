@@ -1,6 +1,6 @@
 // Module purpose: This module exercises the Global DFG service on demanding hand-authored Low P-code bodies,
-// including edge-indexed joins, partial-register writes, interprocedural register/stack argument flow, recursive
-// call cycles, and local object-discriminator branches. The fixtures adapt selected shapes from the decompiler
+// including edge-indexed joins, partial-register writes, interprocedural register/stack argument flow, sequential
+// return-register handoffs, recursive call cycles, and local object-discriminator branches. The fixtures adapt selected shapes from the decompiler
 // integration suite while keeping graph construction independent of decompiler state and recovered types.
 module;
 
@@ -804,6 +804,212 @@ uint64_t return_B(void) {
          "B has no local entry-read row for RAX because its Low P-code has no RAX operand; query-time return resolution is a separate fact that reaches C's definition.",
          "A's post-call read consumes the caller-side effect; B's return value comes from query-time callee-exit resolution, not a parameter binding."},
         false, {}, {}, std::move(traversal_origins));
+}
+
+/// Verifies two adjacent calls implicitly transfer the first callee's RAX return into the second callee's entry state.
+/// The second callee increments that incoming value, returns it through RAX, and the caller observes the result.
+TEST(GlobalDfgLowPcodeReports, SequentialCalleeCallsImplicitlyForwardRax) {
+    constexpr std::uint64_t x_entry = 0x12300U;
+    constexpr std::uint64_t y_entry = 0x12400U;
+    constexpr std::uint64_t caller_entry = 0x12500U;
+    constexpr std::uint64_t x_return_constant = 0x41U;
+    const auto rax = storage("register", 0U, 8U);
+    const auto caller_observation = storage("unique", 0x20U, 8U);
+
+    // X's only effect on the tested value is its concrete return-register definition.
+    LowPcodeFixture x{"constant_X", x_entry};
+    const auto x_return_write_address = x.emit(operation(PcodeOpcode::copy, rax,
+                                                         {storage("const", x_return_constant, 8U)}));
+    x.return_from_function();
+    auto function_x = x.finish();
+
+    // Y reads the incoming architectural RAX directly and writes the incremented result back to the same register.
+    LowPcodeFixture y{"increment_Y", y_entry};
+    const auto y_increment_address = y.emit(operation(PcodeOpcode::int_add, rax,
+                                                      {rax, storage("const", 1U, 8U)}));
+    y.return_from_function();
+    auto function_y = y.finish();
+
+    // The two CALL instructions are adjacent: no local COPY or synthetic forwarding operation bridges them.
+    LowPcodeFixture caller{"sequence_caller", caller_entry};
+    const auto call_x_address = caller.call(x_entry);
+    const auto call_y_address = caller.call(y_entry);
+    const auto observation_address = caller.emit(operation(PcodeOpcode::copy, caller_observation, {rax}));
+    caller.return_from_function();
+    auto function_caller = caller.finish();
+
+    GlobalDataFlowService service;
+    // Install both callees before the caller so each direct target has an immutable graph for query-time resolution.
+    const auto graph_x = service.build_function(function_x);
+    ASSERT_TRUE(graph_x);
+    const auto graph_y = service.build_function(function_y);
+    ASSERT_TRUE(graph_y);
+    const auto graph_caller = service.build_function(function_caller);
+    ASSERT_TRUE(graph_caller);
+
+    const auto call_x = std::ranges::find_if((*graph_caller)->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == x_entry;
+    });
+    const auto call_y = std::ranges::find_if((*graph_caller)->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == y_entry;
+    });
+    const auto x_write = std::ranges::find_if((*graph_x)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == x_return_write_address;
+    });
+    const auto y_add = std::ranges::find_if((*graph_y)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == y_increment_address;
+    });
+    const auto caller_call_x = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == call_x_address;
+    });
+    const auto caller_call_y = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == call_y_address;
+    });
+    const auto caller_observer = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == observation_address;
+    });
+    ASSERT_NE(call_x, (*graph_caller)->call_boundaries.end());
+    ASSERT_NE(call_y, (*graph_caller)->call_boundaries.end());
+    ASSERT_NE(x_write, (*graph_x)->operations.end());
+    ASSERT_NE(y_add, (*graph_y)->operations.end());
+    ASSERT_NE(caller_call_x, (*graph_caller)->operations.end());
+    ASSERT_NE(caller_call_y, (*graph_caller)->operations.end());
+    ASSERT_NE(caller_observer, (*graph_caller)->operations.end());
+    ASSERT_EQ(caller_call_x->low_pcode.opcode, PcodeOpcode::call);
+    ASSERT_EQ(caller_call_y->low_pcode.opcode, PcodeOpcode::call);
+    EXPECT_EQ(call_y_address, call_x_address + 1U);
+    EXPECT_EQ(std::next(caller_call_x), caller_call_y)
+        << "The caller must contain CALL X immediately followed by CALL Y, with no explicit RAX transfer operation.";
+
+    const auto x_rax_result = std::ranges::find_if((*graph_x)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax &&
+               value.defining_operation == x_write->id;
+    });
+    const auto y_rax_entry = std::ranges::find_if((*graph_y)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rax;
+    });
+    const auto y_rax_result = std::ranges::find_if((*graph_y)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax &&
+               value.defining_operation == y_add->id;
+    });
+    const auto caller_y_effect = std::ranges::find_if((*graph_caller)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
+               value.call_site == call_y->id;
+    });
+    ASSERT_NE(x_rax_result, (*graph_x)->values.end());
+    ASSERT_NE(y_rax_entry, (*graph_y)->values.end());
+    ASSERT_NE(y_rax_result, (*graph_y)->values.end());
+    ASSERT_NE(caller_y_effect, (*graph_caller)->values.end());
+    ASSERT_EQ(x_write->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(x_write->low_pcode.inputs.front(), storage("const", x_return_constant, 8U));
+    ASSERT_EQ(y_add->inputs.size(), 2U);
+    EXPECT_EQ(y_add->inputs.front(), y_rax_entry->id)
+        << "Y's arithmetic must consume its actual local RAX entry read, not a fabricated constant or caller temporary.";
+    EXPECT_FALSE(std::ranges::any_of((*graph_caller)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax && value.call_site == call_x->id;
+    })) << "The sparse caller graph should not invent an explicit X result value when only the next call consumes it.";
+    ASSERT_EQ(caller_observer->inputs.size(), 1U);
+    EXPECT_EQ(caller_observer->inputs.front(), caller_y_effect->id)
+        << "The caller's post-Y read must consume Y's call effect for the return register.";
+
+    // The second call's demanded RAX entry must resolve through the first call's exit to X's exact SSA producer.
+    const auto y_incoming_rax = service.resolve_call_input(call_y->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(y_incoming_rax);
+    EXPECT_FALSE(y_incoming_rax->has_unresolved_remainder) << y_incoming_rax->incomplete_reason;
+    ASSERT_EQ(y_incoming_rax->alternatives.size(), 1U);
+    const auto& y_incoming_source = y_incoming_rax->alternatives.front().value;
+    EXPECT_EQ(y_incoming_source.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(y_incoming_source.function, std::optional<FunctionKey>{function_x.function.key});
+    EXPECT_EQ(y_incoming_source.graph_version, (*graph_x)->graph_version);
+    EXPECT_EQ(y_incoming_source.value_id, std::optional<GlobalDfgId>{x_rax_result->id});
+    EXPECT_EQ(y_incoming_source.storage, std::optional<StorageLocation>{rax});
+
+    // Query each call boundary independently to verify the exact producer and the arithmetic result, respectively.
+    const auto x_call_output = service.resolve_call_output(call_x->id, GlobalDfgLocation{rax, false, {}});
+    const auto y_call_output = service.resolve_call_output(call_y->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(x_call_output);
+    ASSERT_TRUE(y_call_output);
+    EXPECT_FALSE(x_call_output->has_unresolved_remainder) << x_call_output->incomplete_reason;
+    EXPECT_FALSE(y_call_output->has_unresolved_remainder) << y_call_output->incomplete_reason;
+    ASSERT_EQ(x_call_output->alternatives.size(), 1U);
+    ASSERT_EQ(y_call_output->alternatives.size(), 1U);
+    EXPECT_EQ(x_call_output->alternatives.front().value.value_id, std::optional<GlobalDfgId>{x_rax_result->id});
+    EXPECT_EQ(y_call_output->alternatives.front().value.function,
+              std::optional<FunctionKey>{function_y.function.key});
+    EXPECT_EQ(y_call_output->alternatives.front().value.value_id, std::optional<GlobalDfgId>{y_rax_result->id});
+    EXPECT_EQ(y_add->low_pcode.opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(y_add->low_pcode.inputs[1], storage("const", 1U, 8U));
+
+    const GlobalDfgNodeRef x_result_ref{function_x.function.key, (*graph_x)->graph_version,
+                                        x_rax_result->id, false};
+    const GlobalDfgNodeRef y_entry_ref{function_y.function.key, (*graph_y)->graph_version,
+                                       y_rax_entry->id, false};
+    const GlobalDfgNodeRef y_add_ref{function_y.function.key, (*graph_y)->graph_version, y_add->id, true};
+    const GlobalDfgNodeRef y_result_ref{function_y.function.key, (*graph_y)->graph_version,
+                                        y_rax_result->id, false};
+    const GlobalDfgNodeRef caller_y_effect_ref{function_caller.function.key, (*graph_caller)->graph_version,
+                                               caller_y_effect->id, false};
+    const GlobalDfgNodeRef observer_ref{function_caller.function.key, (*graph_caller)->graph_version,
+                                        caller_observer->id, true};
+
+    // Starting at Y's implicit RAX entry makes the reverse graph expose X's constant and the forward graph expose
+    // Y's increment, its returned call effect, and the caller's final read.
+    const GlobalDfgSliceOrigin y_entry_origin{function_y.function.key, y_rax_entry->id, false,
+                                              (*graph_y)->graph_version};
+    const auto backward = service.backward_slice(y_entry_origin);
+    const auto forward = service.forward_slice(y_entry_origin);
+    EXPECT_FALSE(backward.incomplete) << backward.incomplete_reason;
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(backward.nodes, x_result_ref) != backward.nodes.end())
+        << "Backward traversal from Y's entry RAX must reach X's returned constant producer.";
+    EXPECT_TRUE(std::ranges::find(forward.nodes, y_add_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, y_result_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, caller_y_effect_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, observer_ref) != forward.nodes.end())
+        << "Forward traversal must continue through Y's return boundary to the caller's post-call RAX read.";
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == x_result_ref && edge.dependent == y_entry_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "Query-time call-input resolution must bind X's output directly to Y's implicit entry value.";
+
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{y_entry_origin};
+    std::vector<report::GlobalDfgCallInputReportObservation> call_input_observations{
+        report::GlobalDfgCallInputReportObservation{
+            call_y->id, "increment_Y", GlobalDfgLocation{rax, false, {}}, *y_incoming_rax, std::nullopt}};
+    report::verify_function_report(
+        service,
+        "SequentialCalleeCallsImplicitlyForwardRax",
+        "sequence_caller calls constant_X and then increment_Y with adjacent CALL instructions. constant_X returns 0x41 in RAX; increment_Y receives that value through its implicit RAX entry, adds one, returns 0x42 in RAX, and the caller reads the result.",
+        {{function_x, *graph_x, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t constant_X(void) {
+    // Return one concrete value through the architectural return register.
+    return UINT64_C(0x41);
+})c"},
+         {function_y, *graph_y, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t increment_Y(void) {
+    // This fixture's Low P-code reads the incoming RAX state directly and increments it in place.
+    // The caller does not emit a register copy or argument setup between the two calls.
+    return RAX + UINT64_C(1);
+})c"},
+         {function_caller, *graph_caller, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t constant_X(void);
+uint64_t increment_Y(void);
+
+void sequence_caller(void) {
+    // These calls are adjacent in Low P-code; X's return register is Y's implicit incoming machine state.
+    constant_X();
+    increment_Y();
+
+    // Read the result returned by Y after it increments the inherited RAX value.
+    volatile uint64_t observed = RAX;
+    (void)observed;
+})c"}},
+        {"The caller's CALL X and CALL Y operations are adjacent; there is no explicit RAX COPY between them.",
+         "resolve_call_input for Y's eight-byte RAX entry resolves to constant_X's exact RAX operation output and constant 0x41.",
+         "constant_X returns 0x41 through RAX; increment_Y consumes that local entry, adds one, and returns its RAX operation output.",
+         "The caller's post-Y observation consumes the CALL Y RAX call-effect value, while no sparse caller-side CALL X effect is fabricated.",
+         "Traversal starts at increment_Y's RAX local entry: backward reaches the first callee's constant producer, and forward reaches Y's arithmetic return and the caller's RAX read."},
+        false, {}, std::move(call_input_observations), std::move(traversal_origins));
 }
 
 /// Verifies one RCX parameter recurses through A -> B -> C -> A and the base case returns through RAX.

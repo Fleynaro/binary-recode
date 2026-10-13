@@ -16,7 +16,8 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   `build/test-reports/global_dfg/MillionNodeIndexedQueries.performance.md`.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
-  edge-indexed PHI diamond, a three-function transitive RAX return-value chain, an A -> B -> C -> A recursive call
+  edge-indexed PHI diamond, a three-function transitive RAX return-value chain, adjacent calls that implicitly pass
+  one callee's RAX return into the next callee and increment it, an A -> B -> C -> A recursive call
   cycle with one RCX parameter, a zero-value termination branch, a returned RAX value, and bounded two-way traversal,
   and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
   SP-relative caller STOREs, callee LOADs for its two outgoing stack arguments, and an observed XMM0 return through
