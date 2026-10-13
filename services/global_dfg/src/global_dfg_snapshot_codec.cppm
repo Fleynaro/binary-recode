@@ -393,10 +393,16 @@ export namespace recode::services::global_dfg {
             Json encoded_candidates = Json::array();
             for (const auto& candidate : candidates)
                 encoded_candidates.push_back(encode_function_key(candidate));
+            auto candidate_entries = target_set->candidate_entries;
+            std::ranges::sort(candidate_entries);
+            Json encoded_candidate_entries = Json::array();
+            for (const auto& entry : candidate_entries)
+                encoded_candidate_entries.push_back(encode_address(entry));
             encoded_targets.push_back(Json{{"caller", encode_function_key(target_set->caller)},
                                            {"instruction", encode_address(target_set->call_instruction)},
                                            {"pcodeOrdinal", target_set->pcode_ordinal},
                                            {"candidates", std::move(encoded_candidates)},
+                                           {"candidateEntries", std::move(encoded_candidate_entries)},
                                            {"residualUnknown", target_set->residual_unknown}});
         }
         return Json{{"schemaVersion", snapshot.schema_version},
@@ -449,6 +455,13 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
             target_set.residual_unknown = target_value.at("residualUnknown").get<bool>();
             for (const auto& candidate : target_value.at("candidates"))
                 target_set.candidates.push_back(decode_function_key(candidate));
+            if (target_value.contains("candidateEntries")) {
+                if (!target_value.at("candidateEntries").is_array() ||
+                    target_value.at("candidateEntries").size() > 100000U)
+                    return std::unexpected(invalid_snapshot_error());
+                for (const auto& entry : target_value.at("candidateEntries"))
+                    target_set.candidate_entries.push_back(decode_address(entry));
+            }
             if (!function_keys.contains(function_order_key(target_set.caller)))
                 return std::unexpected(invalid_snapshot_error());
             snapshot.call_targets.push_back(std::move(target_set));

@@ -1231,15 +1231,34 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
 }
 
 /// Renders relationships between the report's functions without implying that unresolved targets are known callees.
+/// @param service Installed service used to read explicit interprocedural candidate overlays.
 /// @param output Destination Markdown stream owned by the complete report generator.
 /// @param functions Ordered function snapshots included in this report; their order defines stable Mermaid IDs.
 /// @return No value; appends a Mermaid call graph with explicit out-of-report and unresolved target nodes.
-/// @note A direct edge is linked to a report function only when exactly one included function has the target entry offset.
-void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgReportFunction> functions) {
+/// @note External overlays match exact FunctionKeys; direct constant targets link only when one report graph has the
+///       same entry address.
+void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& service, std::ostringstream& output,
+                      std::span<const GlobalDfgReportFunction> functions) {
     using recode::core::contracts::GlobalDfgCallKind;
+    std::map<std::string, recode::core::contracts::GlobalDfgCallTargetSnapshot> target_snapshots;
+    for (const auto& function : functions) {
+        for (const auto& call : function.graph->call_boundaries) {
+            const auto targets = service.get_call_targets(call.id);
+            if (targets)
+                target_snapshots.emplace(call.id, *targets);
+        }
+    }
+    const bool has_explicit_overlays = std::ranges::any_of(target_snapshots, [](const auto& item) {
+        return item.second.explicit_overlay;
+    });
     output << "## Call graph\n\n";
-    output << "Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, "
-              "or otherwise unresolved targets. A direct target outside this report is shown as an address node.\n\n";
+    if (has_explicit_overlays)
+        output << "Each function appears once. Solid edges identify direct targets or externally listed candidates; "
+                  "dotted edges retain residual unknown alternatives. Targets outside this report are shown as "
+                  "address nodes.\n\n";
+    else
+        output << "Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, "
+                  "or otherwise unresolved targets. A direct target outside this report is shown as an address node.\n\n";
     output << std::string(3, static_cast<char>(96)) << "mermaid\nflowchart TD\n";
     for (std::size_t index = 0; index < functions.size(); ++index) {
         const auto label = functions[index].input.function.name + "\n" +
@@ -1255,6 +1274,51 @@ void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgRepor
             std::string edge_label = "O" + std::to_string(call.operation);
             if (operation != caller.graph->operations.end())
                 edge_label += " at " + address_text(operation->instruction_address);
+            const auto target_snapshot = target_snapshots.find(call.id);
+            if (target_snapshot != target_snapshots.end() && target_snapshot->second.explicit_overlay) {
+                // Render the service's published candidates so an indirect call does not remain a generic unknown
+                // node after external analysis has supplied concrete target addresses.
+                const auto& targets = target_snapshot->second;
+                std::vector<recode::core::Address> rendered_entries;
+                for (std::size_t target_index = 0; target_index < targets.functions.size(); ++target_index) {
+                    const auto& target = targets.functions[target_index];
+                    const auto report_target = std::ranges::find_if(functions, [&](const auto& candidate) {
+                        return candidate.graph->function == target;
+                    });
+                    std::string destination;
+                    if (report_target != functions.end()) {
+                        destination = "CALL_F" + std::to_string(
+                            static_cast<std::size_t>(std::distance(functions.begin(), report_target)));
+                    } else {
+                        destination = "CALL_EXTERNAL_F" + std::to_string(caller_index) + "_C" +
+                                      std::to_string(call_index) + "_T" + std::to_string(target_index);
+                        const auto label = target.entity.value() + "\n" + address_text(target.entry);
+                        output << destination << "[\"" << mermaid_label(label) << "\"]\n";
+                    }
+                    rendered_entries.push_back(target.entry);
+                    output << "CALL_F" << caller_index << " -->|"
+                           << mermaid_label(edge_label + " / listed candidate") << "| " << destination << "\n";
+                }
+                for (std::size_t entry_index = 0; entry_index < targets.entries.size(); ++entry_index) {
+                    const auto& entry = targets.entries[entry_index];
+                    if (std::ranges::find(rendered_entries, entry) != rendered_entries.end())
+                        continue;
+                    const auto destination = "CALL_ADDRESS_F" + std::to_string(caller_index) + "_C" +
+                                             std::to_string(call_index) + "_A" + std::to_string(entry_index);
+                    const auto label = "Candidate entry not installed\n" + address_text(entry);
+                    output << destination << "[\"" << mermaid_label(label) << "\"]\n";
+                    output << "CALL_F" << caller_index << " -->|"
+                           << mermaid_label(edge_label + " / listed address") << "| " << destination << "\n";
+                }
+                if (targets.residual_unknown) {
+                    const auto unknown = "CALL_UNKNOWN_F" + std::to_string(caller_index) + "_C" +
+                                         std::to_string(call_index);
+                    output << unknown << "{{\"Residual target/effect unknown\"}}\n";
+                    output << "CALL_F" << caller_index << " -.->|"
+                           << mermaid_label(edge_label + " / residual unknown") << "| " << unknown << "\n";
+                }
+                continue;
+            }
             std::string target_id;
             bool target_is_proven = false;
             if (call.direct_target) {
@@ -1311,6 +1375,31 @@ void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgRepor
         const auto& graph = *functions[caller_index].graph;
         for (std::size_t call_index = 0; call_index < graph.call_boundaries.size(); ++call_index) {
             const auto& call = graph.call_boundaries[call_index];
+            const auto target_snapshot = target_snapshots.find(call.id);
+            if (target_snapshot != target_snapshots.end() && target_snapshot->second.explicit_overlay) {
+                const auto& targets = target_snapshot->second;
+                std::vector<recode::core::Address> rendered_entries;
+                for (std::size_t target_index = 0; target_index < targets.functions.size(); ++target_index) {
+                    const auto& target = targets.functions[target_index];
+                    const bool included = std::ranges::any_of(functions, [&](const auto& candidate) {
+                        return candidate.graph->function == target;
+                    });
+                    rendered_entries.push_back(target.entry);
+                    if (!included)
+                        output << "class CALL_EXTERNAL_F" << caller_index << "_C" << call_index << "_T"
+                               << target_index << " externalTarget;\n";
+                }
+                for (std::size_t entry_index = 0; entry_index < targets.entries.size(); ++entry_index) {
+                    if (std::ranges::find(rendered_entries, targets.entries[entry_index]) != rendered_entries.end())
+                        continue;
+                    output << "class CALL_ADDRESS_F" << caller_index << "_C" << call_index << "_A"
+                           << entry_index << " externalTarget;\n";
+                }
+                if (targets.residual_unknown)
+                    output << "class CALL_UNKNOWN_F" << caller_index << "_C" << call_index
+                           << " unresolvedTarget;\n";
+                continue;
+            }
             if (call.direct_target) {
                 const auto matches = std::ranges::count_if(functions, [&](const auto& candidate) {
                     return candidate.graph->function.entry.offset == *call.direct_target;
@@ -1333,6 +1422,7 @@ void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgRepor
 }
 
 /// Produces the complete deterministic Markdown report for one or more local graphs.
+/// @param service Installed service whose coherent target snapshots define interprocedural call-graph edges.
 /// @param test_name Stable report and integration-case identity.
 /// @param description Behavior represented by the input functions.
 /// @param functions Exact input/graph pairs to visualize in order.
@@ -1342,7 +1432,8 @@ void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgRepor
 /// @param traversal_observations Both bounded slice results for every selected value origin.
 /// @return Complete Markdown text with raw input, tables, and visual graph diagrams.
 [[nodiscard]] std::string generate_report(
-    std::string_view test_name, std::string_view description,
+    const recode::core::contracts::IGlobalDataFlowService& service, std::string_view test_name,
+    std::string_view description,
     std::span<const GlobalDfgReportFunction> functions, std::span<const std::string> observations,
     std::span<const GlobalDfgContextReportObservation> context_observations,
     std::span<const GlobalDfgCallInputReportObservation> call_input_observations,
@@ -1350,7 +1441,7 @@ void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgRepor
     using recode::core::contracts::GlobalDfgRegisterWriteMode;
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
-    write_call_graph(output, functions);
+    write_call_graph(service, output, functions);
     output << "## Analysis boundary\n\n";
     output << "Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches "
               "are explanatory fixture context only; they do not participate in graph construction. No decompiler "
@@ -1584,8 +1675,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         }
         traversal_observations.push_back(std::move(observation));
     }
-    auto generated = generate_report(test_name, description, functions, observations, context_observations,
-                                     call_input_observations, traversal_observations);
+    auto generated = generate_report(service, test_name, description, functions, observations,
+                                     context_observations, call_input_observations, traversal_observations);
     if (trim_terminal_blank_line && generated.ends_with("\n\n"))
         generated.pop_back();
     // Mermaid flowchart lexing treats raw parentheses in link labels as shape tokens, so guard text must stay entity-escaped.
@@ -1613,6 +1704,34 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         EXPECT_NE(generated.find("CALL_F" + std::to_string(caller_index) + "([\""), std::string::npos)
             << "Every function in the report must have one call-graph vertex.";
         for (const auto& call : caller_graph.call_boundaries) {
+            const auto target_snapshot = service.get_call_targets(call.id);
+            if (target_snapshot && target_snapshot->explicit_overlay) {
+                const bool has_candidates = !target_snapshot->functions.empty() || !target_snapshot->entries.empty();
+                if (has_candidates) {
+                    const auto edge_prefix = "CALL_F" + std::to_string(caller_index) + " -->|O" +
+                                             std::to_string(call.operation);
+                    EXPECT_NE(generated.find(edge_prefix), std::string::npos)
+                        << "Every externally listed candidate set must have a solid call-graph edge.";
+                    for (const auto& target : target_snapshot->functions) {
+                        const auto target_function = std::ranges::find_if(functions, [&](const auto& candidate) {
+                            return candidate.graph->function == target;
+                        });
+                        if (target_function == functions.end())
+                            continue;
+                        const auto target_index = static_cast<std::size_t>(
+                            std::distance(functions.begin(), target_function));
+                        EXPECT_NE(generated.find("| CALL_F" + std::to_string(target_index),
+                                                 generated.find(edge_prefix)), std::string::npos)
+                            << "Every installed candidate included in the report must have its own call edge.";
+                    }
+                } else if (target_snapshot->residual_unknown) {
+                    const auto edge_prefix = "CALL_F" + std::to_string(caller_index) + " -.->|O" +
+                                             std::to_string(call.operation);
+                    EXPECT_NE(generated.find(edge_prefix), std::string::npos)
+                        << "An empty externally listed set must still display its residual unknown target.";
+                }
+                continue;
+            }
             const auto direct_target = call.direct_target;
             std::optional<std::size_t> target_index;
             bool ambiguous_target = false;

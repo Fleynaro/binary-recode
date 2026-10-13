@@ -28,7 +28,12 @@ GlobalDataFlowService consumes GlobalDfgFunctionInput snapshots. The builder der
 value, block, CFG-edge, call-site, memory-access, and sparse input identities. PHIs retain incoming edge slots, and
 local inputs are created only after real Low P-code operands demand them. Calls retain opaque state barriers even when
 no target is known. Updating call targets changes only the virtual interprocedural relation and its reverse caller
-index; it does not rebuild a local graph.
+index; it does not rebuild a local graph. External analysis can publish candidates either by stable call-site ID or
+by the owning function and exact transfer instruction address, supplying one or more callee entry addresses without
+constructing FunctionKey values. Address candidates remain attached before their bodies are built; unresolved body
+or residual-target uncertainty stays explicit until graph publication resolves it. A terminal BRANCHIND with no
+recovered local successors has a tail-transfer boundary for this same late target discovery, while a jump table with
+explicit local successors stays local control flow.
 
 Forward and backward slices retain storage, accumulated guards, and matched call frames in their visited-state keys.
 Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and

@@ -821,7 +821,7 @@ private:
         return {};
     }
 
-    /// Creates a permanent call-site row for every raw CALL, CALLIND, or proven out-of-body tail transfer.
+    /// Creates a permanent call-site row for every raw CALL, CALLIND, or modeled out-of-body tail transfer.
     /// @return No value; updates local call-boundary and inverse indexes.
     void build_call_boundaries() {
         telemetry::Span span{"global_dfg.index_call_boundaries", telemetry::current_operation_id(),
@@ -843,13 +843,22 @@ private:
                          instructions_[instruction_indices_.at(address_key(operation.instruction_address))]
                              ->pcode.operations.size()) {
                 const auto& instruction = *instructions_[instruction_indices_.at(address_key(operation.instruction_address))];
-                // Only a decoded machine-level destination can distinguish an external tail transfer from a
-                // relative Low P-code branch. An unresolved relative operand remains CFG uncertainty, never a call.
-                if (instruction.flow.target &&
-                    !instruction_indices_.contains(address_key(*instruction.flow.target))) {
+                const bool has_explicit_successors = std::ranges::any_of(
+                    input_.explicit_successors, [&](const GlobalDfgControlSuccessor& successor) {
+                        return successor.source_instruction == operation.instruction_address;
+                    });
+                const bool proven_external_tail = instruction.flow.target &&
+                                                  !instruction_indices_.contains(
+                                                      address_key(*instruction.flow.target));
+                // A BRANCHIND with no recovered in-body successors is retained as a potential tail call. This
+                // gives later external analysis a stable boundary to resolve while recovered switch tables remain
+                // local control flow and never acquire opaque call effects.
+                const bool unresolved_indirect_tail =
+                    opcode == PcodeOpcode::branch_ind && instruction.flow.kind == FlowKind::indirect_branch &&
+                    instruction.flow.terminal && !instruction.flow.has_fallthrough && !has_explicit_successors;
+                if (proven_external_tail || unresolved_indirect_tail) {
                     is_call = true;
-                    boundary.kind = opcode == PcodeOpcode::branch ? GlobalDfgCallKind::tail
-                                                                  : GlobalDfgCallKind::unknown;
+                    boundary.kind = GlobalDfgCallKind::tail;
                 }
             }
             if (!is_call)

@@ -367,6 +367,59 @@ TEST(GlobalDfgLocalGraph, UnknownIndirectBranchKeepsGuardIncomplete) {
     EXPECT_NE(guard->precision, GlobalDfgGuardPrecision::exact_under_cfg);
 }
 
+/// Verifies an unresolved terminal BRANCHIND exposes a tail-call boundary to external target analysis.
+/// This keeps indirect JMP resolution address-based while preserving an explicit remainder until its candidate set
+/// is exhaustive and the target graph is present.
+TEST(GlobalDfgCallBoundary, ExternalAddressTargetsIndirectTailJump) {
+    constexpr std::uint64_t caller_entry = 0x2950U;
+    constexpr std::uint64_t callee_entry = 0x2960U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto target_pointer = storage("register", 0x40U, 8U);
+    FlowInfo unresolved_jump;
+    unresolved_jump.kind = FlowKind::indirect_branch;
+    unresolved_jump.has_fallthrough = false;
+    unresolved_jump.terminal = true;
+    auto caller = function_input(
+        "indirect_tail_dispatch", "ram", caller_entry,
+        {one_operation_instruction("indirect_tail_dispatch", "ram", caller_entry,
+                                   operation(PcodeOpcode::branch_ind, std::nullopt, {target_pointer}),
+                                   unresolved_jump)});
+    auto callee = function_input(
+        "indirect_tail_target", "ram", callee_entry,
+        {one_operation_instruction("indirect_tail_target", "ram", callee_entry,
+                                   operation(PcodeOpcode::int_add, rax, {rcx, storage("const", 1U, 8U)})),
+         one_operation_instruction("indirect_tail_target", "ram", callee_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_EQ((*caller_graph)->call_boundaries.size(), 1U)
+        << "A terminal BRANCHIND without recovered local successors must remain externally resolvable.";
+    const auto& tail_call = (*caller_graph)->call_boundaries.front();
+    EXPECT_EQ(tail_call.kind, GlobalDfgCallKind::tail);
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph);
+
+    const Address call_address{AddressSpaceId{"ram"}, caller_entry};
+    const auto update = service.update_call_targets_at(caller.function.key, call_address,
+                                                       {Address{AddressSpaceId{"ram"}, callee_entry}}, false);
+    ASSERT_TRUE(update);
+    const auto targets = service.get_call_targets(tail_call.id);
+    ASSERT_TRUE(targets);
+    EXPECT_FALSE(targets->residual_unknown);
+    ASSERT_EQ(targets->functions.size(), 1U);
+    EXPECT_EQ(targets->functions.front(), callee.function.key);
+
+    const auto tail_result = service.resolve_call_output(tail_call.id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(tail_result);
+    EXPECT_FALSE(tail_result->has_unresolved_remainder);
+    ASSERT_EQ(tail_result->alternatives.size(), 1U);
+    EXPECT_EQ(tail_result->alternatives.front().value.function, callee.function.key);
+}
+
 /// Verifies a fully recovered indirect jump table retains each case edge, predicate, and default guard.
 /// Explicit provider successors avoid collapsing the switch to one unknown BRANCHIND exit.
 TEST(GlobalDfgLocalGraph, RecoveredSwitchEdgesPreserveCaseGuards) {

@@ -4,14 +4,15 @@ An indirect caller has one installed known target and an unresolved residual tar
 
 ## Call graph
 
-Each function appears once. Solid edges identify direct targets; dotted edges mark indirect, ambiguous, or otherwise unresolved targets. A direct target outside this report is shown as an address node.
+Each function appears once. Solid edges identify direct targets or externally listed candidates; dotted edges retain residual unknown alternatives. Targets outside this report are shown as address nodes.
 
 ```mermaid
 flowchart TD
 CALL_F0(["residual_context_target<br/>ram:0x19000"])
 CALL_F1(["residual_context_caller<br/>ram:0x19100"])
-CALL_UNKNOWN_F1_C0{{"Indirect target unresolved"}}
-CALL_F1 -.->|O3 at ram:0x19102 / indirect| CALL_UNKNOWN_F1_C0
+CALL_F1 -->|O3 at ram:0x19102 / listed candidate| CALL_F0
+CALL_UNKNOWN_F1_C0{{"Residual target/effect unknown"}}
+CALL_F1 -.->|O3 at ram:0x19102 / residual unknown| CALL_UNKNOWN_F1_C0
 classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
 classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
 classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

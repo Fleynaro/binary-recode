@@ -790,8 +790,24 @@ struct GlobalDfgPortableCallTargetSet final {
     std::uint32_t pcode_ordinal{};
     /// Candidate callees retained by the target registry.
     std::vector<FunctionKey> candidates;
+    /// Candidate entry addresses supplied by external analysis without requiring callee entity identities.
+    std::vector<Address> candidate_entries;
     /// True while an unlisted target/effect alternative remains possible.
     bool residual_unknown{true};
+};
+
+/// Returns the currently indexed candidate functions and address-only targets for one call boundary.
+struct GlobalDfgCallTargetSnapshot final {
+    /// Candidate identities whose local function graphs are installed in this service.
+    std::vector<FunctionKey> functions;
+    /// Candidate entry addresses, including address-only targets whose function graph is not installed yet.
+    std::vector<Address> entries;
+    /// True when the call boundary has an explicit overlay supplied by an analysis client.
+    bool explicit_overlay{};
+    /// True while an unlisted target or unresolved candidate effect remains possible.
+    bool residual_unknown{true};
+    /// Target-set revision captured with the candidate lists.
+    std::uint64_t version{};
 };
 
 /// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
@@ -845,9 +861,29 @@ public:
     /// @param candidates Candidate target functions, retained as one coherent target-set revision.
     /// @param residual_unknown_target True unless the supplied target set is proven exhaustive.
     /// @return The new monotonic target-set revision.
-    /// @errors Returns not_found when the call site does not belong to an installed local graph.
+    /// @errors Returns resource_unavailable when the call site does not belong to an installed local graph.
     [[nodiscard]] virtual Result<std::uint64_t> update_call_targets(
         std::string_view call_site, std::vector<FunctionKey> candidates, bool residual_unknown_target) = 0;
+
+    /// Publishes external target addresses for one CALL/CALLIND or modeled tail JMP instruction.
+    /// Candidate entry addresses are resolved against installed function graphs as they become available.
+    /// @param caller Function whose local graph contains the call or tail-transfer instruction.
+    /// @param call_instruction Exact machine instruction address that owns the transfer.
+    /// @param candidate_entries Possible function entry addresses identified by external analysis.
+    /// @param residual_unknown_target True unless the supplied address set is proven exhaustive.
+    /// @return The new monotonic target-set revision.
+    /// @errors Returns resource_unavailable when the caller or matching transfer is not installed, or
+    ///         invalid_argument when multiple transfer boundaries share the exact instruction address.
+    [[nodiscard]] virtual Result<std::uint64_t> update_call_targets_at(
+        const FunctionKey& caller, const Address& call_instruction, std::vector<Address> candidate_entries,
+        bool residual_unknown_target) = 0;
+
+    /// Reads the coherent candidate-target snapshot currently associated with one call boundary.
+    /// @param call_site Stable boundary identity returned by the installed local graph.
+    /// @return Resolved candidate functions, retained entry addresses, completeness, and target revision.
+    /// @errors Returns resource_unavailable when the call boundary is not installed.
+    [[nodiscard]] virtual Result<GlobalDfgCallTargetSnapshot> get_call_targets(
+        std::string_view call_site) const = 0;
 
     /// Resolves the value in one function immediately before or after a local operation.
     /// @param function Graph identity that owns point.

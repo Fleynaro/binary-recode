@@ -464,6 +464,8 @@ struct GuardTagConstraint final {
 struct CallTargetSet final {
     /// Candidate functions retained even when the list is known to be incomplete.
     std::vector<FunctionKey> candidates;
+    /// Candidate entry addresses whose function identities are resolved by the current service index.
+    std::vector<Address> candidate_entries;
     /// True while a target or effect alternative remains outside the listed candidates.
     bool residual_unknown{true};
     /// Revision incremented whenever candidate membership or completeness changes.
@@ -627,30 +629,169 @@ public:
             if (unique_keys.insert(key).second)
                 unique_candidates.push_back(std::move(candidate));
         }
-        auto& target_set = target_sets_[std::string{call_site}];
-        target_set.candidates = std::move(unique_candidates);
-        target_set.residual_unknown = residual_unknown_target;
-        target_set.version = ++next_target_revision_;
-        const auto reverse_link_delta = refresh_incoming_site_locked(call_site);
-        ++target_snapshot_version_;
+        const auto [target_set_version, reverse_link_delta] =
+            publish_call_target_set_locked(call_site, std::move(unique_candidates), {}, residual_unknown_target);
         span.attribute("recode.global_dfg.candidate_count",
-                       static_cast<std::int64_t>(target_set.candidates.size()));
-        span.attribute("recode.global_dfg.residual_unknown_target", target_set.residual_unknown);
-        span.attribute("recode.global_dfg.target_set_version", static_cast<std::int64_t>(target_set.version));
+                       static_cast<std::int64_t>(unique_keys.size()));
+        span.attribute("recode.global_dfg.residual_unknown_target", residual_unknown_target);
+        span.attribute("recode.global_dfg.target_set_version", static_cast<std::int64_t>(target_set_version));
         span.attribute("recode.global_dfg.reverse_call_link_delta",
                        static_cast<std::int64_t>(reverse_link_delta));
         span.event("global_dfg.call_targets_published");
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Call target relation was published",
                        std::array{telemetry::Field{"recode.global_dfg.candidate_count",
-                                                   static_cast<std::int64_t>(target_set.candidates.size())},
+                                                   static_cast<std::int64_t>(unique_keys.size())},
                                   telemetry::Field{"recode.global_dfg.residual_unknown_target",
-                                                   target_set.residual_unknown},
+                                                   residual_unknown_target},
                                   telemetry::Field{"recode.global_dfg.target_set_version",
-                                                   static_cast<std::int64_t>(target_set.version)},
+                                                   static_cast<std::int64_t>(target_set_version)},
                                   telemetry::Field{"recode.global_dfg.reverse_call_link_delta",
                                                    static_cast<std::int64_t>(reverse_link_delta)}});
-        return target_set.version;
+        return target_set_version;
+    }
+
+    /// Publishes function entry addresses for a transfer identified by its owning function and machine address.
+    /// The address list remains authoritative while function bodies are added or rebuilt in the service.
+    /// @param caller Function whose installed local graph contains the transfer instruction.
+    /// @param call_instruction Exact instruction address owning the CALL, CALLIND, or tail JMP.
+    /// @param candidate_entries Possible target function entry addresses supplied by external analysis.
+    /// @param residual_unknown_target True while an unlisted target or effect remains possible.
+    /// @return Monotonic target-set revision after reverse caller links have been refreshed.
+    /// @errors Returns a typed diagnostic when the caller or a unique transfer at this address is unavailable.
+    [[nodiscard]] Result<std::uint64_t> update_call_targets_at(
+        const FunctionKey& caller, const Address& call_instruction, std::vector<Address> candidate_entries,
+        bool residual_unknown_target) override {
+        std::unique_lock publication_lock{publication_mutex_};
+        telemetry::Span span{"global_dfg.service.update_call_targets_at", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        annotate_query_identity(span, caller);
+        std::unique_lock lock{mutex_};
+        const auto graph = functions_.find(function_key(caller));
+        if (graph == functions_.end()) {
+            auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                     "Global DFG caller graph is not installed",
+                                     "Build the caller from its Low P-code snapshot before attaching external targets.");
+            span.fail(error, "update_call_targets_at");
+            return std::unexpected(std::move(error));
+        }
+
+        const GlobalDfgCallBoundary* matching_boundary = nullptr;
+        for (const auto& boundary : graph->second->call_boundaries) {
+            const auto operation = find_operation(*graph->second, boundary.operation);
+            if (operation == graph->second->operations.end() || operation->instruction_address != call_instruction)
+                continue;
+            if (matching_boundary) {
+                auto error = Error::make(DiagnosticCode::invalid_argument,
+                                         "More than one Global DFG transfer matches the instruction address",
+                                         "Use a decoded instruction containing only one call-shaped P-code operation.");
+                span.fail(error, "update_call_targets_at_ambiguous_site");
+                return std::unexpected(std::move(error));
+            }
+            matching_boundary = &boundary;
+        }
+        if (!matching_boundary) {
+            auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                     "Global DFG transfer is not installed at the requested instruction",
+                                     "Use the address of a CALL, CALLIND, or modeled tail JMP in the caller graph.");
+            span.fail(error, "update_call_targets_at_missing_site");
+            return std::unexpected(std::move(error));
+        }
+
+        std::set<std::string> unique_entry_keys;
+        std::vector<Address> unique_entries;
+        unique_entries.reserve(candidate_entries.size());
+        for (auto& entry : candidate_entries) {
+            const auto key = function_entry_key(entry.space.name(), entry.offset);
+            if (unique_entry_keys.insert(key).second)
+                unique_entries.push_back(std::move(entry));
+        }
+        std::ranges::sort(unique_entries);
+        const auto [target_set_version, reverse_link_delta] = publish_call_target_set_locked(
+            matching_boundary->id, {}, std::move(unique_entries), residual_unknown_target);
+        const auto [resolved_targets, residual, published_revision] =
+            target_keys_locked(matching_boundary->id, *matching_boundary);
+        static_cast<void>(published_revision);
+        span.attribute("recode.global_dfg.candidate_entry_count",
+                       static_cast<std::int64_t>(unique_entry_keys.size()));
+        span.attribute("recode.global_dfg.resolved_function_count",
+                       static_cast<std::int64_t>(resolved_targets.size()));
+        span.attribute("recode.global_dfg.residual_unknown_target", residual);
+        span.attribute("recode.global_dfg.target_set_version", static_cast<std::int64_t>(target_set_version));
+        span.attribute("recode.global_dfg.reverse_call_link_delta",
+                       static_cast<std::int64_t>(reverse_link_delta));
+        span.event("global_dfg.address_targets_published");
+        span.result("ok");
+        telemetry::log(telemetry::Severity::info, "global_dfg", "Address-based call target relation was published",
+                       std::array{telemetry::Field{"recode.global_dfg.candidate_entry_count",
+                                                   static_cast<std::int64_t>(unique_entry_keys.size())},
+                                  telemetry::Field{"recode.global_dfg.resolved_function_count",
+                                                   static_cast<std::int64_t>(resolved_targets.size())},
+                                  telemetry::Field{"recode.global_dfg.residual_unknown_target", residual},
+                                  telemetry::Field{"recode.global_dfg.target_set_version",
+                                                   static_cast<std::int64_t>(target_set_version)},
+                                  telemetry::Field{"recode.global_dfg.reverse_call_link_delta",
+                                                   static_cast<std::int64_t>(reverse_link_delta)}});
+        return target_set_version;
+    }
+
+    /// Reads candidate targets and completeness under one shared graph-state lock.
+    /// @param call_site Stable call-boundary identity returned by an immutable local graph.
+    /// @return Coherent target snapshot with graph identities, retained addresses, and revision metadata.
+    /// @errors Returns resource_unavailable when the call boundary is not installed.
+    [[nodiscard]] Result<GlobalDfgCallTargetSnapshot> get_call_targets(std::string_view call_site) const override {
+        telemetry::Span span{"global_dfg.service.get_call_targets", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::shared_lock lock{mutex_};
+        const auto call = locate_call_locked(call_site);
+        if (!call.boundary || !call.graph) {
+            auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                     "Global DFG call boundary is not installed",
+                                     "Use a call-site ID from a currently installed local function graph.");
+            span.fail(error, "get_call_targets");
+            return std::unexpected(std::move(error));
+        }
+        annotate_query_identity(span, call.graph->function);
+
+        const auto [target_keys, residual, revision] = target_keys_locked(call_site, *call.boundary);
+        GlobalDfgCallTargetSnapshot snapshot;
+        snapshot.explicit_overlay = target_sets_.contains(std::string{call_site});
+        snapshot.residual_unknown = residual;
+        snapshot.version = revision;
+        for (const auto& key : target_keys) {
+            const auto graph = functions_.find(key);
+            if (graph != functions_.end())
+                snapshot.functions.push_back(graph->second->function);
+        }
+        if (snapshot.explicit_overlay) {
+            const auto& overlay = target_sets_.at(std::string{call_site});
+            snapshot.entries.insert(snapshot.entries.end(), overlay.candidate_entries.begin(),
+                                    overlay.candidate_entries.end());
+            for (const auto& target : overlay.candidates)
+                snapshot.entries.push_back(target.entry);
+        } else if (call.boundary->direct_target) {
+            snapshot.entries.push_back(Address{call.graph->function.entry.space, *call.boundary->direct_target});
+        }
+        for (const auto& target : snapshot.functions)
+            snapshot.entries.push_back(target.entry);
+        std::ranges::sort(snapshot.functions, [](const FunctionKey& left, const FunctionKey& right) {
+            return function_key(left) < function_key(right);
+        });
+        snapshot.functions.erase(std::unique(snapshot.functions.begin(), snapshot.functions.end()),
+                                 snapshot.functions.end());
+        std::ranges::sort(snapshot.entries);
+        snapshot.entries.erase(std::unique(snapshot.entries.begin(), snapshot.entries.end()),
+                               snapshot.entries.end());
+
+        span.attribute("recode.global_dfg.candidate_function_count",
+                       static_cast<std::int64_t>(snapshot.functions.size()));
+        span.attribute("recode.global_dfg.candidate_entry_count",
+                       static_cast<std::int64_t>(snapshot.entries.size()));
+        span.attribute("recode.global_dfg.explicit_target_overlay", snapshot.explicit_overlay);
+        span.attribute("recode.global_dfg.residual_unknown_target", snapshot.residual_unknown);
+        span.attribute("recode.global_dfg.target_set_version", static_cast<std::int64_t>(snapshot.version));
+        span.result("ok");
+        return snapshot;
     }
 
     /// Saves rebuildable Low P-code inputs and explicit target overlays as portable JSON.
@@ -680,6 +821,7 @@ public:
                 portable_target.call_instruction = operation->instruction_address;
                 portable_target.pcode_ordinal = operation->pcode_ordinal;
                 portable_target.candidates = target_set.candidates;
+                portable_target.candidate_entries = target_set.candidate_entries;
                 portable_target.residual_unknown = target_set.residual_unknown;
                 snapshot.call_targets.push_back(std::move(portable_target));
             }
@@ -758,12 +900,17 @@ public:
             if (boundary == (*graph)->call_boundaries.end()) {
                 auto error = Error::make(DiagnosticCode::invalid_argument,
                                          "Portable target overlay does not name a call boundary",
-                                         "Persist target sets only for Low P-code CALL or CALLIND operations.");
+                                         "Persist targets for Low P-code CALL, CALLIND, or modeled tail JMP boundaries.");
                 span.fail(error, "snapshot_target_boundary");
                 return std::unexpected(std::move(error));
             }
-            const auto updated = staged.update_call_targets(boundary->id, portable_target.candidates,
-                                                            portable_target.residual_unknown);
+            const auto updated = portable_target.candidate_entries.empty()
+                                     ? staged.update_call_targets(boundary->id, portable_target.candidates,
+                                                                 portable_target.residual_unknown)
+                                     : staged.update_call_targets_at(portable_target.caller,
+                                                                     portable_target.call_instruction,
+                                                                     portable_target.candidate_entries,
+                                                                     portable_target.residual_unknown);
             if (!updated) {
                 span.fail(updated.error(), "snapshot_target_publish");
                 return std::unexpected(updated.error());
@@ -1759,6 +1906,26 @@ public:
     }
 
 private:
+    /// Replaces one target overlay and refreshes only the reverse edges owned by that transfer.
+    /// @param call_site Stable boundary identity that owns the new target set.
+    /// @param candidates Function identities supplied by an in-process caller.
+    /// @param candidate_entries Function entry addresses supplied by external analysis.
+    /// @param residual_unknown_target True when an unlisted target/effect can still occur.
+    /// @return New target-set revision and the number of reverse caller links changed.
+    /// @pre The caller holds the graph-state mutex and has serialized publication.
+    [[nodiscard]] std::pair<std::uint64_t, std::size_t> publish_call_target_set_locked(
+        std::string_view call_site, std::vector<FunctionKey> candidates, std::vector<Address> candidate_entries,
+        bool residual_unknown_target) {
+        auto& target_set = target_sets_[std::string{call_site}];
+        target_set.candidates = std::move(candidates);
+        target_set.candidate_entries = std::move(candidate_entries);
+        target_set.residual_unknown = residual_unknown_target;
+        target_set.version = ++next_target_revision_;
+        const auto reverse_link_delta = refresh_incoming_site_locked(call_site);
+        ++target_snapshot_version_;
+        return {target_set.version, reverse_link_delta};
+    }
+
     /// Reserves a globally unique graph revision no lower than the caller's source body revision.
     /// @param minimum_revision Minimum requested source revision.
     /// @return Unique revision used to scope IDs in the next built graph.
@@ -1987,7 +2154,7 @@ private:
         return invalidated;
     }
 
-    /// Computes candidate keys and residual status from explicit target updates or direct machine targets.
+    /// Computes candidate keys and residual status from explicit identity/address overlays or direct targets.
     /// @param site Stable call-site identity to resolve.
     /// @param boundary Raw call boundary whose constant target may identify a known function.
     /// @return Deduplicated candidate function keys, residual uncertainty, and target revision.
@@ -2001,6 +2168,16 @@ private:
             version = updated->second.version;
             for (const auto& target : updated->second.candidates)
                 keys.push_back(function_key(target));
+            for (const auto& entry : updated->second.candidate_entries) {
+                const auto indexed = functions_by_entry_.find(function_entry_key(entry.space.name(), entry.offset));
+                if (indexed == functions_by_entry_.end()) {
+                    // An externally discovered function may not have a decoded body yet; keep its effect unknown
+                    // until graph publication makes this exact entry address resolvable.
+                    residual = true;
+                    continue;
+                }
+                keys.insert(keys.end(), indexed->second.begin(), indexed->second.end());
+            }
             std::ranges::sort(keys);
             keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
             return {std::move(keys), residual, version};

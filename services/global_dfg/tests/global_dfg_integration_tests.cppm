@@ -1,6 +1,7 @@
 // Module purpose: This module exercises the Global DFG service on demanding hand-authored Low P-code bodies,
 // including edge-indexed joins, partial-register writes, interprocedural register/stack argument flow, sequential
-// return-register handoffs through empty callees, recursive call cycles, and local object-discriminator branches.
+// return-register handoffs through empty callees, recursive call cycles, local object-discriminator branches, and
+// externally resolved indirect-call candidate fan-out.
 // The fixtures adapt selected shapes from the decompiler integration suite while keeping graph construction
 // independent of decompiler state and recovered types.
 module;
@@ -3247,6 +3248,268 @@ TEST(GlobalDfgBoundaryIntegration, ContextSearchRetainsKnownAccessBesideResidual
         false, {{"Known field access beside the residual target", *contexts}}, {},
         {GlobalDfgSliceOrigin{caller.function.key, indirect_target_value->id, false,
                               (*caller_graph)->graph_version}});
+}
+
+/// Verifies an externally supplied instruction-address mapping fans one indirect CALL into two exact callees.
+/// The caller publishes target entry addresses before either callee graph exists, then argument and return
+/// traversals must reach both independently implemented candidates without retaining a residual unknown target.
+TEST(GlobalDfgLowPcodeReports, IndirectCallAddressTargetsTwoFunctionsAndTraversesBoth) {
+    constexpr std::uint64_t caller_entry = 0x13400U;
+    constexpr std::uint64_t multiply_entry = 0x13500U;
+    constexpr std::uint64_t increment_entry = 0x13600U;
+    constexpr std::uint64_t argument_value = 0x27U;
+    const Address multiply_address{AddressSpaceId{"ram"}, multiply_entry};
+    const Address increment_address{AddressSpaceId{"ram"}, increment_entry};
+    const AddressSpaceId code_space{"ram"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto indirect_target = storage("unique", 0x50U, 8U);
+    const auto observed_result = storage("unique", 0x58U, 8U);
+
+    // The caller's Low P-code contains no static function address for CALLIND; external analysis will supply the
+    // candidate entries using the exact machine address of the instruction.
+    auto function_caller = function_input(
+        "external_dispatch", "ram", caller_entry,
+        {one_operation_instruction("external_dispatch", "ram", caller_entry,
+                                   operation(PcodeOpcode::copy, rcx, {storage("const", argument_value, 8U)})),
+         one_operation_instruction("external_dispatch", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::copy, indirect_target,
+                                             {storage("const", 0x7000U, 8U)})),
+         one_operation_instruction(
+             "external_dispatch", "ram", caller_entry + 2U,
+             operation(PcodeOpcode::call_ind, std::nullopt, {indirect_target}),
+             FlowInfo{FlowKind::indirect_call, std::nullopt, indirect_target, true, false}),
+         one_operation_instruction("external_dispatch", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::copy, observed_result, {rax})),
+         one_operation_instruction("external_dispatch", "ram", caller_entry + 4U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    // External candidate entries are retained before the callee bodies are published; their effects stay unknown
+    // until exact graph identities become available at those entry addresses.
+    auto function_multiply = function_input(
+        "multiply_by_two", "ram", multiply_entry,
+        {one_operation_instruction("multiply_by_two", "ram", multiply_entry,
+                                   operation(PcodeOpcode::int_mult, rax,
+                                             {rcx, storage("const", 2U, 8U)})),
+         one_operation_instruction("multiply_by_two", "ram", multiply_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    auto function_increment = function_input(
+        "increment_by_one", "ram", increment_entry,
+        {one_operation_instruction("increment_by_one", "ram", increment_entry,
+                                   operation(PcodeOpcode::int_add, rax,
+                                             {rcx, storage("const", 1U, 8U)})),
+         one_operation_instruction("increment_by_one", "ram", increment_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const auto caller_graph = service.build_function(function_caller);
+    ASSERT_TRUE(caller_graph);
+    const auto call = std::ranges::find((*caller_graph)->call_boundaries, GlobalDfgCallKind::indirect,
+                                        &GlobalDfgCallBoundary::kind);
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    const Address call_address{code_space, caller_entry + 2U};
+    // The repeated first target confirms address candidates are deduplicated without collapsing distinct callees.
+    const auto update_revision = service.update_call_targets_at(
+        function_caller.function.key, call_address,
+        {multiply_address, increment_address, multiply_address}, false);
+    ASSERT_TRUE(update_revision);
+
+    const auto unresolved_targets = service.get_call_targets(call->id);
+    ASSERT_TRUE(unresolved_targets);
+    EXPECT_TRUE(unresolved_targets->explicit_overlay);
+    EXPECT_EQ(unresolved_targets->entries, (std::vector<Address>{multiply_address, increment_address}));
+    EXPECT_TRUE(unresolved_targets->functions.empty());
+    EXPECT_TRUE(unresolved_targets->residual_unknown)
+        << "An asserted exact entry list cannot suppress uncertainty before its target bodies are installed.";
+
+    // Publishing the bodies resolves the retained addresses and rebuilds the reverse call index without another
+    // external update, proving that target identity is address-based rather than tied to an early FunctionKey.
+    const auto multiply_graph = service.build_function(function_multiply);
+    ASSERT_TRUE(multiply_graph);
+    const auto increment_graph = service.build_function(function_increment);
+    ASSERT_TRUE(increment_graph);
+    const auto targets = service.get_call_targets(call->id);
+    ASSERT_TRUE(targets);
+    ASSERT_EQ(targets->functions.size(), 2U);
+    EXPECT_NE(std::ranges::find(targets->functions, function_multiply.function.key), targets->functions.end());
+    EXPECT_NE(std::ranges::find(targets->functions, function_increment.function.key), targets->functions.end());
+    EXPECT_EQ(targets->entries, (std::vector<Address>{multiply_address, increment_address}));
+    EXPECT_FALSE(targets->residual_unknown);
+
+    const auto caller_input = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rcx;
+    });
+    const auto multiply_entry_value = std::ranges::find_if((*multiply_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
+    });
+    const auto increment_entry_value = std::ranges::find_if((*increment_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
+    });
+    const auto multiply_result = std::ranges::find_if((*multiply_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    const auto increment_result = std::ranges::find_if((*increment_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    const auto caller_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax && value.call_site == call->id;
+    });
+    const auto caller_observation = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == observed_result;
+    });
+    ASSERT_NE(caller_input, (*caller_graph)->values.end());
+    ASSERT_NE(multiply_entry_value, (*multiply_graph)->values.end());
+    ASSERT_NE(increment_entry_value, (*increment_graph)->values.end());
+    ASSERT_NE(multiply_result, (*multiply_graph)->values.end());
+    ASSERT_NE(increment_result, (*increment_graph)->values.end());
+    ASSERT_NE(caller_effect, (*caller_graph)->values.end());
+    ASSERT_NE(caller_observation, (*caller_graph)->values.end());
+
+    const auto incoming_argument = service.resolve_call_input(call->id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(incoming_argument);
+    EXPECT_FALSE(incoming_argument->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(incoming_argument->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == function_caller.function.key &&
+               alternative.value.value_id == std::optional<GlobalDfgId>{caller_input->id};
+    })) << "Both candidate callees must receive the same pre-call RCX definition.";
+
+    const auto returned_value = service.resolve_call_output(call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(returned_value);
+    EXPECT_FALSE(returned_value->has_unresolved_remainder);
+    ASSERT_EQ(returned_value->alternatives.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(returned_value->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == function_multiply.function.key &&
+               alternative.value.value_id == std::optional<GlobalDfgId>{multiply_result->id};
+    }));
+    EXPECT_TRUE(std::ranges::any_of(returned_value->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == function_increment.function.key &&
+               alternative.value.value_id == std::optional<GlobalDfgId>{increment_result->id};
+    }));
+
+    const GlobalDfgNodeRef caller_input_ref{function_caller.function.key, (*caller_graph)->graph_version,
+                                            caller_input->id, false};
+    const GlobalDfgNodeRef multiply_entry_ref{function_multiply.function.key, (*multiply_graph)->graph_version,
+                                              multiply_entry_value->id, false};
+    const GlobalDfgNodeRef increment_entry_ref{function_increment.function.key, (*increment_graph)->graph_version,
+                                               increment_entry_value->id, false};
+    const GlobalDfgNodeRef multiply_result_ref{function_multiply.function.key, (*multiply_graph)->graph_version,
+                                               multiply_result->id, false};
+    const GlobalDfgNodeRef increment_result_ref{function_increment.function.key, (*increment_graph)->graph_version,
+                                                increment_result->id, false};
+    const GlobalDfgNodeRef caller_effect_ref{function_caller.function.key, (*caller_graph)->graph_version,
+                                              caller_effect->id, false};
+    const GlobalDfgNodeRef caller_observation_ref{function_caller.function.key, (*caller_graph)->graph_version,
+                                                  caller_observation->id, false};
+
+    // The parameter-rooted forward slice must fork at CALLIND, while the return-rooted backward slice must join
+    // both candidate results at the caller's single post-call RAX effect.
+    const auto forward = service.forward_slice(
+        GlobalDfgSliceOrigin{function_caller.function.key, caller_input->id, false, (*caller_graph)->graph_version});
+    const auto backward = service.backward_slice(
+        GlobalDfgSliceOrigin{function_caller.function.key, caller_effect->id, false, (*caller_graph)->graph_version});
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
+    EXPECT_FALSE(backward.incomplete) << backward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(forward.nodes, multiply_entry_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, increment_entry_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, multiply_result_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, increment_result_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, caller_effect_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(forward.nodes, caller_observation_ref) != forward.nodes.end());
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == caller_input_ref && edge.dependent == multiply_entry_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == caller_input_ref && edge.dependent == increment_entry_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    }));
+    EXPECT_TRUE(std::ranges::find(backward.nodes, multiply_result_ref) != backward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(backward.nodes, increment_result_ref) != backward.nodes.end());
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == multiply_result_ref && edge.dependent == caller_effect_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == increment_result_ref && edge.dependent == caller_effect_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    }));
+
+    // The address overlay must survive portable reconstruction with both exact candidates and no residual target.
+    const auto encoded_snapshot = service.save_portable_snapshot();
+    ASSERT_TRUE(encoded_snapshot);
+    GlobalDataFlowService restored_service;
+    ASSERT_TRUE(restored_service.load_portable_snapshot(*encoded_snapshot));
+    const auto restored_caller = restored_service.get_local_graph(function_caller.function.key);
+    ASSERT_TRUE(restored_caller);
+    const auto restored_call = std::ranges::find((*restored_caller)->call_boundaries, GlobalDfgCallKind::indirect,
+                                                 &GlobalDfgCallBoundary::kind);
+    ASSERT_NE(restored_call, (*restored_caller)->call_boundaries.end());
+    const auto restored_targets = restored_service.get_call_targets(restored_call->id);
+    ASSERT_TRUE(restored_targets);
+    EXPECT_FALSE(restored_targets->residual_unknown);
+    EXPECT_EQ(restored_targets->functions, targets->functions);
+
+    const auto update_span = std::ranges::find(spans.spans(), "global_dfg.service.update_call_targets_at",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(update_span, spans.spans().end());
+    const auto candidate_count = std::ranges::find(update_span->attributes,
+                                                   "recode.global_dfg.candidate_entry_count",
+                                                   &telemetry::Field::key);
+    ASSERT_NE(candidate_count, update_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(candidate_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(candidate_count->value), 2);
+    const auto query_span = std::ranges::find(spans.spans(), "global_dfg.service.get_call_targets",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(query_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(query_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.explicit_target_overlay" &&
+               std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+    })) << "The target snapshot query span must identify that the external overlay supplied these candidates.";
+
+    const GlobalDfgSliceOrigin argument_origin{function_caller.function.key, caller_input->id, false,
+                                               (*caller_graph)->graph_version};
+    const GlobalDfgSliceOrigin return_origin{function_caller.function.key, caller_effect->id, false,
+                                             (*caller_graph)->graph_version};
+    report::verify_function_report(
+        service, "IndirectCallAddressTargetsTwoFunctionsAndTraversesBoth",
+        "external_dispatch passes one RCX argument to a CALLIND at ram:0x13402. External analysis maps that exact "
+        "instruction to multiply_by_two at ram:0x13500 and increment_by_one at ram:0x13600. Their RAX results are "
+        "joined at the caller: one multiplies the argument by two and the other adds one.",
+        {{function_multiply, *multiply_graph, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t multiply_by_two(uint64_t value) {
+    // This indirect-call candidate returns the incoming argument multiplied by two through RAX.
+    return value * UINT64_C(2);
+})c"},
+         {function_increment, *increment_graph, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t increment_by_one(uint64_t value) {
+    // This distinct indirect-call candidate returns the same incoming argument plus one through RAX.
+    return value + UINT64_C(1);
+})c"},
+         {function_caller, *caller_graph,
+          {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}, {"unique:0x58:8", "observed result"}},
+          R"c(uint64_t external_dispatch(uint64_t value, uintptr_t unknown_target) {
+    // External target analysis associates the CALLIND instruction with both possible function entries.
+    RCX = value;
+    RAX = ((uint64_t (*)(uint64_t))unknown_target)(value);
+    volatile uint64_t observed = RAX;
+    return observed;
+})c"}},
+        {"The CALLIND target expression is dynamic in Low P-code; the service receives only its instruction address and two candidate function entry addresses.",
+         "The target addresses are recorded before either callee graph is installed, then resolve to exactly two function identities when both bodies are published.",
+         "The exact target set is exhaustive after both graph builds, so the call output has no residual unknown alternative.",
+         "CALLIND resolves the same eight-byte RCX definition as the entry argument for both candidate functions.",
+         "resolve_call_output returns multiply_by_two's RAX operation output and increment_by_one's RAX operation output as separate alternatives.",
+         "The parameter-rooted forward traversal branches to both callee RCX entries and both arithmetic outputs before reaching the caller's RAX observation.",
+         "The return-rooted backward traversal shows both callee RAX definitions flowing into the single caller-side CALLIND effect.",
+         "Portable snapshot reconstruction retains both address-based targets and their exhaustive status."},
+        false, {},
+        {{call->id, "multiply_by_two", GlobalDfgLocation{rcx, false, {}}, *incoming_argument, std::nullopt},
+         {call->id, "increment_by_one", GlobalDfgLocation{rcx, false, {}}, *incoming_argument, std::nullopt}},
+        {argument_origin, return_origin});
 }
 
 } // namespace recode::services::global_dfg::tests

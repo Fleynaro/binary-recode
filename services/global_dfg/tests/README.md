@@ -19,7 +19,10 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   `build/test-reports/global_dfg/MillionNodeIndexedQueries.performance.md`.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
-  edge-indexed PHI diamond, a three-function transitive RAX return-value chain, adjacent calls that implicitly pass
+  indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or
+  after their bodies are installed, checks its argument/return DFG traversals, target snapshot persistence, and
+  report-level call-graph fan-out. Other cases include an edge-indexed PHI diamond, a three-function transitive RAX
+  return-value chain, adjacent calls that implicitly pass
   one callee's RAX return into the next callee and increment it, mixed XMM0_Da/EAX returns preserved through an
   empty callee and combined by the caller, an A -> B -> C -> A recursive call
   cycle with one RCX parameter, a zero-value termination branch, a returned RAX value, and bounded two-way traversal,
@@ -67,7 +70,9 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   shows fixture aliases with exact byte coordinates and groups adjacent byte facts only when their proof states agree.
   Typed contextual query envelopes show call chains, accumulated caller predicates, local callee guards, definite
   incompatibility counts,
-  object-binding certainty, and graph/target revisions. Local DFG diagrams collapse ordinary operation-output
+  object-binding certainty, and graph/target revisions. The report call graph reads the service's coherent target
+  snapshot, so externally supplied multi-target indirect calls appear as separate candidate edges and retain any
+  residual unknown edge. Local DFG diagrams collapse ordinary operation-output
   storage vertices into direct, destination-labeled edges while retaining explicit PHI and register-composition
   vertices.
 - [reports/](reports/) stores deterministic Markdown goldens; generated copies are written below the build directory.
