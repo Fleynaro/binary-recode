@@ -1,7 +1,8 @@
 // Module purpose: This module exercises the Global DFG service on demanding hand-authored Low P-code bodies,
 // including edge-indexed joins, partial-register writes, interprocedural register/stack argument flow, sequential
-// return-register handoffs, recursive call cycles, and local object-discriminator branches. The fixtures adapt selected shapes from the decompiler
-// integration suite while keeping graph construction independent of decompiler state and recovered types.
+// return-register handoffs through empty callees, recursive call cycles, and local object-discriminator branches.
+// The fixtures adapt selected shapes from the decompiler integration suite while keeping graph construction
+// independent of decompiler state and recovered types.
 module;
 
 #include <gtest/gtest.h>
@@ -532,7 +533,9 @@ TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
         return edge.dependency == b_call_ref && edge.dependent == c_entry_ref &&
                edge.kind == GlobalDfgEdgeKind::call_argument_binding;
     }));
-    EXPECT_FALSE(forward_slice.incomplete) << forward_slice.incomplete_reason;
+    // The argument route reaches C, but the bounded transit-return expansion cannot prove its return source.
+    EXPECT_TRUE(forward_slice.incomplete);
+    EXPECT_EQ(forward_slice.incomplete_reason, "transit_return_source_not_reached");
     std::vector<GlobalDfgSliceOrigin> traversal_origins{
         GlobalDfgSliceOrigin{function_a.function.key, a_definition->id, false, (*graph_a)->graph_version},
         GlobalDfgSliceOrigin{function_c.function.key, c_local_entry->id, false, (*graph_c)->graph_version}};
@@ -575,7 +578,7 @@ uint32_t transit_C(void) {
          "C's real RCX address use materializes one local entry value.",
          "B's effective MayReadInput(RCX) is may because C consumes the transit value.",
          "Backward slicing from C's local RCX entry crosses both call boundaries and reaches function transit_A.",
-         "Forward slicing from A's RCX definition crosses transit-only B and reaches C's RCX use.",
+         "Forward slicing from A's RCX definition reaches C's RCX use but remains partial because the transit-return expansion cannot prove the source value at B's exit (transit_return_source_not_reached).",
          "The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store."},
         false, {}, {}, std::move(traversal_origins));
 }
@@ -1010,6 +1013,309 @@ void sequence_caller(void) {
          "The caller's post-Y observation consumes the CALL Y RAX call-effect value, while no sparse caller-side CALL X effect is fabricated.",
          "Traversal starts at increment_Y's RAX local entry: backward reaches the first callee's constant producer, and forward reaches Y's arithmetic return and the caller's RAX read."},
         false, {}, std::move(call_input_observations), std::move(traversal_origins));
+}
+
+/// Verifies two different return-register slices survive consecutive calls and a third empty callee.
+/// X returns a float lane in XMM0_Da, Y returns an integer in EAX, and the caller converts and adds both after Z.
+TEST(GlobalDfgLowPcodeReports, SequentialMixedReturnRegistersSurviveEmptyCallee) {
+    constexpr std::uint64_t x_entry = 0x12600U;
+    constexpr std::uint64_t y_entry = 0x12700U;
+    constexpr std::uint64_t z_entry = 0x12800U;
+    constexpr std::uint64_t caller_entry = 0x12900U;
+    constexpr std::uint64_t x_float_two_bits = 0x40000000U;
+    constexpr std::uint64_t y_integer_value = 3U;
+    const auto xmm0_da = storage("register", 0x100U, 4U);
+    const auto eax = storage("register", 0x00U, 4U);
+    const auto eax_as_float = storage("unique", 0x20U, 4U);
+    const auto sum = storage("unique", 0x28U, 4U);
+
+    // X defines only the low four-byte XMM0 float lane, leaving unrelated vector lanes outside this contract.
+    LowPcodeFixture x{"return_xmm_X", x_entry};
+    const auto x_write_address =
+        x.emit(operation(PcodeOpcode::copy, xmm0_da, {storage("const", x_float_two_bits, 4U)}));
+    x.return_from_function();
+    auto function_x = x.finish();
+
+    // Y independently defines the 32-bit integer return slice; it does not touch X's XMM0_Da result.
+    LowPcodeFixture y{"return_eax_Y", y_entry};
+    const auto y_write_address =
+        y.emit(operation(PcodeOpcode::copy, eax, {storage("const", y_integer_value, 4U)}));
+    y.return_from_function();
+    auto function_y = y.finish();
+
+    // Z is a modeled empty body: its sole RETURN carries no output and performs no modeled register write.
+    LowPcodeFixture z{"empty_Z", z_entry};
+    z.return_from_function();
+    auto function_z = z.finish();
+
+    // Keep all three calls adjacent; the caller reads both ABI slices only after Z returns.
+    LowPcodeFixture caller{"mixed_return_caller", caller_entry};
+    const auto call_x_address = caller.call(x_entry);
+    const auto call_y_address = caller.call(y_entry);
+    const auto call_z_address = caller.call(z_entry);
+    const auto convert_eax_address =
+        caller.emit(operation(PcodeOpcode::float_int_to_float, eax_as_float, {eax}));
+    const auto add_address = caller.emit(operation(PcodeOpcode::float_add, sum, {xmm0_da, eax_as_float}));
+    caller.return_from_function();
+    auto function_caller = caller.finish();
+
+    GlobalDataFlowService service;
+    // Register every known target before the caller so query-time preservation follows concrete graph revisions.
+    const auto graph_x = service.build_function(function_x);
+    ASSERT_TRUE(graph_x);
+    const auto graph_y = service.build_function(function_y);
+    ASSERT_TRUE(graph_y);
+    const auto graph_z = service.build_function(function_z);
+    ASSERT_TRUE(graph_z);
+    const auto graph_caller = service.build_function(function_caller);
+    ASSERT_TRUE(graph_caller);
+
+    // Match calls by their explicit entry address so function-local ordinals cannot confuse adjacent call sites.
+    const auto find_direct_call = [](const GlobalDfgLocalGraph& graph, std::uint64_t target) {
+        return std::ranges::find_if(graph.call_boundaries, [&](const auto& boundary) {
+            return boundary.direct_target == target;
+        });
+    };
+    const auto call_x = find_direct_call(**graph_caller, x_entry);
+    const auto call_y = find_direct_call(**graph_caller, y_entry);
+    const auto call_z = find_direct_call(**graph_caller, z_entry);
+    const auto x_write = std::ranges::find_if((*graph_x)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == x_write_address;
+    });
+    const auto y_write = std::ranges::find_if((*graph_y)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == y_write_address;
+    });
+    const auto caller_call_x = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == call_x_address;
+    });
+    const auto caller_call_y = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == call_y_address;
+    });
+    const auto caller_call_z = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == call_z_address;
+    });
+    const auto caller_convert = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == convert_eax_address;
+    });
+    const auto caller_add = std::ranges::find_if((*graph_caller)->operations, [&](const auto& item) {
+        return item.instruction_address.offset == add_address;
+    });
+    ASSERT_NE(call_x, (*graph_caller)->call_boundaries.end());
+    ASSERT_NE(call_y, (*graph_caller)->call_boundaries.end());
+    ASSERT_NE(call_z, (*graph_caller)->call_boundaries.end());
+    ASSERT_NE(x_write, (*graph_x)->operations.end());
+    ASSERT_NE(y_write, (*graph_y)->operations.end());
+    ASSERT_NE(caller_call_x, (*graph_caller)->operations.end());
+    ASSERT_NE(caller_call_y, (*graph_caller)->operations.end());
+    ASSERT_NE(caller_call_z, (*graph_caller)->operations.end());
+    ASSERT_NE(caller_convert, (*graph_caller)->operations.end());
+    ASSERT_NE(caller_add, (*graph_caller)->operations.end());
+    ASSERT_EQ(caller_call_x->low_pcode.opcode, PcodeOpcode::call);
+    ASSERT_EQ(caller_call_y->low_pcode.opcode, PcodeOpcode::call);
+    ASSERT_EQ(caller_call_z->low_pcode.opcode, PcodeOpcode::call);
+    EXPECT_EQ(call_y_address, call_x_address + 1U);
+    EXPECT_EQ(call_z_address, call_y_address + 1U);
+    EXPECT_EQ(std::next(caller_call_x), caller_call_y);
+    EXPECT_EQ(std::next(caller_call_y), caller_call_z)
+        << "No local COPY or other instruction may materialize either return register between the calls.";
+
+    // Pin the exact producer values and the final Z effects so equal numeric IDs in different functions cannot alias.
+    const auto x_xmm_result = std::ranges::find_if((*graph_x)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == xmm0_da &&
+               value.defining_operation == x_write->id;
+    });
+    const auto y_eax_result = std::ranges::find_if((*graph_y)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == eax &&
+               value.defining_operation == y_write->id;
+    });
+    const auto caller_eax_effect = std::ranges::find_if((*graph_caller)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == eax &&
+               value.call_site == call_z->id;
+    });
+    const auto caller_xmm_effect = std::ranges::find_if((*graph_caller)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == xmm0_da &&
+               value.call_site == call_z->id;
+    });
+    const auto converted_eax = std::ranges::find_if((*graph_caller)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == eax_as_float &&
+               value.defining_operation == caller_convert->id;
+    });
+    const auto sum_value = std::ranges::find_if((*graph_caller)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == sum &&
+               value.defining_operation == caller_add->id;
+    });
+    ASSERT_NE(x_xmm_result, (*graph_x)->values.end());
+    ASSERT_NE(y_eax_result, (*graph_y)->values.end());
+    ASSERT_NE(caller_eax_effect, (*graph_caller)->values.end());
+    ASSERT_NE(caller_xmm_effect, (*graph_caller)->values.end());
+    ASSERT_NE(converted_eax, (*graph_caller)->values.end());
+    ASSERT_NE(sum_value, (*graph_caller)->values.end());
+    ASSERT_EQ(x_write->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(x_write->low_pcode.inputs.front(), storage("const", x_float_two_bits, 4U));
+    ASSERT_EQ(y_write->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(y_write->low_pcode.inputs.front(), storage("const", y_integer_value, 4U));
+    ASSERT_EQ((*graph_z)->operations.size(), 1U);
+    EXPECT_EQ((*graph_z)->operations.front().low_pcode.opcode, PcodeOpcode::return_op);
+    EXPECT_FALSE(std::ranges::any_of((*graph_z)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output &&
+               (value.storage == eax || value.storage == xmm0_da);
+    })) << "The empty Z function has no register return definition of its own.";
+    EXPECT_FALSE(std::ranges::any_of((*graph_caller)->values, [&](const auto& value) {
+        return (value.kind == GlobalDfgValueKind::call_effect && value.storage == xmm0_da &&
+                value.call_site == call_x->id) ||
+               (value.kind == GlobalDfgValueKind::call_effect && value.storage == eax &&
+                value.call_site == call_y->id);
+    })) << "The sparse local graph must not invent intermediate caller-side return-register copies.";
+    ASSERT_EQ(caller_convert->inputs.size(), 1U);
+    EXPECT_EQ(caller_convert->inputs.front(), caller_eax_effect->id);
+    ASSERT_EQ(caller_add->inputs.size(), 2U);
+    EXPECT_EQ(caller_add->low_pcode.opcode, PcodeOpcode::float_add);
+    EXPECT_EQ(caller_add->inputs[0], caller_xmm_effect->id);
+    EXPECT_EQ(caller_add->inputs[1], converted_eax->id);
+
+    // Query the concrete call outputs to prove Y preserves X's float lane and empty Z preserves both results.
+    const auto x_call_xmm_output = service.resolve_call_output(call_x->id, GlobalDfgLocation{xmm0_da, false, {}});
+    const auto y_call_eax_output = service.resolve_call_output(call_y->id, GlobalDfgLocation{eax, false, {}});
+    const auto y_call_xmm_output = service.resolve_call_output(call_y->id, GlobalDfgLocation{xmm0_da, false, {}});
+    const auto z_call_eax_output = service.resolve_call_output(call_z->id, GlobalDfgLocation{eax, false, {}});
+    const auto z_call_xmm_output = service.resolve_call_output(call_z->id, GlobalDfgLocation{xmm0_da, false, {}});
+    for (const auto* result : {&x_call_xmm_output, &y_call_eax_output, &y_call_xmm_output,
+                               &z_call_eax_output, &z_call_xmm_output}) {
+        ASSERT_TRUE(*result);
+        EXPECT_FALSE((*result)->has_unresolved_remainder) << (*result)->incomplete_reason;
+        ASSERT_EQ((*result)->alternatives.size(), 1U);
+    }
+    const auto& x_resolved_xmm = x_call_xmm_output->alternatives.front().value;
+    const auto& y_resolved_eax = y_call_eax_output->alternatives.front().value;
+    const auto& y_preserved_xmm = y_call_xmm_output->alternatives.front().value;
+    const auto& z_preserved_eax = z_call_eax_output->alternatives.front().value;
+    const auto& z_preserved_xmm = z_call_xmm_output->alternatives.front().value;
+    EXPECT_EQ(x_resolved_xmm.function, std::optional<FunctionKey>{function_x.function.key});
+    EXPECT_EQ(x_resolved_xmm.value_id, std::optional<GlobalDfgId>{x_xmm_result->id});
+    EXPECT_EQ(y_resolved_eax.function, std::optional<FunctionKey>{function_y.function.key});
+    EXPECT_EQ(y_resolved_eax.value_id, std::optional<GlobalDfgId>{y_eax_result->id});
+    EXPECT_EQ(y_preserved_xmm.function, std::optional<FunctionKey>{function_x.function.key});
+    EXPECT_EQ(y_preserved_xmm.value_id, std::optional<GlobalDfgId>{x_xmm_result->id});
+    EXPECT_EQ(z_preserved_eax.function, std::optional<FunctionKey>{function_y.function.key});
+    EXPECT_EQ(z_preserved_eax.value_id, std::optional<GlobalDfgId>{y_eax_result->id});
+    EXPECT_EQ(z_preserved_xmm.function, std::optional<FunctionKey>{function_x.function.key});
+    EXPECT_EQ(z_preserved_xmm.value_id, std::optional<GlobalDfgId>{x_xmm_result->id});
+
+    const GlobalDfgNodeRef x_xmm_result_ref{function_x.function.key, (*graph_x)->graph_version,
+                                            x_xmm_result->id, false};
+    const GlobalDfgNodeRef y_eax_result_ref{function_y.function.key, (*graph_y)->graph_version,
+                                            y_eax_result->id, false};
+    const GlobalDfgNodeRef caller_eax_effect_ref{function_caller.function.key, (*graph_caller)->graph_version,
+                                                 caller_eax_effect->id, false};
+    const GlobalDfgNodeRef caller_xmm_effect_ref{function_caller.function.key, (*graph_caller)->graph_version,
+                                                 caller_xmm_effect->id, false};
+    const GlobalDfgNodeRef caller_call_z_ref{function_caller.function.key, (*graph_caller)->graph_version,
+                                             caller_call_z->id, true};
+    const GlobalDfgNodeRef caller_convert_ref{function_caller.function.key, (*graph_caller)->graph_version,
+                                               caller_convert->id, true};
+    const GlobalDfgNodeRef caller_add_ref{function_caller.function.key, (*graph_caller)->graph_version,
+                                          caller_add->id, true};
+
+    // Start one traversal at each post-Z call effect to show the independent return paths meeting at FLOAT_ADD.
+    const GlobalDfgSliceOrigin eax_origin{function_caller.function.key, caller_eax_effect->id, false,
+                                          (*graph_caller)->graph_version};
+    const GlobalDfgSliceOrigin xmm_origin{function_caller.function.key, caller_xmm_effect->id, false,
+                                          (*graph_caller)->graph_version};
+    const auto eax_backward = service.backward_slice(eax_origin);
+    const auto eax_forward = service.forward_slice(eax_origin);
+    const auto xmm_backward = service.backward_slice(xmm_origin);
+    const auto xmm_forward = service.forward_slice(xmm_origin);
+    EXPECT_FALSE(eax_backward.incomplete) << eax_backward.incomplete_reason;
+    EXPECT_FALSE(eax_forward.incomplete) << eax_forward.incomplete_reason;
+    EXPECT_FALSE(xmm_backward.incomplete) << xmm_backward.incomplete_reason;
+    EXPECT_FALSE(xmm_forward.incomplete) << xmm_forward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(eax_backward.nodes, y_eax_result_ref) != eax_backward.nodes.end())
+        << "Backward traversal from the post-Z EAX effect must reach Y's concrete return value.";
+    EXPECT_TRUE(std::ranges::find(xmm_backward.nodes, x_xmm_result_ref) != xmm_backward.nodes.end())
+        << "Backward traversal from the post-Z XMM0_Da effect must pass through preserving Y and Z to X.";
+    // Walk the returned graph in query direction so endpoint membership alone cannot hide a disconnected result.
+    // @param slice Edges and nodes returned by the bounded Global DFG query.
+    // @param start Function-qualified traversal origin.
+    // @param goal Function-qualified endpoint that the query must reach.
+    // @param forward True follows dependency-to-consumer edges; false follows them in reverse.
+    // @return True only when the returned edge set connects start to goal in the requested direction.
+    const auto traversal_reaches = [](const GlobalDfgSliceResult& slice, GlobalDfgNodeRef start,
+                                      const GlobalDfgNodeRef& goal, bool forward) {
+        std::vector<GlobalDfgNodeRef> pending{std::move(start)};
+        std::vector<GlobalDfgNodeRef> visited;
+        while (!pending.empty()) {
+            auto current = std::move(pending.back());
+            pending.pop_back();
+            if (std::ranges::find(visited, current) != visited.end())
+                continue;
+            visited.push_back(current);
+            for (const auto& edge : slice.edges) {
+                // Forward consumers use semantic edge order; backward dependencies walk the same relation backward.
+                if (forward && edge.dependency == current)
+                    pending.push_back(edge.dependent);
+                else if (!forward && edge.dependent == current)
+                    pending.push_back(edge.dependency);
+            }
+        }
+        return std::ranges::find(visited, goal) != visited.end();
+    };
+    EXPECT_TRUE(traversal_reaches(eax_backward, caller_eax_effect_ref, y_eax_result_ref, false))
+        << "The post-Z EAX effect must be connected by traversal edges to Y's return definition.";
+    EXPECT_TRUE(traversal_reaches(xmm_backward, caller_xmm_effect_ref, x_xmm_result_ref, false))
+        << "The post-Z XMM0_Da effect must be connected by traversal edges through empty Z and preserving Y to X.";
+    EXPECT_TRUE(traversal_reaches(eax_forward, caller_eax_effect_ref, caller_add_ref, true))
+        << "Forward EAX flow must reach FLOAT_ADD through INT2FLOAT.";
+    EXPECT_TRUE(traversal_reaches(xmm_forward, caller_xmm_effect_ref, caller_add_ref, true))
+        << "Forward XMM0_Da flow must reach the same FLOAT_ADD directly.";
+    EXPECT_TRUE(std::ranges::find(eax_forward.nodes, caller_convert_ref) != eax_forward.nodes.end());
+
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{eax_origin, xmm_origin};
+    report::verify_function_report(
+        service,
+        "SequentialMixedReturnRegistersSurviveEmptyCallee",
+        "Three adjacent calls return two independent machine-state values before caller consumption: return_xmm_X defines XMM0_Da as the IEEE-754 bits for 2.0f, return_eax_Y defines EAX as 3, and empty_Z has only RETURN. The caller then converts EAX to float and adds it to XMM0_Da. Query-time call resolution proves Y preserves X's lane and Z preserves both values.",
+        {{function_x, *graph_x, {{"register:0x100:4", "XMM0_Da"}},
+          R"c(float return_xmm_X(void) {
+    // The four-byte XMM0_Da lane carries the scalar float return value 2.0f.
+    return 2.0f;
+})c"},
+         {function_y, *graph_y, {{"register:0x0:4", "EAX"}},
+          R"c(int32_t return_eax_Y(void) {
+    // Return the integer value in the low 32-bit EAX slice.
+    return 3U;
+})c"},
+         {function_z, *graph_z, {{"register:0x0:4", "EAX"}, {"register:0x100:4", "XMM0_Da"}},
+          R"c(void empty_Z(void) {
+    // Z has no body effect beyond returning; it defines neither EAX nor XMM0_Da.
+    return;
+})c"},
+         {function_caller, *graph_caller,
+          {{"register:0x0:4", "EAX"}, {"register:0x100:4", "XMM0_Da"},
+           {"unique:0x20:4", "EAX converted to float"}, {"unique:0x28:4", "sum"}},
+          R"c(float return_xmm_X(void);
+int32_t return_eax_Y(void);
+void empty_Z(void);
+extern int32_t EAX;
+extern float XMM0_Da;
+
+void mixed_return_caller(void) {
+    // These calls are adjacent in Low P-code; no caller-side register copy bridges them.
+    return_xmm_X();
+    return_eax_Y();
+    empty_Z();
+
+    // Read the post-Z EAX and XMM0_Da states, convert the integer, and combine both values.
+    volatile float total = XMM0_Da + (float)EAX;
+    (void)total;
+})c"}},
+        {"The caller performs CALL X, CALL Y, and CALL Z consecutively before the first register read.",
+         "X returns the exact four-byte XMM0_Da COPY output containing 0x40000000, the binary32 encoding of 2.0f.",
+         "Y returns the exact four-byte EAX COPY output containing integer 3 and does not write XMM0_Da.",
+         "Z contains only RETURN. resolve_call_output for Z resolves EAX to Y's output and XMM0_Da through Y to X's output, with no unresolved remainder.",
+         "The caller's INT2FLOAT consumes the post-Z EAX effect, and FLOAT_ADD consumes both the converted EAX and the post-Z XMM0_Da effect.",
+         "The EAX traversal reaches Y and flows through conversion into FLOAT_ADD; the XMM0_Da traversal passes backward through the preserving callees to X and forward into the same FLOAT_ADD.",
+         "Dashed interprocedural links retain the query's may proof state, while each queried return slice still has one complete resolved alternative."},
+        false, {}, {}, std::move(traversal_origins));
 }
 
 /// Verifies one RCX parameter recurses through A -> B -> C -> A and the base case returns through RAX.
@@ -1495,7 +1801,10 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     const auto returned_value_slice = service.forward_slice(
         GlobalDfgSliceOrigin{callee_input.function.key, callee_xmm1_entry->id, false,
                              (*callee_graph)->graph_version});
-    EXPECT_FALSE(returned_value_slice.incomplete) << returned_value_slice.incomplete_reason;
+    // The returned value and its caller use are connected, while the service reports its unresolved transit-return
+    // frontier instead of claiming a complete interprocedural proof.
+    EXPECT_TRUE(returned_value_slice.incomplete);
+    EXPECT_EQ(returned_value_slice.incomplete_reason, "transit_return_source_not_reached");
     EXPECT_TRUE(std::ranges::any_of(returned_value_slice.edges, [&](const auto& edge) {
         return edge.dependency == callee_xmm0_ref && edge.dependent == caller_call_effect_ref &&
                edge.kind == GlobalDfgEdgeKind::call_effect;
@@ -1504,6 +1813,32 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         return node.function == caller_input.function.key && node.is_operation &&
                node.id == caller_return_use->id;
     })) << "The returned call-effect value must continue to its caller-side consumer.";
+    const GlobalDfgNodeRef callee_xmm1_ref{callee_input.function.key, (*callee_graph)->graph_version,
+                                           callee_xmm1_entry->id, false};
+    const GlobalDfgNodeRef caller_return_use_ref{caller_input.function.key, (*caller_graph)->graph_version,
+                                                caller_return_use->id, true};
+    // Confirm the partial result still contains a connected path from the parameter lane through XMM0 to its caller.
+    // @param start Function-qualified value where the edge walk begins.
+    // @param goal Function-qualified node whose reachability is being checked.
+    // @return True if the returned dependency-to-consumer edges connect the two nodes.
+    const auto traversal_reaches = [&](const GlobalDfgNodeRef& start, const GlobalDfgNodeRef& goal) {
+        std::vector<GlobalDfgNodeRef> pending{start};
+        std::vector<GlobalDfgNodeRef> visited;
+        while (!pending.empty()) {
+            auto current = std::move(pending.back());
+            pending.pop_back();
+            if (std::ranges::find(visited, current) != visited.end())
+                continue;
+            visited.push_back(current);
+            for (const auto& edge : returned_value_slice.edges) {
+                if (edge.dependency == current)
+                    pending.push_back(edge.dependent);
+            }
+        }
+        return std::ranges::find(visited, goal) != visited.end();
+    };
+    EXPECT_TRUE(traversal_reaches(callee_xmm1_ref, callee_xmm0_ref));
+    EXPECT_TRUE(traversal_reaches(callee_xmm1_ref, caller_return_use_ref));
     // RSP makes the stack argument address paths visible; XMM1 follows a callee input through the returned XMM0.
     std::vector<GlobalDfgSliceOrigin> traversal_origins{
         GlobalDfgSliceOrigin{callee_input.function.key, callee_rsp_entry->id, false,

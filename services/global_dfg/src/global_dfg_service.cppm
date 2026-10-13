@@ -5278,10 +5278,15 @@ private:
                                 } else if (alternative.value.function &&
                                            alternative.value.kind == GlobalDfgValueKind::local_entry) {
                                     // A transit-only exit still returns its entry state; keep the call frame so the
-                                    // next implicit-entry expansion unwinds only this exact caller site.
-                                    enqueue(SliceState{target->second->function, 0U, true, false,
-                                                       value->storage, current.call_depth + 1U, context,
-                                                       return_guard},
+                                    // next implicit-entry expansion unwinds only this exact caller site. If the
+                                    // target has no persistent entry SSA node, anchor its virtual state at this CALL
+                                    // so the returned value remains connected to the caller-visible traversal.
+                                    SliceState transit_entry{target->second->function, 0U, true, false,
+                                                             value->storage, current.call_depth + 1U, context,
+                                                             return_guard};
+                                    transit_entry.linkage_anchor = GlobalDfgNodeRef{
+                                        graph.function, graph.graph_version, call.boundary->operation, true};
+                                    enqueue(std::move(transit_entry),
                                             GlobalDfgEdgeKind::call_effect, alternative.certainty);
                                 } else if (alternative.value.function && alternative.value.graph_version &&
                                            alternative.value.value_id &&

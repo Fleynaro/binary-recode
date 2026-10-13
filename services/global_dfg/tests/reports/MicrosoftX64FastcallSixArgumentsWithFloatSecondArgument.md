@@ -522,7 +522,7 @@ F1_V22 -.->|incomplete frontier| F1_V22_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **23**; nodes: **22**; edges: **22**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `transit_return_source_not_reached`; traversed states: **27**; nodes: **22**; edges: **22**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -572,6 +572,8 @@ F1_O15 -->|value / def-use / must| F1_V15
 F1_O16 -->|value / def-use / must| F1_V16
 class F1_V22 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F1_V22_FORWARD_NOTE{{"Unresolved remainder: transit_return_source_not_reached"}}
+F1_V22 -.->|incomplete frontier| F1_V22_FORWARD_NOTE
 ```
 
 ### Traversal 2: fastcall_B / V18 local entry / XMM1
@@ -595,7 +597,7 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **19**; nodes: **18**; edges: **17**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `transit_return_source_not_reached`; traversed states: **23**; nodes: **18**; edges: **17**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -636,5 +638,7 @@ F1_O15 -->|value / def-use / must| F1_V15
 F1_O16 -->|value / def-use / must| F1_V16
 class F1_V18 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F1_V18_FORWARD_NOTE{{"Unresolved remainder: transit_return_source_not_reached"}}
+F1_V18 -.->|incomplete frontier| F1_V18_FORWARD_NOTE
 ```
 

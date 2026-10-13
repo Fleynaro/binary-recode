@@ -31,7 +31,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 - C's real RCX address use materializes one local entry value.
 - B's effective MayReadInput(RCX) is may because C consumes the transit value.
 - Backward slicing from C's local RCX entry crosses both call boundaries and reaches function transit_A.
-- Forward slicing from A's RCX definition crosses transit-only B and reaches C's RCX use.
+- Forward slicing from A's RCX definition reaches C's RCX use but remains partial because the transit-return expansion cannot prove the source value at B's exit (transit_return_source_not_reached).
 - The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store.
 
 ## Function transit_A
@@ -406,7 +406,7 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **16**; nodes: **9**; edges: **8**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `transit_return_source_not_reached`; traversed states: **33**; nodes: **9**; edges: **8**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -429,6 +429,8 @@ F2_O2 -->|value / def-use / must| F2_V2
 F2_O3 -->|value / def-use / must| F2_V3
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V1_FORWARD_NOTE{{"Unresolved remainder: transit_return_source_not_reached"}}
+F0_V1 -.->|incomplete frontier| F0_V1_FORWARD_NOTE
 ```
 
 ### Traversal 2: transit_C / V4 local entry / RCX
@@ -454,7 +456,7 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `transit_return_source_not_reached`; traversed states: **24**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -473,5 +475,7 @@ F2_O2 -->|value / def-use / must| F2_V2
 F2_O3 -->|value / def-use / must| F2_V3
 class F2_V4 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F2_V4_FORWARD_NOTE{{"Unresolved remainder: transit_return_source_not_reached"}}
+F2_V4 -.->|incomplete frontier| F2_V4_FORWARD_NOTE
 ```
 

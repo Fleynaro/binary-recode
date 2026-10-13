@@ -786,7 +786,7 @@ F0_V15 -.->|incomplete frontier| F0_V15_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **33**; nodes: **33**; edges: **32**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `transit_return_source_not_reached`; traversed states: **233**; nodes: **33**; edges: **32**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -857,5 +857,7 @@ F0_O21 -->|value / def-use / must| F0_V13
 F0_O22 -->|value / def-use / must| F0_V14
 class F0_V15 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+F0_V15_FORWARD_NOTE{{"Unresolved remainder: transit_return_source_not_reached"}}
+F0_V15 -.->|incomplete frontier| F0_V15_FORWARD_NOTE
 ```
 
