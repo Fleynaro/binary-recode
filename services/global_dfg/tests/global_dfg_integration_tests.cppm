@@ -149,6 +149,43 @@ private:
     }));
 }
 
+/// Builds a 16-byte XMM memory round trip whose second float lane is multiplied and written back.
+/// The profile makes the architectural preserve-unwritten-bits rule explicit so a later full-width XMM0 read
+/// composes the updated Db lane with the original Da, Dc, and Dd bytes rather than inventing an alias mapping.
+/// @return Portable Low P-code input with separate source and destination memory ranges and an exact XMM0 lane rule.
+[[nodiscard]] static GlobalDfgFunctionInput xmm_second_lane_memory_fixture() {
+    constexpr std::uint64_t entry = 0x11000U;
+    const auto xmm0 = storage("register", 0x100U, 16U);
+    const auto xmm0_db = storage("register", 0x104U, 4U);
+    const auto loaded_vector = storage("unique", 0x140U, 16U);
+    constexpr std::uint64_t source_address = 0x2000U;
+    constexpr std::uint64_t destination_address = 0x3000U;
+    constexpr std::uint64_t float_two_bits = 0x40000000U; // IEEE-754 binary32 representation of 2.0f.
+
+    // This processor fact lets the local graph retain all untouched XMM0 bytes across the four-byte lane write.
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = "x86_64_xmm_lane_preserves_other_vector_bytes";
+    profile.register_write_rules.push_back(GlobalDfgRegisterWriteRule{
+        xmm0_db, xmm0, GlobalDfgRegisterWriteMode::preserve_unwritten_bits});
+
+    LowPcodeFixture fixture{"xmm_second_lane_memory", entry};
+    fixture.emit(operation(PcodeOpcode::load, loaded_vector,
+                          {storage("const", 1U, 8U), storage("const", source_address, 8U)}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::copy, xmm0, {loaded_vector}));
+    // SUBPIECE names the second 32-bit element explicitly; its output is the provider-range XMM0_Db slice.
+    fixture.emit(operation(PcodeOpcode::subpiece, xmm0_db, {xmm0, storage("const", 4U, 4U)}));
+    fixture.emit(operation(PcodeOpcode::float_mult, xmm0_db,
+                          {xmm0_db, storage("const", float_two_bits, 4U)}));
+    fixture.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", destination_address, 8U), xmm0},
+                          memory_space("ram")));
+    fixture.return_from_function();
+
+    auto input = fixture.finish();
+    input.effect_profile = std::move(profile);
+    return input;
+}
+
 /// Builds the irreducible three-entry state machine adapted from the decompiler's Low P-code integration fixture.
 /// @return Isolated Low P-code input whose A/B/C blocks form a multi-entry cyclic component.
 [[nodiscard]] static GlobalDfgFunctionInput irreducible_state_machine_fixture() {
@@ -1361,6 +1398,145 @@ void nested_ped_handler(Entity *entity) {
         false,
         {{"Incoming contexts for the Entity.vehicle_payload LOAD", *first_contexts},
          {"Incoming contexts for the Entity.ped_payload LOAD", *second_contexts}});
+}
+
+/// Verifies a full-width XMM memory load, a four-byte Db lane multiply, and a distinct full-width memory store.
+/// The traversal origins expose the loaded vector, transformed lane, and composed XMM0 value so every stage can be
+/// followed backward to its inputs and forward through the preserving register write into the destination STORE.
+TEST(GlobalDfgLowPcodeReports, XmmSecondFloatLaneMemoryRoundTrip) {
+    auto input = xmm_second_lane_memory_fixture();
+    const auto xmm0 = storage("register", 0x100U, 16U);
+    const auto xmm0_db = storage("register", 0x104U, 4U);
+    const auto source_address = storage("const", 0x2000U, 8U);
+    const auto destination_address = storage("const", 0x3000U, 8U);
+    const auto loaded_vector = storage("unique", 0x140U, 16U);
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built);
+    const auto& graph = **built;
+
+    // Identify each operation by its machine effect so the test proves the intended ordered vector transformation.
+    ASSERT_EQ(count_opcode(graph, PcodeOpcode::load), 1U);
+    ASSERT_EQ(count_opcode(graph, PcodeOpcode::subpiece), 1U);
+    ASSERT_EQ(count_opcode(graph, PcodeOpcode::float_mult), 1U);
+    ASSERT_EQ(count_opcode(graph, PcodeOpcode::store), 1U);
+    const auto load = std::ranges::find_if(graph.operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load &&
+               operation.low_pcode.output == std::optional<StorageLocation>{loaded_vector};
+    });
+    ASSERT_NE(load, graph.operations.end());
+    ASSERT_EQ(load->low_pcode.inputs.size(), 2U);
+    EXPECT_EQ(load->low_pcode.inputs[1], source_address);
+    const auto xmm_copy = std::ranges::find_if(graph.operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::copy &&
+               operation.low_pcode.output == std::optional<StorageLocation>{xmm0};
+    });
+    ASSERT_NE(xmm_copy, graph.operations.end());
+    ASSERT_EQ(xmm_copy->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(xmm_copy->low_pcode.inputs.front(), loaded_vector);
+
+    const auto lane_extract = std::ranges::find_if(graph.operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::subpiece &&
+               operation.low_pcode.output == std::optional<StorageLocation>{xmm0_db};
+    });
+    ASSERT_NE(lane_extract, graph.operations.end());
+    ASSERT_EQ(lane_extract->low_pcode.inputs.size(), 2U);
+    EXPECT_EQ(lane_extract->low_pcode.inputs.front(), xmm0);
+    EXPECT_EQ(lane_extract->low_pcode.inputs[1], storage("const", 0x4U, 4U));
+    const auto multiply = std::ranges::find_if(graph.operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::float_mult &&
+               operation.low_pcode.output == std::optional<StorageLocation>{xmm0_db};
+    });
+    ASSERT_NE(multiply, graph.operations.end());
+    ASSERT_EQ(multiply->low_pcode.inputs.size(), 2U);
+    EXPECT_EQ(multiply->low_pcode.inputs.front(), xmm0_db);
+    EXPECT_EQ(multiply->low_pcode.inputs[1], storage("const", 0x40000000U, 4U));
+
+    const auto store = std::ranges::find_if(graph.operations, [](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::store;
+    });
+    ASSERT_NE(store, graph.operations.end());
+    ASSERT_EQ(store->low_pcode.inputs.size(), 3U);
+    EXPECT_EQ(store->low_pcode.inputs[2], xmm0);
+    const auto source_access = std::ranges::find_if(graph.memory_accesses, [&](const auto& access) {
+        return !access.is_write && access.operation == load->id;
+    });
+    ASSERT_NE(source_access, graph.memory_accesses.end());
+    EXPECT_EQ(source_access->size_bytes, 16U);
+    EXPECT_EQ(source_access->normalized_base, std::optional<StorageLocation>{source_address});
+    EXPECT_EQ(source_access->normalized_offset, 0);
+    const auto destination_access = std::ranges::find_if(graph.memory_accesses, [&](const auto& access) {
+        return access.is_write && access.operation == store->id;
+    });
+    ASSERT_NE(destination_access, graph.memory_accesses.end());
+    EXPECT_EQ(destination_access->size_bytes, 16U);
+    EXPECT_EQ(destination_access->normalized_base, std::optional<StorageLocation>{destination_address});
+    EXPECT_EQ(destination_access->normalized_offset, 0);
+
+    // Resolve the actual SSA values so each report traversal begins at a meaningful point in the vector flow.
+    const auto loaded_value = std::ranges::find_if(graph.values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == loaded_vector &&
+               value.defining_operation == load->id;
+    });
+    ASSERT_NE(loaded_value, graph.values.end());
+    const auto multiplied_lane = std::ranges::find_if(graph.values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == xmm0_db &&
+               value.defining_operation == multiply->id;
+    });
+    ASSERT_NE(multiplied_lane, graph.values.end());
+    const auto composed_vector = std::ranges::find_if(graph.values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::register_composition && value.storage == xmm0 &&
+               value.defining_operation == multiply->id;
+    });
+    ASSERT_NE(composed_vector, graph.values.end());
+
+    const GlobalDfgNodeRef store_ref{input.function.key, graph.graph_version, store->id, true};
+    const auto lane_origin = GlobalDfgSliceOrigin{input.function.key, multiplied_lane->id, false, graph.graph_version};
+    const auto lane_backward = service.backward_slice(lane_origin);
+    const auto lane_forward = service.forward_slice(lane_origin);
+    // External RAM is intentionally an unknown source: the backward graph must show the LOAD frontier explicitly.
+    EXPECT_TRUE(lane_backward.incomplete);
+    EXPECT_EQ(lane_backward.incomplete_reason, "unmodeled_dependency_relation");
+    // With fixed, disjoint addresses and a known lane-preservation rule, every local consumer reaches the STORE.
+    EXPECT_FALSE(lane_forward.incomplete) << lane_forward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(lane_backward.nodes, store_ref) == lane_backward.nodes.end())
+        << "The backward direction must stop at the lane's definition chain, before its later store consumer.";
+    EXPECT_TRUE(std::ranges::find(lane_forward.nodes, store_ref) != lane_forward.nodes.end())
+        << "The changed lane must reach the full-vector STORE through register composition.";
+
+    // These labels explain why the test uses one full-width read and write while naming the selected lane precisely.
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{input.function.key, loaded_value->id, false, graph.graph_version},
+        lane_origin,
+        GlobalDfgSliceOrigin{input.function.key, composed_vector->id, false, graph.graph_version}};
+    report::verify_function_report(
+        service,
+        "XmmSecondFloatLaneMemoryRoundTrip",
+        "Read one 16-byte vector from RAM address 0x2000 into XMM0, multiply only XMM0_Db (XMM0-relative byte offset 0x4, width 4) by 2.0f, preserve the other twelve bytes, and store all 16 bytes at the distinct RAM address 0x3000.",
+        {{input, *built,
+          {{"register:0x100:16", "XMM0"}, {"register:0x104:4", "XMM0_Db"},
+           {"unique:0x140:16", "loaded 16-byte XMM vector"}},
+          R"c(#include <string.h>
+
+void scale_second_float_lane(void) {
+    float lanes[4];
+
+    // One 16-byte LOAD supplies all four 32-bit lanes from the exact source RAM address.
+    memcpy(lanes, (const void *)0x2000, 16);
+
+    // XMM0_Db is lane one: four bytes at XMM0-relative offset 0x4.
+    lanes[1] *= 2.0f;
+
+    // The updated vector is written as one 16-byte value to a distinct RAM address.
+    memcpy((void *)0x3000, lanes, 16);
+})c"}},
+        {"The memory-access facts are one 16-byte RAM LOAD at address 0x2000 and one separate 16-byte RAM STORE at address 0x3000.",
+         "The memory table retains its compact ordered predecessor M1 on M2; exact constant intervals 0x2000..0x200f and 0x3000..0x300f are disjoint, so the predecessor does not represent a data dependency here.",
+         "XMM0 is the full 16-byte register at provider offset 0x100; XMM0_Db is its four-byte slice at provider offset 0x104, therefore byte offset 0x4 within XMM0.",
+         "FLOAT_MULT consumes only XMM0_Db and the binary32 constant 0x40000000, whose IEEE-754 value is 2.0f.",
+         "The explicit preserve-unwritten-bits profile rule composes the changed Db lane with the original XMM0 bytes before the destination STORE.",
+         "Backward traversal stops at the external 16-byte RAM LOAD because this fixture does not invent a preceding STORE; forward traversal from the changed lane is complete through the XMM0 composition to the destination STORE."},
+        false, {}, {}, std::move(traversal_origins));
 }
 
 } // namespace recode::services::global_dfg::tests

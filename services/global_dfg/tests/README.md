@@ -18,11 +18,14 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
   SP-relative caller STOREs, callee LOADs for its two outgoing stack arguments, and an observed XMM0 return through
-  the call-effect boundary. It also reports a local Entity discriminator split into Vehicle and Ped field
-  reads, plus separate Vehicle/Ped callers guarded by distinct `type` values before calling one shared Entity
-  function. The latter deliberately builds and renders only the three local graphs; it does not aggregate caller
-  discriminator evidence or infer a class family. Each report test hard-codes a commented C source sketch beside
-  its Low P-code fixture so reports can explain the behavior in familiar terms. These sketches are explanatory
+  the call-effect boundary. The XMM memory round-trip case loads one 16-byte vector, updates only its four-byte
+  `XMM0_Db` lane at byte offset `0x4`, composes the original remaining bytes through an explicit register-effect
+  rule, and stores the resulting 16-byte register to a different memory range; its report traverses the loaded
+  vector, changed lane, and composed register in both directions. It also reports a local Entity discriminator split
+  into Vehicle and Ped field reads, plus separate Vehicle/Ped callers guarded by distinct `type` values before
+  calling one shared Entity function. The latter deliberately builds and renders only the three local graphs; it
+  does not aggregate caller discriminator evidence or infer a class family. Each report test hard-codes a commented
+  C source sketch beside its Low P-code fixture so reports can explain the behavior in familiar terms. These sketches are explanatory
   only; graph inputs are rebuilt as portable service fixtures and do not depend on decompiler state or recovered
   type metadata. Every integration report also starts a backward and forward slice from a selected data value and
   follows all returned alternatives. The transit case renders both A-to-C and C-to-A traversals through B's virtual
