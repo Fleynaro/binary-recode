@@ -58,9 +58,6 @@ public:
                     case core::contracts::AnalyzerPartitionKind::project_model:
                     case core::contracts::AnalyzerPartitionKind::hypothesis_subject:
                     case core::contracts::AnalyzerPartitionKind::function_candidate_set:
-                    case core::contracts::AnalyzerPartitionKind::struct_field_enumeration:
-                    case core::contracts::AnalyzerPartitionKind::struct_field_query:
-                    case core::contracts::AnalyzerPartitionKind::same_type_component:
                     case core::contracts::AnalyzerPartitionKind::call_target_set:
                     case core::contracts::AnalyzerPartitionKind::artifact_content:
                     case core::contracts::AnalyzerPartitionKind::decoder_configuration:

@@ -44,12 +44,6 @@ enum class AnalyzerPartitionKind : std::uint8_t {
     hypothesis_subject,
     /// The complete candidate set for one resource, address space, and function entry or body.
     function_candidate_set,
-    /// A complete StructField enumeration under one exact subject, scope, and call context.
-    struct_field_enumeration,
-    /// A complete StructField query including active supports and SameType proof routes.
-    struct_field_query,
-    /// SameType relations incident to one stable subject or declared component scope.
-    same_type_component,
     /// Candidate call targets for one callsite under one explicit analysis scope.
     call_target_set,
     /// Exact bytes or memory metadata consumed from one stable artifact partition.
@@ -142,12 +136,6 @@ struct AnalyzerDescriptor {
                 return "hypothesis-subject";
             case AnalyzerPartitionKind::function_candidate_set:
                 return "function-candidate-set";
-            case AnalyzerPartitionKind::struct_field_enumeration:
-                return "struct-field-enumeration";
-            case AnalyzerPartitionKind::struct_field_query:
-                return "struct-field-query";
-            case AnalyzerPartitionKind::same_type_component:
-                return "same-type-component";
             case AnalyzerPartitionKind::call_target_set:
                 return "call-target-set";
             case AnalyzerPartitionKind::artifact_content:

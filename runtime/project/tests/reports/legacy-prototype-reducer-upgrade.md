@@ -44,9 +44,9 @@ Not applicable; no conditions are inferred.
 
 The upgrade adds two descriptor records and their support, one prototype record and its body-premise recipe and activation, and a new manifest. It appends no body or name record.
 
-## 9. SameType
+## 9. Type relationships
 
-Not applicable; exact type identities are linked, but no equivalence relation is inferred.
+Not applicable; exact type identities are linked without inferring relationships.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 

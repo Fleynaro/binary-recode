@@ -254,12 +254,6 @@ decode_external_partition_key(std::string_view encoded, std::string_view prefix)
             return "hypothesis_subject";
         case core::contracts::AnalyzerPartitionKind::function_candidate_set:
             return "function_candidate_set";
-        case core::contracts::AnalyzerPartitionKind::struct_field_enumeration:
-            return "struct_field_enumeration";
-        case core::contracts::AnalyzerPartitionKind::struct_field_query:
-            return "struct_field_query";
-        case core::contracts::AnalyzerPartitionKind::same_type_component:
-            return "same_type_component";
         case core::contracts::AnalyzerPartitionKind::call_target_set:
             return "call_target_set";
         case core::contracts::AnalyzerPartitionKind::artifact_content:
@@ -406,175 +400,7 @@ hypothesis_subject_partition_fingerprint(core::contracts::AnalyzerPartitionKind 
     return "analyzer-partition-sha256-v1-" + core::hypothesis_digest_hex(canonical);
 }
 
-/// Recomputes a complete StructField membership or evidence token from its exact logical query.
-/// @param partition Stable target/scope/context/budget key and token family declared by the analyzer.
-/// @param query Immutable hypothesis query representing the current pinned project state.
-/// @return The provider's complete page-independent token, or an error when the query is malformed or incomplete.
-[[nodiscard]] core::Result<std::string>
-struct_field_partition_fingerprint(const core::contracts::AnalyzerPartitionRead& partition,
-                                   const core::contracts::IHypothesisQuery& query) {
-    const auto decoded = core::contracts::decode_struct_field_query_partition_key(partition.stable_key);
-    if (!decoded)
-        return std::unexpected(decoded.error());
-    if (partition.kind != core::contracts::AnalyzerPartitionKind::struct_field_enumeration &&
-        partition.kind != core::contracts::AnalyzerPartitionKind::struct_field_query)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "StructField currentness received a different partition family"));
 
-    const auto page = query.struct_fields(decoded->target, decoded->options);
-    if (!page)
-        return std::unexpected(page.error());
-    // A provider cannot certify an opaque digest for another target or a malformed first page.
-    const auto expected_page_size = std::min<std::size_t>(1U, page->total_items);
-    if (page->target != decoded->target || page->offset != 0U || page->fields.size() != expected_page_size ||
-        page->total_items > core::maximum_struct_field_query_candidates)
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::event_corrupt,
-            "StructField query returned a page for a different target, offset, or bounded result shape"));
-
-    if (partition.kind == core::contracts::AnalyzerPartitionKind::struct_field_enumeration) {
-        // Membership-only reads remain current when support strength changes but the visible field IDs do not.
-        // Enumeration completeness is independent from proof-read-set serialization completeness.
-        if (!page->enumeration_complete || !page->enumeration_fingerprint)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_unavailable,
-                "StructField enumeration currentness is unavailable for an incomplete or over-budget query",
-                "Narrow the target/scope/context or increase the reviewed traversal and fingerprint bounds."));
-        return *page->enumeration_fingerprint;
-    }
-
-    // Evidence-sensitive reads include active recipes and exact SameType routes, so support changes stale them.
-    if (!page->complete || !page->read_set_fingerprint)
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::resource_unavailable,
-            "StructField read-set currentness is unavailable for an incomplete or over-budget query",
-            "Narrow the target/scope/context or increase the reviewed traversal and fingerprint bounds."));
-    return *page->read_set_fingerprint;
-}
-
-/// Recomputes one complete SameType component token from the exact scoped query and all available proof routes.
-/// @param partition Stable source/scope/context/budget key declared by the analyzer.
-/// @param query Immutable hypothesis query representing the current pinned project state.
-/// @return Versioned digest over reachable occurrences and grounded routes, or an error if traversal is incomplete or
-/// the provider result violates its deterministic bounded contract.
-[[nodiscard]] core::Result<std::string>
-same_type_partition_fingerprint(const core::contracts::AnalyzerPartitionRead& partition,
-                                const core::contracts::IHypothesisQuery& query) {
-    const auto decoded = core::contracts::decode_same_type_query_partition_key(partition.stable_key);
-    if (!decoded)
-        return std::unexpected(decoded.error());
-    if (partition.kind != core::contracts::AnalyzerPartitionKind::same_type_component)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "SameType currentness received a different partition family"));
-
-    const auto result = query.related_types(decoded->source, decoded->options);
-    if (!result)
-        return std::unexpected(result.error());
-    if (!result->complete || result->incomplete_reason)
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::resource_unavailable,
-            "SameType component currentness is unavailable for an incomplete or over-budget traversal",
-            "Narrow the scope/context or increase the reviewed state and alternate-route limits."));
-    if (result->states_examined == 0U || result->states_examined > decoded->options.maximum_states ||
-        result->related.size() > result->states_examined)
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::event_corrupt,
-            "SameType query returned an impossible state count or oversized reachable occurrence set"));
-
-    std::string canonical{"analyzer-same-type-component.v1"};
-    // Reuse the shared length-framed byte cap so large proof components stay bounded before hashing.
-    const auto append = [&canonical](std::string_view value) { return append_partition_component(canonical, value); };
-    if (!append(partition.stable_key) || !append(std::to_string(result->states_examined)) ||
-        !append(std::to_string(result->related.size())))
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                 "SameType component exceeds its currentness fingerprint byte limit"));
-
-    std::optional<core::TypeOccurrenceRef> previous_target;
-    std::size_t route_count{};
-    for (const auto& reachable : result->related) {
-        if (reachable.target.subject.empty() || !core::is_valid_type_interpretation_level(reachable.target.level) ||
-            reachable.target.level != decoded->source.level || reachable.target == decoded->source ||
-            (previous_target && !(*previous_target < reachable.target)) || reachable.routes.empty() ||
-            reachable.routes.size() > decoded->options.maximum_routes_per_target)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "SameType query returned duplicate, unsorted, or out-of-scope reachable occurrences"));
-        previous_target = reachable.target;
-        if (reachable.routes.size() > decoded->options.maximum_states - route_count)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "SameType query returned more proof routes than its declared traversal state budget"));
-        route_count += reachable.routes.size();
-        if (!append(reachable.target.subject.value()) ||
-            !append(core::type_interpretation_level_name(reachable.target.level)) ||
-            !append(std::to_string(reachable.routes.size())))
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                  "SameType component exceeds its currentness fingerprint byte limit"));
-
-        const core::SameTypeProofRoute* previous_route{};
-        for (const auto& route : reachable.routes) {
-            std::string_view precision;
-            switch (route.precision) {
-                case core::GuardPrecision::exact:
-                    precision = "exact";
-                    break;
-                case core::GuardPrecision::necessary_overapproximation:
-                    precision = "necessary-overapproximation";
-                    break;
-                case core::GuardPrecision::unknown:
-                    precision = "unknown";
-                    break;
-                default:
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                             "SameType route has an unknown precision value"));
-            }
-            // Match query_same_type_relations ordering so the serialized route list remains deterministic.
-            const auto route_less = [](const core::SameTypeProofRoute& left, const core::SameTypeProofRoute& right) {
-                if (left.precision != right.precision)
-                    return left.precision < right.precision;
-                if (left.guard_expressions != right.guard_expressions)
-                    return left.guard_expressions < right.guard_expressions;
-                return left.relation_ids < right.relation_ids;
-            };
-            if (route.relation_ids.empty() || route.relation_ids.size() != route.relation_contexts.size() ||
-                route.relation_ids.size() > decoded->options.maximum_states ||
-                std::ranges::any_of(route.relation_ids, [](const auto& id) { return id.empty(); }) ||
-                std::set<core::HypothesisId>{route.relation_ids.begin(), route.relation_ids.end()}.size() !=
-                    route.relation_ids.size() ||
-                !std::ranges::is_sorted(route.guard_expressions) ||
-                std::ranges::adjacent_find(route.guard_expressions) != route.guard_expressions.end() ||
-                std::ranges::any_of(route.guard_expressions, [](const auto& guard) { return guard.empty(); }) ||
-                (previous_route && !route_less(*previous_route, route)))
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "SameType query returned a malformed, duplicate, or unsorted proof route"));
-            previous_route = &route;
-
-            if (!append(precision) || !append(std::to_string(route.relation_ids.size())))
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                      "SameType component exceeds its currentness fingerprint byte limit"));
-            for (std::size_t index{}; index < route.relation_ids.size(); ++index) {
-                if (!append(route.relation_ids[index].value()) || !append(route.relation_contexts[index].value()))
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                          "SameType component exceeds its currentness fingerprint byte limit"));
-            }
-            if (!append(std::to_string(route.guard_expressions.size())))
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                      "SameType component exceeds its currentness fingerprint byte limit"));
-            for (const auto& guard : route.guard_expressions) {
-                if (!append(guard.value()))
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                          "SameType component exceeds its currentness fingerprint byte limit"));
-            }
-        }
-    }
-    return "same-type-component-sha256-v1-" + core::hypothesis_digest_hex(canonical);
-}
 
 } // namespace
 
@@ -599,11 +425,6 @@ current_analyzer_partition_fingerprint(const core::contracts::AnalyzerPartitionR
             return std::unexpected(decoded.error());
         return hypothesis_subject_partition_fingerprint(partition.kind, decoded->subject, decoded->scope, query);
     }
-    if (partition.kind == core::contracts::AnalyzerPartitionKind::struct_field_enumeration ||
-        partition.kind == core::contracts::AnalyzerPartitionKind::struct_field_query)
-        return struct_field_partition_fingerprint(partition, query);
-    if (partition.kind == core::contracts::AnalyzerPartitionKind::same_type_component)
-        return same_type_partition_fingerprint(partition, query);
     return std::unexpected(core::Error::make(
         core::DiagnosticCode::unsupported,
         "Currentness validation is not implemented for this analyzer partition family",

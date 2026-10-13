@@ -717,16 +717,8 @@ public:
             return function_rpc_service().high_pcode_get(params);
         if (method == "hypothesis/get")
             return function_rpc_service().hypothesis_get(params);
-        if (method == "hypothesis/graph/page")
-            return function_rpc_service().hypothesis_graph_page(params);
         if (method == "hypothesis/graph/neighborhood")
             return function_rpc_service().hypothesis_graph_neighborhood(params);
-        if (method == "hypothesis/endpoint/field-accesses")
-            return function_rpc_service().hypothesis_endpoint_field_accesses(params);
-        if (method == "hypothesis/endpoint/array-fields")
-            return function_rpc_service().hypothesis_endpoint_array_fields(params);
-        if (method == "hypothesis/struct-fields")
-            return function_rpc_service().hypothesis_struct_fields(params);
         if (method == "hypothesis/explain")
             return function_rpc_service().hypothesis_explain(params);
         if (method == "hypothesis/dependencies")
@@ -735,14 +727,6 @@ public:
             return function_rpc_service().hypothesis_candidates(params);
         if (method == "hypothesis/list")
             return function_rpc_service().hypothesis_list(params);
-        if (method == "hypothesis/field/nominate")
-            return function_rpc_service().hypothesis_field_nominate(params);
-        if (method == "hypothesis/aggregate/build")
-            return function_rpc_service().hypothesis_aggregate_build(params);
-        if (method == "hypothesis/aggregate/currentness")
-            return function_rpc_service().hypothesis_aggregate_currentness(params);
-        if (method == "hypothesis/aggregate/materialize")
-            return function_rpc_service().hypothesis_aggregate_materialize(params);
         if (method == "instructions/get")
             return function_rpc_service().instructions_get(params);
         if (method == "decompiler/get")

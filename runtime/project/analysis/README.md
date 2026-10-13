@@ -115,8 +115,9 @@ shared or cyclic descriptor graphs terminate and each reachable row is mapped
 once; absent nested IDs remain explicit in the manifest and keep its status
 partial. The previous manifest's type map lets a later signature edit withdraw
 only this importer's no-longer-reachable activations while preserving unrelated
-support. These are descriptor-closure and lifecycle guarantees, not recursive
-SameType/field inference or prototype resolution. Projection replay tracks
+support. These are descriptor-closure and lifecycle guarantees; source
+descriptors are not treated as inferred structure layouts or resolved
+prototypes. Projection replay tracks
 function, listing, and DataType source sequences; a new row triggers a retry.
 Reducer v4 upgrades v1/v2/v3 manifests and keeps immutable old claims queryable
 as unsupported history. The importer supports `ram` bodies with complete

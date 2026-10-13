@@ -9,7 +9,6 @@ import recode.core.diagnostics;
 import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.struct_field;
-import recode.core.type_relations;
 
 export namespace recode::core {
 
@@ -17,37 +16,19 @@ export namespace recode::core {
 inline constexpr std::string_view type_aggregate_hypothesis_kind{"TypeAggregateHypothesis.v1"};
 /// Versioned rule that supports a partial aggregate from the exact field propositions it contains.
 inline constexpr std::string_view type_aggregate_observed_fields_rule_version{"type-aggregate-observed-fields.v1"};
-/// Versioned rule that supports related-subject fields through explicit SameType relation premises.
-inline constexpr std::string_view type_aggregate_same_type_fields_rule_version{"type-aggregate-same-type-fields.v1"};
 /// Versioned rule family that binds a complete aggregate recipe to one membership enumeration token.
 inline constexpr std::string_view type_aggregate_complete_enumeration_rule_version{
     "type-aggregate-complete-enumeration.v1"};
-/// Versioned rule family for complete aggregates whose members require explicit SameType route premises.
-inline constexpr std::string_view type_aggregate_complete_same_type_rule_version{
-    "type-aggregate-complete-same-type-enumeration.v1"};
-/// Versioned rule that preserves one complete route as an alternative support for a transitive SameType proposition.
-inline constexpr std::string_view type_aggregate_same_type_route_rule_version{
-    "type-aggregate-same-type-route.v1"};
 /// Versioned rule that records an explicitly requested overlap group on an observed partial structure candidate.
 inline constexpr std::string_view type_aggregate_explicit_union_group_rule_version{
     "type-aggregate-explicit-union-member-group.v1"};
-/// Versioned rule that records an explicit overlap group whose members need SameType route premises.
-inline constexpr std::string_view type_aggregate_routed_union_group_rule_version{
-    "type-aggregate-routed-union-member-group.v1"};
 /// Versioned rule that binds direct explicit union alternatives to complete field membership.
 inline constexpr std::string_view type_aggregate_complete_union_group_rule_version{
     "type-aggregate-complete-union-member-group.v1"};
-/// Versioned rule that binds routed explicit union alternatives to complete field membership.
-inline constexpr std::string_view type_aggregate_complete_routed_union_group_rule_version{
-    "type-aggregate-complete-routed-union-member-group.v1"};
 /// Bounds canonical aggregate payloads so field-membership proposals cannot exhaust event storage.
 inline constexpr std::size_t maximum_type_aggregate_payload_bytes{256U * 1024U};
 /// Caps the number of member hypotheses in one aggregate candidate.
 inline constexpr std::size_t maximum_type_aggregate_fields{4096U};
-/// Caps SameType relation premises retained by one aggregate proof recipe.
-inline constexpr std::size_t maximum_type_aggregate_route_relations{4096U};
-/// Caps unique combinations of field-to-root proof routes published for one aggregate candidate.
-inline constexpr std::size_t maximum_type_aggregate_support_routes{256U};
 
 /// Names the aggregate representation asserted by one typed proposal.
 enum class TypeAggregateLayoutKind : std::uint8_t {
@@ -99,7 +80,7 @@ struct TypeAggregateValidationInput final {
 
 /// Names the stable subject, member set, explicit overlap groups, and scope for one structure proposal.
 struct TypeAggregateCreationInput final {
-    /// Stable nominated type subject; mutable SameType component IDs are not valid substitutes.
+    /// Stable nominated type subject; the subject is not inferred from mutable registry state.
     SubjectRef type_subject;
     /// Exact unconditional field propositions to include; the span is borrowed only during creation.
     std::span<const HypothesisRecord> field_records;
@@ -114,22 +95,12 @@ struct TypeAggregateCreationInput final {
     std::span<const TypeAggregateUnionMemberGroup> explicit_union_member_groups{};
 };
 
-/// Supplies exact aggregate members and one conjunction of SameType propositions that relates their subjects to root.
+/// Supplies one aggregate and the exact direct-subject field records required to support it.
 struct TypeAggregateSupportInput final {
     /// Canonical aggregate proposition whose stable field membership is being supported.
     const HypothesisRecord& aggregate;
     /// Exact typed StructField records named by the aggregate payload.
     std::span<const HypothesisRecord> field_records;
-    /// Exact unconditional pointee SameType records scoped to this resource or project-wide.
-    std::span<const HypothesisRecord> relation_records;
-};
-
-/// Supplies one canonical transitive SameType conclusion and the exact relation rows for one sufficient route.
-struct TypeAggregateSameTypeRouteInput final {
-    /// Root-to-member pointee SameType proposition whose support is being factored from aggregate routes.
-    const HypothesisRecord& route_relation;
-    /// Exact unconditional SameType edges forming one connected proof route; borrowed only during validation.
-    std::span<const HypothesisRecord> relation_records;
 };
 
 /// Encodes one aggregate proposal as bounded canonical JSON.
@@ -164,15 +135,9 @@ create_partial_type_aggregate_hypothesis_record(const TypeAggregateCreationInput
 create_complete_type_aggregate_hypothesis_record(const TypeAggregateCreationInput& input,
                                                  const std::string& enumeration_fingerprint);
 
-/// Creates a sufficient proof recipe for a partial aggregate from fields on the root or related type subjects.
-/// @param input Aggregate, exact member records, and relation premises from one selected proof route.
-/// @return Deterministic AND-recipe; cross-subject members require complete unconditional SameType reachability.
+/// Creates a sufficient proof recipe for an aggregate from fields on its exact nominated subject.
+/// @param input Aggregate and exact member records from one immutable registry snapshot.
+/// @return Deterministic AND-recipe, or a diagnostic when a field belongs to a different subject.
 [[nodiscard]] Result<DerivationRecord> create_type_aggregate_support_derivation(const TypeAggregateSupportInput& input);
-
-/// Creates one OR-alternative recipe for an exact transitive SameType relation without multiplying field routes.
-/// @param input Root-to-member relation and exact SameType route edges from one immutable query result.
-/// @return A deterministic route-specific derivation, or a diagnostic for a malformed/disconnected proof path.
-[[nodiscard]] Result<DerivationRecord>
-create_type_aggregate_same_type_route_derivation(const TypeAggregateSameTypeRouteInput& input);
 
 } // namespace recode::core

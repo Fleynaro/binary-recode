@@ -50,9 +50,9 @@ Not applicable: no control-flow conditions are inferred.
 
 The first manifest records one skip. The resumed manifest maps the source entity to deterministic body/name IDs.
 
-## 9. SameType
+## 9. Type relationships
 
-Not applicable: no type relation is inferred.
+Not applicable: no type relationships are inferred.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 

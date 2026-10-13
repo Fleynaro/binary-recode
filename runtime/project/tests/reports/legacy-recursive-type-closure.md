@@ -51,9 +51,9 @@ Not applicable: the type graph has no conditional evidence.
 
 The final function signature names only the leaf descriptor. The previous prototype IDs remain immutable, but the importer-owned activation for each is withdrawn.
 
-## 9. SameType
+## 9. Type relationships
 
-Not inferred: descriptor references preserve declared type IDs and do not assert equality between types.
+Not inferred: descriptor references preserve declared type IDs without asserting relationships between descriptors.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 
@@ -62,7 +62,7 @@ Not inferred: descriptor references preserve declared type IDs and do not assert
 | Descriptor payloads | Full current node, pointer, and leaf snapshots retained |
 | Prototype direct closure, initial | Body + recursive node + recursive pointer |
 | Prototype direct closure, final | Body + leaf scalar |
-| Inferred StructField/SameType/layout/tag hypotheses | none; the adapter only imports descriptors |
+| Inferred fields/layout/tags | none; the adapter only imports descriptors |
 
 ## 11. Resolution and selected outputs
 

@@ -1,4 +1,6 @@
-# Hypothesis System: Current Implementation Deep Dive
+# Hypothesis System: Archived Implementation Deep Dive
+
+> **Archive notice (2026-10-13):** This is a historical source map, not a description of the current implementation. Several hypothesis kinds and their dependent workflows described below were removed; use the current source and tests for supported behavior. The dated details are retained as project history.
 
 **Purpose:** This document explains the current hypothesis system and serves as a source map for navigating its implementation. It covers what is represented, which code produces it, when production runs, how support and persistence work, and which parts remain incomplete.
 

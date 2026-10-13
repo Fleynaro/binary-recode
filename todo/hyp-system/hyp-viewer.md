@@ -1,3 +1,5 @@
+> **Archive notice (2026-10-13):** This is a historical viewer proposal. The generic viewer is implemented; kind-specific details below must be checked against the current source, and removed hypothesis kinds are not current viewer requirements.
+
 Implement a **universal interactive Hypothesis Graph Viewer** in the VS Code frontend, backed by the current hypothesis system.
 
 Use the existing viewers as the main UI/interaction references:
@@ -165,8 +167,6 @@ At minimum render what is available for that hypothesis, such as:
 For example a `StructFieldHypothesis` should make information such as subject, offset/range, width, candidate type, scope, and state immediately visible.
 
 A `FunctionHypothesis` should expose its resource/entry/body information and state.
-
-A `SameTypeHypothesis` should expose its endpoints, level, scope/context, and state.
 
 Support/Derivation nodes should show useful information such as:
 

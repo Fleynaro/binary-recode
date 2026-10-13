@@ -65,10 +65,6 @@ struct HypothesisIdTag;
 struct DerivationIdTag;
 /// Tags one immutable activation assertion for a derivation recipe.
 struct SupportActivationIdTag;
-/// Tags one content-addressed immutable Boolean condition expression.
-struct ConditionExpressionIdTag;
-/// Tags one stable analysis context used to qualify a path guard.
-struct ConditionContextRefTag;
 /// Tags a stable subject anchor that names the question answered by hypotheses.
 struct SubjectRefTag;
 /// Tags the analysis or history scope in which a hypothesis applies.
@@ -98,14 +94,65 @@ using HypothesisId = StrongIdentifier<HypothesisIdTag>;
 using DerivationId = StrongIdentifier<DerivationIdTag>;
 /// Stable identity of one activation assertion for a derivation recipe.
 using SupportActivationId = StrongIdentifier<SupportActivationIdTag>;
-/// Stable identity of one immutable expression node in a Boolean condition DAG.
-using ConditionExpressionId = StrongIdentifier<ConditionExpressionIdTag>;
-/// Stable identity of one call or analysis context qualifying a guard summary.
-using ConditionContextRef = StrongIdentifier<ConditionContextRefTag>;
 /// Stable identity of a durable subject anchor.
 using SubjectRef = StrongIdentifier<SubjectRefTag>;
 /// Stable identity of an applicability/history scope.
 using ScopeRef = StrongIdentifier<ScopeRefTag>;
+
+/// Distinguishes value, pointer, pointee, and qualified-storage type interpretations.
+enum class TypeInterpretationLevel : std::uint8_t {
+    /// Equality of the complete value-level type interpretation.
+    value,
+    /// Equality of the pointer representation itself.
+    pointer,
+    /// Equality of the type reached after one pointer dereference.
+    pointee,
+    /// Equality of a declared qualified or storage-specific interpretation.
+    qualified_storage
+};
+
+/// Names one stable subject at an explicit pointer/value interpretation level.
+struct TypeOccurrenceRef final {
+    /// Stable subject anchor for a value, parameter, or declared type interpretation.
+    SubjectRef subject;
+    /// Interpretation boundary that prevents accidental equality across dereference levels.
+    TypeInterpretationLevel level{TypeInterpretationLevel::value};
+
+    /// Compares the stable subject and interpretation level.
+    friend auto operator<=>(const TypeOccurrenceRef&, const TypeOccurrenceRef&) = default;
+};
+
+/// Validates a type interpretation level reconstructed from durable or caller-provided data.
+/// @param level Candidate value to check.
+/// @return True only for one of the four declared interpretation boundaries.
+[[nodiscard]] inline constexpr bool is_valid_type_interpretation_level(TypeInterpretationLevel level) noexcept {
+    switch (level) {
+        case TypeInterpretationLevel::value:
+        case TypeInterpretationLevel::pointer:
+        case TypeInterpretationLevel::pointee:
+        case TypeInterpretationLevel::qualified_storage:
+            return true;
+    }
+    return false;
+}
+
+/// Returns the portable schema spelling for one type interpretation level.
+/// @param level Interpretation boundary represented by the serialized value.
+/// @return Stable lower-case name, or an empty view for an invalid enum value.
+[[nodiscard]] inline constexpr std::string_view
+type_interpretation_level_name(TypeInterpretationLevel level) noexcept {
+    switch (level) {
+        case TypeInterpretationLevel::value:
+            return "value";
+        case TypeInterpretationLevel::pointer:
+            return "pointer";
+        case TypeInterpretationLevel::pointee:
+            return "pointee";
+        case TypeInterpretationLevel::qualified_storage:
+            return "qualified_storage";
+    }
+    return {};
+}
 
 /// Names one SSA value inside one exact immutable DFG hypothesis.
 /// A graph-local value number is never meaningful without its owning graph identity.

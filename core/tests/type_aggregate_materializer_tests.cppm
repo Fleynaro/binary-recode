@@ -23,9 +23,7 @@ namespace recode::core::tests {
                                                        std::uint32_t width, const ScopeRef& scope,
                                                        std::optional<TypeOccurrenceRef> field_type = std::nullopt) {
     const auto result = create_struct_field_hypothesis_record(
-        StructFieldHypothesisPayload{subject, offset, width, std::move(field_type), std::nullopt,
-                                     GuardPrecision::exact, {}},
-        scope);
+        StructFieldHypothesisPayload{subject, offset, width, std::move(field_type)}, scope);
     if (!result)
         throw std::runtime_error(result.error().message);
     return *result;

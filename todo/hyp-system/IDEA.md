@@ -1,3 +1,5 @@
+> **Archive notice (2026-10-13):** This document is the original historical design prompt, not a current feature specification. Some proposed hypothesis kinds and their dependent workflows were removed; use the current source and tests for supported behavior.
+
 You are performing a **read-only architecture investigation and design task** for the ReCode backend.
 
 Do **not** implement anything yet. Do not modify production code, schemas, events, tests, or project data.

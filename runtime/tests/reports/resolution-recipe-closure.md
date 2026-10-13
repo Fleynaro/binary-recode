@@ -70,9 +70,9 @@ Legend: required references are mandatory owners; each recipe is an AND-clause; 
 - Assessments and calibrated confidence: Not applicable; ranking scores are request inputs only.
 - Withdrawals in this scenario: None; resolver is read-only.
 
-## 9. SameType
+## 9. Type relationships
 
-Not applicable: this fixture has no type-equality relation.
+Not applicable: this fixture has no type relationship evidence.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 

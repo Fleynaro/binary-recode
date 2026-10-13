@@ -190,9 +190,9 @@ Signed, unsigned, floating-point, and bit-pattern comparisons stay distinguishab
 
 Not applicable: this portable opcode table publishes no hypotheses or support recipes.
 
-## 9. SameType
+## 9. Type relationships
 
-Not applicable: opcode families do not establish type equality.
+Not applicable: opcode families provide no type relationship evidence.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 

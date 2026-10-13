@@ -38,9 +38,9 @@ Not applicable.
 
 The final prototype requires the current body, updated return descriptor, and unchanged parameter descriptor. The earlier v2 prototype and first v4 return/prototype assertions remain immutable history but are unsupported by this import after refresh.
 
-## 9. SameType
+## 9. Type relationships
 
-Not inferred; stable type IDs are preserved as source identity, not equated across archives.
+Not inferred: stable type IDs are preserved as source identity and not related across archives.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 

@@ -7,7 +7,6 @@ module;
 export module recode.core.tests.events;
 
 import recode.core;
-import recode.core.condition_expression;
 import std;
 
 namespace recode::core::tests {
@@ -149,7 +148,7 @@ TEST(CoreEventTest, AggregateEventRequiresTypedPartialPayloadAndExactFieldOwners
     const SubjectRef root{"type-root:event-layout"};
     const ScopeRef scope{"resource:event-layout"};
     const auto field = create_struct_field_hypothesis_record(
-        StructFieldHypothesisPayload{root, 0x10U, 4U, std::nullopt, std::nullopt, GuardPrecision::exact, {}}, scope);
+        StructFieldHypothesisPayload{root, 0x10U, 4U, std::nullopt}, scope);
     ASSERT_TRUE(field);
     const std::array fields{*field};
     const auto aggregate = create_partial_type_aggregate_hypothesis_record({root, fields, scope});
@@ -212,87 +211,6 @@ TEST(CoreEventTest, HypothesisEventFactoryRejectsMismatchedFunctionSelectionOwne
     EXPECT_EQ(event.error().code, DiagnosticCode::event_corrupt);
 }
 
-/// Verifies graph hypotheses cannot place malformed native CFG bytes in the durable log.
-TEST(CoreEventTest, HypothesisEventFactoryRejectsMalformedGraphPayloadBeforeAppend) {
-    const auto malformed =
-        HypothesisRecord::create(HypothesisIdentity{std::string{high_control_flow_graph_hypothesis_kind},
-                                                    SubjectRef{"function:graph-owner"},
-                                                    "not-json",
-                                                    ScopeRef{"resource:graph-owner"},
-                                                    {HypothesisId{"hypothesis-owner"}}});
-
-    const auto event =
-        events::hypothesis_recorded(ProjectId{"codec-project"}, malformed, CorrelationId{"codec-correlation"});
-    ASSERT_FALSE(event);
-    EXPECT_EQ(event.error().code, DiagnosticCode::event_corrupt);
-}
-
-/// Verifies a canonical condition payload cannot name one DFG while attaching ownership to another record.
-TEST(CoreEventTest, ConditionExpressionEventRequiresItsPayloadDfgAsTheOnlyOwner) {
-    const HypothesisId payload_graph{"dfg-condition-event-owner"};
-    ConditionDagBuilder builder;
-    ConditionAtom atom;
-    atom.left = ConditionValueObservation{payload_graph, 7U, 8U};
-    const auto leaf = builder.atom(atom);
-    ASSERT_TRUE(leaf);
-    const auto dag = builder.finish(*leaf);
-    ASSERT_TRUE(dag);
-    ConditionExpressionExtraction extraction{
-        payload_graph, 7U, *dag,
-        GuardSummary{*leaf, GuardPrecision::exact, ConditionContextRef{"event-condition-context"}, {}}};
-    const auto payload = encode_condition_expression_extraction(extraction);
-    ASSERT_TRUE(payload);
-    const auto malformed =
-        HypothesisRecord::create(HypothesisIdentity{std::string{condition_expression_hypothesis_kind},
-                                                    SubjectRef{"function:condition-event-owner"},
-                                                    *payload,
-                                                    ScopeRef{"resource:condition-event-owner"},
-                                                    {HypothesisId{"different-dfg-owner"}}});
-
-    const auto event =
-        events::hypothesis_recorded(ProjectId{"codec-project"}, malformed, CorrelationId{"codec-correlation"});
-    ASSERT_FALSE(event);
-    EXPECT_EQ(event.error().code, DiagnosticCode::event_corrupt);
-}
-
-/// Verifies edge-guard events require the exact graph pair and optional source-condition references named by payload.
-TEST(CoreEventTest, ConditionEdgeGuardEventRequiresItsPayloadOwners) {
-    const HypothesisId cfg_id{"cfg-edge-event-owner"};
-    const HypothesisId dfg_id{"dfg-edge-event-owner"};
-    const HypothesisId condition_id{"condition-edge-event-owner"};
-    const ConditionEdgeGuardHypothesisPayload payload{
-        cfg_id, dfg_id, condition_id,
-        DecompilationHighControlFlowEdge{.source_block = 1U,
-                                         .target_block = 2U,
-                                         .outgoing_ordinal = 0U,
-                                         .incoming_ordinal = 0U,
-                                         .condition_state = DecompilationHighControlFlowConditionState::unknown},
-        GuardSummary{std::nullopt,
-                     GuardPrecision::unknown,
-                     ConditionContextRef{"event-edge-context"},
-                     {"native edge polarity is unavailable"}}};
-    const auto encoded = encode_condition_edge_guard_payload(payload);
-    ASSERT_TRUE(encoded);
-    const auto mismatched =
-        HypothesisRecord::create(HypothesisIdentity{std::string{condition_edge_guard_hypothesis_kind},
-                                                    SubjectRef{"function:edge-event-owner"},
-                                                    *encoded,
-                                                    ScopeRef{"resource:edge-event-owner"},
-                                                    {dfg_id, cfg_id}});
-    const auto rejected =
-        events::hypothesis_recorded(ProjectId{"codec-project"}, mismatched, CorrelationId{"codec-correlation"});
-    ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error().code, DiagnosticCode::event_corrupt);
-
-    const auto accepted_record =
-        HypothesisRecord::create(HypothesisIdentity{std::string{condition_edge_guard_hypothesis_kind},
-                                                    SubjectRef{"function:edge-event-owner"},
-                                                    *encoded,
-                                                    ScopeRef{"resource:edge-event-owner"},
-                                                    {cfg_id, dfg_id, condition_id}});
-    EXPECT_TRUE(
-        events::hypothesis_recorded(ProjectId{"codec-project"}, accepted_record, CorrelationId{"codec-correlation"}));
-}
 
 /// Verifies schema, frame, envelope, and content-ID corruption fail before runtime projection can publish a record.
 TEST(CoreEventTest, HypothesisEventDecoderRejectsMalformedAndMismatchedPayloads) {

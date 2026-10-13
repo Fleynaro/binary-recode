@@ -52,9 +52,9 @@ Not applicable: no branch or value conditions are inferred.
 
 The manifest records one function mapping, two direct type mappings, zero skipped or unresolved references, and `shadow` body/name/prototype/type authorities.
 
-## 9. SameType
+## 9. Type relationships
 
-Not applicable: exact current descriptors are imported, but no cross-source equivalence relation is inferred.
+Not applicable: exact current descriptors are imported without deriving cross-source type relationships.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 

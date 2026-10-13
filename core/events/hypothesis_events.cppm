@@ -7,9 +7,7 @@ export module recode.core.events.hypothesis;
 import std;
 import recode.core.diagnostics;
 import recode.core.events.event;
-import recode.core.condition_expression;
 import recode.core.function_candidates;
-import recode.core.high_pcode_graph;
 import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.type_aggregate;
@@ -269,42 +267,6 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                                "A function-selection event requires a canonical entry, one "
                                                "candidate ID, and the same required owner"));
-    }
-    if (record.identity.kind == high_control_flow_graph_hypothesis_kind) {
-        const auto payload = decode_high_control_flow_graph_payload(record.identity.payload_key);
-        if (!payload || record.identity.required_references.size() != 1U)
-            return std::unexpected(
-                Error::make(DiagnosticCode::event_corrupt,
-                            "A High CFG event must contain a valid typed payload and exactly one function-body owner"));
-    }
-    if (record.identity.kind == function_data_flow_graph_hypothesis_kind) {
-        const auto payload = decode_function_data_flow_graph_payload(record.identity.payload_key);
-        if (!payload || record.identity.required_references.size() != 2U)
-            return std::unexpected(Error::make(
-                DiagnosticCode::event_corrupt,
-                "A DFG event must contain a valid typed payload, one body owner, and one exact High CFG owner"));
-    }
-    if (record.identity.kind == condition_expression_hypothesis_kind) {
-        const auto payload = decode_condition_expression_extraction(record.identity.payload_key);
-        if (!payload || record.identity.required_references.size() != 1U ||
-            record.identity.required_references.front() != payload->graph_id)
-            return std::unexpected(Error::make(
-                DiagnosticCode::event_corrupt,
-                "A condition-expression event must contain a valid extraction and exactly its owning DFG reference"));
-    }
-    if (record.identity.kind == condition_edge_guard_hypothesis_kind) {
-        const auto payload = decode_condition_edge_guard_payload(record.identity.payload_key);
-        std::vector<HypothesisId> expected_references;
-        if (payload) {
-            expected_references = {payload->cfg_id, payload->dfg_id};
-            if (payload->condition_hypothesis_id)
-                expected_references.push_back(*payload->condition_hypothesis_id);
-            std::ranges::sort(expected_references);
-        }
-        if (!payload || record.identity.required_references != expected_references)
-            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
-                                               "A CFG edge-guard event must contain a valid payload and "
-                                               "exactly its graph and source-condition owners"));
     }
     if (record.identity.kind == type_aggregate_hypothesis_kind) {
         // Event replay validates the typed group encoding and exact owner IDs here; the project preflight resolves

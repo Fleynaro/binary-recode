@@ -67,23 +67,6 @@ public:
         return std::nullopt;
     }
 
-    /// Rejects graph decoding because the CallTarget set resolver must not inspect DFG payloads.
-    /// @param id Graph identity unexpectedly requested by the resolver.
-    /// @param section Graph section unexpectedly requested by the resolver.
-    /// @param offset First graph row unexpectedly requested by the resolver.
-    /// @param limit Page size unexpectedly requested by the resolver.
-    /// @return An unsupported-query diagnostic.
-    [[nodiscard]] core::Result<core::HighPcodeGraphPage> hypothesis_graph_page(const core::HypothesisId& id,
-                                                                               core::HighPcodeGraphSection section,
-                                                                               std::size_t offset,
-                                                                               std::size_t limit) const override {
-        static_cast<void>(id);
-        static_cast<void>(section);
-        static_cast<void>(offset);
-        static_cast<void>(limit);
-        return unsupported_query_read<core::HighPcodeGraphPage>("graph-page");
-    }
-
     /// Rejects recipe lookup because support details are not part of CallTarget set membership.
     /// @param id Recipe identity unexpectedly requested by the resolver.
     /// @return No recipe; this contract is outside the resolver path being tested.
@@ -160,42 +143,6 @@ public:
                 record.identity.required_references, record.identity.payload_key.size(), true});
         }
         return page;
-    }
-
-    /// Rejects SameType traversal because no relation route belongs to CallTarget set membership.
-    /// @param source Type occurrence unexpectedly used as a traversal root.
-    /// @param options Traversal options unexpectedly supplied by the resolver.
-    /// @return An unsupported-query diagnostic.
-    [[nodiscard]] core::Result<core::SameTypeQueryResult>
-    related_types(const core::TypeOccurrenceRef& source, const core::SameTypeQueryOptions& options) const override {
-        static_cast<void>(source);
-        static_cast<void>(options);
-        return unsupported_query_read<core::SameTypeQueryResult>("same-type");
-    }
-
-    /// Rejects endpoint access reads because this fixture only models candidate membership.
-    /// @param endpoint ABI endpoint unexpectedly requested by the resolver.
-    /// @param offset First access row requested by the caller.
-    /// @param limit Maximum access rows requested by the caller.
-    /// @return An unsupported-query diagnostic.
-    [[nodiscard]] core::Result<core::AbiCallEndpointFieldAccessPage>
-    abi_call_endpoint_field_accesses(const core::HypothesisId& endpoint, std::size_t offset,
-                                     std::size_t limit) const override {
-        static_cast<void>(endpoint);
-        static_cast<void>(offset);
-        static_cast<void>(limit);
-        return unsupported_query_read<core::AbiCallEndpointFieldAccessPage>("endpoint-field-access");
-    }
-
-    /// Rejects struct-field queries because field evidence does not participate in this call-target partition.
-    /// @param target StructField query target unexpectedly requested by the resolver.
-    /// @param options StructField filters unexpectedly requested by the resolver.
-    /// @return An unsupported-query diagnostic.
-    [[nodiscard]] core::Result<core::StructFieldQueryPage>
-    struct_fields(core::StructFieldQueryTarget target, const core::StructFieldQueryOptions& options) const override {
-        static_cast<void>(target);
-        static_cast<void>(options);
-        return unsupported_query_read<core::StructFieldQueryPage>("struct-fields");
     }
 
     /// Returns all IDs indexed under one subject for callers that explicitly request that unfiltered view.

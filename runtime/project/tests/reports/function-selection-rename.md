@@ -133,7 +133,7 @@ flowchart LR
 ## Semantics not exercised
 
 - Low P-Code, CFG, High CFG, and DFG: Not applicable; this case validates candidate lifecycle commands, not semantic graph inference.
-- Memory observations, Boolean conditions, SameType, fields, layouts, and tags: Not applicable; no memory or type inference is requested.
+- Memory observations, Boolean conditions, type relationships, fields, layouts, and tags: Not applicable; no memory or type inference is requested.
 - Branch merge, RPC serialization, and frontend rendering: Not applicable to this project-facade test.
 - Candidate-specific decompilation: Pending a later integration case; this report does not claim it.
 

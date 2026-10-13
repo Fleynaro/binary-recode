@@ -14,4 +14,4 @@ SQLite FTS5 is a runtime requirement for project-wide event search. The vcpkg ma
 
 An abrupt process termination can also leave a flushed temporary file before rename or an unreferenced digest file after rename. Both remain harmless to committed history and are retained until a reference-aware cleanup policy is implemented.
 
-Event-history summaries decode `ArrayFieldHypothesis.v1` with its typed core codec and expose only bounded byte offset, pointer/access widths, rank, signed strides, and extent-known status. The opaque JSON payload remains available only through the stable-ID, byte-paged hypothesis RPC and is never copied into event history text.
+Event-history summaries decode supported meaning-bearing hypothesis payloads with their typed core codecs and expose only bounded presentation facts. Opaque payload bytes remain available only through the stable-ID, byte-paged hypothesis RPC and are never copied into event-history text.

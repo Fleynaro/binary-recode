@@ -47,13 +47,13 @@ Not applicable: the import fixture has no conditional evidence.
 
 The two body-owned names and prototypes refer to the exact body IDs in each manifest row.
 
-## 9. SameType
+## 9. Type relationships
 
 Not inferred: descriptor IDs and payloads are imported without equality claims.
 
 ## 10. Recovered fields, layouts, prototypes, and tags
 
-Both complete source prototypes are retained. No struct fields, layout, semantic tags, or SameType relations are inferred.
+Both complete source prototypes are retained. The importer does not infer fields, layouts, or semantic tags.
 
 ## 11. Resolution and selected outputs
 

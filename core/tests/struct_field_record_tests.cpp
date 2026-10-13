@@ -9,8 +9,7 @@ namespace recode::core::tests {
 
 /// Verifies valid typed records pass and owner tampering is rejected before a field hypothesis is trusted.
 TEST(StructFieldRecord, ValidationChecksIdentityAndPayloadOwner) {
-    const StructFieldHypothesisPayload payload{
-        SubjectRef{"type-root:caller-pointee"}, 16U, 8U, std::nullopt, std::nullopt, GuardPrecision::exact, {}};
+    const StructFieldHypothesisPayload payload{SubjectRef{"type-root:caller-pointee"}, 16U, 8U, std::nullopt};
     const auto record = create_struct_field_hypothesis_record(payload, ScopeRef{"resource:fixture"});
     ASSERT_TRUE(record);
     const auto valid_record = validate_struct_field_hypothesis_record(*record);

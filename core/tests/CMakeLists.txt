@@ -1,18 +1,15 @@
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
-    add_executable(core_domain_tests struct_field_record_tests.cpp array_hypothesis_tests.cpp)
+    add_executable(core_domain_tests struct_field_record_tests.cpp)
     target_sources(core_domain_tests PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             domain_tests.cppm
             event_codec_tests.cppm
             function_test_snapshot_tests.cppm
             abi_calling_convention_tests.cppm
+            call_target_tests.cppm
             contract_value_tests.cppm
             data_type_tests.cppm
-            high_pcode_graph_tests.cppm
-            memory_expression_tests.cppm
-            condition_expression_tests.cppm
-            type_relation_tests.cppm
             struct_field_tests.cppm
             type_aggregate_tests.cppm
             type_aggregate_materializer_tests.cppm

@@ -1,6 +1,6 @@
 ﻿# Hypothesis System Integration Plan
 
-**Status:** Implementation in progress. Initial identity, support/resolution, durable projection, candidate API, native graph persistence, and report/fault-test slices are tracked in the [Hypothesis Test Ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md); the remaining design contracts are not complete.
+**Status:** Archived historical design and implementation journal. This is not an active implementation plan; some hypothesis kinds and dependent workflows described here were removed on 2026-10-13. Use the current source and tests to determine supported behavior. Dated implementation notes are retained as project history.
 **Original investigation:** The previous author reported reviewing the backend snapshot of 2026-10-02 and the frontend checkout at C:\RE
 e-vscode.  
 **Review evidence:** Attached IDEA(1).md, this plan, PROJECT_OVERVIEW.md, and primary P-Code/ABI documentation. Repository source and AGENTS.md were not supplied for this review; inherited source links and implementation-specific findings require confirmation against the target checkout in phase 0.  

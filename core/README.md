@@ -1,34 +1,25 @@
 # Core
 
-Portable native graph payloads are defined by [high_pcode_graph.cppm](domain/high_pcode_graph.cppm). It uses the already vcpkg-managed nlohmann-json package alongside OpenSSL, and its High CFG/SSA DFG codecs and owner-bound graph records are covered by [high_pcode_graph_tests.cppm](tests/high_pcode_graph_tests.cppm).
+`core` is the portable C++23 vocabulary and contract layer for ReCode. It provides immutable analysis values, project
+interfaces, event envelopes, and typed payloads without depending on SQLite, worker pools, GUI frameworks, or native
+analysis services.
 
-The DFG adds versioned ABI evidence overlays: convention-slot observations can map to exact same-instruction High input uses, and raw CALL/CALLIND targets can map to matching High target operand zero by exact storage overlap. These are candidate associations only; they retain ambiguity, do not resolve target values to function identities, and represent unmatched or budget-limited results as inconclusive. The payload codecs validate each overlay against its raw source rows and High operation/value identities.
+- [`core.cppm`](core.cppm) exports the public domain, contract, and event modules.
+- [`domain/README.md`](domain/README.md) describes addresses, functions, native decompilation results, hypotheses,
+  and types.
+- [`contracts/README.md`](contracts/README.md) describes providers, services, project queries, commands, and event
+  projections.
+- [`events/README.md`](events/README.md) describes the durable event envelope and typed event factories.
+- [`domain/debugger.cppm`](domain/debugger.cppm) and [`contracts/debugger.cppm`](contracts/debugger.cppm) define the
+  portable debugger model; implementations live under [`../services/debugger`](../services/debugger/README.md).
 
-`core` is the stable vocabulary and contract layer for the autonomous C++23 implementation.
+Core uses vcpkg-managed OpenSSL Crypto for stable SHA-256 identities and nlohmann-json for bounded canonical payloads.
+Dependencies and targets are declared in [`CMakeLists.txt`](CMakeLists.txt) and [`../vcpkg.json`](../vcpkg.json).
 
-- [`core.cppm`](core.cppm) exports [`domain`](domain/README.md), [`contracts`](contracts/README.md), and [`events`](events/README.md).
-- [`domain`](domain/README.md) contains immutable address-aware values, decoded instructions, p-code, functions, hypotheses, symbols, references, types, artifacts, structured results, runtime-library load values, and the logical [`OperationId`](domain/identifiers.cppm).
-- [`contracts`](contracts/README.md) contains passive providers, active services, operation/task values, commands, persistence, projections, bus interfaces, and the portable live-session runtime-library loader; [`OperationContext`](contracts/operation.cppm) carries logical operation identity independently of distributed trace IDs.
-- [`events`](events/README.md) contains persistent event envelopes and typed draft helpers.
-- Debugger concepts are defined by [`domain/debugger.cppm`](domain/debugger.cppm) and [`contracts/debugger.cppm`](contracts/debugger.cppm); concrete implementations remain under [`../services/debugger`](../services/debugger/README.md).
+Canonical data-type descriptors are defined by [`domain/data_type.cppm`](domain/data_type.cppm). Typed hypothesis
+records that remain available include function candidates, call-target interpretations, structure-member proposals,
+and aggregate layouts. Native decompilation output stays in [`domain/decompilation.cppm`](domain/decompilation.cppm),
+separate from durable hypothesis records.
 
-Core has no SQLite, project lifecycle, worker pool, native Ghidra engine, analyzer implementation, GUI, or language binding dependency. It uses the vcpkg-managed OpenSSL Crypto library only for the standard SHA-256 digest used by stable hypothesis identities; CMake declares and links that dependency in [`CMakeLists.txt`](CMakeLists.txt), and the package is listed in [`vcpkg.json`](../vcpkg.json). Original behavior references remain next to the values that replace the corresponding Java/native contracts.
-
-## Data Types
-
-[`domain/data_type.cppm`](domain/data_type.cppm) is the canonical immutable
-descriptor graph for structures, unions, enums, typedefs, arrays, pointers,
-primitives, and function-signature types. Child IDs remain stable when rows
-are renamed or reordered. [`events/type_events.cppm`](events/type_events.cppm)
-serializes complete snapshots and generated-file bindings for replay, while
-[`contracts/project_query.cppm`](contracts/project_query.cppm) exposes the
-projected type/file queries consumed by the native RPC source generator. It
-also names the independently migrated semantic kinds and their current legacy
-or hypothesis authority so compatibility consumers can observe explicit cuts.
-
-Focused codec coverage is in
-[`tests/data_type_tests.cppm`](tests/data_type_tests.cppm), registered by
-[`tests/CMakeLists.txt`](tests/CMakeLists.txt). The Ghidra behavior mapping is
-documented in [`GHIDRA_PORT.md`](GHIDRA_PORT.md).
-
-The portable memory layer is documented in [`domain/README.md`](domain/README.md). It derives graph-scoped affine addresses and byte-width access-site rows from exact High P-Code DFGs, plus bounded same-block reaching-write evidence. It does not yet infer cross-block memory state, general aliasing, field types, or memory-derived semantic tags.
+Focused tests are registered by [`tests/CMakeLists.txt`](tests/CMakeLists.txt) and described in
+[`tests/README.md`](tests/README.md). The C++ modules use the project build workflow in [`../build.bat`](../build.bat).

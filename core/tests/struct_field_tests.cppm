@@ -1,5 +1,6 @@
-// Module purpose: These tests protect the durable representation of tentative structure members. They ensure memory
-// observations retain exact byte ranges and applicability context without inventing an authoritative member type.
+// Module purpose: These tests protect the retained durable structure-member proposal after path guards and type
+// equivalence routes were removed. They keep the field codec limited to an owning subject, byte range, and optional
+// member type so callers cannot persist condition or context state through this hypothesis kind.
 module;
 
 #include <gtest/gtest.h>
@@ -11,126 +12,71 @@ import recode.core;
 
 namespace recode::core::tests {
 
-/// Verifies that a field with unknown value type round-trips without losing its exact range or context.
-TEST(StructField, UnknownTypePayloadPreservesRangeAndContext) {
-    const StructFieldHypothesisPayload payload{SubjectRef{"type-root:caller-pointee"},
-                                               32U,
-                                               4U,
-                                               std::nullopt,
-                                               std::nullopt,
-                                               GuardPrecision::exact,
-                                               ConditionContextRef{"abi-call-endpoint-pointee.v1:endpoint-one"}};
-    const auto encoded = encode_struct_field_hypothesis_payload(payload);
-    ASSERT_TRUE(encoded);
-    EXPECT_NE(encoded->find("\"byteOffset\":\"32\""), std::string::npos);
-    EXPECT_NE(encoded->find("\"fieldType\":null"), std::string::npos);
+/// Verifies the compact field payload round-trips its owning subject, byte interval, and optional type.
+TEST(StructField, UnknownAndTypedPayloadsRoundTrip) {
+    const StructFieldHypothesisPayload unknown{SubjectRef{"type-root:caller-pointee"}, 32U, 4U, std::nullopt};
+    const auto encoded_unknown = encode_struct_field_hypothesis_payload(unknown);
+    ASSERT_TRUE(encoded_unknown);
+    EXPECT_NE(encoded_unknown->find("\"byteOffset\":\"32\""), std::string::npos);
+    EXPECT_NE(encoded_unknown->find("\"fieldType\":null"), std::string::npos);
 
-    const auto decoded = decode_struct_field_hypothesis_payload(*encoded);
-    ASSERT_TRUE(decoded);
-    EXPECT_EQ(decoded->byte_offset, 32U);
-    EXPECT_EQ(decoded->storage_width_bytes, 4U);
-    EXPECT_FALSE(decoded->field_type);
-    EXPECT_EQ(decoded->condition_context.value(), "abi-call-endpoint-pointee.v1:endpoint-one");
+    const auto decoded_unknown = decode_struct_field_hypothesis_payload(*encoded_unknown);
+    ASSERT_TRUE(decoded_unknown);
+    EXPECT_EQ(decoded_unknown->type_subject, unknown.type_subject);
+    EXPECT_EQ(decoded_unknown->byte_offset, 32U);
+    EXPECT_EQ(decoded_unknown->storage_width_bytes, 4U);
+    EXPECT_FALSE(decoded_unknown->field_type);
+
+    const StructFieldHypothesisPayload typed{
+        SubjectRef{"type-root:object"}, 40U, 8U,
+        TypeOccurrenceRef{SubjectRef{"type-root:member"}, TypeInterpretationLevel::pointer}};
+    const auto encoded_typed = encode_struct_field_hypothesis_payload(typed);
+    ASSERT_TRUE(encoded_typed);
+    const auto decoded_typed = decode_struct_field_hypothesis_payload(*encoded_typed);
+    ASSERT_TRUE(decoded_typed);
+    EXPECT_EQ(decoded_typed->field_type, typed.field_type);
 }
 
-/// Verifies a known candidate type and exact guard remain explicit optional evidence after canonical serialization.
-TEST(StructField, TypedGuardedPayloadPreservesTypeAndPrecision) {
-    const StructFieldHypothesisPayload payload{
-        SubjectRef{"type-root:object"},
-        40U,
-        8U,
-        TypeOccurrenceRef{SubjectRef{"type-root:member"}, TypeInterpretationLevel::pointer},
-        ConditionExpressionId{"condition:field-present"},
-        GuardPrecision::necessary_overapproximation,
-        ConditionContextRef{"call:callee-one"}};
-    const auto encoded = encode_struct_field_hypothesis_payload(payload);
-    ASSERT_TRUE(encoded);
-    const auto decoded = decode_struct_field_hypothesis_payload(*encoded);
-    ASSERT_TRUE(decoded);
-    EXPECT_EQ(decoded->field_type, payload.field_type);
-    EXPECT_EQ(decoded->guard_expression, payload.guard_expression);
-    EXPECT_EQ(decoded->guard_precision, GuardPrecision::necessary_overapproximation);
-    EXPECT_EQ(decoded->condition_context, payload.condition_context);
-}
-
-/// Verifies the stable hypothesis identity includes analysis context for otherwise equal member candidates.
-TEST(StructField, CandidateIdentitySeparatesContexts) {
+/// Verifies a field candidate's content-derived identity changes when its range or interpreted type changes.
+TEST(StructField, CandidateIdentityIncludesPayloadMeaning) {
     const SubjectRef owner{"type-root:caller-pointee"};
-    const StructFieldHypothesisPayload first_payload{
-        owner, 32U, 4U, std::nullopt, std::nullopt, GuardPrecision::exact, ConditionContextRef{"endpoint:first"}};
-    const StructFieldHypothesisPayload second_payload{
-        owner, 32U, 4U, std::nullopt, std::nullopt, GuardPrecision::exact, ConditionContextRef{"endpoint:second"}};
-    const auto first = create_struct_field_hypothesis_record(first_payload, ScopeRef{"resource:fixture"});
+    const ScopeRef scope{"resource:fixture"};
+    const auto first = create_struct_field_hypothesis_record({owner, 32U, 4U, std::nullopt}, scope);
+    const auto moved = create_struct_field_hypothesis_record({owner, 36U, 4U, std::nullopt}, scope);
+    const auto typed = create_struct_field_hypothesis_record(
+        {owner, 32U, 4U, TypeOccurrenceRef{SubjectRef{"type-root:member"}, TypeInterpretationLevel::value}}, scope);
     ASSERT_TRUE(first);
-    const auto second = create_struct_field_hypothesis_record(second_payload, ScopeRef{"resource:fixture"});
-    ASSERT_TRUE(second);
-    EXPECT_NE(first->id.value(), second->id.value());
-    EXPECT_EQ(first->identity.subject.value(), owner.value());
+    ASSERT_TRUE(moved);
+    ASSERT_TRUE(typed);
+    EXPECT_NE(first->id, moved->id);
+    EXPECT_NE(first->id, typed->id);
+    EXPECT_EQ(first->identity.subject, owner);
+    EXPECT_EQ(first->identity.kind, struct_field_hypothesis_kind);
 }
 
-/// Verifies invalid owner and storage intervals are rejected before they can become durable field hypotheses.
+/// Verifies owner and interval validation rejects empty, zero-width, and overflowing byte ranges before persistence.
 TEST(StructField, RejectsInvalidOwnerAndStorageIntervals) {
-    const StructFieldHypothesisPayload empty_owner{SubjectRef{},          0U, 4U, std::nullopt, std::nullopt,
-                                                   GuardPrecision::exact, {}};
-    const StructFieldHypothesisPayload empty_width{SubjectRef{"type-root"}, 0U, 0U, std::nullopt, std::nullopt,
-                                                   GuardPrecision::exact,   {}};
-    const StructFieldHypothesisPayload overflowing_range{SubjectRef{"type-root"},
-                                                         std::numeric_limits<std::uint64_t>::max(),
-                                                         1U,
-                                                         std::nullopt,
-                                                         std::nullopt,
-                                                         GuardPrecision::exact,
-                                                         {}};
+    const StructFieldHypothesisPayload empty_owner{SubjectRef{}, 0U, 4U, std::nullopt};
+    const StructFieldHypothesisPayload empty_width{SubjectRef{"type-root"}, 0U, 0U, std::nullopt};
+    const StructFieldHypothesisPayload overflowing_range{
+        SubjectRef{"type-root"}, std::numeric_limits<std::uint64_t>::max(), 1U, std::nullopt};
+    const StructFieldHypothesisPayload invalid_type{
+        SubjectRef{"type-root"}, 0U, 4U,
+        TypeOccurrenceRef{SubjectRef{}, static_cast<TypeInterpretationLevel>(255U)}};
     EXPECT_FALSE(validate_struct_field_hypothesis_payload(empty_owner));
     EXPECT_FALSE(validate_struct_field_hypothesis_payload(empty_width));
     EXPECT_FALSE(validate_struct_field_hypothesis_payload(overflowing_range));
+    EXPECT_FALSE(validate_struct_field_hypothesis_payload(invalid_type));
 }
 
-/// Verifies durable decoding rejects alternate encodings and over-limit payloads instead of changing their identity.
-TEST(StructField, RejectsNoncanonicalOffsetAndOversizedPayload) {
-    const StructFieldHypothesisPayload payload{SubjectRef{"type-root"}, 32U, 4U, std::nullopt, std::nullopt,
-                                               GuardPrecision::exact,   {}};
-    const auto encoded = encode_struct_field_hypothesis_payload(payload);
-    ASSERT_TRUE(encoded);
-
-    auto noncanonical = *encoded;
-    const auto offset = noncanonical.find("\"byteOffset\":\"32\"");
-    ASSERT_NE(offset, std::string::npos);
-    noncanonical.replace(offset, std::string_view{"\"byteOffset\":\"32\""}.size(), "\"byteOffset\":\"032\"");
-    EXPECT_FALSE(decode_struct_field_hypothesis_payload(noncanonical));
+/// Verifies canonical decoding rejects the retired guarded/contextual shape and over-limit payloads.
+TEST(StructField, RejectsRetiredPayloadFieldsAndOversizedPayload) {
+    const std::string retired_shape =
+        R"({"version":1,"typeSubject":"type-root","byteOffset":"32","storageWidthBytes":4,"fieldType":null,"guardExpression":null,"guardPrecision":"exact","conditionContext":"call:one"})";
+    EXPECT_FALSE(decode_struct_field_hypothesis_payload(retired_shape));
 
     const std::string oversized(maximum_struct_field_hypothesis_payload_bytes + 1U, 'x');
     EXPECT_FALSE(decode_struct_field_hypothesis_payload(oversized));
-}
-
-/// Verifies the typed payload is tied to the generic hypothesis identity before any registry append is attempted.
-TEST(StructField, TypedRecordRetainsTheNominatedOwner) {
-    const StructFieldHypothesisPayload payload{
-        SubjectRef{"type-root:caller-pointee"}, 16U, 8U, std::nullopt, std::nullopt, GuardPrecision::exact, {}};
-    const auto record = create_struct_field_hypothesis_record(payload, ScopeRef{"resource:fixture"});
-    ASSERT_TRUE(record);
-    EXPECT_EQ(record->identity.subject.value(), "type-root:caller-pointee");
-    EXPECT_EQ(record->identity.kind, struct_field_hypothesis_kind);
-}
-
-/// Verifies that SameType cannot generate a self-lift whose conclusion would depend on its own field identity.
-TEST(StructField, RejectsLiftToTheAlreadyNamedSourceSubject) {
-    const ScopeRef scope{"resource:fixture"};
-    const SubjectRef source_subject{"type-root:source"};
-    const auto source_field = create_struct_field_hypothesis_record(
-        StructFieldHypothesisPayload{source_subject, 16U, 4U, std::nullopt, std::nullopt, GuardPrecision::exact, {}},
-        scope);
-    ASSERT_TRUE(source_field);
-    const auto reflexive_relation = create_same_type_hypothesis_record(
-        SameTypeHypothesisPayload{TypeOccurrenceRef{source_subject, TypeInterpretationLevel::pointee},
-                                  TypeOccurrenceRef{source_subject, TypeInterpretationLevel::pointee}},
-        scope);
-    ASSERT_TRUE(reflexive_relation);
-
-    const auto self_lift =
-        derive_struct_field_same_type_lift(StructFieldLiftEvidence{*source_field, *reflexive_relation, source_subject});
-    ASSERT_FALSE(self_lift) << "A self-lift would add a circular recipe for the same immutable field";
-    EXPECT_EQ(self_lift.error().code, DiagnosticCode::invalid_argument);
 }
 
 } // namespace recode::core::tests

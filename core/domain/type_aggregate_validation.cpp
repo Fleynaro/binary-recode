@@ -25,25 +25,20 @@ namespace {
 
 /// Builds the stable support-rule identity for partial or enumeration-bound complete membership.
 /// @param payload Typed aggregate whose completeness contract controls rule selection.
-/// @param routed True when the conjunction consumes SameType reachability premises.
-/// @return Versioned direct/routed rule identity; complete union recipes also include their enumeration token.
-[[nodiscard]] std::string aggregate_support_rule(const TypeAggregateHypothesisPayload& payload, bool routed) {
+/// @return Versioned rule identity; complete union recipes also include their enumeration token.
+[[nodiscard]] std::string aggregate_support_rule(const TypeAggregateHypothesisPayload& payload) {
     if (!payload.explicit_union_member_groups.empty() &&
         payload.completeness == TypeAggregateCompleteness::complete_enumeration) {
-        const auto base = routed ? type_aggregate_complete_routed_union_group_rule_version
-                                 : type_aggregate_complete_union_group_rule_version;
+        const auto base = type_aggregate_complete_union_group_rule_version;
         return std::string{base} + ":" + payload.enumeration_fingerprint.value_or(std::string{});
     }
     if (!payload.explicit_union_member_groups.empty())
-        return std::string{routed ? type_aggregate_routed_union_group_rule_version
-                                  : type_aggregate_explicit_union_group_rule_version};
+        return std::string{type_aggregate_explicit_union_group_rule_version};
     if (payload.completeness == TypeAggregateCompleteness::complete_enumeration) {
-        const auto base =
-            routed ? type_aggregate_complete_same_type_rule_version : type_aggregate_complete_enumeration_rule_version;
-        return std::string{base} + ":" + payload.enumeration_fingerprint.value_or(std::string{});
+        return std::string{type_aggregate_complete_enumeration_rule_version} + ":" +
+               payload.enumeration_fingerprint.value_or(std::string{});
     }
-    return std::string{routed ? type_aggregate_same_type_fields_rule_version
-                              : type_aggregate_observed_fields_rule_version};
+    return std::string{type_aggregate_observed_fields_rule_version};
 }
 
 } // namespace
@@ -287,11 +282,10 @@ Result<void> validate_type_aggregate_hypothesis_record(const TypeAggregateValida
             return std::unexpected(valid.error());
         const auto field_payload = decode_struct_field_hypothesis_payload(field.identity.payload_key);
         if (!field_payload || field.identity.scope != record.identity.scope ||
-            field_payload->type_subject != field.identity.subject || field_payload->guard_expression ||
-            !field_payload->condition_context.empty())
+            field_payload->type_subject != field.identity.subject || field.identity.subject != record.identity.subject)
             return std::unexpected(Error::make(
                 DiagnosticCode::resource_mismatch,
-                "A partial structure can contain only unconditional field interpretations from its exact scope"));
+                "An aggregate can contain only direct-subject field interpretations from its exact scope"));
         if (field_payload->byte_offset > std::numeric_limits<std::uint64_t>::max() - field_payload->storage_width_bytes)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "A structure field range exceeds the supported byte-offset domain"));
@@ -422,9 +416,9 @@ Result<HypothesisRecord> create_complete_type_aggregate_hypothesis_record(const 
     return record;
 }
 
-/// Creates one deterministic conjunction proving the exact fields and their SameType reachability to the root.
-/// @param input Canonical aggregate, exact fields, and relation rows from one chosen sufficient proof route.
-/// @return Direct-field or SameType-route recipe, or a diagnostic when the exact evidence cannot justify the layout.
+/// Creates one deterministic conjunction proving the exact fields on the nominated subject.
+/// @param input Canonical aggregate and exact member records from one pinned registry view.
+/// @return Direct-field recipe, or a diagnostic when any field belongs to a different subject.
 Result<DerivationRecord> create_type_aggregate_support_derivation(const TypeAggregateSupportInput& input) {
     const auto& aggregate = input.aggregate;
     const auto payload = decode_type_aggregate_hypothesis_payload(aggregate.identity.payload_key);
@@ -435,149 +429,13 @@ Result<DerivationRecord> create_type_aggregate_support_derivation(const TypeAggr
     if (const auto valid = validate_type_aggregate_hypothesis_record({aggregate, input.field_records}); !valid)
         return std::unexpected(valid.error());
 
-    bool has_related_subject{};
-    for (const auto& field : input.field_records)
-        has_related_subject = has_related_subject || field.identity.subject != aggregate.identity.subject;
-    if (input.relation_records.empty()) {
-        if (has_related_subject)
-            return std::unexpected(
-                Error::make(DiagnosticCode::resource_mismatch,
-                            "Fields from another type subject require explicit SameType relation premises"));
-        return DerivationRecord::create(aggregate.id, aggregate_support_rule(*payload, false),
-                                        payload->field_hypothesis_ids, aggregate.identity.scope);
-    }
-    if (!has_related_subject || input.relation_records.size() > maximum_type_aggregate_route_relations)
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
-            "SameType route premises must be bounded and justify at least one field outside the aggregate root"));
-
-    // Every route edge must be an exact, context-free pointee equality in the aggregate's own scope.
-    std::map<SubjectRef, std::vector<SubjectRef>> adjacency;
-    std::vector<HypothesisId> relation_ids;
-    relation_ids.reserve(input.relation_records.size());
-    for (const auto& relation_record : input.relation_records) {
-        if (!relation_record.identity.scope.empty() && relation_record.identity.scope != aggregate.identity.scope)
-            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                               "A SameType route crosses the aggregate's resource scope"));
-        const auto relation = decode_same_type_hypothesis_record(relation_record, false);
-        if (!relation)
-            return std::unexpected(relation.error());
-        const auto& relation_payload = relation->payload;
-        if (relation_payload.left.level != TypeInterpretationLevel::pointee ||
-            relation_payload.right.level != TypeInterpretationLevel::pointee || relation_payload.guard_expression ||
-            !relation_payload.condition_context.empty() || relation_payload.guard_precision != GuardPrecision::exact)
-            return std::unexpected(
-                Error::make(DiagnosticCode::resource_mismatch,
-                            "An aggregate route requires exact, unconditional pointee-level SameType relations"));
-        relation_ids.push_back(relation_record.id);
-        adjacency[relation_payload.left.subject].push_back(relation_payload.right.subject);
-        adjacency[relation_payload.right.subject].push_back(relation_payload.left.subject);
-    }
-    std::ranges::sort(relation_ids, {}, [](const HypothesisId& id) { return id.value(); });
-    if (std::adjacent_find(relation_ids.begin(), relation_ids.end()) != relation_ids.end())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "A SameType route cannot list one relation hypothesis more than once"));
-
-    // A bounded breadth-first closure proves that the route premises connect every member subject to the fixed root.
-    std::set<SubjectRef> reachable{aggregate.identity.subject};
-    std::vector<SubjectRef> pending{aggregate.identity.subject};
-    for (std::size_t next = 0U; next < pending.size(); ++next) {
-        const auto adjacent = adjacency.find(pending[next]);
-        if (adjacent == adjacency.end())
-            continue;
-        for (const auto& neighbor : adjacent->second) {
-            if (reachable.insert(neighbor).second)
-                pending.push_back(neighbor);
-        }
-    }
-    for (const auto& field : input.field_records) {
-        if (!reachable.contains(field.identity.subject))
-            return std::unexpected(
-                Error::make(DiagnosticCode::resource_mismatch,
-                            "A SameType route does not connect every aggregate member subject to the nominated root"));
-    }
-    for (const auto& [subject, neighbors] : adjacency) {
-        static_cast<void>(neighbors);
-        if (!reachable.contains(subject))
-            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                               "A SameType recipe contains a disconnected relation component"));
-    }
-
-    auto premises = payload->field_hypothesis_ids;
-    premises.insert(premises.end(), relation_ids.begin(), relation_ids.end());
-    return DerivationRecord::create(aggregate.id, aggregate_support_rule(*payload, true), std::move(premises),
+    if (std::ranges::any_of(input.field_records, [&](const auto& field) {
+            return field.identity.subject != aggregate.identity.subject || field.identity.scope != aggregate.identity.scope;
+        }))
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "Every aggregate member must belong to the exact aggregate subject and scope"));
+    return DerivationRecord::create(aggregate.id, aggregate_support_rule(*payload), payload->field_hypothesis_ids,
                                     aggregate.identity.scope);
-}
-
-/// Validates one path and keeps it as a separate sufficient recipe on the transitive relation proposition.
-/// @param input Root-to-member SameType conclusion plus the exact route edges returned by one pinned query.
-/// @return A deterministic OR-alternative recipe, or a diagnostic when any edge is conditional, approximate, or
-/// disconnected.
-Result<DerivationRecord> create_type_aggregate_same_type_route_derivation(
-    const TypeAggregateSameTypeRouteInput& input) {
-    const auto& conclusion_record = input.route_relation;
-    const auto conclusion = decode_same_type_hypothesis_record(conclusion_record, false);
-    if (!conclusion || conclusion_record.identity.kind != same_type_hypothesis_kind ||
-        conclusion_record.identity.scope.empty() || conclusion->payload.left.level != TypeInterpretationLevel::pointee ||
-        conclusion->payload.right.level != TypeInterpretationLevel::pointee || conclusion->payload.guard_expression ||
-        !conclusion->payload.condition_context.empty() ||
-        conclusion->payload.guard_precision != GuardPrecision::exact ||
-        conclusion->payload.left.subject == conclusion->payload.right.subject || input.relation_records.empty())
-        return std::unexpected(Error::make(
-            DiagnosticCode::resource_mismatch,
-            "A transitive aggregate route must conclude one exact scoped unconditional pointee SameType relation"));
-
-    std::map<SubjectRef, std::vector<SubjectRef>> adjacency;
-    std::vector<HypothesisId> relation_ids;
-    relation_ids.reserve(input.relation_records.size());
-    for (const auto& relation_record : input.relation_records) {
-        if (relation_record.id == conclusion_record.id || relation_record.identity.kind != same_type_hypothesis_kind ||
-            (!relation_record.identity.scope.empty() && relation_record.identity.scope != conclusion_record.identity.scope))
-            return std::unexpected(Error::make(
-                DiagnosticCode::resource_mismatch,
-                "A transitive SameType route cannot depend on itself or cross resource scopes"));
-        const auto relation = decode_same_type_hypothesis_record(relation_record, false);
-        if (!relation || relation->payload.left.level != TypeInterpretationLevel::pointee ||
-            relation->payload.right.level != TypeInterpretationLevel::pointee || relation->payload.guard_expression ||
-            !relation->payload.condition_context.empty() || relation->payload.guard_precision != GuardPrecision::exact)
-            return std::unexpected(Error::make(
-                DiagnosticCode::resource_mismatch,
-                "Every transitive SameType route premise must be exact, unconditional, and pointee-scoped"));
-        relation_ids.push_back(relation_record.id);
-        adjacency[relation->payload.left.subject].push_back(relation->payload.right.subject);
-        adjacency[relation->payload.right.subject].push_back(relation->payload.left.subject);
-    }
-    std::ranges::sort(relation_ids);
-    if (std::adjacent_find(relation_ids.begin(), relation_ids.end()) != relation_ids.end())
-        return std::unexpected(
-            Error::make(DiagnosticCode::invalid_argument, "A transitive SameType route repeats one relation premise"));
-
-    // Connectivity is the route invariant; edge order and duplicate query traversal do not affect its recipe ID.
-    std::set<SubjectRef> reachable{conclusion->payload.left.subject};
-    std::vector<SubjectRef> pending{conclusion->payload.left.subject};
-    for (std::size_t next = 0U; next < pending.size(); ++next) {
-        const auto adjacent = adjacency.find(pending[next]);
-        if (adjacent == adjacency.end())
-            continue;
-        for (const auto& neighbor : adjacent->second) {
-            if (reachable.insert(neighbor).second)
-                pending.push_back(neighbor);
-        }
-    }
-    if (!reachable.contains(conclusion->payload.right.subject))
-        return std::unexpected(Error::make(
-            DiagnosticCode::resource_mismatch,
-            "SameType route premises do not connect the transitive relation's exact endpoints"));
-    for (const auto& [subject, neighbors] : adjacency) {
-        static_cast<void>(neighbors);
-        if (!reachable.contains(subject))
-            return std::unexpected(Error::make(
-                DiagnosticCode::resource_mismatch,
-                "A transitive SameType route contains a disconnected relation component"));
-    }
-
-    return DerivationRecord::create(conclusion_record.id, std::string{type_aggregate_same_type_route_rule_version},
-                                    std::move(relation_ids), conclusion_record.identity.scope);
 }
 
 } // namespace recode::core

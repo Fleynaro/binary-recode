@@ -2,7 +2,7 @@
 
 **Report date:** 2026-10-07
 
-**Overall status:** Implementation is active and incomplete.
+**Overall status:** Archived historical progress snapshot; it does not describe the current implementation status. Some kinds and workflows covered by this report were removed on 2026-10-13. See the current source and tests for supported behavior; the dated checkpoints remain as history.
 
 **Latest broad validation:** The latest all-mode check during this task passed 59/59 CTest entries in 975.39 seconds, before INC-27 through INC-32. All later checks have been focused; the final full suite is still reserved for the end of implementation. Recent focused coverage includes selected canonical layout materialization and typed read-set validation for promoted legacy output. See the dated checkpoints below and the task execution report for exact cases and limits.
 

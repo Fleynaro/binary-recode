@@ -207,6 +207,23 @@ enum class DecompilationHighControlFlowConditionState : std::uint8_t {
     cbranch,
 };
 
+/// Maps captured native High CFG condition states to the stable lower-camel RPC spelling.
+/// @param state Condition classification retained by one native decompilation edge.
+/// @return Stable wire-compatible text; invalid enum values conservatively serialize as `unknown`.
+[[nodiscard]] inline constexpr std::string_view
+high_control_flow_condition_state_name(DecompilationHighControlFlowConditionState state) noexcept {
+    switch (state) {
+    case DecompilationHighControlFlowConditionState::unknown:
+        return "unknown";
+    case DecompilationHighControlFlowConditionState::no_condition:
+        return "noCondition";
+    case DecompilationHighControlFlowConditionState::cbranch:
+        return "cbranch";
+    }
+    // Forward-compatibility keeps malformed or newer enum values from creating an invalid native CFG response.
+    return "unknown";
+}
+
 /// Preserves a native control-flow edge and its paired endpoint ordinals.
 struct DecompilationHighControlFlowEdge {
     /// Source block identity in the owning decompilation result.
@@ -272,61 +289,12 @@ struct DecompilationPcodeOperationProvenance {
     std::optional<std::string> memory_space;
 };
 
-/// Links one completed candidate result to the exact durable graph propositions created from its native export.
-struct DecompilationGraphHypotheses {
-    /// Durable High CFG identity whose payload owns the exported native block topology.
-    HypothesisId high_cfg;
-    /// Durable DFG identity whose payload owns SSA values, operations, and instruction provenance.
-    HypothesisId data_flow;
-    /// Number of DFG-owned condition-expression summaries discoverable through hypothesis ownership paging.
-    std::size_t condition_expression_count{};
-    /// Number of exact-edge guard summaries discoverable through CFG or DFG ownership paging.
-    std::size_t edge_guard_count{};
-    /// Rule version used to derive the ABI-slot-to-High-value association overlay.
-    std::string abi_high_value_binding_rule_version;
-    /// Number of exact candidate High SSA input uses associated with raw ABI slot observations.
-    std::size_t abi_high_value_candidate_count{};
-    /// Number of source slots for which this completed pass found no same-instruction candidate use.
-    std::size_t abi_high_value_unmatched_slot_observation_count{};
-    /// Whether the association pass discarded its full result after exhausting a resource budget.
-    bool abi_high_value_binding_budget_exceeded{};
-    /// Rule version used to associate raw CALL/CALLIND target storage with High operand zero.
-    std::string abi_high_call_target_binding_rule_version;
-    /// Number of exact raw-call-to-High-target candidates in the durable DFG.
-    std::size_t abi_high_call_target_candidate_count{};
-    /// Number of raw calls for which the completed pass found no exact High target candidate.
-    std::size_t abi_high_call_target_unmatched_raw_call_count{};
-    /// Whether the raw-to-High target pass discarded all rows after a resource cutoff.
-    bool abi_high_call_target_binding_budget_exceeded{};
-    /// Number of direct callsite-to-body candidate propositions created from exact constant targets.
-    std::size_t call_target_hypothesis_count{};
-    /// Number of ABI-only caller-argument-to-callee-entry propositions derived from available callee graphs.
-    std::size_t abi_call_endpoint_hypothesis_count{};
-    /// Number of ABI-only CALL-result-to-RETURN-use propositions derived from captured callee graphs.
-    std::size_t abi_call_return_endpoint_hypothesis_count{};
-    /// Number of missing or incomplete callee graph pairs that could not justify endpoint output.
-    std::size_t abi_call_endpoint_incomplete_graph_pair_count{};
-    /// Number of graph pairs with incomplete caller output or callee RETURN ABI evidence.
-    std::size_t abi_call_return_endpoint_incomplete_graph_pair_count{};
-    /// Whether publication-wide endpoint work or output limits suppressed every partial endpoint row.
-    bool abi_call_endpoint_binding_budget_exceeded{};
-    /// Shared producer/export fingerprint proving the CFG and DFG came from one native snapshot.
-    std::string export_fingerprint;
-    /// Project revision at which the graph propositions and their support became visible.
-    Revision published_revision;
-
-    /// Compares graph links, condition/guard/call summaries, and publication snapshot exactly.
-    friend bool operator==(const DecompilationGraphHypotheses&, const DecompilationGraphHypotheses&) = default;
-};
-
 /// Stores the structured and textual artifacts of one decompiler task.
 struct Decompilation {
     /// Function identity or snapshot to which this value applies.
     FunctionKey function;
     /// Durable body hypothesis that produced this result, absent for the compatibility decompile path.
     std::optional<HypothesisId> body_hypothesis;
-    /// Durable High CFG/DFG identities attached after successful candidate-graph publication, when applicable.
-    std::optional<DecompilationGraphHypotheses> graph_hypotheses;
     /// Project revision captured for consistent read-only work.
     Revision read_revision;
     /// Current lifecycle or completion state.
@@ -381,8 +349,6 @@ struct Decompilation {
     std::vector<DecompilationHighControlFlowBlock> high_control_flow_blocks;
     /// Native block edges paired with endpoint slots for exact phi routing.
     std::vector<DecompilationHighControlFlowEdge> high_control_flow_edges;
-    /// Non-fatal graph-export diagnostic when native C source completed but its hypothesis bundle did not.
-    std::optional<std::string> graph_hypothesis_diagnostic;
 };
 
 /// Names an optional persisted decompiler artifact.

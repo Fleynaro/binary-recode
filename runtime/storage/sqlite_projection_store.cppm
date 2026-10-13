@@ -1002,30 +1002,6 @@ private:
                    candidate->field_type
                        ? std::string{core::type_interpretation_level_name(candidate->field_type->level)}
                        : std::string{"unknown"});
-            append("candidate has path guard", candidate->guard_expression ? "yes" : "no");
-            const auto precision = candidate->guard_precision == core::GuardPrecision::exact
-                                       ? "exact"
-                                   : candidate->guard_precision == core::GuardPrecision::necessary_overapproximation
-                                       ? "necessary over-approximation"
-                                       : "unknown";
-            append("candidate guard precision", precision);
-            append("candidate has condition context", candidate->condition_context.value().empty() ? "no" : "yes");
-        } else if (kind == core::array_field_hypothesis_kind) {
-            const auto candidate = core::decode_array_field_hypothesis_payload(payload_key);
-            if (!candidate)
-                return;
-            append("candidate byte offset", std::to_string(candidate->byte_offset));
-            append("candidate pointer width bytes", std::to_string(candidate->pointer_width_bytes));
-            append("candidate access width bytes", std::to_string(candidate->access_width_bytes));
-            append("candidate dimension count", std::to_string(candidate->dimensions.size()));
-            append("candidate extent knowledge", "unknown");
-            for (std::size_t index = 0U; index < candidate->dimensions.size(); ++index) {
-                const auto prefix = "candidate dimension " + std::to_string(index + 1U);
-                append(prefix + " stride bytes", std::to_string(candidate->dimensions[index].stride_bytes));
-                append(prefix + " extent", candidate->dimensions[index].extent
-                                               ? std::to_string(*candidate->dimensions[index].extent)
-                                               : std::string{"unknown"});
-            }
         } else if (kind == "FunctionBodyHypothesis.v1") {
             const auto candidate = core::decode_function_body_hypothesis_payload(payload_key);
             if (!candidate)
@@ -1990,24 +1966,6 @@ private:
                     facts += "; its field type is unknown";
                 else if (!interpretation.empty())
                     facts += "; its field type uses the " + interpretation + " interpretation";
-                if (fact("candidate has path guard") == "yes") {
-                    const auto precision = readable_value(fact("candidate guard precision"));
-                    facts += "; applicability has a " + (precision.empty() ? std::string{"recorded"} : precision) +
-                             " path guard";
-                }
-                if (fact("candidate has condition context") == "yes")
-                    facts += "; it is restricted to a recorded analysis context";
-            } else if (kind == core::array_field_hypothesis_kind) {
-                const auto offset = fact("candidate byte offset");
-                const auto width = fact("candidate access width bytes");
-                const auto dimensions = fact("candidate dimension count");
-                if (is_bounded_decimal(offset))
-                    facts += " from byte offset " + std::string{offset};
-                if (is_bounded_decimal(width) && width != "0")
-                    facts += " with an observed access width of " + std::string{width} + " bytes";
-                if (is_bounded_decimal(dimensions) && dimensions != "0")
-                    facts += " across " + count_phrase(dimensions, "index term", "index terms");
-                facts += "; element type and extent remain unknown";
             } else if (kind == "FunctionBodyHypothesis.v1") {
                 const auto ranges = count_phrase(fact("candidate body range count"), "body range", "body ranges");
                 const auto instructions = count_phrase(fact("candidate instruction count"), "decoded instruction",
@@ -2176,9 +2134,6 @@ private:
             if (kind == core::struct_field_hypothesis_kind) {
                 description = "Recorded a structure-field candidate" + details +
                               ". It remains evidence only and does not change the selected structure declaration.";
-            } else if (kind == core::array_field_hypothesis_kind) {
-                description = "Recorded a possible indexed array-member candidate" + details +
-                              ". It preserves affine access evidence without asserting source element type or bounds.";
             } else if (kind == "FunctionBodyHypothesis.v1") {
                 description = "Recorded a function-body candidate" + details +
                               ". It remains an alternative and does not select the project's function body.";
@@ -2197,7 +2152,6 @@ private:
             if (!related_kind.empty())
                 description += " for a " +
                                (related_kind == core::struct_field_hypothesis_kind ? std::string{"structure-field"}
-                                : related_kind == core::array_field_hypothesis_kind ? std::string{"array-member"}
                                 : related_kind == "FunctionBodyHypothesis.v1" ? std::string{"function-body"}
                                                                               : std::string{"recorded"}) +
                                " candidate" + related_details;
@@ -2212,7 +2166,6 @@ private:
             if (!related_kind.empty())
                 description += " backing a " +
                                (related_kind == core::struct_field_hypothesis_kind ? std::string{"structure-field"}
-                                : related_kind == core::array_field_hypothesis_kind ? std::string{"array-member"}
                                 : related_kind == "FunctionBodyHypothesis.v1" ? std::string{"function-body"}
                                                                               : std::string{"recorded"}) +
                                " candidate" + related_details;

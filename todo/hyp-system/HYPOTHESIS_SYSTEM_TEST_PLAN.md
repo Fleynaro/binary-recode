@@ -1,6 +1,6 @@
 ﻿# Hypothesis System Backend Test Plan
 
-**Status:** Implementation in progress. Executable coverage and remaining planned cases are tracked in the [Hypothesis Test Ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md); a passing implemented slice does not imply completion of the pending cases in this plan.
+**Status:** Archived historical test plan. Cases for hypothesis kinds and workflows removed on 2026-10-13 are no longer implementation requirements. The dated plan is retained as history; use the current source and test suite for supported behavior.
 
 **Date:** 2026-10-03.
 

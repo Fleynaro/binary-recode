@@ -11,7 +11,6 @@ if(BUILD_TESTING)
             analysis_input_tests.cppm
             event_history_description_tests.cppm
             external_input_currentness_tests.cppm
-            hypothesis_field_lift_tests.cppm
             hypothesis_durability_tests.cppm
             hypothesis_report_contract_tests.cppm
             runtime_tests.cppm

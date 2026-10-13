@@ -106,7 +106,7 @@ struct PcodeSemanticsReportRow final {
               "expression, guard precision, or route feasibility is inferred.\n\n";
     report += "## 8. Hypotheses and support graph\n\n"
               "Not applicable: this portable opcode table publishes no hypotheses or support recipes.\n\n";
-    report += "## 9. SameType\n\nNot applicable: opcode families do not establish type equality.\n\n";
+    report += "## 9. Type relationships\n\nNot applicable: opcode families provide no type relationship evidence.\n\n";
     report += "## 10. Recovered fields, layouts, prototypes, and tags\n\n"
               "Not applicable: normalized categories do not recover declarations or semantic tags.\n\n";
     report += "## 11. Resolution and selected outputs\n\n"

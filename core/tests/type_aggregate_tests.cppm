@@ -21,24 +21,7 @@ namespace recode::core::tests {
 [[nodiscard]] Result<HypothesisRecord> make_aggregate_field(const SubjectRef& subject, std::uint64_t offset,
                                                             std::uint32_t width, const ScopeRef& scope) {
     return create_struct_field_hypothesis_record(
-        StructFieldHypothesisPayload{subject, offset, width, std::nullopt, std::nullopt, GuardPrecision::exact, {}},
-        scope);
-}
-
-/// Creates one exact unguarded pointee SameType proposition for a synthetic route fixture.
-/// @param left Stable type subject at the first route endpoint.
-/// @param right Stable type subject at the second route endpoint.
-/// @param scope Resource/history scope for the relation, or empty for project-wide evidence.
-/// @return Canonical SameType proposition, or a diagnostic for an invalid fixture endpoint.
-[[nodiscard]] Result<HypothesisRecord> make_aggregate_relation(const SubjectRef& left, const SubjectRef& right,
-                                                               const ScopeRef& scope) {
-    return create_same_type_hypothesis_record(
-        SameTypeHypothesisPayload{TypeOccurrenceRef{left, TypeInterpretationLevel::pointee},
-                                  TypeOccurrenceRef{right, TypeInterpretationLevel::pointee},
-                                  std::nullopt,
-                                  GuardPrecision::exact,
-                                  {}},
-        scope);
+        StructFieldHypothesisPayload{subject, offset, width, std::nullopt}, scope);
 }
 
 /// Verifies a partial aggregate names exact same-root fields and keeps field IDs as mandatory immutable owners.
@@ -88,8 +71,8 @@ TEST(TypeAggregate, IndependentFieldProofsDoNotEnterAggregateIdentity) {
         DerivationRecord::create(field->id, "field-support-route.v1:a", {first_source, first_relation}, scope);
     const auto second_field_recipe =
         DerivationRecord::create(field->id, "field-support-route.v1:b", {second_source, second_relation}, scope);
-    const auto first_aggregate_recipe = create_type_aggregate_support_derivation({*first_aggregate, fields, {}});
-    const auto second_aggregate_recipe = create_type_aggregate_support_derivation({*second_aggregate, fields, {}});
+    const auto first_aggregate_recipe = create_type_aggregate_support_derivation({*first_aggregate, fields});
+    const auto second_aggregate_recipe = create_type_aggregate_support_derivation({*second_aggregate, fields});
     ASSERT_TRUE(first_aggregate_recipe);
     ASSERT_TRUE(second_aggregate_recipe);
     EXPECT_EQ(first_aggregate->id, second_aggregate->id);
@@ -142,14 +125,14 @@ TEST(TypeAggregate, CompleteMembershipFingerprintChangesIdentityWithoutChangingP
     ASSERT_TRUE(complete_second);
     EXPECT_NE(partial->id, complete_first->id);
     EXPECT_NE(complete_first->id, complete_second->id);
-    const auto first_recipe = create_type_aggregate_support_derivation({*complete_first, fields, {}});
+    const auto first_recipe = create_type_aggregate_support_derivation({*complete_first, fields});
     ASSERT_TRUE(first_recipe);
     EXPECT_TRUE(first_recipe->recipe_key.starts_with(type_aggregate_complete_enumeration_rule_version));
     EXPECT_NE(first_recipe->recipe_key.find(first_fingerprint), std::string::npos);
 }
 
-/// Verifies overlapping, guarded, context-specific, and differently scoped fields remain separate alternatives.
-TEST(TypeAggregate, RejectsOverlappingOrNonunconditionalMembers) {
+/// Verifies overlaps and members from another subject or scope cannot be folded into one aggregate.
+TEST(TypeAggregate, RejectsOverlappingOrMismatchedMembers) {
     const SubjectRef root{"type-root:fixture-layout"};
     const ScopeRef scope{"resource:fixture-layout"};
     const auto first = make_aggregate_field(root, 0x08U, 4U, scope);
@@ -159,32 +142,11 @@ TEST(TypeAggregate, RejectsOverlappingOrNonunconditionalMembers) {
     const std::array overlapping_fields{*first, *overlap};
     EXPECT_FALSE(create_partial_type_aggregate_hypothesis_record({root, overlapping_fields, scope}));
 
-    const auto contextual = create_struct_field_hypothesis_record(
-        StructFieldHypothesisPayload{root, 0x20U, 4U, std::nullopt, std::nullopt, GuardPrecision::exact,
-                                     ConditionContextRef{"caller-context:one"}},
-        scope);
-    ASSERT_TRUE(contextual);
-    const std::array contextual_fields{*contextual};
-    EXPECT_FALSE(create_partial_type_aggregate_hypothesis_record({root, contextual_fields, scope}));
-
-    const auto guarded = create_struct_field_hypothesis_record(
-        StructFieldHypothesisPayload{root, 0x28U, 4U, std::nullopt, ConditionExpressionId{"guard:layout"},
-                                     GuardPrecision::exact, ConditionContextRef{"caller-context:two"}},
-        scope);
-    ASSERT_TRUE(guarded);
-    const std::array guarded_fields{*guarded};
-    EXPECT_FALSE(create_partial_type_aggregate_hypothesis_record({root, guarded_fields, scope}));
-    EXPECT_FALSE(create_complete_type_aggregate_hypothesis_record(
-        {root, guarded_fields, scope}, "struct-fields-enumeration-sha256-v1-" + std::string(64U, 'c')))
-        << "A valid token cannot turn a guarded field interpretation into an unconditional complete member.";
-
     const SubjectRef other_root{"type-root:another-layout"};
     const auto other_subject = make_aggregate_field(other_root, 0x30U, 4U, scope);
     ASSERT_TRUE(other_subject);
     const std::array other_subject_fields{*other_subject};
-    const auto routed_candidate = create_partial_type_aggregate_hypothesis_record({root, other_subject_fields, scope});
-    ASSERT_TRUE(routed_candidate);
-    EXPECT_FALSE(create_type_aggregate_support_derivation({*routed_candidate, other_subject_fields, {}}));
+    EXPECT_FALSE(create_partial_type_aggregate_hypothesis_record({root, other_subject_fields, scope}));
 
     const ScopeRef other_scope{"resource:other-layout"};
     const auto other_scope_field = make_aggregate_field(root, 0x30U, 4U, other_scope);
@@ -225,7 +187,7 @@ TEST(TypeAggregate, ExplicitUnionMemberGroupRecordsOverlapWithoutAutomaticInfere
     EXPECT_EQ(payload->field_hypothesis_ids.size(), 3U);
     EXPECT_TRUE(std::ranges::equal(grouped->identity.required_references, payload->field_hypothesis_ids));
 
-    const auto recipe = create_type_aggregate_support_derivation({*grouped, fields, {}});
+    const auto recipe = create_type_aggregate_support_derivation({*grouped, fields});
     ASSERT_TRUE(recipe) << (recipe ? "" : recipe.error().message);
     EXPECT_EQ(recipe->recipe_key, type_aggregate_explicit_union_group_rule_version);
 
@@ -241,7 +203,7 @@ TEST(TypeAggregate, ExplicitUnionMemberGroupRecordsOverlapWithoutAutomaticInfere
     EXPECT_EQ(complete_payload->enumeration_fingerprint, enumeration_fingerprint);
     ASSERT_EQ(complete_payload->explicit_union_member_groups.size(), 1U);
     EXPECT_EQ(complete_payload->explicit_union_member_groups.front().field_hypothesis_ids.size(), 2U);
-    const auto complete_recipe = create_type_aggregate_support_derivation({*complete_grouped, fields, {}});
+    const auto complete_recipe = create_type_aggregate_support_derivation({*complete_grouped, fields});
     ASSERT_TRUE(complete_recipe) << (complete_recipe ? "" : complete_recipe.error().message);
     EXPECT_EQ(complete_recipe->recipe_key,
               std::string{type_aggregate_complete_union_group_rule_version} + ":" + enumeration_fingerprint);
@@ -320,98 +282,6 @@ TEST(TypeAggregate, RejectsMalformedOrIncompleteExplicitUnionGroups) {
         enumeration_fingerprint);
     EXPECT_FALSE(incomplete_complete_group)
         << "Complete candidates must still account for every overlap in their exact enumerated member set.";
-}
-
-/// Verifies F05's three source subjects can support one fixed-root layout through different exact SameType paths.
-TEST(TypeAggregate, ThreeFunctionFieldsUseProofRoutesOutsideAggregateIdentity) {
-    const SubjectRef root{"type-root:f05-layout"};
-    const SubjectRef function_x{"function-entry:X-pointee"};
-    const SubjectRef function_y{"function-entry:Y-pointee"};
-    const SubjectRef function_z{"function-entry:Z-pointee"};
-    const ScopeRef scope{"resource:f05-layout"};
-    const auto field_x = make_aggregate_field(function_x, 0x20U, 4U, scope);
-    const auto field_y = make_aggregate_field(function_y, 0x30U, 4U, scope);
-    const auto field_z = make_aggregate_field(function_z, 0x40U, 8U, scope);
-    ASSERT_TRUE(field_x);
-    ASSERT_TRUE(field_y);
-    ASSERT_TRUE(field_z);
-    const std::array fields{*field_x, *field_y, *field_z};
-    const auto aggregate = create_partial_type_aggregate_hypothesis_record({root, fields, scope});
-    ASSERT_TRUE(aggregate);
-
-    const auto root_to_x = make_aggregate_relation(root, function_x, scope);
-    const auto root_to_y = make_aggregate_relation(root, function_y, scope);
-    const auto root_to_z = make_aggregate_relation(root, function_z, scope);
-    ASSERT_TRUE(root_to_x);
-    ASSERT_TRUE(root_to_y);
-    ASSERT_TRUE(root_to_z);
-    const std::array direct_routes{*root_to_x, *root_to_y, *root_to_z};
-    const auto direct_recipe = create_type_aggregate_support_derivation({*aggregate, fields, direct_routes});
-    ASSERT_TRUE(direct_recipe) << (direct_recipe ? "" : direct_recipe.error().message);
-    const auto project_wide_root_to_x = make_aggregate_relation(root, function_x, {});
-    ASSERT_TRUE(project_wide_root_to_x);
-    const std::array project_wide_route{*project_wide_root_to_x, *root_to_y, *root_to_z};
-    const auto project_wide_recipe = create_type_aggregate_support_derivation({*aggregate, fields, project_wide_route});
-    ASSERT_TRUE(project_wide_recipe) << (project_wide_recipe ? "" : project_wide_recipe.error().message);
-
-    const SubjectRef bridge_x{"type-bridge:X"};
-    const SubjectRef bridge_y{"type-bridge:Y"};
-    const auto root_to_bridge_x = make_aggregate_relation(root, bridge_x, scope);
-    const auto bridge_x_to_x = make_aggregate_relation(bridge_x, function_x, scope);
-    const auto root_to_bridge_y = make_aggregate_relation(root, bridge_y, scope);
-    const auto bridge_y_to_y = make_aggregate_relation(bridge_y, function_y, scope);
-    ASSERT_TRUE(root_to_bridge_x);
-    ASSERT_TRUE(bridge_x_to_x);
-    ASSERT_TRUE(root_to_bridge_y);
-    ASSERT_TRUE(bridge_y_to_y);
-    const std::array transitive_routes{*root_to_bridge_x, *bridge_x_to_x, *root_to_bridge_y, *bridge_y_to_y,
-                                       *root_to_z};
-    const auto transitive_recipe = create_type_aggregate_support_derivation({*aggregate, fields, transitive_routes});
-    ASSERT_TRUE(transitive_recipe) << (transitive_recipe ? "" : transitive_recipe.error().message);
-
-    EXPECT_EQ(direct_recipe->conclusion, aggregate->id);
-    EXPECT_EQ(transitive_recipe->conclusion, aggregate->id);
-    EXPECT_NE(direct_recipe->id, transitive_recipe->id);
-    EXPECT_EQ(direct_recipe->recipe_key, type_aggregate_same_type_fields_rule_version);
-    EXPECT_EQ(transitive_recipe->recipe_key, type_aggregate_same_type_fields_rule_version);
-    EXPECT_EQ(direct_recipe->conclusion, transitive_recipe->conclusion);
-    EXPECT_EQ(project_wide_recipe->conclusion, aggregate->id)
-        << "A project-wide equality proof can support a resource-scoped partial aggregate.";
-}
-
-/// Verifies a route recipe cannot smuggle mismatched scope, interpretation level, guard, or unrelated relations.
-TEST(TypeAggregate, SameTypeRouteRequiresExactUnconditionalPointeeConnectivity) {
-    const SubjectRef root{"type-root:route-validation"};
-    const SubjectRef source{"function-entry:route-source"};
-    const ScopeRef scope{"resource:route-validation"};
-    const auto field = make_aggregate_field(source, 0x20U, 4U, scope);
-    ASSERT_TRUE(field);
-    const std::array fields{*field};
-    const auto aggregate = create_partial_type_aggregate_hypothesis_record({root, fields, scope});
-    ASSERT_TRUE(aggregate);
-    EXPECT_FALSE(create_type_aggregate_support_derivation({*aggregate, fields, {}}));
-
-    const ScopeRef wrong_scope{"resource:route-other"};
-    const auto wrong_scoped = make_aggregate_relation(root, source, wrong_scope);
-    ASSERT_TRUE(wrong_scoped);
-    const std::array wrong_scope_route{*wrong_scoped};
-    EXPECT_FALSE(create_type_aggregate_support_derivation({*aggregate, fields, wrong_scope_route}));
-
-    const auto guarded = create_same_type_hypothesis_record(
-        SameTypeHypothesisPayload{TypeOccurrenceRef{root, TypeInterpretationLevel::pointee},
-                                  TypeOccurrenceRef{source, TypeInterpretationLevel::pointee},
-                                  ConditionExpressionId{"guard:route"}, GuardPrecision::exact,
-                                  ConditionContextRef{"context:route"}},
-        scope);
-    ASSERT_TRUE(guarded);
-    const std::array guarded_route{*guarded};
-    EXPECT_FALSE(create_type_aggregate_support_derivation({*aggregate, fields, guarded_route}));
-
-    const SubjectRef unrelated{"type-unrelated:route"};
-    const auto disconnected = make_aggregate_relation(root, unrelated, scope);
-    ASSERT_TRUE(disconnected);
-    const std::array disconnected_route{*disconnected};
-    EXPECT_FALSE(create_type_aggregate_support_derivation({*aggregate, fields, disconnected_route}));
 }
 
 } // namespace recode::core::tests

@@ -25,19 +25,12 @@ set(RECODE_CORE_MODULES
     domain/function_signature.cppm
     domain/function.cppm
     domain/hypothesis.cppm
-    domain/condition_expression.cppm
     domain/call_target.cppm
-    domain/abi_call_endpoints.cppm
-    domain/array_hypothesis.cppm
-    domain/type_relations.cppm
     domain/struct_field.cppm
     domain/type_aggregate.cppm
     domain/type_aggregate_materializer.cppm
     domain/function_candidates.cppm
     domain/abi_register_evidence.cppm
-    domain/memory_expression.cppm
-    domain/memory_flow.cppm
-    domain/high_pcode_graph.cppm
     domain/memory_region.cppm
     domain/symbol.cppm
     domain/reference.cppm
@@ -118,7 +111,6 @@ target_compile_features(recode_std PUBLIC cxx_std_23)
 
 add_library(recode_core STATIC)
 target_sources(recode_core PRIVATE
-    domain/array_hypothesis_validation.cpp
     domain/struct_field_validation.cpp
     domain/type_aggregate_validation.cpp
     events/reference_events_impl.cpp

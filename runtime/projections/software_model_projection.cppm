@@ -996,18 +996,6 @@ private:
             return store_->payload_slice(id, byte_offset, max_bytes);
         }
 
-        /// Returns a bounded typed graph section without exposing or copying the stored registry record.
-        /// @param id Stable immutable CFG/DFG identity to read.
-        /// @param section Native graph collection requested by the caller.
-        /// @param offset Zero-based section item offset.
-        /// @param limit Maximum section item count, bounded by the graph page decoder.
-        /// @return Pinned graph page or a diagnostic for unknown graphs and invalid page requests.
-        [[nodiscard]] core::Result<core::HighPcodeGraphPage> hypothesis_graph_page(const core::HypothesisId& id,
-                                                                                   core::HighPcodeGraphSection section,
-                                                                                   std::size_t offset,
-                                                                                   std::size_t limit) const override {
-            return store_->graph_page(id, section, offset, limit);
-        }
 
         /// Copies one sufficient recipe from the captured registry epoch.
         /// @param id Stable recipe identity to look up.
@@ -1054,37 +1042,6 @@ private:
                               std::size_t limit) const override {
             const auto view = store_->read_view();
             return view.hypothesis_candidates(subject, kind, scope, offset, limit);
-        }
-
-        /// Traverses supported SameType rows through the endpoint index in the captured registry epoch.
-        /// @param source Stable occurrence and interpretation level used as the relation traversal origin.
-        /// @param options Scope, condition context, and bounded traversal limits for this exact revision.
-        /// @return Typed route view or a diagnostic when the pinned registry contains invalid relation data.
-        [[nodiscard]] core::Result<core::SameTypeQueryResult>
-        related_types(const core::TypeOccurrenceRef& source, const core::SameTypeQueryOptions& options) const override {
-            auto view = store_->read_view();
-            return view.related_types(source, options);
-        }
-
-        /// Resolves an eligible ABI argument endpoint to exact callee memory-access observations.
-        /// @param endpoint Stable call-binding identity whose callee graph supplies the address value.
-        /// @return Bounded access-only rows from the captured hypothesis epoch, or the store's validation diagnostic.
-        [[nodiscard]] core::Result<core::AbiCallEndpointFieldAccessPage>
-        abi_call_endpoint_field_accesses(const core::HypothesisId& endpoint, std::size_t offset,
-                                         std::size_t limit) const override {
-            const auto view = store_->read_view();
-            return view.abi_call_endpoint_field_accesses(endpoint, offset, limit);
-        }
-
-        /// Resolves a typed field query entirely inside the captured hypothesis registry epoch.
-        /// @param target Stable type occurrence, exact ABI endpoint, or graph-local SSA value to inspect.
-        /// @param options Scope, caller context, and bounded page/traversal limits.
-        /// @return Field hypotheses with live support provenance and type-equivalence routes.
-        [[nodiscard]] core::Result<core::StructFieldQueryPage>
-        struct_fields(core::StructFieldQueryTarget target,
-                      const core::StructFieldQueryOptions& options) const override {
-            auto view = store_->read_view();
-            return view.struct_fields(std::move(target), options);
         }
 
         /// Returns all candidate IDs for one subject without exposing mutable registry storage.
