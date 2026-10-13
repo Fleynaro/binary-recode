@@ -9,6 +9,8 @@ source.
 
 - [src/README.md](src/README.md) documents the graph builder and service implementation modules.
 - [tests/README.md](tests/README.md) documents unit, integration, telemetry, and report verification.
+- [CLASS_RECOVERY.md](CLASS_RECOVERY.md) explains the current class-like layout recovery flow, evidence model,
+  discriminator handling, nested pointers, limits, and generated reports.
 - [CMakeLists.txt](CMakeLists.txt) builds ReCode::GlobalDfg from the C++ module interface files.
 - [src/global_dfg_snapshot_codec.cppm](src/global_dfg_snapshot_codec.cppm) implements the versioned, deterministic
   portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers.
