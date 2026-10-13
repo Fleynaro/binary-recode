@@ -3329,6 +3329,7 @@ TEST(GlobalDfgDiscriminator, ReassignedObjectRegisterDoesNotProveSameObject) {
     const auto evidence = service.analyze_discriminator(
         GlobalDfgObjectFamilyCandidate{input.function.key, base, 0x30, 0x34});
     EXPECT_TRUE(evidence.incomplete);
+    EXPECT_EQ(evidence.incomplete_reason, "unclassified_local_discriminator_guard");
     EXPECT_TRUE(evidence.evidence.empty());
 }
 

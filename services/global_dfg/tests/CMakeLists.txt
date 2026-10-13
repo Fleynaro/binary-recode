@@ -9,6 +9,7 @@ target_sources(global_dfg_tests
             global_dfg_report_generator.cppm
             global_dfg_tests.cppm
             global_dfg_integration_tests.cppm
+            class_recovery_integration_tests.cppm
 )
 target_link_libraries(global_dfg_tests PRIVATE ReCode::GlobalDfg ReCode::Core ReCode::RuntimeTelemetry
                                                GTest::gtest_main)

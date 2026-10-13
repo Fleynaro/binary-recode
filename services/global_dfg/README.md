@@ -15,6 +15,8 @@ source.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.
 - [../../core/contracts/global_dfg.cppm](../../core/contracts/global_dfg.cppm) defines portable input, graph,
   resolver, context, evidence, and service-interface values.
+- [../../core/contracts/global_dfg_class_recovery.cppm](../../core/contracts/global_dfg_class_recovery.cppm) defines
+  type-neutral recovery candidates, field evidence, recovered layouts, and bounded-uncertainty results.
 - [../../todo/global-dfg/RECODE_GLOBAL_ISOLATED_DFG_DESIGN.md](../../todo/global-dfg/RECODE_GLOBAL_ISOLATED_DFG_DESIGN.md)
   is the design basis and acceptance matrix.
 - The service depends on ReCode::Core, ReCode::RuntimeTelemetry, ReCode::Std, and the existing vcpkg
@@ -64,6 +66,14 @@ Normal calls account for the configured return-address width when mapping a stac
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.
 
+`GlobalDfgClassRecoveryAnalyzer` consumes immutable local graphs and interprocedural discriminator queries to recover
+generic byte-range layouts from pointer-based LOAD/STORE evidence. It follows bounded pointer chains, constant field
+displacements, and scaled array indexes; it separates exact tag variants, links nested targets when their pointer path
+and field shape agree across candidate families, and preserves provenance and partial reasons. The analyzer accepts
+opaque family keys and never reads source declarations, symbols, or decompiler types. Its integration fixture
+compares every recovered range with an independent source-model oracle and emits both a class-focused report and the
+ordinary DFG/CFG report.
+
 The local graph also contains indexed dominators, terminating-path post-dominators, dominance frontiers, and
 edge-specific control dependencies. A loop or incomplete CFG marks post-dominance incomplete rather than treating
 diverging paths as normal exits. The scale test builds more than one million combined operation/value nodes in one
@@ -110,3 +120,6 @@ Build and run the focused suite from the repository root with: build.bat global_
 
 The CMake test target is global_dfg_tests; checked-in complete Markdown reports live under tests/reports/. The report
 test helper writes generated copies into the build tree and compares their complete text with the repository baselines.
+The [class recovery integration](tests/class_recovery_integration_tests.cppm) validates two discriminator
+hierarchies, shared nested-pointer structure, untagged layouts, an indexed array, a Win64 fifth stack pointer,
+transitive parameters and returns, and bounded implicit recursion.

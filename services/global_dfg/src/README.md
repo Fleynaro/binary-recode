@@ -16,15 +16,21 @@ The source modules implement a Low P-code-only function graph builder and a read
   recursive queries. Global slices preserve storage/call/guard context and return typed dependency edges. Nested
   context queries carry object bindings and supported tag predicates across caller edges without cloning local
   graphs.
+- [class_recovery.cppm](class_recovery.cppm) consumes graph and discriminator queries to recover generic object and
+  nested-layout fields from bounded pointer-address expressions, machine reads/writes, and caller guards. It tracks
+  exact array strides, groups tag-specific ranges into variants, shares nested targets only when pointer paths and
+  structural byte ranges agree across candidate families, and emits partial reasons, spans, and structured logs.
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
   for portable source snapshots and call-target overlays; it deliberately serializes canonical Low P-code inputs and
   rebuilds derived graph IDs on load.
-- The public value/interface contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
+- The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm); the
+  recovery request/result contract is
+  [../../../core/contracts/global_dfg_class_recovery.cppm](../../../core/contracts/global_dfg_class_recovery.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.
 - Dependencies are the core domain/contracts, runtime telemetry API, project standard module target, and the existing
   vcpkg `nlohmann-json` package. The service has no direct decompiler link or Ghidra native pointer dependency.
 - Focused tests and report generation are in [../tests/README.md](../tests/README.md).
 
-Both modules begin with an in-file purpose comment and keep their public and private declarations documented near the
-code that owns each behavior.
+Every source module begins with an in-file purpose comment and keeps its public and private declarations documented
+near the code that owns each behavior.

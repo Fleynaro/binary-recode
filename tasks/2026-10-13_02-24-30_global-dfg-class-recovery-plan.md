@@ -68,37 +68,37 @@ Five genuinely new coverage gaps are closed, all five tests pass, and `.\build.b
 
 ### Architecture and implementation
 
-- [ ] Study the current Global DFG APIs, traversal semantics, call/input/output resolution, memory facts, discriminator analysis, telemetry conventions, CMake targets, and generated-report workflow before designing the recovery layer.
-- [ ] Implement the class/structure recovery analyzer in its own `.cppm` module, separate from the large integration-test fixture. Keep its input/output model explicit and strongly typed. Extend service contracts only where a concrete query or evidence requirement cannot be met by existing interfaces.
-- [ ] Instrument meaningful recovery boundaries with OpenTelemetry spans, bounded attributes, structured outcome/failure logs, and correlation with the active operation/context. Add focused instrumentation tests for important spans, attributes, and failure diagnostics. Do not emit raw binary or full fixture payloads.
-- [ ] Keep the implementation and comments in English. Add module-purpose, API, type/member, helper, and test documentation comments required by repository rules. Update relevant module documentation and CMake registration.
+- [x] Study the current Global DFG APIs, traversal semantics, call/input/output resolution, memory facts, discriminator analysis, telemetry conventions, CMake targets, and generated-report workflow before designing the recovery layer.
+- [x] Implement the class/structure recovery analyzer in its own `.cppm` module, separate from the large integration-test fixture. Keep its input/output model explicit and strongly typed. Extend service contracts only where a concrete query or evidence requirement cannot be met by existing interfaces.
+- [x] Instrument meaningful recovery boundaries with OpenTelemetry spans, bounded attributes, structured outcome/failure logs, and correlation with the active operation/context. Add focused instrumentation tests for important spans, attributes, and failure diagnostics. Do not emit raw binary or full fixture payloads.
+- [x] Keep the implementation and comments in English. Add module-purpose, API, type/member, helper, and test documentation comments required by repository rules. Update relevant module documentation and CMake registration.
 
 ### Source-model fixture
 
-- [ ] Add a separate large integration-test `.cppm` file containing a deterministic hand-authored Low P-code program and an independently specified source-model oracle. The analyzer must see only Low P-code and Global DFG facts; source declarations/sketches are used only as the test oracle and explanatory report material.
-- [ ] Define two independent tagged hierarchies. Each hierarchy has a base type with a `type` discriminator and at least two variants. Include variant-specific fields that must be separated by discriminator evidence.
-- [ ] Define two additional standalone classes/structures that do not have a discriminator.
-- [ ] Include a shared pointed-to `XXX`-like structure used by classes in both hierarchies. Give it a field at offset `0x20`, and include nested access with the shape `p->field_0x10->field_0x20`. Require aggregation to infer that separate contexts reference the same pointed-to type when their evidence agrees.
-- [ ] Implement methods as ordinary functions whose first argument is an instance pointer. Include field reads and writes, pointer-field reads, and address-derived memory accesses.
-- [ ] Include guarded interprocedural contexts: functions Y and Z call shared function X with the same receiver shape but distinct path guards (`type == 1` for one variant and `type == 2` for another). Assert that X's evidence is attributed to both variants and that the enclosing base/entity type is concluded only during final aggregation.
-- [ ] Include transitive parameter and return flows modeled after `TransitRegisterAcrossThreeFunctions.md` and `TransitiveRaxReturnAcrossThreeFunctions.md`. Assert traversals cross each relay and preserve provenance/completeness accurately.
-- [ ] Include at least one five-argument function where the fifth argument is a pointer to a class instance, is passed via the configured ABI stack slot, and is dereferenced to produce field evidence. Assert its caller STORE, callee stack LOAD, recovered instance type, and traversal route.
-- [ ] Include an implicit recursive call cycle with a terminating condition. Assert that analysis terminates within explicit budgets, reports any conservative widening/partial result, and does not merge incompatible call contexts.
-- [ ] Include an indexed array access represented by `field_offset + i1 * s1` (a one-dimensional array is sufficient). Assert recovered base offset, index source, and element stride separately; do not infer an array from a lone unexplained displacement.
+- [x] Add a separate large integration-test `.cppm` file containing a deterministic hand-authored Low P-code program and an independently specified source-model oracle. The analyzer must see only Low P-code and Global DFG facts; source declarations/sketches are used only as the test oracle and explanatory report material.
+- [x] Define two independent tagged hierarchies. Each hierarchy has a base type with a `type` discriminator and at least two variants. Include variant-specific fields that must be separated by discriminator evidence.
+- [x] Define two additional standalone classes/structures that do not have a discriminator. The fixture also includes separate Payload and Node layouts for stack-argument and recursion coverage.
+- [x] Include a shared pointed-to `XXX`-like structure used by classes in both hierarchies. Give it a field at offset `0x20`, and include nested access with the shape `p->field_0x10->field_0x20`. Require aggregation to infer that separate contexts reference the same pointed-to type when their evidence agrees.
+- [x] Implement methods as ordinary functions whose first argument is an instance pointer. Include field reads and writes, pointer-field reads, and address-derived memory accesses.
+- [x] Include guarded interprocedural contexts: functions Y and Z call shared function X with the same receiver shape but distinct path guards (`type == 1` for one variant and `type == 2` for another). Assert that X's evidence is attributed to both variants and that the enclosing base/entity type is concluded only during final aggregation.
+- [x] Include transitive parameter and return flows modeled after `TransitRegisterAcrossThreeFunctions.md` and `TransitiveRaxReturnAcrossThreeFunctions.md`. Assert traversals cross each relay and preserve provenance/completeness accurately.
+- [x] Include at least one five-argument function where the fifth argument is a pointer to a class instance, is passed via the configured ABI stack slot, and is dereferenced to produce field evidence. Assert its caller STORE, callee stack LOAD, recovered instance type, and traversal route.
+- [x] Include an implicit recursive call cycle with a terminating condition. Assert that analysis terminates within explicit budgets, reports any conservative widening/partial result, and does not merge incompatible call contexts.
+- [x] Include an indexed array access represented by `field_offset + i1 * s1` (a one-dimensional array is sufficient). Assert recovered base offset, index source, and element stride separately; do not infer an array from a lone unexplained displacement.
 
 ### Evidence aggregation and output
 
-- [ ] Aggregate field evidence from reads and writes through pointer-derived addresses. Retain evidence kind, access width, field offset, pointer chain, function/call context, guard, confidence/completeness, and source graph/value references.
-- [ ] Use discriminator evidence to keep variant-specific fields separate inside each hierarchy. Aggregate fields shared by variants into their base type only when the oracle and evidence support that conclusion. Keep the two hierarchies distinct unless there is explicit common-type evidence; merge the shared `XXX` target only when pointer-field evidence proves a common target shape.
-- [ ] Keep untagged class recovery independent of discriminator inference and explain its evidence confidence.
-- [ ] Compare the recovered result against the source-model oracle field by field. Define exact expected offsets, widths, pointer targets, array stride, discriminator cases, and shared fields. Report missing fields, spurious fields, wrong variant attribution, incorrect merges, and unsupported inferences. Set a high-accuracy acceptance threshold before interpreting results and require all critical layout/type assertions to pass.
-- [ ] Generate two deterministic golden Markdown reports from the integration test:
+- [x] Aggregate field evidence from reads and writes through pointer-derived addresses. Retain evidence kind, access width, field offset, pointer chain, function/call context, guard, confidence/completeness, and source graph/value references.
+- [x] Use discriminator evidence to keep variant-specific fields separate inside each hierarchy. Aggregate fields shared by variants into their base type only when the oracle and evidence support that conclusion. Keep the two hierarchies distinct unless there is explicit common-type evidence; merge the shared `XXX` target only when pointer-field evidence proves a common target shape.
+- [x] Keep untagged class recovery independent of discriminator inference and explain its evidence confidence.
+- [x] Compare the recovered result against the source-model oracle field by field. Define exact expected offsets, widths, pointer targets, array stride, discriminator cases, and shared fields. Report missing fields, spurious fields, wrong variant attribution, incorrect merges, and unsupported inferences. Set a high-accuracy acceptance threshold before interpreting results and require all critical layout/type assertions to pass.
+- [x] Generate two deterministic golden Markdown reports from the integration test:
   1. The existing `global_dfg_report_generator.cppm` report, covering local CFG/DFG, operations, calls, memory, and selected traversals for the fixture functions.
   2. A new class-recovery report, showing the oracle model, recovered hierarchy diagrams, field layout tables, read/write evidence, nested pointer chains, discriminator contexts, array formula/stride, transit and recursion paths, uncertainty, and an oracle-versus-recovered comparison.
-- [ ] Keep the traversal section at the end of traversal-focused reports. Use Mermaid diagrams for call/data paths and class relationships; validate generated Markdown fences and Mermaid syntax, and visually inspect rendered output when a parser/preview tool is available.
-- [ ] Keep generated output deterministic and compare complete report text to checked-in goldens. Inspect every diff before updating baselines.
-- [ ] Run focused analyzer/integration/telemetry tests and the complete Global DFG target suite. Fix failures and improve evidence modeling until the source classes are reconstructed with high accuracy, not merely until the report looks plausible.
-- [ ] Commit Phase 3 after its tests, oracle comparison, telemetry assertions, documentation, and both golden reports pass review.
+- [x] Keep the traversal section at the end of traversal-focused reports. Use Mermaid diagrams for call/data paths and class relationships; validate generated Markdown fences and Mermaid syntax, and visually inspect rendered output when a parser/preview tool is available.
+- [x] Keep generated output deterministic and compare complete report text to checked-in goldens. Inspect every diff before updating baselines.
+- [x] Run focused analyzer/integration/telemetry tests and the complete Global DFG target suite. Fix failures and improve evidence modeling until the source classes are reconstructed with high accuracy, not merely until the report looks plausible.
+- [x] Commit Phase 3 after its tests, oracle comparison, telemetry assertions, documentation, and both golden reports pass review.
 
 ### Acceptance gate
 
@@ -106,10 +106,11 @@ The separate recovery module reconstructs the fixture's two tagged hierarchies, 
 
 ## Completion Record
 
-- Goal status: active until all three phase gates pass.
+- Goal status: complete; all three phase gates passed and all phase commits are present.
 - Phase 1 test gate: passed, 98/98 tests.
 - Phase 1 commit: `982c744f` (`fix(global-dfg): correct transit slice completeness`).
 - Phase 2 test gate: passed; all five new cases pass individually and the complete Global DFG target passes.
 - Phase 2 commit: `15e4dfaf` (`test(global-dfg): cover boundary resolution cases`).
-- Phase 3 commit: pending.
-- Final suite result and oracle accuracy: pending.
+- Phase 3 pre-commit gate: passed; the final full target run passed 104/104 cases and the class oracle matched 18/18 ranges with zero extra ranges.
+- Phase 3 commit: `feat(global-dfg): recover class layouts from graph evidence`.
+- Final suite result and oracle accuracy: 104/104 tests; 18/18 oracle ranges (100%); zero extra recovered ranges; 59 Mermaid diagrams parsed successfully.

@@ -1,0 +1,1707 @@
+// Module purpose: This integration suite uses hand-authored Low P-code and an independent source-model oracle to
+// verify interprocedural class-like layout recovery. It exercises guarded variants, nested pointers, arrays, stack
+// arguments, transitive call inputs and returns, recursion, bounded traversal, telemetry, and deterministic reports.
+module;
+
+#include <gtest/gtest.h>
+
+export module global_dfg.class_recovery_integration_tests;
+
+import std;
+import recode.core.contracts.global_dfg;
+import recode.core.contracts.global_dfg_class_recovery;
+import recode.core.flow;
+import recode.core.instruction;
+import recode.core.pcode;
+import recode.core.pcode_opcode;
+import recode.core.storage_location;
+import recode.runtime.telemetry;
+import recode.service.global_dfg;
+import recode.service.global_dfg.class_recovery;
+import global_dfg.report_generator;
+import global_dfg.test_support;
+
+namespace recode::services::global_dfg::tests {
+
+using namespace recode::core;
+using namespace recode::core::contracts;
+namespace telemetry = recode::runtime::telemetry;
+namespace report = recode::services::global_dfg::report;
+
+/// Assembles deterministic one-operation-per-instruction fixtures and resolves symbolic local branch labels.
+/// The helper emits the same core-owned decoded instruction records consumed by service graph construction.
+class ClassRecoveryFixture final {
+public:
+    /// Creates an empty function fixture at the supplied code address.
+    /// @param name Stable function name used by graph identities and report labels.
+    /// @param entry First machine instruction address in the fixture.
+    ClassRecoveryFixture(std::string name, std::uint64_t entry)
+        : name_(std::move(name)), entry_(entry), next_(entry) {}
+
+    /// Appends one ordinary Low P-code operation at the next machine instruction address.
+    /// @param low_operation Exact raw operation and storage operands supplied to the local graph builder.
+    /// @return Assigned instruction address used to trace report provenance.
+    std::uint64_t emit(PcodeOp low_operation) {
+        return append(std::move(low_operation), FlowInfo{});
+    }
+
+    /// Binds a unique local label to the next instruction address.
+    /// @param label_name Symbolic branch target referenced by branch and cbranch helpers.
+    /// @return No value; duplicate labels are fixture construction errors.
+    void label(std::string label_name) {
+        labels_.insert_or_assign(std::move(label_name), next_);
+    }
+
+    /// Appends a conditional branch with an exact fallthrough and deferred target fixup.
+    /// @param target_label Label naming the taken-edge destination block.
+    /// @param condition One-byte Low P-code condition varnode.
+    /// @return Address assigned to the conditional branch.
+    std::uint64_t cbranch(std::string target_label, StorageLocation condition) {
+        FlowInfo flow;
+        flow.kind = FlowKind::conditional_branch;
+        flow.has_fallthrough = true;
+        const auto address = append(operation(PcodeOpcode::cbranch, std::nullopt,
+                                              {storage("const", 0U), std::move(condition)}), flow);
+        fixups_.emplace_back(instructions_.size() - 1U, std::move(target_label));
+        return address;
+    }
+
+    /// Appends a direct machine call with its constant target and normal continuation.
+    /// @param target_entry Absolute entry address encoded by the raw CALL operand.
+    /// @return Address assigned to the call operation.
+    std::uint64_t call(std::uint64_t target_entry) {
+        FlowInfo flow;
+        flow.kind = FlowKind::call;
+        flow.target = Address{AddressSpaceId{"ram"}, target_entry};
+        flow.has_fallthrough = true;
+        return append(operation(PcodeOpcode::call, std::nullopt, {storage("const", target_entry)}), flow);
+    }
+
+    /// Appends a terminal Low P-code RETURN instruction.
+    /// @return Address assigned to the return operation.
+    std::uint64_t return_from_function() {
+        FlowInfo flow;
+        flow.kind = FlowKind::return_op;
+        flow.has_fallthrough = false;
+        flow.terminal = true;
+        return append(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), flow);
+    }
+
+    /// Resolves every branch label and returns the completed portable function input.
+    /// @param profile Optional established ABI stack and return-address facts attached to this function.
+    /// @return Standalone Low P-code snapshot with exact instruction membership.
+    /// @errors Throws logic_error if a branch references an absent label.
+    [[nodiscard]] GlobalDfgFunctionInput finish(
+        std::optional<GlobalDfgMachineEffectProfile> profile = std::nullopt) {
+        for (const auto& [instruction_index, label_name] : fixups_) {
+            const auto found = labels_.find(label_name);
+            if (found == labels_.end())
+                throw std::logic_error("Unresolved class-recovery fixture label: " + label_name);
+            auto& target_instruction = instructions_.at(instruction_index);
+            auto& low_operation = target_instruction.pcode.operations.front();
+            low_operation.inputs.front() = storage("const", found->second);
+            target_instruction.flow.target = Address{AddressSpaceId{"ram"}, found->second};
+        }
+        return function_input(name_, "ram", entry_, std::move(instructions_), std::move(profile));
+    }
+
+private:
+    /// Appends an instruction record and advances the monotonically increasing fixture address.
+    /// @param low_operation Raw Low P-code operation retained without source-level additions.
+    /// @param flow Provider-decoded control-flow fact paired with this instruction.
+    /// @return Address assigned before the fixture cursor advances.
+    std::uint64_t append(PcodeOp low_operation, FlowInfo flow) {
+        const auto address = next_++;
+        instructions_.push_back(one_operation_instruction(
+            name_, "ram", address, std::move(low_operation), std::move(flow)));
+        return address;
+    }
+
+    /// Stable function label used to construct instruction and function identities.
+    std::string name_;
+    /// Absolute code entry retained by the generated function key.
+    std::uint64_t entry_{};
+    /// Address assigned to the next emitted instruction.
+    std::uint64_t next_{};
+    /// Completed instruction sequence in machine execution layout order.
+    std::vector<Instruction> instructions_;
+    /// Local labels resolved only after every fixture block has been emitted.
+    std::map<std::string, std::uint64_t> labels_;
+    /// Deferred instruction/label pairs for exact local branch target construction.
+    std::vector<std::pair<std::size_t, std::string>> fixups_;
+};
+
+/// Emits a pointer-based field LOAD followed by a preserving data consumer.
+/// @param fixture Function receiving the generated address and memory operations.
+/// @param base Exact storage slice holding the object pointer or nested pointer value.
+/// @param field_offset Signed constant byte offset added to base.
+/// @param width Access width in bytes, retained by both the output varnode and memory fact.
+/// @param temporary Stable unique-space seed for address and loaded value temporaries.
+/// @param consumer Optional destination storage that keeps the loaded value live in the local DFG.
+/// @return Output storage receiving the memory content before the optional COPY.
+[[nodiscard]] StorageLocation emit_field_load(ClassRecoveryFixture& fixture, StorageLocation base,
+                                              std::int64_t field_offset, std::uint32_t width,
+                                              std::uint64_t temporary,
+                                              std::optional<StorageLocation> consumer = std::nullopt) {
+    const auto address = storage("unique", temporary, 8U);
+    const auto value = storage("unique", temporary + 8U, width);
+    fixture.emit(operation(PcodeOpcode::int_add, address,
+                           {std::move(base), storage("const", std::bit_cast<std::uint64_t>(field_offset), 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, value, {storage("const", 1U), address}, memory_space("ram")));
+    if (consumer)
+        fixture.emit(operation(PcodeOpcode::copy, *consumer, {value}));
+    return value;
+}
+
+/// Emits a pointer-based field STORE with a constant machine value.
+/// @param fixture Function receiving the generated address and memory operations.
+/// @param base Exact storage slice holding the object pointer or nested pointer value.
+/// @param field_offset Signed constant byte offset added to base.
+/// @param width Access width in bytes written by the Low P-code STORE.
+/// @param temporary Stable unique-space seed for the computed address.
+/// @param bits Constant bit pattern written to the selected field.
+/// @return No value; the memory access remains directly inspectable in the immutable graph.
+void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::int64_t field_offset,
+                      std::uint32_t width, std::uint64_t temporary, std::uint64_t bits) {
+    const auto address = storage("unique", temporary, 8U);
+    fixture.emit(operation(PcodeOpcode::int_add, address,
+                           {std::move(base), storage("const", std::bit_cast<std::uint64_t>(field_offset), 8U)}));
+    fixture.emit(operation(PcodeOpcode::store, std::nullopt,
+                           {storage("const", 1U), address, storage("const", bits, width)}, memory_space("ram")));
+}
+
+/// Emits a field_0x10 pointer load followed by a field_0x20 access on the pointed-to XXX-like object.
+/// @param fixture Function receiving the nested pointer chain.
+/// @param receiver Candidate class pointer whose field_0x10 stores the nested pointer.
+/// @param temporary Unique-space seed that keeps every generated pointer and address distinct.
+/// @param write_nested True to STORE the nested field; false to LOAD and retain its value.
+/// @param consumer Optional register/unique destination that keeps a nested LOAD live for traversal.
+/// @return Memory access content storage for the nested LOAD, or an empty unique slice after a STORE.
+[[nodiscard]] StorageLocation emit_nested_xxx_access(ClassRecoveryFixture& fixture, StorageLocation receiver,
+                                                     std::uint64_t temporary, bool write_nested,
+                                                     std::optional<StorageLocation> consumer = std::nullopt) {
+    const auto pointer = emit_field_load(fixture, std::move(receiver), 0x10, 8U, temporary);
+    if (write_nested) {
+        emit_field_store(fixture, pointer, 0x20, 4U, temporary + 0x20U, 0x55U);
+        return storage("unique", temporary + 0x28U, 4U);
+    }
+    return emit_field_load(fixture, pointer, 0x20, 4U, temporary + 0x20U, std::move(consumer));
+}
+
+/// Locates a direct call boundary by its raw absolute target value.
+/// @param graph Immutable caller graph containing the call-site index.
+/// @param entry Absolute callee entry encoded by the direct CALL.
+/// @return Matching call boundary or null if the graph has no such call.
+[[nodiscard]] const GlobalDfgCallBoundary* direct_call(const GlobalDfgLocalGraph& graph, std::uint64_t entry) {
+    const auto found = std::ranges::find(graph.call_boundaries, entry, &GlobalDfgCallBoundary::direct_target);
+    return found == graph.call_boundaries.end() ? nullptr : &*found;
+}
+
+/// Locates an access at one exact normalized field offset for fixture assertions and report traversal origins.
+/// @param graph Immutable local graph containing the memory-access records.
+/// @param offset Signed byte offset expected in the normalized object-relative address.
+/// @param write True to select STORE evidence, false to select LOAD evidence.
+/// @return First access matching direction and offset or graph.memory_accesses.end().
+[[nodiscard]] std::vector<GlobalDfgMemoryAccess>::const_iterator find_access(
+    const GlobalDfgLocalGraph& graph, std::int64_t offset, bool write = false) {
+    return std::ranges::find_if(graph.memory_accesses, [&](const auto& access) {
+        return access.is_write == write && access.normalized_offset == offset;
+    });
+}
+
+/// Builds a shared Entity method with common fields, a local type switch, two variant fields, and nested XXX access.
+/// @param entry Function entry address for the shared callee graph.
+/// @param receiver Exact first-argument storage slice representing Entity* this.
+/// @return Portable function input with type==1 and type==2 guarded field evidence.
+[[nodiscard]] GlobalDfgFunctionInput build_entity_access(std::uint64_t entry, StorageLocation receiver) {
+    const auto vehicle_condition = storage("unique", entry + 0x28U, 1U);
+    const auto ped_condition = storage("unique", entry + 0x30U, 1U);
+    ClassRecoveryFixture fixture{"entity_access_X", entry};
+    static_cast<void>(emit_field_load(fixture, receiver, 0x00, 8U, entry + 0x100U,
+                                     storage("unique", entry + 0x110U, 8U)));
+    // Compare the exact LOAD output so discriminator provenance identifies its machine memory fact directly.
+    const auto tag = emit_field_load(fixture, receiver, 0x08, 4U, entry + 0x120U);
+    fixture.emit(operation(PcodeOpcode::int_equal, vehicle_condition, {tag, storage("const", 1U, 4U)}));
+    fixture.cbranch("vehicle", vehicle_condition);
+    fixture.emit(operation(PcodeOpcode::int_equal, ped_condition, {tag, storage("const", 2U, 4U)}));
+    fixture.cbranch("ped", ped_condition);
+    fixture.return_from_function();
+    fixture.label("vehicle");
+    static_cast<void>(emit_field_load(fixture, receiver, 0x20, 8U, entry + 0x200U,
+                                     storage("unique", entry + 0x210U, 8U)));
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, false,
+                                             storage("unique", entry + 0x230U, 4U)));
+    emit_field_store(fixture, receiver, 0x20, 8U, entry + 0x240U, 0x101U);
+    fixture.return_from_function();
+    fixture.label("ped");
+    static_cast<void>(emit_field_load(fixture, receiver, 0x24, 4U, entry + 0x300U,
+                                     storage("unique", entry + 0x310U, 4U)));
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, false));
+    emit_field_store(fixture, receiver, 0x24, 4U, entry + 0x340U, 0x202U);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds guarded callers whose same-object discriminator values must remain separate at a common Entity callee.
+/// @param name Stable caller function name included in call-context evidence.
+/// @param entry Caller code entry address.
+/// @param callee_entry Shared Entity method address.
+/// @param receiver First argument storage passed unchanged to the callee.
+/// @param discriminator Constant required to reach the direct call.
+/// @return Portable caller input with a tag LOAD, exact branch guard, and one direct call.
+[[nodiscard]] GlobalDfgFunctionInput build_guarded_caller(std::string name, std::uint64_t entry,
+                                                           std::uint64_t callee_entry, StorageLocation receiver,
+                                                           std::uint64_t discriminator) {
+    const auto condition = storage("unique", entry + 0x28U, 1U);
+    ClassRecoveryFixture fixture{name, entry};
+    // Keep the caller's compared tag equal to the LOAD output so query-time context mapping has exact provenance.
+    const auto tag = emit_field_load(fixture, receiver, 0x08, 4U, entry + 0x100U);
+    fixture.emit(operation(PcodeOpcode::int_equal, condition,
+                           {tag, storage("const", discriminator, 4U)}));
+    fixture.cbranch("invoke", condition);
+    fixture.return_from_function();
+    fixture.label("invoke");
+    fixture.call(callee_entry);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a second independent discriminator hierarchy with structurally matching nested XXX accesses.
+/// @param entry Shared Actor method address.
+/// @param receiver Exact first-argument storage slice representing Actor* this.
+/// @return Portable function input guarded by type values 10 and 11.
+[[nodiscard]] GlobalDfgFunctionInput build_actor_access(std::uint64_t entry, StorageLocation receiver) {
+    const auto player_condition = storage("unique", entry + 0x28U, 1U);
+    const auto npc_condition = storage("unique", entry + 0x30U, 1U);
+    ClassRecoveryFixture fixture{"actor_access_X", entry};
+    static_cast<void>(emit_field_load(fixture, receiver, 0x00, 8U, entry + 0x100U,
+                                     storage("unique", entry + 0x110U, 8U)));
+    // Reuse the direct LOAD result as the compared discriminator value for exact local tag provenance.
+    const auto tag = emit_field_load(fixture, receiver, 0x08, 4U, entry + 0x120U);
+    fixture.emit(operation(PcodeOpcode::int_equal, player_condition, {tag, storage("const", 10U, 4U)}));
+    fixture.cbranch("player", player_condition);
+    fixture.emit(operation(PcodeOpcode::int_equal, npc_condition, {tag, storage("const", 11U, 4U)}));
+    fixture.cbranch("npc", npc_condition);
+    fixture.return_from_function();
+    fixture.label("player");
+    static_cast<void>(emit_field_load(fixture, receiver, 0x30, 8U, entry + 0x200U,
+                                     storage("unique", entry + 0x210U, 8U)));
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, false,
+                                             storage("unique", entry + 0x230U, 4U)));
+    emit_field_store(fixture, receiver, 0x30, 8U, entry + 0x250U, 0x303U);
+    fixture.return_from_function();
+    fixture.label("npc");
+    static_cast<void>(emit_field_load(fixture, receiver, 0x34, 4U, entry + 0x300U,
+                                     storage("unique", entry + 0x310U, 4U)));
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, false));
+    emit_field_store(fixture, receiver, 0x34, 4U, entry + 0x350U, 0x404U);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds an unguarded nested-object writer so child-field stores remain independent of a parent discriminator proof.
+/// @param name Stable function name identifying the parent hierarchy in graph provenance.
+/// @param entry Function code entry address.
+/// @param receiver Exact first-argument storage slice holding the parent object pointer.
+/// @return Portable Low P-code function storing four bytes at parent->field_0x10->field_0x20.
+[[nodiscard]] GlobalDfgFunctionInput build_nested_xxx_writer(std::string name, std::uint64_t entry,
+                                                             StorageLocation receiver) {
+    ClassRecoveryFixture fixture{std::move(name), entry};
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x100U, true));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds one standalone handler that guards an Actor method with a distinct discriminator constant.
+/// @param name Stable caller function name.
+/// @param entry Caller function entry address.
+/// @param callee_entry Shared Actor method address.
+/// @param receiver Actor pointer passed through the first machine argument.
+/// @param discriminator Required type value that reaches the call.
+/// @return Portable guarded caller function snapshot.
+[[nodiscard]] GlobalDfgFunctionInput build_actor_caller(std::string name, std::uint64_t entry,
+                                                        std::uint64_t callee_entry, StorageLocation receiver,
+                                                        std::uint64_t discriminator) {
+    const auto condition = storage("unique", entry + 0x28U, 1U);
+    ClassRecoveryFixture fixture{name, entry};
+    // Direct tag LOAD provenance lets the shared callee inherit only this caller's exact equality guard.
+    const auto tag = emit_field_load(fixture, receiver, 0x08, 4U, entry + 0x100U);
+    fixture.emit(operation(PcodeOpcode::int_equal, condition,
+                           {tag, storage("const", discriminator, 4U)}));
+    fixture.cbranch("invoke", condition);
+    fixture.return_from_function();
+    fixture.label("invoke");
+    fixture.call(callee_entry);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a transparent parameter relay whose only semantic action is a direct call to the next function.
+/// @param name Stable function name retained in call-chain provenance.
+/// @param entry Function entry address.
+/// @param target Entry address of the next function in the parameter transit chain.
+/// @return Portable Low P-code function with CALL followed by RETURN and no receiver rewrite.
+[[nodiscard]] GlobalDfgFunctionInput build_parameter_relay(std::string name, std::uint64_t entry,
+                                                            std::uint64_t target) {
+    ClassRecoveryFixture fixture{name, entry};
+    fixture.call(target);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a leaf method that reads an object field and returns it in the machine RAX register.
+/// @param name Stable function label for graph and source-model reporting.
+/// @param entry Leaf method code entry.
+/// @param receiver First argument storage for the owning class instance.
+/// @param field_offset Object-relative field displacement that supplies the return value.
+/// @param temporary Unique-space seed for the computed memory address and loaded scalar.
+/// @return Portable Low P-code function with a field read, RAX COPY, and RETURN.
+[[nodiscard]] GlobalDfgFunctionInput build_return_leaf(std::string name, std::uint64_t entry,
+                                                       StorageLocation receiver, std::int64_t field_offset,
+                                                       std::uint64_t temporary) {
+    ClassRecoveryFixture fixture{name, entry};
+    const auto field = emit_field_load(fixture, receiver, field_offset, 8U, temporary);
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {field}));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a return relay that relies on the callee's RAX value as its own implicit return value.
+/// @param name Stable relay function name.
+/// @param entry Relay function entry address.
+/// @param child_entry Child function address whose return reaches this function's exit.
+/// @return Portable call-through function with no artificial RAX self-copy.
+[[nodiscard]] GlobalDfgFunctionInput build_return_relay(std::string name, std::uint64_t entry,
+                                                        std::uint64_t child_entry) {
+    ClassRecoveryFixture fixture{name, entry};
+    fixture.call(child_entry);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a camera class with ordinary fields and a field_offset + index * stride array address.
+/// @param entry Camera method code entry address.
+/// @param receiver Exact first-argument storage holding Camera* this.
+/// @param index Exact machine storage consumed as the array index.
+/// @return Portable fixture whose indexed reads and writes expose stride four at offset 0x40.
+[[nodiscard]] GlobalDfgFunctionInput build_camera_array_method(std::uint64_t entry, StorageLocation receiver,
+                                                               StorageLocation index) {
+    const auto array_base = storage("unique", entry + 0x100U, 8U);
+    const auto scaled_index = storage("unique", entry + 0x108U, 8U);
+    const auto element_address = storage("unique", entry + 0x110U, 8U);
+    const auto array_element = storage("unique", entry + 0x118U, 4U);
+    ClassRecoveryFixture fixture{"camera_sample", entry};
+    static_cast<void>(emit_field_load(fixture, receiver, 0, 4U, entry + 0x20U,
+                                     storage("unique", entry + 0x28U, 4U)));
+    emit_field_store(fixture, receiver, 8, 4U, entry + 0x30U, 0xCAFEU);
+    fixture.emit(operation(PcodeOpcode::int_add, array_base,
+                           {receiver, storage("const", 0x40U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::int_mult, scaled_index,
+                           {index, storage("const", 4U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::int_add, element_address, {array_base, scaled_index}));
+    fixture.emit(operation(PcodeOpcode::load, array_element, {storage("const", 1U), element_address},
+                           memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::copy, storage("unique", entry + 0x120U, 4U), {array_element}));
+    fixture.emit(operation(PcodeOpcode::store, std::nullopt,
+                           {storage("const", 1U), element_address, storage("const", 0x1234U, 4U)},
+                           memory_space("ram")));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a Win64 caller that passes its fifth argument pointer through the outgoing stack-argument slot.
+/// @param entry Caller function code entry address.
+/// @param callee_entry Five-argument function entry.
+/// @param object_address Constant address of the payload object passed as argument five.
+/// @param profile Established Win64 stack pointer and return-address effect facts.
+/// @return Portable caller input that materializes the object pointer, stores argument five, and calls the method.
+[[nodiscard]] GlobalDfgFunctionInput build_fifth_argument_caller(std::uint64_t entry, std::uint64_t callee_entry,
+                                                                 std::uint64_t object_address,
+                                                                 GlobalDfgMachineEffectProfile profile) {
+    const auto rsp = *profile.stack_pointer;
+    const auto pointer_value = storage("unique", entry + 0x08U, 8U);
+    const auto outgoing_address = storage("unique", entry + 0x10U, 8U);
+    ClassRecoveryFixture fixture{"fifth_argument_caller", entry};
+    fixture.emit(operation(PcodeOpcode::copy, pointer_value, {storage("const", object_address, 8U)}));
+    fixture.emit(operation(PcodeOpcode::int_add, outgoing_address,
+                           {rsp, storage("const", 0x20U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::store, std::nullopt,
+                           {storage("const", 1U), outgoing_address, pointer_value},
+                           memory_space("ram")));
+    fixture.call(callee_entry);
+    fixture.return_from_function();
+    return fixture.finish(std::move(profile));
+}
+
+/// Builds a function whose fifth ABI argument is loaded from the entry stack and used as a class pointer.
+/// @param entry Callee code entry address.
+/// @param profile Established Win64 stack pointer and return-address effect facts.
+/// @return Portable five-argument function input with a stack pointer LOAD and field_0x40 dereference.
+[[nodiscard]] GlobalDfgFunctionInput build_fifth_argument_method(std::uint64_t entry,
+                                                                 GlobalDfgMachineEffectProfile profile) {
+    const auto rsp = *profile.stack_pointer;
+    const auto argument_address = storage("unique", entry + 0x100U, 8U);
+    const auto fifth_pointer = storage("unique", entry + 0x108U, 8U);
+    const auto field_address = storage("unique", entry + 0x110U, 8U);
+    const auto field_value = storage("unique", entry + 0x118U, 8U);
+    ClassRecoveryFixture fixture{"fifth_argument_method", entry};
+    fixture.emit(operation(PcodeOpcode::int_add, argument_address,
+                           {rsp, storage("const", 0x28U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, fifth_pointer,
+                           {storage("const", 1U), argument_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::int_add, field_address,
+                           {fifth_pointer, storage("const", 0x40U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::load, field_value,
+                           {storage("const", 1U), field_address}, memory_space("ram")));
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0xA0U, 8U), {field_value}));
+    fixture.return_from_function();
+    return fixture.finish(std::move(profile));
+}
+
+/// Builds the terminating node of an indirect recursive A-to-B-to-C-to-A call cycle.
+/// @param entry Function A entry address.
+/// @param next_entry Function B entry called only when the counter is nonzero.
+/// @param receiver Exact first-argument pointer storage carried through the cycle.
+/// @return Portable function with a zero-counter base case and one recursive path.
+[[nodiscard]] GlobalDfgFunctionInput build_recursive_entry(std::uint64_t entry, std::uint64_t next_entry,
+                                                           StorageLocation receiver) {
+    const auto counter = storage("unique", entry + 0x10U, 4U);
+    const auto condition = storage("unique", entry + 0x18U, 1U);
+    ClassRecoveryFixture fixture{"recursive_A", entry};
+    static_cast<void>(emit_field_load(fixture, receiver, 8, 4U, entry + 0x100U, counter));
+    fixture.emit(operation(PcodeOpcode::int_equal, condition, {counter, storage("const", 0U, 4U)}));
+    fixture.cbranch("stop", condition);
+    fixture.call(next_entry);
+    fixture.emit(operation(PcodeOpcode::copy, storage("unique", entry + 0x200U, 8U),
+                           {storage("register", 0x00U, 8U)}));
+    fixture.return_from_function();
+    fixture.label("stop");
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {storage("const", 0U, 8U)}));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a generic class oracle candidate with an exact function-local receiver storage root.
+/// @param family Opaque analysis grouping key with no source-language name.
+/// @param function Function graph containing the candidate receiver.
+/// @param receiver Exact storage slice used as the candidate object pointer.
+/// @param end_offset One-past-last byte offset scanned for this candidate.
+/// @param graph_version Optional graph revision pinned by the integration fixture.
+/// @return Portable class-recovery request row.
+[[nodiscard]] GlobalDfgClassRecoveryCandidate recovery_candidate(
+    std::string family, const GlobalDfgFunctionInput& function, StorageLocation receiver,
+    std::int64_t end_offset = 0x100, std::optional<std::uint64_t> graph_version = std::nullopt) {
+    return GlobalDfgClassRecoveryCandidate{std::move(family), function.function.key, std::move(receiver),
+                                           0, end_offset, graph_version};
+}
+
+/// Stores one source-model field expectation used only after machine analysis has completed.
+struct OracleField final {
+    /// Semantic field name included only in the report and comparison output.
+    std::string semantic_name;
+    /// Generic recovered layout identity expected from machine evidence.
+    std::string type_id;
+    /// Expected signed byte displacement from the containing object.
+    std::int64_t offset{};
+    /// Expected access width in bytes.
+    std::uint32_t width{};
+    /// True when the field is reached through a scaled array index.
+    bool array{};
+    /// Expected array element stride, when array is true.
+    std::optional<std::uint32_t> stride;
+    /// True when the field is the hierarchy discriminator.
+    bool discriminator{};
+    /// True when the field contains a nested object pointer.
+    bool pointer{};
+    /// True when the field is shared across two or more observed tag values.
+    bool shared{};
+};
+
+/// Stores an expected source-model field and its actual comparison result.
+struct OracleComparison final {
+    /// Expected field and generic recovered layout location.
+    OracleField expected;
+    /// True only when the recovered location and all expected attributes agree.
+    bool matched{};
+};
+
+/// Stores one asserted interprocedural route and its bounded Global DFG query outcome for the recovery report.
+struct ClassRecoveryPathObservation final {
+    /// Human-readable scenario name shown above the route diagram.
+    std::string title;
+    /// Completeness status and stable reason taken from the underlying resolver or traversal result.
+    std::string query_status;
+    /// Mermaid flowchart source for the route whose call edges are asserted by the integration test.
+    std::string mermaid_diagram;
+};
+
+/// Finds one generic recovered layout by its stable identity.
+/// @param result Completed class-recovery result.
+/// @param type_id Machine-generated identity requested by the oracle.
+/// @return Matching layout or null when the analyzer did not recover it.
+[[nodiscard]] const GlobalDfgRecoveredType* recovered_type(
+    const GlobalDfgClassRecoveryResult& result, std::string_view type_id) {
+    const auto found = std::ranges::find(result.types, type_id, &GlobalDfgRecoveredType::type_id);
+    return found == result.types.end() ? nullptr : &*found;
+}
+
+/// Finds an exact byte-range field inside one recovered layout.
+/// @param type Recovered layout owning the field vector.
+/// @param offset Expected signed byte displacement.
+/// @param width Expected access width in bytes.
+/// @param array True to require an indexed-array field.
+/// @param stride Expected array element byte stride when array is true.
+/// @return Exact matching field or null.
+[[nodiscard]] const GlobalDfgRecoveredField* recovered_field(
+    const GlobalDfgRecoveredType& type, std::int64_t offset, std::uint32_t width,
+    bool array = false, std::optional<std::uint32_t> stride = std::nullopt) {
+    const auto found = std::ranges::find_if(type.fields, [&](const auto& field) {
+        return field.offset == offset && field.width_bytes == width && field.indexed_array == array &&
+               field.array_element_stride_bytes == stride;
+    });
+    return found == type.fields.end() ? nullptr : &*found;
+}
+
+/// Escapes Markdown table syntax and line breaks in evidence strings.
+/// @param value Arbitrary function, guard, or type identity.
+/// @return One-line Markdown table cell.
+[[nodiscard]] std::string markdown_cell(std::string_view value) {
+    std::string result;
+    for (const auto character : value) {
+        if (character == '|')
+            result += "\\|";
+        else if (character == '\r' || character == '\n')
+            result.push_back(' ');
+        else
+            result.push_back(character);
+    }
+    return result;
+}
+
+/// Renders only query-returned call-boundary edges that belong to a named fixture path.
+/// @param slice Bounded dependency slice returned by the Global DFG service.
+/// @param edge_kind Exact interprocedural relationship retained for this route.
+/// @param functions Function names that define the route and exclude unrelated caller alternatives.
+/// @return Mermaid flowchart in semantic dependency direction, or a visible empty-route node.
+[[nodiscard]] std::string render_call_route_diagram(
+    const GlobalDfgSliceResult& slice, GlobalDfgEdgeKind edge_kind,
+    std::span<const std::string_view> functions) {
+    std::vector<GlobalDfgNodeRef> nodes;
+    std::vector<const GlobalDfgSliceEdge*> edges;
+    for (const auto& edge : slice.edges) {
+        if (edge.kind != edge_kind)
+            continue;
+        const auto dependency_function = edge.dependency.function.entity.value();
+        const auto dependent_function = edge.dependent.function.entity.value();
+        if (std::ranges::find(functions, dependency_function) == functions.end() ||
+            std::ranges::find(functions, dependent_function) == functions.end())
+            continue;
+        edges.push_back(&edge);
+        if (std::ranges::find(nodes, edge.dependency) == nodes.end())
+            nodes.push_back(edge.dependency);
+        if (std::ranges::find(nodes, edge.dependent) == nodes.end())
+            nodes.push_back(edge.dependent);
+    }
+
+    std::ostringstream output;
+    output << "flowchart LR\n";
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+        const auto& node = nodes[index];
+        output << "N" << index << "[\"" << node.function.entity.value() << " / "
+               << (node.is_operation ? "O" : "V") << node.id << "\"]\n";
+    }
+    for (const auto* edge : edges) {
+        const auto dependency = static_cast<std::size_t>(std::ranges::find(nodes, edge->dependency) - nodes.begin());
+        const auto dependent = static_cast<std::size_t>(std::ranges::find(nodes, edge->dependent) - nodes.begin());
+        const auto label = edge_kind == GlobalDfgEdgeKind::call_argument_binding ? "argument binding" : "call return";
+        output << "N" << dependency << " -->|" << label << "| N" << dependent << "\n";
+    }
+    if (edges.empty())
+        output << "Empty[\"No matching call-boundary edge returned\"]\n";
+    return output.str();
+}
+
+/// Summarizes one slice's bounded search outcome without implying that partial evidence is complete.
+/// @param slice Actual backward or forward traversal result returned by the service.
+/// @return Stable completeness, reason, state, and selected-route edge counts for a report caption.
+[[nodiscard]] std::string slice_status(const GlobalDfgSliceResult& slice) {
+    return std::string{slice.incomplete ? "partial: " : "complete"} +
+           (slice.incomplete ? slice.incomplete_reason : std::string{""}) + "; states " +
+           std::to_string(slice.visited_states) + "; edges " + std::to_string(slice.edges.size());
+}
+
+/// Formats one signed field displacement in stable hexadecimal notation.
+/// @param offset Signed object-relative byte offset.
+/// @return Hexadecimal offset with a leading minus sign when needed.
+[[nodiscard]] std::string offset_text(std::int64_t offset) {
+    const auto magnitude = offset < 0 ? static_cast<std::uint64_t>(-(offset + 1)) + 1U
+                                      : static_cast<std::uint64_t>(offset);
+    std::ostringstream output;
+    output << (offset < 0 ? "-0x" : "0x") << std::hex << magnitude;
+    return output.str();
+}
+
+/// Gives the fixture's scaled-index register a readable name while retaining its exact byte range.
+/// @param storage Storage slice supplying an indexed field address.
+/// @return Human-readable register alias plus machine identity, or the exact generic storage identity.
+[[nodiscard]] std::string index_storage_text(const StorageLocation& storage) {
+    if (storage.space.name() == "register" && storage.offset == 0x10U && storage.size == 4U)
+        return "RDX_index (register:0x10:4)";
+    return storage.space.name() + ":0x" + std::format("{:x}", storage.offset) + ":" +
+           std::to_string(storage.size);
+}
+
+/// Formats observed discriminator constants without source-language names.
+/// @param values Exact machine constants retained with one field observation.
+/// @return Stable decimal list or none.
+[[nodiscard]] std::string discriminator_text(std::span<const std::uint64_t> values) {
+    if (values.empty())
+        return "none";
+    std::string text;
+    for (const auto value : values) {
+        if (!text.empty())
+            text += ", ";
+        text += std::to_string(value);
+    }
+    return text;
+}
+
+/// Renders actual recovery output beside independent source-model expectations.
+/// @param result Machine-derived class recovery output.
+/// @param oracle_source Commented fixture declarations; never passed to the analyzer.
+/// @param comparisons Expected source fields and exact machine comparison outcomes.
+/// @param extra_evidence_count Number of recovered ranges not present in the source oracle.
+/// @param context_observations Interprocedural guard and caller-path results returned by the service.
+/// @param call_input_observations ABI entry-location resolutions, including the fifth stack argument.
+/// @param path_observations Query-backed parameter, return, stack, and recursion routes shown at the report end.
+/// @return Deterministic Markdown containing hierarchy, field, provenance, and uncertainty views.
+[[nodiscard]] std::string render_class_recovery_report(
+    const GlobalDfgClassRecoveryResult& result, std::string_view oracle_source,
+    std::span<const OracleComparison> comparisons, std::size_t extra_evidence_count,
+    std::span<const report::GlobalDfgContextReportObservation> context_observations,
+    std::span<const report::GlobalDfgCallInputReportObservation> call_input_observations,
+    std::span<const ClassRecoveryPathObservation> path_observations) {
+    const std::string fence(3U, static_cast<char>(96));
+    std::ostringstream output;
+    output << "# Interprocedural Class-Recovery Report\n\n"
+           << "The analyzer sees only Low P-code and Global DFG records. Generic recovered identities are generated "
+              "from machine evidence; discriminator variants do not by themselves prove source-language inheritance.\n\n"
+           << "## Analysis summary\n\n| Measure | Result |\n|---|---:|\n"
+           << "| Recovered type-like layouts | " << result.types.size() << " |\n"
+           << "| Retained memory-access evidence | " << result.evidence.size() << " |\n"
+           << "| Visited graph/query states | " << result.visited_states << " |\n"
+           << "| Coherent target snapshot | " << result.target_snapshot_version << " |\n"
+           << "| Completeness | " << (result.incomplete ? "partial" : "complete") << " |\n"
+           << "| Oracle fields matched | "
+           << std::ranges::count_if(comparisons, [](const auto& row) { return row.matched; }) << " / "
+           << comparisons.size() << " |\n"
+           << "| Extra recovered ranges | " << extra_evidence_count << " |\n\n";
+    if (result.incomplete_reasons.empty())
+        output << "No recovery budget or modeling limit was reported.\n\n";
+    else {
+        output << "Incomplete reasons: ";
+        for (std::size_t index = 0; index < result.incomplete_reasons.size(); ++index) {
+            if (index != 0U)
+                output << ", ";
+            output << "\"" << markdown_cell(result.incomplete_reasons[index]) << "\"";
+        }
+        output << ".\n\n";
+    }
+    output << "## Independent source-model oracle\n\n"
+           << "The declarations below explain the fixture only; they are never parsed by the analyzer.\n\n"
+           << fence << "cpp\n" << oracle_source << "\n" << fence << "\n\n"
+           << "## Recovered layout relationships\n\n" << fence << "mermaid\nflowchart LR\n";
+    for (std::size_t index = 0; index < result.types.size(); ++index) {
+        const auto& type = result.types[index];
+        output << "T" << index << "[\"" << markdown_cell(type.type_id);
+        if (type.discriminator_value)
+            output << " | tag == " << *type.discriminator_value;
+        if (type.nested_pointer_target)
+            output << " | nested target";
+        output << "\"]\n";
+    }
+    for (std::size_t index = 0; index < result.types.size(); ++index) {
+        const auto& type = result.types[index];
+        if (type.parent_type_id) {
+            const auto parent = std::ranges::find(result.types, *type.parent_type_id,
+                                                   &GlobalDfgRecoveredType::type_id);
+            if (parent != result.types.end())
+                output << "T" << std::distance(result.types.begin(), parent) << " -->|tag variant| T" << index
+                       << "\n";
+        }
+        for (const auto& field : type.fields) {
+            if (!field.pointer_target_type_id)
+                continue;
+            const auto target = std::ranges::find(result.types, *field.pointer_target_type_id,
+                                                  &GlobalDfgRecoveredType::type_id);
+            if (target != result.types.end())
+                output << "T" << index << " -->|field " << offset_text(field.offset) << "| T"
+                       << std::distance(result.types.begin(), target) << "\n";
+        }
+    }
+    output << fence << "\n\n## Recovered field layouts\n\n";
+    for (const auto& type : result.types) {
+        output << "### " << markdown_cell(type.type_id) << "\n\n"
+               << "- Parent layout: " << (type.parent_type_id ? markdown_cell(*type.parent_type_id) : "none")
+               << "\n- Discriminator offset: "
+               << (type.discriminator_offset ? offset_text(*type.discriminator_offset) : "none")
+               << "\n- Discriminator value: "
+               << (type.discriminator_value ? std::to_string(*type.discriminator_value) : "none")
+               << "\n- Candidate families: ";
+        for (std::size_t index = 0; index < type.contributing_families.size(); ++index) {
+            if (index != 0U)
+                output << ", ";
+            output << markdown_cell(type.contributing_families[index]);
+        }
+        output << "\n\n| Offset | Width | Reads | Writes | Role | Array stride | Tags |\n"
+                  "|---:|---:|---:|---:|---|---:|---|\n";
+        if (type.fields.empty())
+            output << "| — | — | — | — | no fields | — | — |\n";
+        for (const auto& field : type.fields) {
+            std::string role = field.discriminator ? "discriminator" : "field";
+            if (field.pointer)
+                role += "; pointer";
+            if (field.shared_across_variants)
+                role += "; shared across observed tags";
+            if (field.indexed_array)
+                role += "; indexed element";
+            output << "| " << offset_text(field.offset) << " | " << field.width_bytes << " | " << field.read_count
+                   << " | " << field.write_count << " | " << role << " | "
+                   << (field.array_element_stride_bytes ? std::to_string(*field.array_element_stride_bytes) : "—")
+                   << " | " << discriminator_text(field.discriminator_values) << " |\n";
+            if (field.pointer_target_type_id)
+                output << "\nPointer target for " << offset_text(field.offset) << ": "
+                       << markdown_cell(*field.pointer_target_type_id) << ".\n";
+        }
+        output << "\n";
+    }
+    output << "## Memory-access evidence\n\n"
+           << "Each row is one machine LOAD or STORE. Pointer-chain offsets show the nested dereferences from a "
+              "candidate root; caller and local guards remain explicit machine evidence.\n\n"
+           << "| Family | Function / operation | Graph revision | Access | Object path | Offset | Width | Local guard | Tags | Index × stride | Context |\n"
+              "|---|---|---:|---|---|---:|---:|---|---|---|---|\n";
+    for (const auto& evidence : result.evidence) {
+        std::string path = "root";
+        for (const auto offset : evidence.pointer_chain)
+            path += " → " + offset_text(offset);
+        const auto array = evidence.indexed_array_access && evidence.array_index_storage
+                               ? index_storage_text(*evidence.array_index_storage) + " × " +
+                                     (evidence.array_element_stride_bytes
+                                                  ? std::to_string(*evidence.array_element_stride_bytes)
+                                                  : "unknown")
+                               : evidence.indexed_array_access ? "unknown index" : "—";
+        output << "| " << markdown_cell(evidence.family_id) << " | "
+               << markdown_cell(evidence.function.entity.value() + " / O" + std::to_string(evidence.operation))
+               << " | " << evidence.graph_version << " | " << (evidence.is_write ? "STORE" : "LOAD") << " | "
+               << path << " | "
+               << offset_text(evidence.field_offset) << " | " << evidence.access_width_bytes << " | "
+               << markdown_cell(evidence.local_guard) << " | "
+               << discriminator_text(evidence.discriminator_values) << " | " << markdown_cell(array) << " | "
+               << (evidence.context_incomplete ? "partial" : "complete") << " |\n";
+    }
+    if (result.evidence.empty())
+        output << "| — | — | — | — | — | — | — | — | — | no evidence |\n";
+    output << "\n## Indexed field-address equations\n\n"
+           << "The base displacement and scaled runtime index are kept as separate machine facts and rendered as an "
+              "explicit address equation.\n\n"
+           << "| Family | Function | Access | Element width | Address equation |\n"
+              "|---|---|---|---:|---|\n";
+    bool has_indexed_evidence = false;
+    for (const auto& evidence : result.evidence) {
+        if (!evidence.indexed_array_access)
+            continue;
+        has_indexed_evidence = true;
+        const auto index = evidence.array_index_storage ? index_storage_text(*evidence.array_index_storage)
+                                                        : std::string{"unknown index"};
+        const auto stride = evidence.array_element_stride_bytes
+                                ? std::to_string(*evidence.array_element_stride_bytes)
+                                : std::string{"unknown stride"};
+        output << "| " << markdown_cell(evidence.family_id) << " | "
+               << markdown_cell(evidence.function.entity.value()) << " | "
+               << (evidence.is_write ? "STORE" : "LOAD") << " | " << evidence.access_width_bytes << " | `"
+               << offset_text(evidence.field_offset) << " + " << markdown_cell(index) << " * " << stride
+               << "` |\n";
+    }
+    if (!has_indexed_evidence)
+        output << "| — | — | — | — | no indexed access proven |\n";
+    output << "\n## Oracle comparison\n\n"
+           << "Rows compare generic layout ID, offset, access width, array stride, and field role. Semantic labels are "
+              "introduced only after the machine analysis.\n\n"
+           << "| Oracle field | Recovered layout | Offset | Width | Expected role | Result |\n"
+              "|---|---|---:|---:|---|---|\n";
+    for (const auto& comparison : comparisons) {
+        const auto& expected = comparison.expected;
+        std::string role = expected.discriminator ? "discriminator" : "field";
+        if (expected.pointer)
+            role += "; pointer";
+        if (expected.shared)
+            role += "; shared";
+        if (expected.array)
+            role += "; array stride " + std::to_string(expected.stride.value_or(0U));
+        output << "| " << markdown_cell(expected.semantic_name) << " | " << markdown_cell(expected.type_id) << " | "
+               << offset_text(expected.offset) << " | " << expected.width << " | " << role << " | "
+               << (comparison.matched ? "MATCH" : "MISSING OR MISMATCH") << " |\n";
+    }
+    output << "\nExtra recovered ranges outside the oracle: **" << extra_evidence_count << "**.\n\n"
+           << "## Interprocedural discriminator contexts\n\n"
+           << "Caller guards remain separate from each callee-local field guard. The rows below are returned context "
+              "records; a shared base layout is concluded only after the final aggregation step.\n\n"
+           << "| Query | Call-site chain | Caller guard | Callee-local guard | Compatibility | Object binding | Context |\n"
+              "|---|---|---|---|---|---|---|\n";
+    for (const auto& observation : context_observations) {
+        const auto& context_result = observation.result;
+        if (context_result.contexts.empty()) {
+            output << "| " << markdown_cell(observation.label) << " | no caller context discovered | — | — | — | — | "
+                   << (context_result.incomplete ? "incomplete" : "empty result") << " |\n";
+            continue;
+        }
+        for (const auto& context : context_result.contexts) {
+            std::string call_chain;
+            for (const auto& call_site : context.call_chain) {
+                if (!call_chain.empty())
+                    call_chain += "<br/>";
+                call_chain += markdown_cell(call_site);
+            }
+            // Preserve the query's three-valued compatibility result; an unknown match is not a compatible proof.
+            const auto compatibility = context.compatibility == GlobalDfgContextCompatibility::compatible
+                                           ? "compatible"
+                                       : context.compatibility == GlobalDfgContextCompatibility::incompatible
+                                           ? "incompatible"
+                                           : "unknown";
+            const auto context_status = context.unresolved_context
+                                            ? "unresolved alternatives remain"
+                                            : context_result.incomplete ? "partial query" : "resolved context";
+            output << "| " << markdown_cell(observation.label) << " | "
+                   << (call_chain.empty() ? "entry context" : call_chain) << " | "
+                   << markdown_cell(context.caller_guard) << " | "
+                   << markdown_cell(context.local_guard.expression) << " ("
+                   << (context.local_guard.complete ? "complete" : "incomplete") << ") | " << compatibility
+                   << " | " << (context.object_binding_proven ? "proven" : "unproven") << " | "
+                   << context_status << " |\n";
+        }
+    }
+    if (context_observations.empty())
+        output << "| — | no contextual query supplied | — | — | — | — | — |\n";
+
+    output << "\n## Caller-provided stack inputs\n\n"
+           << "Demanded callee-entry slots are resolved at each caller's pre-call state. Provenance names the actual "
+              "graph operations retained by the query, including the stack STORE when one supplies the argument.\n\n"
+           << "| Call site | Callee | Entry slot | Callee LOAD | Resolved source and guard | Source provenance | Result |\n"
+              "|---|---|---|---|---|---|---|\n";
+    for (const auto& observation : call_input_observations) {
+        std::string location = observation.requested_location.storage.space.name() + ":0x" +
+                               std::format("{:x}", observation.requested_location.storage.offset) + ":" +
+                               std::to_string(observation.requested_location.storage.size);
+        if (observation.requested_location.memory_contents)
+            location += " contents";
+        std::string values;
+        std::string provenance;
+        for (const auto& alternative : observation.result.alternatives) {
+            if (!values.empty())
+                values += "<br/>";
+            if (alternative.value.constant_value)
+                values += "const:0x" + std::format("{:x}", *alternative.value.constant_value);
+            else if (alternative.value.function && alternative.value.value_id)
+                values += alternative.value.function->entity.value() + " V" +
+                          std::to_string(*alternative.value.value_id);
+            else if (alternative.value.storage)
+                values += alternative.value.storage->space.name() + ":0x" +
+                          std::format("{:x}", alternative.value.storage->offset) + ":" +
+                          std::to_string(alternative.value.storage->size);
+            else
+                values += alternative.value.detail.empty() ? "unknown value" : markdown_cell(alternative.value.detail);
+            if (alternative.guard != "true")
+                values += " when " + markdown_cell(alternative.guard);
+            for (const auto& source : alternative.provenance) {
+                if (!provenance.empty())
+                    provenance += "<br/>";
+                provenance += markdown_cell(source.function.entity.value()) + "/" +
+                              (source.is_operation ? "O" : "V") + std::to_string(source.id);
+            }
+        }
+        const auto callee_load = observation.callee_load
+                                    ? markdown_cell(observation.callee_load->function.entity.value()) + " O" +
+                                          std::to_string(observation.callee_load->id)
+                                    : "not supplied";
+        const auto status = observation.result.has_unresolved_remainder
+                                ? "partial: " + markdown_cell(observation.result.incomplete_reason)
+                                : "complete";
+        output << "| " << markdown_cell(observation.call_site) << " | "
+               << markdown_cell(observation.callee_function) << " | `" << markdown_cell(location) << "` | "
+               << callee_load << " | " << (values.empty() ? "no resolved value" : values) << " | "
+               << (provenance.empty() ? "none" : provenance) << " | " << status << " |\n";
+    }
+    if (call_input_observations.empty())
+        output << "| — | — | — | — | no stack input query | — | — |\n";
+
+    output << "\n## Verified interprocedural traversal paths\n\n"
+           << "Each route below is asserted against bounded Global DFG query results. The companion report shows the "
+              "complete returned edge graph, guards, and any unresolved frontier for each selected traversal.\n\n";
+    for (const auto& path : path_observations) {
+        output << "### " << markdown_cell(path.title) << "\n\n"
+               << "Query status: **" << markdown_cell(path.query_status) << "**.\n\n"
+               << fence << "mermaid\n" << path.mermaid_diagram << "\n" << fence << "\n\n";
+    }
+    if (path_observations.empty())
+        output << "No interprocedural traversal path was supplied.\n\n";
+    auto report = output.str();
+    if (report.ends_with("\n\n"))
+        report.pop_back();
+    return report;
+}
+
+/// Writes generated report bytes and compares them with a checked-in golden.
+/// @param name Stable report filename stem.
+/// @param contents Complete deterministic Markdown to write and compare.
+/// @param update_golden True only for a reviewed golden-refresh invocation.
+/// @return No value; GoogleTest records filesystem or complete-text comparison failures.
+void verify_class_recovery_report(std::string_view name, std::string_view contents, bool update_golden = false) {
+    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} /
+                                (std::string{name} + ".md");
+    const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} /
+                             (std::string{name} + ".md");
+    std::error_code error;
+    std::filesystem::create_directories(generated_path.parent_path(), error);
+    ASSERT_FALSE(error) << error.message();
+    {
+        std::ofstream generated(generated_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(generated) << "Unable to create generated report: " << generated_path.string();
+        generated.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        generated.flush();
+        ASSERT_TRUE(generated) << "Unable to write complete generated report.";
+    }
+    if (update_golden) {
+        std::filesystem::create_directories(golden_path.parent_path(), error);
+        ASSERT_FALSE(error) << error.message();
+        std::ofstream golden(golden_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(golden) << "Unable to create golden report: " << golden_path.string();
+        golden.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        golden.flush();
+        ASSERT_TRUE(golden) << "Unable to write complete golden report.";
+        SUCCEED() << "Updated explicit class-recovery golden: " << golden_path.string();
+        return;
+    }
+    std::ifstream golden(golden_path, std::ios::binary);
+    if (!golden) {
+        ADD_FAILURE() << "Missing class-recovery golden; generated report is at " << generated_path.string();
+        return;
+    }
+    const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
+    ASSERT_EQ(contents, expected) << "Generated class-recovery report differs from its checked-in golden. "
+                                  << "Generated: " << generated_path.string();
+}
+
+/// Builds an untagged configuration structure method with observed fields at offsets zero and eight.
+/// @param entry Function entry address.
+/// @param receiver First-argument pointer storage for Configuration* this.
+/// @return Portable Low P-code input containing a read/write pair on each field.
+[[nodiscard]] GlobalDfgFunctionInput build_configuration_method(std::uint64_t entry, StorageLocation receiver) {
+    ClassRecoveryFixture fixture{"configuration_read_write", entry};
+    static_cast<void>(emit_field_load(fixture, receiver, 0, 4U, entry + 0x10U,
+                                     storage("unique", entry + 0x18U, 4U)));
+    emit_field_store(fixture, receiver, 0, 4U, entry + 0x20U, 0x11U);
+    static_cast<void>(emit_field_load(fixture, receiver, 8, 8U, entry + 0x30U,
+                                     storage("unique", entry + 0x38U, 8U)));
+    emit_field_store(fixture, receiver, 8, 8U, entry + 0x40U, 0x22U);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds the final relay edge in the recursive call cycle.
+/// @param entry Current function entry address.
+/// @param target Entry address of the next function in A-to-B-to-C-to-A.
+/// @return Portable function containing only a recursive CALL and RETURN.
+[[nodiscard]] GlobalDfgFunctionInput build_recursive_relay(std::string name, std::uint64_t entry,
+                                                            std::uint64_t target) {
+    ClassRecoveryFixture fixture{std::move(name), entry};
+    fixture.call(target);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds a public top-level call into the recursive fixture so query-time call contexts have an external root.
+/// @param entry Driver code entry address.
+/// @param recursive_entry Function A entry address.
+/// @return Portable driver function with one call and a return.
+[[nodiscard]] GlobalDfgFunctionInput build_recursion_driver(std::uint64_t entry,
+                                                            std::uint64_t recursive_entry) {
+    ClassRecoveryFixture fixture{"recursion_driver", entry};
+    fixture.call(recursive_entry);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Returns a concise explanatory source sketch for one graph section in the ordinary Global DFG report.
+/// @param name Stable fixture function name.
+/// @return Commented C-like explanation that does not participate in graph or recovery construction.
+[[nodiscard]] std::string source_sketch(std::string_view name) {
+    if (name == "entity_access_X")
+        return "void entity_access_X(Entity *p) { read p->id; switch (p->type) { case 1: read p->vehicle_value; read p->field_0x10->field_0x20; break; case 2: read p->ped_value; write p->field_0x10->field_0x20; break; } }";
+    if (name == "actor_access_X")
+        return "void actor_access_X(Actor *p) { read p->id; switch (p->type) { case 10: read p->player_value; read p->field_0x10->field_0x20; break; case 11: read p->npc_value; write p->field_0x10->field_0x20; break; } }";
+    if (name == "entity_nested_writer" || name == "actor_nested_writer")
+        return "void nested_writer(Parent *p) { write p->field_0x10->field_0x20; }";
+    if (name == "camera_sample")
+        return "void camera_sample(Camera *p, uint32_t i) { read p->zoom; write p->mode; read p->samples[i]; write p->samples[i]; }";
+    if (name == "fifth_argument_method")
+        return "void fifth_argument_method(uint64_t a, uint64_t b, uint64_t c, uint64_t d, Payload *p) { read p->field_0x40; }";
+    if (name == "recursive_A")
+        return "uint64_t recursive_A(Node *p) { if (p->remaining == 0) return 0; return recursive_B(p); }";
+    if (name.starts_with("entity_return_"))
+        return "uint64_t entity_return_method(Entity *p) { return p->id; }";
+    if (name.starts_with("entity_parameter_"))
+        return "void entity_parameter_relay(Entity *p) { entity_access_X(p); }";
+    if (name.starts_with("handle_vehicle") || name.starts_with("handle_ped"))
+        return "void guarded_entity_caller(Entity *p) { if (p->type == expected_type) entity_access_X(p); }";
+    if (name.starts_with("actor_player") || name.starts_with("actor_npc"))
+        return "void guarded_actor_caller(Actor *p) { if (p->type == expected_type) actor_access_X(p); }";
+    if (name == "configuration_read_write")
+        return "void configuration_read_write(Configuration *p) { read p->enabled; write p->mask; }";
+    if (name == "fifth_argument_caller")
+        return "void fifth_argument_caller(void) { Payload payload; fifth_argument_method(0, 0, 0, 0, &payload); }";
+    if (name.starts_with("recursive_"))
+        return "uint64_t recursive_relay(Node *p) { return recursive_child(p); }";
+    return "void fixture_function(void) { /* The graph section below shows this function's raw Low P-code. */ }";
+}
+
+/// Reconstructs two discriminator hierarchies, untagged classes, nested targets, arrays, stack parameters, and returns.
+/// The source declarations are used only as a post-analysis oracle; every recovered field originates in Low P-code.
+TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
+    constexpr std::uint64_t entity_x_entry = 0x10000U;
+    constexpr std::uint64_t vehicle_entry = 0x11000U;
+    constexpr std::uint64_t ped_entry = 0x12000U;
+    constexpr std::uint64_t parameter_b_entry = 0x13000U;
+    constexpr std::uint64_t parameter_a_entry = 0x13100U;
+    constexpr std::uint64_t entity_nested_entry = 0x15000U;
+    constexpr std::uint64_t return_c_entry = 0x14000U;
+    constexpr std::uint64_t return_b_entry = 0x14100U;
+    constexpr std::uint64_t return_a_entry = 0x14200U;
+    constexpr std::uint64_t actor_x_entry = 0x20000U;
+    constexpr std::uint64_t player_entry = 0x21000U;
+    constexpr std::uint64_t npc_entry = 0x22000U;
+    constexpr std::uint64_t actor_nested_entry = 0x25000U;
+    constexpr std::uint64_t camera_entry = 0x30000U;
+    constexpr std::uint64_t configuration_entry = 0x31000U;
+    constexpr std::uint64_t fifth_method_entry = 0x40000U;
+    constexpr std::uint64_t fifth_caller_entry = 0x40100U;
+    constexpr std::uint64_t recursive_a_entry = 0x50000U;
+    constexpr std::uint64_t recursive_b_entry = 0x50100U;
+    constexpr std::uint64_t recursive_c_entry = 0x50200U;
+    constexpr std::uint64_t recursion_driver_entry = 0x50300U;
+    constexpr std::uint64_t fifth_object_address = 0x710000U;
+
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto array_index = storage("register", 0x10U, 4U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto rsp = storage("register", 0x20U, 8U);
+    GlobalDfgMachineEffectProfile win64_profile;
+    win64_profile.id = "fixture-win64-stack-argument";
+    win64_profile.return_address_size = 8U;
+    win64_profile.stack_pointer = rsp;
+    win64_profile.convention_is_established = true;
+
+    // Install the shared targets and leaf producers before their callers so direct call edges are available
+    // immediately; the recursive component is completed after all three local graphs have been published.
+    std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.push_back(build_entity_access(entity_x_entry, receiver));
+    inputs.push_back(build_nested_xxx_writer("entity_nested_writer", entity_nested_entry, receiver));
+    inputs.push_back(build_actor_access(actor_x_entry, receiver));
+    inputs.push_back(build_nested_xxx_writer("actor_nested_writer", actor_nested_entry, receiver));
+    inputs.push_back(build_return_leaf("entity_return_C", return_c_entry, receiver, 0, return_c_entry + 0x100U));
+    inputs.push_back(build_camera_array_method(camera_entry, receiver, array_index));
+    inputs.push_back(build_configuration_method(configuration_entry, receiver));
+    inputs.push_back(build_fifth_argument_method(fifth_method_entry, win64_profile));
+    inputs.push_back(build_recursive_entry(recursive_a_entry, recursive_b_entry, receiver));
+    inputs.push_back(build_recursive_relay("recursive_B", recursive_b_entry, recursive_c_entry));
+    inputs.push_back(build_recursive_relay("recursive_C", recursive_c_entry, recursive_a_entry));
+    inputs.push_back(build_recursion_driver(recursion_driver_entry, recursive_a_entry));
+
+    // The shared guarded callers provide distinct tag contexts for each base layout.
+    inputs.push_back(build_guarded_caller("handle_vehicle", vehicle_entry, entity_x_entry, receiver, 1U));
+    inputs.push_back(build_guarded_caller("handle_ped", ped_entry, entity_x_entry, receiver, 2U));
+    inputs.push_back(build_actor_caller("actor_player_guard", player_entry, actor_x_entry, receiver, 10U));
+    inputs.push_back(build_actor_caller("actor_npc_guard", npc_entry, actor_x_entry, receiver, 11U));
+
+    // These two call relays prove the receiver argument can cross an otherwise transparent A-to-B-to-X path.
+    inputs.push_back(build_parameter_relay("entity_parameter_B", parameter_b_entry, entity_x_entry));
+    inputs.push_back(build_parameter_relay("entity_parameter_A", parameter_a_entry, parameter_b_entry));
+
+    // The RAX chain intentionally contains no copy in return_B, so the query must obtain its value from C's exit.
+    inputs.push_back(build_return_relay("entity_return_B", return_b_entry, return_c_entry));
+    ClassRecoveryFixture return_a{"entity_return_A", return_a_entry};
+    return_a.call(return_b_entry);
+    return_a.emit(operation(PcodeOpcode::copy, storage("unique", return_a_entry + 0x20U, 8U), {rax}));
+    return_a.return_from_function();
+    inputs.push_back(return_a.finish());
+
+    // The caller STORE and callee LOAD use the Microsoft x64 fifth stack-argument slot.
+    inputs.push_back(build_fifth_argument_caller(fifth_caller_entry, fifth_method_entry,
+                                                 fifth_object_address, win64_profile));
+
+    telemetry::SpanCaptureScope span_capture;
+    GlobalDataFlowService service;
+    std::map<std::string, GlobalDfgFunctionInput> inputs_by_name;
+    std::map<std::string, std::shared_ptr<const GlobalDfgLocalGraph>> graphs_by_name;
+    for (const auto& input : inputs) {
+        const auto built = service.build_function(input);
+        ASSERT_TRUE(built) << (built ? "" : built.error().message);
+        inputs_by_name.emplace(input.function.name, input);
+        graphs_by_name.emplace(input.function.name, *built);
+    }
+    const auto graph_named = [&](std::string_view name) -> const GlobalDfgLocalGraph& {
+        return *graphs_by_name.at(std::string{name});
+    };
+
+    const auto entity_graph = graphs_by_name.at("entity_access_X");
+    const auto actor_graph = graphs_by_name.at("actor_access_X");
+    const auto entity_vehicle_access = find_access(*entity_graph, 0x20, false);
+    const auto entity_ped_access = find_access(*entity_graph, 0x24, false);
+    const auto actor_player_access = find_access(*actor_graph, 0x30, false);
+    const auto actor_npc_access = find_access(*actor_graph, 0x34, false);
+    ASSERT_NE(entity_vehicle_access, entity_graph->memory_accesses.end());
+    ASSERT_NE(entity_ped_access, entity_graph->memory_accesses.end());
+    ASSERT_NE(actor_player_access, actor_graph->memory_accesses.end());
+    ASSERT_NE(actor_npc_access, actor_graph->memory_accesses.end());
+    const auto entity_vehicle_contexts = service.find_contexts_of_access(
+        entity_graph->function, entity_vehicle_access->id);
+    const auto entity_ped_contexts = service.find_contexts_of_access(entity_graph->function, entity_ped_access->id);
+    const auto actor_player_contexts = service.find_contexts_of_access(actor_graph->function, actor_player_access->id);
+    const auto actor_npc_contexts = service.find_contexts_of_access(actor_graph->function, actor_npc_access->id);
+    ASSERT_TRUE(entity_vehicle_contexts);
+    ASSERT_TRUE(entity_ped_contexts);
+    ASSERT_TRUE(actor_player_contexts);
+    ASSERT_TRUE(actor_npc_contexts);
+    EXPECT_TRUE(std::ranges::any_of(entity_vehicle_contexts->contexts, [](const auto& context) {
+        return context.caller_guard.find("const:1:4") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(entity_ped_contexts->contexts, [](const auto& context) {
+        return context.caller_guard.find("const:2:4") != std::string::npos;
+    }));
+
+    GlobalDfgQueryPolicy query_policy;
+    query_policy.maximum_call_depth = 12U;
+    query_policy.maximum_visited_states = 4096U;
+    GlobalDfgClassRecoveryPolicy recovery_policy;
+    recovery_policy.query = query_policy;
+    recovery_policy.maximum_evidence = 4096U;
+    // Establish that the hierarchy split is grounded in two independent local guard observations.
+    const auto entity_discriminator = service.analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{entity_graph->function, receiver, 0, 0x80, entity_graph->graph_version},
+        query_policy);
+    std::set<std::uint64_t> entity_discriminator_values;
+    for (const auto& observation : entity_discriminator.evidence)
+        if (observation.same_object_proven && observation.discriminator_value)
+            entity_discriminator_values.insert(*observation.discriminator_value);
+    EXPECT_EQ(entity_discriminator_values, (std::set<std::uint64_t>{1U, 2U}))
+        << "The Entity method's local tag guards must expose both variant values before layout aggregation.";
+    const auto entity_id_access = find_access(*entity_graph, 0, false);
+    ASSERT_NE(entity_id_access, entity_graph->memory_accesses.end());
+    std::set<std::uint64_t> entity_id_caller_tags;
+    for (const auto& observation : entity_discriminator.evidence)
+        if (observation.field_access == entity_id_access->id && observation.contextual &&
+            observation.same_object_proven && observation.discriminator_value)
+            entity_id_caller_tags.insert(*observation.discriminator_value);
+    EXPECT_EQ(entity_id_caller_tags, (std::set<std::uint64_t>{1U, 2U}))
+        << "Both guarded caller paths must classify the same unguarded Entity.id read as common base evidence.";
+    std::vector<GlobalDfgClassRecoveryCandidate> candidates{
+        recovery_candidate("family-entity", inputs_by_name.at("entity_access_X"), receiver, 0x80,
+                           entity_graph->graph_version),
+        recovery_candidate("family-entity", inputs_by_name.at("entity_nested_writer"), receiver, 0x80,
+                           graphs_by_name.at("entity_nested_writer")->graph_version),
+        recovery_candidate("family-actor", inputs_by_name.at("actor_access_X"), receiver, 0x80,
+                           actor_graph->graph_version),
+        recovery_candidate("family-actor", inputs_by_name.at("actor_nested_writer"), receiver, 0x80,
+                           graphs_by_name.at("actor_nested_writer")->graph_version),
+        recovery_candidate("family-camera", inputs_by_name.at("camera_sample"), receiver, 0x80,
+                           graphs_by_name.at("camera_sample")->graph_version),
+        recovery_candidate("family-configuration", inputs_by_name.at("configuration_read_write"), receiver, 0x40,
+                           graphs_by_name.at("configuration_read_write")->graph_version),
+        recovery_candidate("family-stack-argument", inputs_by_name.at("fifth_argument_method"),
+                           storage("unique", fifth_method_entry + 0x108U, 8U), 0x80,
+                           graphs_by_name.at("fifth_argument_method")->graph_version),
+        recovery_candidate("family-recursive-node", inputs_by_name.at("recursive_A"), receiver, 0x20,
+                           graphs_by_name.at("recursive_A")->graph_version)};
+    GlobalDfgClassRecoveryAnalyzer analyzer{service};
+    const auto recovered_result = analyzer.recover(candidates, recovery_policy);
+    ASSERT_TRUE(recovered_result) << (recovered_result ? "" : recovered_result.error().message);
+    const auto& recovered = *recovered_result;
+    std::ostringstream recovery_reason_text;
+    for (const auto& reason : recovered.incomplete_reasons)
+        recovery_reason_text << reason << " ";
+    EXPECT_FALSE(recovered.incomplete) << "Recovery reasons: " << recovery_reason_text.str();
+
+    const auto* entity_base = recovered_type(recovered, "recovered:family-entity");
+    const auto* actor_base = recovered_type(recovered, "recovered:family-actor");
+    const auto* camera_layout = recovered_type(recovered, "recovered:family-camera");
+    const auto* configuration_layout = recovered_type(recovered, "recovered:family-configuration");
+    const auto* stack_layout = recovered_type(recovered, "recovered:family-stack-argument");
+    const auto* recursive_layout = recovered_type(recovered, "recovered:family-recursive-node");
+    ASSERT_NE(entity_base, nullptr);
+    ASSERT_NE(actor_base, nullptr);
+    ASSERT_NE(camera_layout, nullptr);
+    ASSERT_NE(configuration_layout, nullptr);
+    ASSERT_NE(stack_layout, nullptr);
+    ASSERT_NE(recursive_layout, nullptr);
+    const auto* entity_nested_pointer = recovered_field(*entity_base, 0x10, 8U);
+    const auto* actor_nested_pointer = recovered_field(*actor_base, 0x10, 8U);
+    ASSERT_NE(entity_nested_pointer, nullptr);
+    ASSERT_NE(actor_nested_pointer, nullptr);
+    ASSERT_TRUE(entity_nested_pointer->pointer_target_type_id);
+    ASSERT_TRUE(actor_nested_pointer->pointer_target_type_id);
+    EXPECT_EQ(entity_nested_pointer->pointer_target_type_id, actor_nested_pointer->pointer_target_type_id)
+        << "Separate hierarchies must converge on the same nested target only when their machine field shapes match.";
+    const auto* nested_layout = recovered_type(recovered, *entity_nested_pointer->pointer_target_type_id);
+    ASSERT_NE(nested_layout, nullptr);
+    EXPECT_TRUE(nested_layout->nested_pointer_target);
+    const std::set<std::string> actual_nested_families(nested_layout->contributing_families.begin(),
+                                                       nested_layout->contributing_families.end());
+    EXPECT_EQ(actual_nested_families, (std::set<std::string>{"family-actor", "family-entity"}));
+    ASSERT_NE(recovered_type(recovered, "recovered:family-entity:variant:1"), nullptr);
+    ASSERT_NE(recovered_type(recovered, "recovered:family-entity:variant:2"), nullptr);
+    ASSERT_NE(recovered_type(recovered, "recovered:family-actor:variant:10"), nullptr);
+    ASSERT_NE(recovered_type(recovered, "recovered:family-actor:variant:11"), nullptr);
+    EXPECT_EQ(entity_base->discriminator_offset, std::optional<std::int64_t>{8});
+    EXPECT_EQ(actor_base->discriminator_offset, std::optional<std::int64_t>{8});
+
+    // The oracle is written independently of the analyzer input and enumerates every expected recovered byte range.
+    const std::string source_model = R"cpp(
+struct XXX { unsigned char reserved[0x20]; unsigned int field_0x20; };
+struct Entity { unsigned long long id; unsigned int type; unsigned int reserved_0c; XXX *field_0x10; };
+struct Vehicle : Entity { unsigned long long vehicle_value; };
+struct Ped : Entity { unsigned int ped_value; };
+struct Actor { unsigned long long id; unsigned int type; unsigned int reserved_0c; XXX *field_0x10; };
+struct Player : Actor { unsigned long long player_value; };
+struct NPC : Actor { unsigned int npc_value; };
+struct Camera { unsigned int zoom; unsigned int reserved_04; unsigned int mode; unsigned char reserved_0c[0x34]; unsigned int samples[8]; };
+struct Configuration { unsigned int enabled; unsigned char reserved_04[4]; unsigned long long mask; };
+struct Payload { unsigned char reserved[0x40]; unsigned long long field_0x40; };
+struct Node { unsigned char reserved[8]; unsigned int remaining; };
+)cpp";
+    const std::vector<OracleField> oracle_fields{
+        {"Entity.id", entity_base->type_id, 0x00, 8U, false, {}, false, false, true},
+        {"Entity.type", entity_base->type_id, 0x08, 4U, false, {}, true, false, true},
+        {"Entity.field_0x10", entity_base->type_id, 0x10, 8U, false, {}, false, true, true},
+        {"Vehicle.vehicle_value", "recovered:family-entity:variant:1", 0x20, 8U, false, {}, false, false, false},
+        {"Ped.ped_value", "recovered:family-entity:variant:2", 0x24, 4U, false, {}, false, false, false},
+        {"Actor.id", actor_base->type_id, 0x00, 8U, false, {}, false, false, true},
+        {"Actor.type", actor_base->type_id, 0x08, 4U, false, {}, true, false, true},
+        {"Actor.field_0x10", actor_base->type_id, 0x10, 8U, false, {}, false, true, true},
+        {"Player.player_value", "recovered:family-actor:variant:10", 0x30, 8U, false, {}, false, false, false},
+        {"NPC.npc_value", "recovered:family-actor:variant:11", 0x34, 4U, false, {}, false, false, false},
+        {"XXX.field_0x20", nested_layout->type_id, 0x20, 4U, false, {}, false, false, false},
+        {"Camera.zoom", camera_layout->type_id, 0x00, 4U, false, {}, false, false, false},
+        {"Camera.mode", camera_layout->type_id, 0x08, 4U, false, {}, false, false, false},
+        {"Camera.samples[i]", camera_layout->type_id, 0x40, 4U, true, 4U, false, false, false},
+        {"Configuration.enabled", configuration_layout->type_id, 0x00, 4U, false, {}, false, false, false},
+        {"Configuration.mask", configuration_layout->type_id, 0x08, 8U, false, {}, false, false, false},
+        {"Payload.field_0x40", stack_layout->type_id, 0x40, 8U, false, {}, false, false, false},
+        {"Node.remaining", recursive_layout->type_id, 0x08, 4U, false, {}, false, false, false}};
+    std::vector<OracleComparison> comparisons;
+    comparisons.reserve(oracle_fields.size());
+    for (const auto& expected : oracle_fields) {
+        const auto* type = recovered_type(recovered, expected.type_id);
+        const auto* field = type ? recovered_field(*type, expected.offset, expected.width,
+                                                   expected.array, expected.stride)
+                                 : nullptr;
+        const bool matched = field && field->discriminator == expected.discriminator &&
+                             field->pointer == expected.pointer &&
+                             field->shared_across_variants == expected.shared;
+        comparisons.push_back(OracleComparison{expected, matched});
+    }
+    const auto matched_count = std::ranges::count_if(comparisons, [](const auto& row) { return row.matched; });
+    std::size_t extra_recovered_ranges = 0U;
+    for (const auto& type : recovered.types)
+        for (const auto& field : type.fields)
+            if (std::ranges::none_of(oracle_fields, [&](const auto& expected) {
+                    return expected.type_id == type.type_id && expected.offset == field.offset &&
+                           expected.width == field.width_bytes && expected.array == field.indexed_array &&
+                           expected.stride == field.array_element_stride_bytes;
+                }))
+                ++extra_recovered_ranges;
+    const double oracle_accuracy = comparisons.empty()
+                                       ? 0.0
+                                       : 100.0 * static_cast<double>(matched_count) /
+                                             static_cast<double>(comparisons.size());
+    EXPECT_EQ(matched_count, oracle_fields.size());
+    EXPECT_EQ(extra_recovered_ranges, 0U);
+    EXPECT_DOUBLE_EQ(oracle_accuracy, 100.0)
+        << "Every source-oracle field range, variant, pointer target, and array stride is a critical assertion.";
+    const auto* entity_id = recovered_field(*entity_base, 0x00, 8U);
+    const auto* entity_tag = recovered_field(*entity_base, 0x08, 4U);
+    const auto* actor_id = recovered_field(*actor_base, 0x00, 8U);
+    const auto* actor_tag = recovered_field(*actor_base, 0x08, 4U);
+    ASSERT_NE(entity_id, nullptr);
+    ASSERT_NE(entity_tag, nullptr);
+    ASSERT_NE(actor_id, nullptr);
+    ASSERT_NE(actor_tag, nullptr);
+    EXPECT_TRUE(entity_id->shared_across_variants);
+    EXPECT_TRUE(entity_tag->discriminator);
+    EXPECT_TRUE(entity_tag->shared_across_variants);
+    EXPECT_TRUE(actor_id->shared_across_variants);
+    EXPECT_TRUE(actor_tag->discriminator);
+    EXPECT_TRUE(actor_tag->shared_across_variants);
+    const auto* camera_array = recovered_field(*camera_layout, 0x40, 4U, true, 4U);
+    ASSERT_NE(camera_array, nullptr);
+    EXPECT_EQ(camera_array->read_count, 1U);
+    EXPECT_EQ(camera_array->write_count, 1U);
+
+
+    const auto& parameter_a_graph = graph_named("entity_parameter_A");
+    const auto& parameter_b_graph = graph_named("entity_parameter_B");
+    const auto* call_a_to_b = direct_call(parameter_a_graph, parameter_b_entry);
+    const auto* call_b_to_x = direct_call(parameter_b_graph, entity_x_entry);
+    ASSERT_NE(call_a_to_b, nullptr);
+    ASSERT_NE(call_b_to_x, nullptr);
+    const auto parameter_binding = service.resolve_call_input(
+        call_a_to_b->id, GlobalDfgLocation{receiver, false, {}}, query_policy);
+    ASSERT_TRUE(parameter_binding);
+    EXPECT_FALSE(parameter_binding->has_unresolved_remainder) << parameter_binding->incomplete_reason;
+    ASSERT_EQ(parameter_binding->alternatives.size(), 1U);
+    EXPECT_EQ(parameter_binding->alternatives.front().value.function,
+              std::optional<FunctionKey>{parameter_a_graph.function});
+    ASSERT_TRUE(entity_vehicle_access->content_value);
+    const auto parameter_slice = service.backward_slice(
+        GlobalDfgSliceOrigin{entity_graph->function, *entity_vehicle_access->content_value, false,
+                             entity_graph->graph_version},
+        query_policy);
+    EXPECT_TRUE(std::ranges::any_of(parameter_slice.nodes, [](const auto& node) {
+        return node.function.entity.value() == "entity_parameter_A";
+    })) << "Backward traversal from the field value must cross both explicit receiver relays.";
+    const auto has_parameter_edge = [&](std::string_view caller, std::string_view callee) {
+        return std::ranges::any_of(parameter_slice.edges, [&](const auto& edge) {
+            return edge.kind == GlobalDfgEdgeKind::call_argument_binding &&
+                   edge.dependency.function.entity.value() == caller &&
+                   edge.dependent.function.entity.value() == callee;
+        });
+    };
+    EXPECT_TRUE(has_parameter_edge("entity_parameter_A", "entity_parameter_B"));
+    EXPECT_TRUE(has_parameter_edge("entity_parameter_B", "entity_access_X"));
+
+    const auto& return_a_graph = graph_named("entity_return_A");
+    const auto& return_b_graph = graph_named("entity_return_B");
+    const auto& return_c_graph = graph_named("entity_return_C");
+    const auto* return_call_a_to_b = direct_call(return_a_graph, return_b_entry);
+    const auto* return_call_b_to_c = direct_call(return_b_graph, return_c_entry);
+    ASSERT_NE(return_call_a_to_b, nullptr);
+    ASSERT_NE(return_call_b_to_c, nullptr);
+    const auto c_rax = std::ranges::find_if(return_c_graph.values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    ASSERT_NE(c_rax, return_c_graph.values.end());
+    const auto a_return_effect = std::ranges::find_if(return_a_graph.values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
+               value.call_site == return_call_a_to_b->id;
+    });
+    ASSERT_NE(a_return_effect, return_a_graph.values.end());
+    const auto return_resolution = service.resolve_call_output(
+        return_call_a_to_b->id, GlobalDfgLocation{rax, false, {}}, query_policy);
+    ASSERT_TRUE(return_resolution);
+    EXPECT_FALSE(return_resolution->has_unresolved_remainder) << return_resolution->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(return_resolution->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == std::optional<FunctionKey>{return_c_graph.function} &&
+               alternative.value.value_id == c_rax->id;
+    })) << "RAX must resolve through return_B to the field-derived value in return_C.";
+    const auto return_backward = service.backward_slice(
+        GlobalDfgSliceOrigin{return_a_graph.function, a_return_effect->id, false, return_a_graph.graph_version},
+        query_policy);
+    EXPECT_TRUE(std::ranges::any_of(return_backward.nodes, [](const auto& node) {
+        return node.function.entity.value() == "entity_return_C";
+    }));
+    const auto c_return_forward = service.forward_slice(
+        GlobalDfgSliceOrigin{return_c_graph.function, c_rax->id, false, return_c_graph.graph_version},
+        query_policy);
+    EXPECT_TRUE(std::ranges::any_of(c_return_forward.nodes, [](const auto& node) {
+        return node.function.entity.value() == "entity_return_A";
+    }));
+    const auto has_return_boundary = [&](std::string_view source, std::string_view destination) {
+        return std::ranges::any_of(c_return_forward.edges, [&](const auto& edge) {
+            return edge.kind == GlobalDfgEdgeKind::call_effect &&
+                   edge.dependency.function.entity.value() == source &&
+                   edge.dependent.function.entity.value() == destination;
+        });
+    };
+    EXPECT_TRUE(has_return_boundary("entity_return_C", "entity_return_B"));
+    EXPECT_TRUE(has_return_boundary("entity_return_B", "entity_return_A"))
+        << "The forward query must expose both call-result boundaries, not only reach the final function by name.";
+
+    const auto& fifth_caller_graph = graph_named("fifth_argument_caller");
+    const auto& fifth_method_graph = graph_named("fifth_argument_method");
+    const auto* fifth_call = direct_call(fifth_caller_graph, fifth_method_entry);
+    ASSERT_NE(fifth_call, nullptr);
+    const auto fifth_input = service.resolve_call_input(
+        fifth_call->id, GlobalDfgLocation{storage("stack", 0x28U, 8U), false, {}}, query_policy);
+    ASSERT_TRUE(fifth_input);
+    EXPECT_FALSE(fifth_input->has_unresolved_remainder) << fifth_input->incomplete_reason;
+    ASSERT_EQ(fifth_input->alternatives.size(), 1U);
+    const auto fifth_pointer_value = storage("unique", fifth_caller_entry + 0x08U, 8U);
+    EXPECT_EQ(fifth_input->alternatives.front().value.function,
+              std::optional<FunctionKey>{fifth_caller_graph.function});
+    EXPECT_EQ(fifth_input->alternatives.front().value.storage,
+              std::optional<StorageLocation>{fifth_pointer_value});
+    const auto fifth_stack_load = find_access(fifth_method_graph, 0x28, false);
+    ASSERT_NE(fifth_stack_load, fifth_method_graph.memory_accesses.end());
+    EXPECT_EQ(fifth_stack_load->size_bytes, 8U);
+    const auto fifth_field = find_access(fifth_method_graph, 0x40, false);
+    ASSERT_NE(fifth_field, fifth_method_graph.memory_accesses.end());
+    EXPECT_EQ(fifth_field->size_bytes, 8U);
+    const auto fifth_stack_store = find_access(fifth_caller_graph, 0x20, true);
+    ASSERT_NE(fifth_stack_store, fifth_caller_graph.memory_accesses.end());
+    ASSERT_TRUE(fifth_stack_store->content_value);
+    // The ABI query and both slice directions must agree that the caller's fifth-argument STORE feeds the callee's
+    // entry-stack LOAD; this protects the hidden-memory route that an ordinary register def-use edge cannot show.
+    const auto fifth_argument_backward = service.backward_slice(
+        GlobalDfgSliceOrigin{fifth_method_graph.function, *fifth_field->content_value, false,
+                             fifth_method_graph.graph_version}, query_policy);
+    const auto fifth_argument_forward = service.forward_slice(
+        GlobalDfgSliceOrigin{fifth_caller_graph.function, *fifth_stack_store->content_value, false,
+                             fifth_caller_graph.graph_version}, query_policy);
+    const auto has_fifth_argument_boundary = [&](const auto& slice) {
+        const auto caller_call_to_store = std::ranges::any_of(slice.edges, [&](const auto& edge) {
+            return edge.kind == GlobalDfgEdgeKind::call_argument_binding &&
+                   edge.dependency.function == fifth_caller_graph.function &&
+                   edge.dependency.id == fifth_stack_store->operation &&
+                   edge.dependent.function == fifth_caller_graph.function &&
+                   edge.dependent.id == fifth_call->operation;
+        });
+        const auto callee_load_to_call = std::ranges::any_of(slice.edges, [&](const auto& edge) {
+            return edge.kind == GlobalDfgEdgeKind::call_argument_binding &&
+                   edge.dependency.function == fifth_caller_graph.function &&
+                   edge.dependency.id == fifth_call->operation &&
+                   edge.dependent.function == fifth_method_graph.function &&
+                   edge.dependent.id == fifth_stack_load->operation;
+        });
+        return caller_call_to_store && callee_load_to_call;
+    };
+    EXPECT_TRUE(has_fifth_argument_boundary(fifth_argument_backward))
+        << "Backward DFG traversal must return from the class field through the callee stack LOAD to the caller STORE.";
+    EXPECT_TRUE(has_fifth_argument_boundary(fifth_argument_forward))
+        << "Forward DFG traversal must carry the caller stack STORE through the call boundary into the callee LOAD.";
+
+    const auto& recursive_a_graph = graph_named("recursive_A");
+    const auto& recursive_b_graph = graph_named("recursive_B");
+    const auto& recursive_c_graph = graph_named("recursive_C");
+    const auto& recursion_driver_graph = graph_named("recursion_driver");
+    const auto* recursive_call = direct_call(recursion_driver_graph, recursive_a_entry);
+    ASSERT_NE(recursive_call, nullptr);
+    const auto* recursive_a_to_b = direct_call(recursive_a_graph, recursive_b_entry);
+    const auto* recursive_b_to_c = direct_call(recursive_b_graph, recursive_c_entry);
+    const auto* recursive_c_to_a = direct_call(recursive_c_graph, recursive_a_entry);
+    ASSERT_NE(recursive_a_to_b, nullptr);
+    ASSERT_NE(recursive_b_to_c, nullptr);
+    ASSERT_NE(recursive_c_to_a, nullptr);
+    const auto recursive_exit = service.resolve_call_output(
+        recursive_call->id, GlobalDfgLocation{rax, false, {}}, query_policy);
+    ASSERT_TRUE(recursive_exit);
+    EXPECT_LE(recursive_exit->visited_states, query_policy.maximum_visited_states)
+        << "The recursive return query must stop at its explicit state budget.";
+    auto stop_return = recursive_a_graph.operations.end();
+    for (auto operation = recursive_a_graph.operations.begin(); operation != recursive_a_graph.operations.end();
+         ++operation)
+        if (operation->low_pcode.opcode == PcodeOpcode::return_op)
+            stop_return = operation;
+    ASSERT_NE(stop_return, recursive_a_graph.operations.end());
+    const auto stop_return_value = service.resolve_value_at(
+        recursive_a_graph.function, GlobalDfgProgramPoint{stop_return->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{rax, false, {}}, query_policy);
+    ASSERT_TRUE(stop_return_value);
+    ASSERT_FALSE(stop_return_value->alternatives.empty());
+    const auto zero_path = std::ranges::find_if(recursive_exit->alternatives, [](const auto& alternative) {
+        return alternative.value.function && alternative.value.function->entity.value() == "recursive_A" &&
+               alternative.guard.find("const:0:4") != std::string::npos;
+    });
+    ASSERT_NE(zero_path, recursive_exit->alternatives.end())
+        << "The zero-counter branch must remain a distinct guarded exit even when recursion is unresolved.";
+    ASSERT_TRUE(zero_path->value.value_id);
+    const auto zero_value = std::ranges::find(recursive_a_graph.values, *zero_path->value.value_id,
+                                              &GlobalDfgValue::id);
+    ASSERT_NE(zero_value, recursive_a_graph.values.end());
+    ASSERT_TRUE(zero_value->defining_operation);
+    const auto zero_definition = std::ranges::find(recursive_a_graph.operations, *zero_value->defining_operation,
+                                                   &GlobalDfgOperation::id);
+    ASSERT_NE(zero_definition, recursive_a_graph.operations.end());
+    ASSERT_EQ(zero_definition->low_pcode.opcode, PcodeOpcode::copy);
+    ASSERT_FALSE(zero_definition->low_pcode.inputs.empty());
+    EXPECT_EQ(zero_definition->low_pcode.inputs.front().space.name(), "const");
+    EXPECT_EQ(zero_definition->low_pcode.inputs.front().offset, 0U)
+        << "The bounded call query's zero-guard alternative must trace to the explicit constant-zero COPY.";
+    EXPECT_TRUE(recursive_exit->has_unresolved_remainder);
+    EXPECT_EQ(recursive_exit->incomplete_reason, "call_depth_or_cycle");
+
+    // Render every immutable function graph first, then place selected interprocedural traversals at the end.
+    std::vector<report::GlobalDfgReportFunction> report_functions;
+    report_functions.reserve(inputs.size());
+    for (const auto& input : inputs) {
+        const auto& graph = graph_named(input.function.name);
+        std::map<std::string, std::string> register_names;
+        for (const auto& value : graph.values) {
+            if (!value.storage || value.storage->space.name() != "register")
+                continue;
+            const auto& slice = *value.storage;
+            if (slice.offset == 0x00U && slice.size == 8U)
+                register_names.insert_or_assign("register:0x0:8", "RAX");
+            else if (slice.offset == 0x08U && slice.size == 8U)
+                register_names.insert_or_assign("register:0x8:8", "RCX_this");
+            else if (slice.offset == 0x10U && slice.size == 4U)
+                register_names.insert_or_assign("register:0x10:4", "RDX_index");
+            else if (slice.offset == 0x20U && slice.size == 8U)
+                register_names.insert_or_assign("register:0x20:8", "RSP");
+        }
+        report_functions.push_back(report::GlobalDfgReportFunction{
+            input, graphs_by_name.at(input.function.name), std::move(register_names),
+            source_sketch(input.function.name)});
+    }
+    const auto& camera_graph = graph_named("camera_sample");
+    const auto camera_element_operation = std::ranges::find_if(camera_graph.operations, [](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load && item.low_pcode.output &&
+               item.low_pcode.output->space.name() == "unique" && item.low_pcode.output->size == 4U &&
+               item.instruction_address.offset > camera_entry + 3U;
+    });
+    ASSERT_NE(camera_element_operation, camera_graph.operations.end());
+    const auto camera_element_access = std::ranges::find(camera_graph.memory_accesses,
+                                                         camera_element_operation->id,
+                                                         &GlobalDfgMemoryAccess::operation);
+    ASSERT_NE(camera_element_access, camera_graph.memory_accesses.end());
+    ASSERT_TRUE(camera_element_access->content_value);
+    ASSERT_TRUE(fifth_field->content_value);
+    const GlobalDfgSliceOrigin return_effect_origin{
+        return_a_graph.function, a_return_effect->id, false, return_a_graph.graph_version};
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{entity_graph->function, *entity_vehicle_access->content_value, false,
+                             entity_graph->graph_version},
+        return_effect_origin,
+        GlobalDfgSliceOrigin{camera_graph.function, *camera_element_access->content_value, false,
+                             camera_graph.graph_version},
+        GlobalDfgSliceOrigin{fifth_method_graph.function, *fifth_field->content_value, false,
+                             fifth_method_graph.graph_version},
+        GlobalDfgSliceOrigin{fifth_caller_graph.function, *fifth_stack_store->content_value, false,
+                             fifth_caller_graph.graph_version}};
+    const auto recursive_counter = find_access(recursive_a_graph, 8, false);
+    ASSERT_NE(recursive_counter, recursive_a_graph.memory_accesses.end());
+    ASSERT_TRUE(recursive_counter->content_value);
+    traversal_origins.push_back(GlobalDfgSliceOrigin{
+        recursive_a_graph.function, *recursive_counter->content_value, false, recursive_a_graph.graph_version});
+
+    const GlobalDfgNodeRef fifth_load_ref{fifth_method_graph.function, fifth_method_graph.graph_version,
+                                          fifth_stack_load->operation, true};
+    const std::vector<report::GlobalDfgCallInputReportObservation> call_input_observations{
+        report::GlobalDfgCallInputReportObservation{
+            fifth_call->id, "fifth_argument_method",
+            GlobalDfgLocation{storage("stack", 0x28U, 8U), false, {}}, *fifth_input, fifth_load_ref}};
+    const std::vector<report::GlobalDfgContextReportObservation> context_observations{
+        {"Entity vehicle_value contexts", *entity_vehicle_contexts},
+        {"Entity ped_value contexts", *entity_ped_contexts},
+        {"Actor player_value contexts", *actor_player_contexts},
+        {"Actor npc_value contexts", *actor_npc_contexts}};
+    const std::array<std::string_view, 3U> parameter_route_functions{
+        "entity_parameter_A", "entity_parameter_B", "entity_access_X"};
+    const std::array<std::string_view, 3U> return_route_functions{
+        "entity_return_A", "entity_return_B", "entity_return_C"};
+    const std::array<std::string_view, 2U> fifth_route_functions{
+        "fifth_argument_caller", "fifth_argument_method"};
+    std::vector<ClassRecoveryPathObservation> path_observations;
+    path_observations.push_back(ClassRecoveryPathObservation{
+        "Transitive parameter: entity_parameter_A → entity_parameter_B → entity_access_X",
+        "Backward slice " + slice_status(parameter_slice),
+        render_call_route_diagram(parameter_slice, GlobalDfgEdgeKind::call_argument_binding,
+                                  parameter_route_functions)});
+    path_observations.push_back(ClassRecoveryPathObservation{
+        "Transitive RAX return: entity_return_C → entity_return_B → entity_return_A",
+        "Forward slice " + slice_status(c_return_forward) + "; backward slice " + slice_status(return_backward),
+        render_call_route_diagram(c_return_forward, GlobalDfgEdgeKind::call_effect, return_route_functions)});
+    path_observations.push_back(ClassRecoveryPathObservation{
+        "Fifth stack pointer: caller STORE → CALL → callee entry LOAD",
+        "Forward slice " + slice_status(fifth_argument_forward) + "; backward slice " +
+            slice_status(fifth_argument_backward),
+        render_call_route_diagram(fifth_argument_forward, GlobalDfgEdgeKind::call_argument_binding,
+                                  fifth_route_functions)});
+    path_observations.push_back(ClassRecoveryPathObservation{
+        "Implicit recursion with an explicit zero-counter exit",
+        "resolve_call_output partial: " + recursive_exit->incomplete_reason + "; visited states " +
+            std::to_string(recursive_exit->visited_states) + "; zero-counter alternative retained",
+        "flowchart LR\n"
+        "Driver[\"recursion_driver CALL\"] --> A{\"recursive_A remaining == 0?\"}\n"
+        "A -->|yes| Zero[\"RAX = 0\"]\n"
+        "A -->|no| B[\"recursive_B\"]\n"
+        "B --> C[\"recursive_C\"]\n"
+        "C --> A\n"});
+    for (const auto& path : path_observations)
+        EXPECT_EQ(path.mermaid_diagram.find("Empty"), std::string::npos)
+            << "Every report route must include query-returned call edges or its asserted recursion cycle.";
+    report::verify_function_report(
+        service, "InterproceduralClassRecoveryGlobalDfg",
+        "A large hand-authored Low P-code program exercises two discriminator families, nested XXX pointers, untagged layouts, an indexed field array, a fifth stack pointer argument, a three-function parameter relay, a three-function RAX return relay, and a terminating recursive call cycle.",
+        std::move(report_functions),
+        {"Local and contextual discriminator evidence remains machine-derived.",
+         "Class recovery consumes no source declaration, semantic field name, or prototype.",
+         "The fifth class pointer is written at caller RSP+0x20 and loaded at callee entry RSP+0x28.",
+         "Backward and forward slices show the fifth-argument route through the caller STORE, CALL, and callee LOAD.",
+         "The return relay contains no artificial RAX self-copy in its middle function.",
+         "Recursive output resolution retains the zero-counter base case within bounded query work."},
+        false, context_observations, call_input_observations, traversal_origins, true);
+
+    // The class-focused view renders layouts and oracle accuracy separately from the graph inventory above.
+    auto recovery_report = render_class_recovery_report(recovered, source_model, comparisons, extra_recovered_ranges,
+                                                        context_observations, call_input_observations,
+                                                        path_observations);
+    const std::string mermaid_fence(3U, static_cast<char>(96));
+    // Count triple-fence markers rather than backtick characters because inline equations use single backticks too.
+    std::size_t fenced_block_delimiters = 0U;
+    for (auto position = recovery_report.find(mermaid_fence); position != std::string::npos;
+         position = recovery_report.find(mermaid_fence, position + mermaid_fence.size()))
+        ++fenced_block_delimiters;
+    EXPECT_EQ(fenced_block_delimiters, 2U * (2U + path_observations.size()))
+        << "The oracle, layout diagram, and every traversal route require paired triple-backtick fences.";
+    EXPECT_NE(recovery_report.find("flowchart LR"), std::string::npos);
+    EXPECT_NE(recovery_report.find("XXX.field_0x20"), std::string::npos);
+    EXPECT_NE(recovery_report.find("Camera.samples[i]"), std::string::npos);
+    EXPECT_NE(recovery_report.find("Interprocedural discriminator contexts"), std::string::npos);
+    EXPECT_NE(recovery_report.find("0x40 + RDX_index (register:0x10:4) * 4"), std::string::npos);
+    EXPECT_NE(recovery_report.find("fifth_argument_method / O"), std::string::npos);
+    EXPECT_NE(recovery_report.find("Implicit recursion with an explicit zero-counter exit"), std::string::npos);
+    EXPECT_NE(recovery_report.find("MATCH"), std::string::npos);
+    EXPECT_NE(recovery_report.find(mermaid_fence + "mermaid"), std::string::npos);
+    verify_class_recovery_report("InterproceduralClassRecovery", recovery_report);
+
+    // A deliberately small evidence budget verifies partial spans and a structured warning at the recovery boundary.
+    auto limited_policy = recovery_policy;
+    limited_policy.maximum_evidence = 1U;
+    telemetry::DiagnosticCaptureScope diagnostic_capture;
+    const auto limited_result = analyzer.recover(candidates, limited_policy);
+    ASSERT_TRUE(limited_result);
+    EXPECT_TRUE(limited_result->incomplete);
+    EXPECT_TRUE(std::ranges::find(limited_result->incomplete_reasons, "class_recovery_evidence_budget") !=
+                limited_result->incomplete_reasons.end());
+    const auto partial_log = std::ranges::find_if(diagnostic_capture.logs(), [](const auto& record) {
+        return record.component == "global_dfg" &&
+               record.message == "Class recovery retained an incomplete evidence boundary";
+    });
+    ASSERT_NE(partial_log, diagnostic_capture.logs().end());
+    EXPECT_TRUE(std::ranges::any_of(partial_log->fields, [](const auto& field) {
+        return field.key == "recode.global_dfg.recovery.reason_count";
+    }));
+    const auto successful_recovery_span = std::ranges::find_if(span_capture.spans(), [](const auto& span) {
+        return span.name == "global_dfg.class_recovery.run" && span.outcome == "ok";
+    });
+    const auto partial_recovery_span = std::ranges::find_if(span_capture.spans(), [](const auto& span) {
+        return span.name == "global_dfg.class_recovery.run" && span.outcome == "partial";
+    });
+    ASSERT_NE(successful_recovery_span, span_capture.spans().end());
+    ASSERT_NE(partial_recovery_span, span_capture.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(successful_recovery_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.recovery.type_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) > 0;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(partial_recovery_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.recovery.incomplete" &&
+               std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(span_capture.spans(), [](const auto& span) {
+        return span.name == "global_dfg.class_recovery.candidate";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(span_capture.spans(), [](const auto& span) {
+        return span.name == "global_dfg.class_recovery.aggregate";
+    }));
+}
+
+} // namespace recode::services::global_dfg::tests

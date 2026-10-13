@@ -1432,6 +1432,7 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
 /// @param context_observations Typed context results whose complete envelopes are rendered and reviewed.
 /// @param call_input_observations Typed caller-state resolutions rendered as storage-to-source rows.
 /// @param traversal_origins Optional data values selected by the owning fixture; automatic selection is used when empty.
+/// @param trim_terminal_blank_line True to remove one extra terminal Markdown blank line for a new standalone golden.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
 export void verify_function_report(const recode::core::contracts::IGlobalDataFlowService& service,
                                    std::string test_name, std::string description,
@@ -1439,7 +1440,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                                    std::vector<std::string> observations = {}, bool update_golden = false,
                                    std::vector<GlobalDfgContextReportObservation> context_observations = {},
                                    std::vector<GlobalDfgCallInputReportObservation> call_input_observations = {},
-                                   std::vector<recode::core::contracts::GlobalDfgSliceOrigin> traversal_origins = {}) {
+                                   std::vector<recode::core::contracts::GlobalDfgSliceOrigin> traversal_origins = {},
+                                   bool trim_terminal_blank_line = false) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
@@ -1507,8 +1509,10 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         }
         traversal_observations.push_back(std::move(observation));
     }
-    const auto generated = generate_report(test_name, description, functions, observations, context_observations,
-                                           call_input_observations, traversal_observations);
+    auto generated = generate_report(test_name, description, functions, observations, context_observations,
+                                     call_input_observations, traversal_observations);
+    if (trim_terminal_blank_line && generated.ends_with("\n\n"))
+        generated.pop_back();
     // Mermaid flowchart lexing treats raw parentheses in link labels as shape tokens, so guard text must stay entity-escaped.
     const auto unsafe_link_label_line = first_unsafe_mermaid_link_label_line(generated);
     EXPECT_FALSE(unsafe_link_label_line)
