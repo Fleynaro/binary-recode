@@ -60,6 +60,38 @@ The input must exist and have the `.exe` extension. `--report-name` accepts one
 valid Windows folder name, without a path. If neither destination option is
 provided, the script uses `data/report/analyzers_integration`.
 
+## Export from an already-open Ghidra MCP program
+
+Use this path when the executable is already open and analyzed in the Ghidra
+GUI. The Python `run_ghidra.py` requires PyGhidra, which a normal GUI instance
+does not load; trying to run that Python file through MCP fails with “Python is
+not available.” The companion
+[`data/RunGhidraMcpReportExport.java`](data/RunGhidraMcpReportExport.java) is a
+native Ghidra script for this case. It reads the selected open program and its
+executable path, writes the same report types, and never starts auto-analysis.
+
+Call Ghidra MCP's `run_ghidra_script` with the Java script path and the exact
+open program name. Its `args` value is `<output-directory> [max-functions]
+[shuffle]`; the default limit is 10, `0` exports every local function, and
+`true` randomizes a limited sample. Quote the output path if it contains
+spaces.
+
+For example, to write 10 reports under a fresh folder while retaining the
+complete inventory for the already-open integration executable:
+
+```text
+script_name = C:\RE\re\tests\ghidra_analysis_oracle\data\RunGhidraMcpReportExport.java
+program     = test_analyzers_integration.exe
+args        = C:\RE\re\tests\ghidra_analysis_oracle\data\report\ghidra_mcp 10 false
+```
+
+Select the intended program explicitly when several are open. The executable
+path is taken from that program, and its file must still be accessible so the
+script can record the SHA-256 in `functions.json`. This report-only route does
+not change the program, analyzer settings, or analysis state. Analyzer
+selection options apply only to the headless `run_ghidra.py` import-and-analysis
+route.
+
 ## Choose Ghidra analyzers
 
 `--analyzers` selects which top-level analysis analyzers are enabled before

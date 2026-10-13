@@ -2,7 +2,7 @@
 
 [mcp_servers.ghidra]
 command = "bridge-mcp-ghidra"
-enabled = false
+enabled = true
 
 [mcp_servers.vscode]
 url = "http://localhost:3000/mcp"

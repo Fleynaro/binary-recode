@@ -6,6 +6,10 @@ uses the analyzer selection from the existing analyzer integration fixture,
 then records stable per-function artifacts that can be compared with the
 native implementation. Function names never affect artifact filenames; the
 entry address is the stable identity used by downstream diff tooling.
+
+For an already-open program in a normal Ghidra GUI instance, use the sibling
+RunGhidraMcpReportExport.java GhidraScript through Ghidra MCP. A standard GUI
+does not provide the PyGhidra Python provider required to run this file.
 """
 
 from __future__ import annotations
