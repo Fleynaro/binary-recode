@@ -48,7 +48,16 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   callsite, explicit versus unspecified EAX/RAX effects, pointer-dereference budget exhaustion, fifth stack-pointer
   transit across A/B/C, and a known access retained beside an unresolved indirect target. Each report includes the
   participating local graphs and bounded DFG traversal diagrams.
+- [global_dfg_boundary_integration_tests.cppm](global_dfg_boundary_integration_tests.cppm) adds eight Low P-code
+  boundary fixtures: repeated same-callee callsites, unreachable callee exits, pointer-based output parameters,
+  conditional return-register preservation, partial AL writes, reused RBP-based fifth-argument slots, adjustor tail
+  thunks, and loop-carried callee memory updates. Each fixture asserts resolver behavior and emits CFG/DFG and
+  two-way traversal diagrams.
 - [class_recovery_integration_tests.cppm](class_recovery_integration_tests.cppm) builds one large, independent Low P-code fixture for the class-recovery analyzer. Its source-model oracle covers two tagged hierarchies, two untagged structures, a shared nested pointee layout, caller-provided discriminator guards, a fifth stack pointer argument, parameter and return relays, bounded implicit recursion, and indexed field access. It verifies recovered offsets, widths, variant ownership, nested pointer relationships, array stride, traversal provenance, completion status, and analyzer telemetry. The test generates and compares both [InterproceduralClassRecoveryGlobalDfg.md](reports/InterproceduralClassRecoveryGlobalDfg.md), rendered by `verify_function_report`, and [InterproceduralClassRecovery.md](reports/InterproceduralClassRecovery.md), which compares every required source-model field against analyzer evidence.
+- [class_recovery_boundary_integration_tests.cppm](class_recovery_boundary_integration_tests.cppm) adds two analyzer
+  boundaries: a self-link overwritten before dereference, and incompatible nested layouts reached through one opaque
+  allocator target. Each case checks recovered field paths or widths against an independent source oracle and emits
+  both an ordinary DFG traversal report and a class-recovery evidence/layout report.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
   Mermaid CFG/DFG views, call boundaries, guards, selected resolution traces, and a graph-only Mermaid section for
@@ -62,6 +71,8 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   storage vertices into direct, destination-labeled edges while retaining explicit PHI and register-composition
   vertices.
 - [reports/](reports/) stores deterministic Markdown goldens; generated copies are written below the build directory.
+- [../../../tests/report_snapshots.cppm](../../../tests/report_snapshots.cppm) supplies the shared VERIFY/REWRITE policy
+  used by both ordinary DFG and class-recovery reports. The owning test target links `ReCode::TestReportSnapshots`.
 - Parent build and module registration are in [../CMakeLists.txt](../CMakeLists.txt). Tests use the existing
   ReCode::Core, ReCode::RuntimeTelemetry, GoogleTest, and ReCode::GlobalDfg dependencies.
 

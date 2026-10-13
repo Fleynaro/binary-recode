@@ -43,12 +43,25 @@ namespace telemetry = recode::runtime::telemetry;
     return std::ranges::find(graph.operations, id, &GlobalDfgOperation::id);
 }
 
-/// Resolves a local value to one direct callee whose return effect supplies it without ambiguity.
+/// Identifies one exact call result while retaining its site and machine output slice.
+/// @param target_entry Direct target entry embedded in the call boundary.
+/// @param call_site Stable call-site identity required for a context-matched resolver query.
+/// @param output_storage ABI or machine storage slice representing the call result.
+struct DirectCallSource final {
+    /// Direct target entry whose output is being stored in a pointer field.
+    std::uint64_t target_entry{};
+    /// Call-site identity that keeps argument and result evidence in one dynamic context.
+    GlobalDfgCallSiteId call_site;
+    /// Result register or stack slice read by the caller's Low P-code after this call.
+    StorageLocation output_storage;
+};
+
+/// Resolves a local value to one direct call result without merging separate call-site contexts.
 /// @param graph Immutable graph containing the value, its definitions, and call boundaries.
 /// @param value_id SSA value being checked as a possible constructor-produced pointer.
 /// @param visited Value identities already explored, used to stop malformed or cyclic SSA relations.
-/// @return Direct target entry when every path is the same call result; no value for mixed or unsupported sources.
-[[nodiscard]] std::optional<std::uint64_t> direct_call_target_for_value(
+/// @return Exact call source when every copy or PHI alternative comes from the same call site.
+[[nodiscard]] std::optional<DirectCallSource> direct_call_source_for_value(
     const GlobalDfgLocalGraph& graph, GlobalDfgId value_id, std::unordered_set<GlobalDfgId>& visited) {
     if (!visited.insert(value_id).second || visited.size() > 64U)
         return std::nullopt;
@@ -58,7 +71,9 @@ namespace telemetry = recode::runtime::telemetry;
     if (value->kind == GlobalDfgValueKind::call_effect && value->call_site) {
         const auto boundary = std::ranges::find(graph.call_boundaries, *value->call_site,
                                                 &GlobalDfgCallBoundary::id);
-        return boundary != graph.call_boundaries.end() ? boundary->direct_target : std::nullopt;
+        if (boundary == graph.call_boundaries.end() || !boundary->direct_target || !value->storage)
+            return std::nullopt;
+        return DirectCallSource{*boundary->direct_target, boundary->id, *value->storage};
     }
 
     std::vector<GlobalDfgId> sources = value->inputs;
@@ -71,15 +86,98 @@ namespace telemetry = recode::runtime::telemetry;
         return std::nullopt;
 
     // A PHI or copied register is constructor-backed only if every reaching source resolves to the same callee.
-    std::optional<std::uint64_t> common_target;
+    std::optional<DirectCallSource> common_source;
     for (const auto source : sources) {
         auto branch_visited = visited;
-        const auto target = direct_call_target_for_value(graph, source, branch_visited);
-        if (!target || (common_target && *common_target != *target))
+        const auto call_source = direct_call_source_for_value(graph, source, branch_visited);
+        if (!call_source ||
+            (common_source && (common_source->target_entry != call_source->target_entry ||
+                               common_source->call_site != call_source->call_site ||
+                               common_source->output_storage != call_source->output_storage)))
             return std::nullopt;
-        common_target = target;
+        common_source = call_source;
     }
-    return common_target;
+    return common_source;
+}
+
+/// Follows only exact copies and agreeing PHIs to one register or stack entry input in a target function.
+/// @param graph Callee graph that owns the resolved return value.
+/// @param value_id Return-value node whose input identity is being checked.
+/// @param visited Value identities already explored, used to stop cycles and repeated alternatives.
+/// @return One exact ABI-visible input slice, or no value for constants, arithmetic, unique-space values, or ambiguity.
+[[nodiscard]] std::optional<StorageLocation> identity_return_input_storage(
+    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id, std::unordered_set<GlobalDfgId>& visited) {
+    if (!visited.insert(value_id).second || visited.size() > 64U)
+        return std::nullopt;
+    const auto value = find_value(graph, value_id);
+    if (value == graph.values.end())
+        return std::nullopt;
+    if (value->kind == GlobalDfgValueKind::local_entry && value->storage &&
+        (value->storage->space.name() == "register" || value->storage->space.name() == "stack"))
+        return value->storage;
+    std::vector<GlobalDfgId> sources;
+    if (value->kind == GlobalDfgValueKind::phi) {
+        sources = value->inputs;
+    } else if (value->kind == GlobalDfgValueKind::operation_output && value->defining_operation) {
+        const auto definition = find_operation(graph, *value->defining_operation);
+        if (definition != graph.operations.end() && definition->low_pcode.opcode == PcodeOpcode::copy)
+            sources = definition->inputs;
+    }
+    if (sources.empty())
+        return std::nullopt;
+    std::optional<StorageLocation> common_input;
+    for (const auto source : sources) {
+        auto branch_visited = visited;
+        const auto input = identity_return_input_storage(graph, source, branch_visited);
+        if (!input || (common_input && *common_input != *input))
+            return std::nullopt;
+        common_input = input;
+    }
+    return common_input;
+}
+
+/// Verifies a call's returned pointer is a must-bound register/stack input forwarded unchanged by its target.
+/// @param service Global DFG service used to resolve this exact call's target result and argument binding.
+/// @param caller_graph Graph containing the pointer STORE and the call boundary being checked.
+/// @param source Direct call result source retained from the stored SSA value.
+/// @param pointer_width Byte width of the pointer field and expected returned input.
+/// @param base_policy Recovery query budgets and snapshot preconditions.
+/// @return True only when every result and corresponding call input is complete, must, and call-site matched.
+[[nodiscard]] bool direct_call_forwards_bound_pointer_input(
+    const IGlobalDataFlowService& service, const GlobalDfgLocalGraph& caller_graph,
+    const DirectCallSource& source, std::uint32_t pointer_width, GlobalDfgQueryPolicy base_policy) {
+    if (source.output_storage.size != pointer_width)
+        return false;
+    base_policy.expected_graph_version = caller_graph.graph_version;
+    const auto returned = service.resolve_call_output(
+        source.call_site, GlobalDfgLocation{source.output_storage, false, {}}, base_policy);
+    if (!returned || returned->has_unresolved_remainder || returned->alternatives.empty())
+        return false;
+    std::optional<StorageLocation> common_input_storage;
+    for (const auto& alternative : returned->alternatives) {
+        if (alternative.certainty == GlobalDfgProofState::unknown || !alternative.value.function ||
+            !alternative.value.graph_version || !alternative.value.value_id)
+            return false;
+        const auto callee = service.get_local_graph(*alternative.value.function, alternative.value.graph_version);
+        if (!callee)
+            return false;
+        std::unordered_set<GlobalDfgId> visited;
+        const auto input_storage = identity_return_input_storage(**callee, *alternative.value.value_id, visited);
+        if (!input_storage || input_storage->size != pointer_width ||
+            (common_input_storage && *common_input_storage != *input_storage))
+            return false;
+        common_input_storage = input_storage;
+        const auto input = service.resolve_call_input(
+            source.call_site, GlobalDfgLocation{*input_storage, false, {}}, base_policy);
+        if (!input || input->has_unresolved_remainder || input->alternatives.empty())
+            return false;
+        for (const auto& argument : input->alternatives)
+            if (argument.certainty == GlobalDfgProofState::unknown ||
+                argument.value.kind == GlobalDfgValueKind::unknown ||
+                argument.value.function != std::optional<FunctionKey>{caller_graph.function})
+                return false;
+    }
+    return true;
 }
 
 /// Interprets a width-tagged Low P-code constant as a signed byte displacement.
@@ -399,7 +497,8 @@ public:
         using class_recovery_detail::add_incomplete_reason;
         using class_recovery_detail::aggregate_fields;
         using class_recovery_detail::depends_on_candidate;
-        using class_recovery_detail::direct_call_target_for_value;
+        using class_recovery_detail::direct_call_forwards_bound_pointer_input;
+        using class_recovery_detail::direct_call_source_for_value;
         using class_recovery_detail::find_operation;
         using class_recovery_detail::find_value;
         using class_recovery_detail::resolve_address;
@@ -426,6 +525,7 @@ public:
         std::map<FamilyOffsetKey, std::set<std::uint64_t>> constructor_targets_by_pointer_field;
         std::map<FamilyOffsetKey, std::set<std::uint64_t>> self_pointer_tags_by_field;
         std::set<FamilyOffsetKey> untagged_self_pointer_fields;
+        std::set<FamilyOffsetKey> fields_with_nonself_pointer_stores;
         std::map<std::string, std::set<std::uint64_t>> discriminator_values_by_family;
         std::map<std::string, std::set<std::int64_t>> discriminator_offsets_by_family;
         std::uint64_t expected_target_snapshot = 0U;
@@ -652,29 +752,49 @@ public:
                 if (evidence.context_incomplete)
                     add_incomplete_reason(result, "field_context_incomplete");
 
-                // A direct constructor return stored in a pointer slot is a machine-grounded pointee identity.
-                if (evidence.is_write && evidence.pointer_chain.empty() && access.content_value &&
+                // A common direct target proves code reuse, not pointee identity. Only a complete machine result that
+                // forwards one bound ABI input unchanged can join partial nested layouts across object families.
+                if (evidence.is_write && evidence.pointer_chain.empty() &&
                     access.size_bytes == candidate.base_storage.size) {
-                    std::unordered_set<GlobalDfgId> return_visited;
-                    if (const auto target = direct_call_target_for_value(graph, *access.content_value,
-                                                                         return_visited))
-                        constructor_targets_by_pointer_field[FamilyOffsetKey{candidate.family_id, field_offset}]
-                            .insert(*target);
+                    const FamilyOffsetKey key{candidate.family_id, field_offset};
+                    bool proves_self_pointer = false;
+                    if (access.content_value) {
+                        std::unordered_set<GlobalDfgId> return_visited;
+                        auto identity_policy = policy.query;
+                        identity_policy.expected_graph_version = graph.graph_version;
+                        if (have_target_snapshot)
+                            identity_policy.expected_target_snapshot_version = expected_target_snapshot;
+                        if (const auto source = direct_call_source_for_value(graph, *access.content_value,
+                                                                             return_visited);
+                            source && direct_call_forwards_bound_pointer_input(
+                                          *service_, graph, *source, access.size_bytes, identity_policy))
+                            constructor_targets_by_pointer_field[key].insert(source->target_entry);
 
-                    // A stored address resolving exactly to the candidate root establishes a self-pointer field.
-                    std::unordered_set<GlobalDfgId> pointer_visited;
-                    const auto stored_address = resolve_address(graph, *access.content_value, candidate.base_storage,
-                                                                policy.maximum_pointer_depth, pointer_visited, 0U);
-                    if (stored_address && stored_address->rooted && stored_address->offset == 0 &&
-                        stored_address->pointer_chain.empty() && !stored_address->indexed) {
-                        const FamilyOffsetKey key{candidate.family_id, field_offset};
-                        if (evidence.discriminator_values.empty())
-                            untagged_self_pointer_fields.insert(key);
-                        else {
-                            auto& tags = self_pointer_tags_by_field[key];
-                            tags.insert(evidence.discriminator_values.begin(), evidence.discriminator_values.end());
+                        // Only a stored address that resolves to this exact candidate root proves a self link.
+                        std::unordered_set<GlobalDfgId> pointer_visited;
+                        const auto stored_address = resolve_address(graph, *access.content_value,
+                                                                    candidate.base_storage,
+                                                                    policy.maximum_pointer_depth,
+                                                                    pointer_visited, 0U);
+                        proves_self_pointer = stored_address && stored_address->rooted &&
+                                              stored_address->offset == 0 &&
+                                              stored_address->pointer_chain.empty() &&
+                                              !stored_address->indexed;
+                        if (proves_self_pointer) {
+                            if (evidence.discriminator_values.empty())
+                                untagged_self_pointer_fields.insert(key);
+                            else {
+                                auto& tags = self_pointer_tags_by_field[key];
+                                tags.insert(evidence.discriminator_values.begin(),
+                                            evidence.discriminator_values.end());
+                            }
                         }
                     }
+                    // A non-self pointer-width value makes self assignments insufficient evidence that every
+                    // dereference still names the candidate root. Keep those accesses nested and prevent the
+                    // recovered pointer field from claiming an unsupported self-type target.
+                    if (!proves_self_pointer)
+                        fields_with_nonself_pointer_stores.insert(key);
                 }
                 evidence_by_family[candidate.family_id].push_back(evidence);
                 result.evidence.push_back(std::move(evidence));
@@ -705,6 +825,8 @@ public:
                 if (evidence.pointer_chain.empty() || evidence.context_incomplete)
                     continue;
                 const FamilyOffsetKey key{family_id, evidence.pointer_chain.front()};
+                if (fields_with_nonself_pointer_stores.contains(key))
+                    continue;
                 const auto self_tags = self_pointer_tags_by_field.find(key);
                 if (self_tags == self_pointer_tags_by_field.end() || self_tags->second.empty() ||
                     self_tags->second.size() != 1U)
@@ -885,6 +1007,8 @@ public:
                 std::optional<std::string> self_target;
                 for (const auto& family_id : type.contributing_families) {
                     const FamilyOffsetKey key{family_id, field.offset};
+                    if (fields_with_nonself_pointer_stores.contains(key))
+                        continue;
                     const auto tags = self_pointer_tags_by_field.find(key);
                     if (tags != self_pointer_tags_by_field.end() && tags->second.size() == 1U) {
                         const auto target_variant = std::ranges::find_if(result.types, [&](const auto& candidate) {

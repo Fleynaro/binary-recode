@@ -149,6 +149,7 @@ public:
         build_call_boundaries();
         add_demanded_call_effects();
         build_ssa_links();
+        build_machine_effect_compositions();
         build_memory_index();
         build_local_guards();
         build_input_summaries();
@@ -1270,6 +1271,26 @@ private:
         span.attribute("recode.global_dfg.local_entry_read_count",
                        static_cast<std::int64_t>(graph_.local_input_reads.size()));
         span.result("ok");
+    }
+
+    /// Materializes architectural partial-register results even when Low P-code never reads the wider register.
+    /// @return No value; adds revision-local composition values required by interprocedural exit queries.
+    /// @post Every profile-declared narrow write can be queried as its full machine-state slice at function exit.
+    void build_machine_effect_compositions() {
+        if (!input_.effect_profile)
+            return;
+        for (const auto& operation : graph_.operations) {
+            if (!operation.output)
+                continue;
+            const auto output = std::ranges::find(graph_.values, *operation.output, &GlobalDfgValue::id);
+            if (output == graph_.values.end() || !output->storage)
+                continue;
+            const auto output_storage = *output->storage;
+            for (const auto& rule : input_.effect_profile->register_write_rules) {
+                if (rule.written_storage == output_storage && rule.full_storage != rule.written_storage)
+                    static_cast<void>(partial_register_value(operation, rule.full_storage));
+            }
+        }
     }
 
     /// Finds a simple base-plus-constant address expression without applying a type or alias assumption.

@@ -4664,7 +4664,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **14**; nodes: **11**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **12**; nodes: **11**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -4768,43 +4768,31 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **22**; nodes: **18**; edges: **19**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **15**; nodes: **13**; edges: **12**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
-F10_V4(["camera_sample / V4 SSA output<br/>u_30030:8<br/>def O4"])
 F10_V5(["camera_sample / V5 SSA output<br/>u_30100:8<br/>def O6"])
 F10_V6(["camera_sample / V6 SSA output<br/>u_30108:8<br/>def O7"])
 F10_V7(["camera_sample / V7 SSA output<br/>u_30110:8<br/>def O8"])
 F10_V8(("camera_sample / V8 SSA output<br/>u_30118:4<br/>def O9<br/>[TRAVERSAL ORIGIN]"))
 F10_V10(["camera_sample / V10 local entry<br/>RCX_this"])
 F10_V12(["camera_sample / V12 constant<br/>0x1:8<br/>0x1"])
-F10_V13(["camera_sample / V13 constant<br/>0x8:8<br/>0x8"])
-F10_V14(["camera_sample / V14 constant<br/>0xcafe:4<br/>0xcafe"])
 F10_V15(["camera_sample / V15 constant<br/>0x40:8<br/>0x40"])
 F10_V16(["camera_sample / V16 local entry<br/>RDX_index"])
 F10_V17(["camera_sample / V17 constant<br/>0x4:8<br/>0x4"])
-F10_O4["camera_sample / O4 INT_ADD<br/>ram:0x30003<br/>writes u_30030:8<br/>inputs RCX_this, 0x8:8"]
-F10_O5["camera_sample / O5 STORE<br/>ram:0x30004<br/>inputs 0x1:8, u_30030:8, 0xcafe:4"]
 F10_O6["camera_sample / O6 INT_ADD<br/>ram:0x30005<br/>writes u_30100:8<br/>inputs RCX_this, 0x40:8"]
 F10_O7["camera_sample / O7 INT_MULT<br/>ram:0x30006<br/>writes u_30108:8<br/>inputs RDX_index, 0x4:8"]
 F10_O8["camera_sample / O8 INT_ADD<br/>ram:0x30007<br/>writes u_30110:8<br/>inputs u_30100:8, u_30108:8"]
 F10_O9["camera_sample / O9 LOAD<br/>ram:0x30008<br/>writes u_30118:4<br/>inputs 0x1:8, u_30110:8"]
-F10_O5 -->|address / must| F10_V4
 F10_O8 -->|value / def-use / must| F10_V5
 F10_O8 -->|value / def-use / must| F10_V6
 F10_O9 -->|address / must| F10_V7
-F10_O4 -->|value / def-use / must| F10_V10
 F10_O6 -->|value / def-use / must| F10_V10
-F10_O5 -->|value / def-use / must| F10_V12
 F10_O9 -->|value / def-use / must| F10_V12
-F10_O4 -->|value / def-use / must| F10_V13
-F10_O5 -->|value / def-use / must| F10_V14
 F10_O6 -->|value / def-use / must| F10_V15
 F10_O7 -->|value / def-use / must| F10_V16
 F10_O7 -->|value / def-use / must| F10_V17
-F10_V4 -->|value / def-use / must| F10_O4
-F10_O9 -.->|memory contents / may| F10_O5
 F10_V5 -->|value / def-use / must| F10_O6
 F10_V6 -->|value / def-use / must| F10_O7
 F10_V7 -->|value / def-use / must| F10_O8
@@ -4834,7 +4822,7 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **24**; nodes: **22**; edges: **23**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **23**; nodes: **22**; edges: **24**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -4881,6 +4869,7 @@ F12_O4 -->|value / def-use / must| F12_V8
 F12_O3 -->|value / def-use / must| F12_V9
 F12_V1 -->|value / def-use / must| F12_O1
 F12_V2 -->|value / def-use / must| F12_O2
+F12_O4 -.->|memory contents / unknown| F12_O2
 F12_V3 -->|value / def-use / must| F12_O3
 F12_V4 -->|value / def-use / must| F12_O4
 class F12_V4 traversalOrigin;

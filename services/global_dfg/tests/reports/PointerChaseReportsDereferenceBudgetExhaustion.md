@@ -203,7 +203,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **17**; nodes: **15**; edges: **16**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **12**; nodes: **12**; edges: **13**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -214,34 +214,26 @@ F0_V6(["pointer_chase_budget / V6 constant<br/>0x4000:8<br/>0x4000"])
 F0_V7(["pointer_chase_budget / V7 constant<br/>0x1:8<br/>0x1"])
 F0_V8(["pointer_chase_budget / V8 constant<br/>0x4020:8<br/>0x4020"])
 F0_V9(["pointer_chase_budget / V9 constant<br/>0x5000:8<br/>0x5000"])
-F0_V10(["pointer_chase_budget / V10 constant<br/>0x5008:8<br/>0x5008"])
-F0_V11(["pointer_chase_budget / V11 constant<br/>0x66:4<br/>0x66"])
 F0_V12(["pointer_chase_budget / V12 constant<br/>0x20:8<br/>0x20"])
 F0_O1["pointer_chase_budget / O1 COPY<br/>ram:0x17000<br/>writes object_pointer<br/>inputs 0x4000:8"]
 F0_O2["pointer_chase_budget / O2 STORE<br/>ram:0x17001<br/>inputs 0x1:8, 0x4020:8, 0x5000:8"]
-F0_O3["pointer_chase_budget / O3 STORE<br/>ram:0x17002<br/>inputs 0x1:8, 0x5008:8, 0x66:4"]
 F0_O4["pointer_chase_budget / O4 INT_ADD<br/>ram:0x17003<br/>writes u_20:8<br/>inputs object_pointer, 0x20:8"]
 F0_O5["pointer_chase_budget / O5 LOAD<br/>ram:0x17004<br/>writes u_28:8<br/>inputs 0x1:8, u_20:8"]
 F0_O4 -->|value / def-use / must| F0_V1
 F0_O5 -->|address / must| F0_V2
 F0_O1 -->|value / def-use / must| F0_V6
 F0_O2 -->|value / def-use / must| F0_V7
-F0_O3 -->|value / def-use / must| F0_V7
 F0_O5 -->|value / def-use / must| F0_V7
 F0_O2 -->|address / must| F0_V8
 F0_O2 -->|value / def-use / must| F0_V9
-F0_O3 -->|address / must| F0_V10
-F0_O3 -->|value / def-use / must| F0_V11
 F0_O4 -->|value / def-use / must| F0_V12
 F0_V1 -->|value / def-use / must| F0_O1
+F0_O5 -.->|memory contents / may| F0_O1
 F0_O5 -.->|memory contents / may| F0_O2
-F0_O5 -.->|memory contents / may| F0_O3
 F0_V2 -->|value / def-use / must| F0_O4
 F0_V3 -->|value / def-use / must| F0_O5
 class F0_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
-F0_V3 -.->|incomplete frontier| F0_V3_BACKWARD_NOTE
 ```
 
 #### Forward traversal

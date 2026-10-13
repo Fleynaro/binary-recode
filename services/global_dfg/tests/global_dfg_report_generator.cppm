@@ -14,6 +14,7 @@ import std;
 import recode.core.pcode_opcode;
 import recode.core.contracts.global_dfg;
 import recode.service.global_dfg;
+import recode.test_report_snapshots;
 
 export namespace recode::services::global_dfg::report {
 
@@ -1496,43 +1497,13 @@ void write_call_graph(std::ostringstream& output, std::span<const GlobalDfgRepor
     return output.str();
 }
 
-/// Writes complete report bytes and returns a diagnostic rather than silently truncating a baseline.
-/// @param path Output location for the generated or explicitly updated golden report.
-/// @param contents Complete deterministic Markdown to persist.
-/// @return Empty success or a readable filesystem failure.
-[[nodiscard]] std::expected<void, std::string> write_report(const std::filesystem::path& path,
-                                                                   std::string_view contents) {
-    std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
-        return std::unexpected("Unable to create report directory: " + error.message());
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output)
-        return std::unexpected("Unable to create report file: " + path.string());
-    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-    output.flush();
-    if (!output)
-        return std::unexpected("Unable to write complete report file: " + path.string());
-    return {};
-}
-
-/// Reads a complete golden report without normalizing whitespace or line endings.
-/// @param path Checked-in report location.
-/// @return Exact file bytes or a diagnostic when the report cannot be read.
-[[nodiscard]] std::expected<std::string, std::string> read_report(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return std::unexpected("Unable to read golden report: " + path.string());
-    return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-}
-
 /// Generates, saves, and complete-text-compares a multi-function Global DFG report.
 /// @param service Installed project-local service used to execute both bounded traversal directions.
 /// @param test_name Stable filename stem for the generated Markdown report.
 /// @param description Human-readable behavior covered by the fixture.
 /// @param functions Exact input/graph pairs and explanatory C source sketches that must appear in the report.
 /// @param observations Selected query traces and expected semantic observations.
-/// @param update_golden Explicit request to replace the checked-in baseline after review.
+/// @param update_golden Legacy per-test switch retained for call-site compatibility; CMake snapshot mode is authoritative.
 /// @param context_observations Typed context results whose complete envelopes are rendered and reviewed.
 /// @param call_input_observations Typed caller-state resolutions rendered as storage-to-source rows.
 /// @param traversal_origins Optional data values selected by the owning fixture; automatic selection is used when empty.
@@ -1755,18 +1726,10 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         << "At least one operation result must expose its destination on a DFG edge.";
     const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / (test_name + ".md");
     const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / (test_name + ".md");
-    const auto generated_write = write_report(generated_path, generated);
-    ASSERT_TRUE(generated_write) << generated_write.error();
-    if (update_golden) {
-        const auto golden_write = write_report(golden_path, generated);
-        ASSERT_TRUE(golden_write) << golden_write.error();
-        SUCCEED() << "Updated explicit Global DFG golden: " << golden_path.string();
-        return;
-    }
-    const auto golden = read_report(golden_path);
-    ASSERT_TRUE(golden) << golden.error();
-    EXPECT_EQ(generated, *golden) << "Generated report: " << generated_path.string()
-                                  << "\nGolden report: " << golden_path.string();
+    // CMake chooses VERIFY or REWRITE centrally so individual tests cannot silently update a baseline.
+    static_cast<void>(update_golden);
+    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, generated);
+    EXPECT_TRUE(comparison.success) << comparison.message;
 }
 
 } // namespace recode::services::global_dfg::report

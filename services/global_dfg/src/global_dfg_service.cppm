@@ -1816,6 +1816,35 @@ private:
                                std::to_string(expected) + ", current revision is " + std::to_string(actual) + ".");
     }
 
+    /// Computes the blocks executable from this graph's explicit synthetic entry edges.
+    /// @param graph Immutable local CFG whose reachable block identities are requested.
+    /// @return Stable block IDs reachable by following known in-function CFG edge destinations.
+    /// @post Unknown and external destinations are not invented as local blocks; callers retain CFG uncertainty.
+    [[nodiscard]] static std::unordered_set<GlobalDfgId> reachable_block_ids(
+        const GlobalDfgLocalGraph& graph) {
+        std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> successors;
+        std::deque<GlobalDfgId> pending;
+        for (const auto& edge : graph.cfg_edges) {
+            if (!edge.destination || *edge.destination == 0U || *edge.destination > graph.blocks.size())
+                continue;
+            if (edge.source == 0U)
+                pending.push_back(*edge.destination);
+            else if (edge.source <= graph.blocks.size())
+                successors[edge.source].push_back(*edge.destination);
+        }
+
+        std::unordered_set<GlobalDfgId> reachable;
+        while (!pending.empty()) {
+            const auto block = pending.front();
+            pending.pop_front();
+            if (!reachable.insert(block).second)
+                continue;
+            if (const auto found = successors.find(block); found != successors.end())
+                pending.insert(pending.end(), found->second.begin(), found->second.end());
+        }
+        return reachable;
+    }
+
     /// Converts a proof category into its stable low-cardinality telemetry spelling.
     /// @param state Proof category selected by a local or effective input query.
     /// @return Stable category text safe for logs and spans.
@@ -2980,22 +3009,41 @@ private:
                 // address. Matching its register offset to a constant STORE address would confuse two namespaces.
                 const bool symbolic_base_query = location.memory_base.has_value() && location.memory_offset.has_value();
                 const bool absolute_query = !symbolic_base_query && location.storage.space.name() == "const";
-                const bool stack_relative_query = !symbolic_base_query && location.storage.space.name() == "stack";
+                const bool stack_frame_query = symbolic_base_query && graph.effect_profile &&
+                    graph.effect_profile->stack_pointer &&
+                    location.memory_base == graph.effect_profile->stack_pointer;
+                const bool stack_relative_query =
+                    (!symbolic_base_query && location.storage.space.name() == "stack") || stack_frame_query;
                 std::optional<std::int64_t> stack_write_offset;
                 if (stack_relative_query && graph.effect_profile && graph.effect_profile->stack_pointer &&
                     operation.inputs.size() > 1U) {
                     std::set<GlobalDfgId> active_values;
+                    std::size_t additional_states = result.visited_states;
                     stack_write_offset = stack_expression_delta_locked(
-                        graph, operation.inputs[1], *graph.effect_profile->stack_pointer, active_values);
+                        graph, operation.inputs[1], *graph.effect_profile->stack_pointer, active_values, policy,
+                        active_calls, call_depth, additional_states);
+                    if (additional_states > policy.maximum_visited_states) {
+                        result.visited_states = policy.maximum_visited_states;
+                        result.has_unresolved_remainder = true;
+                        result.incomplete_reason = "visited_state_budget";
+                        break;
+                    }
+                    result.visited_states = additional_states;
                 }
                 const bool exact_absolute_address = absolute_query && address.space.name() == "const" &&
                                                     address.offset == location.storage.offset &&
                                                     write_size == location.storage.size;
+                const auto stack_query_offset = [&]() -> std::optional<std::int64_t> {
+                    if (stack_frame_query)
+                        return location.memory_offset;
+                    if (location.storage.offset > static_cast<std::uint64_t>(
+                                                       std::numeric_limits<std::int64_t>::max()))
+                        return std::nullopt;
+                    return static_cast<std::int64_t>(location.storage.offset);
+                }();
                 const bool exact_stack_address = stack_relative_query && stack_write_offset &&
-                                                 location.storage.offset <= static_cast<std::uint64_t>(
-                                                                                std::numeric_limits<std::int64_t>::max()) &&
-                                                 *stack_write_offset ==
-                                                     static_cast<std::int64_t>(location.storage.offset) &&
+                                                 stack_query_offset &&
+                                                 *stack_write_offset == *stack_query_offset &&
                                                  write_size == location.storage.size;
                 const auto access_index = operation.memory_access
                                               ? graph.memory_access_index.find(*operation.memory_access)
@@ -3042,10 +3090,8 @@ private:
                     // Stack locations are frame-relative coordinates. Compare them only after proving the STORE
                     // address is an affine expression of the caller's entry SP; otherwise retain a may-alias path.
                     may_overlap = true;
-                    if (stack_write_offset &&
-                        location.storage.offset <= static_cast<std::uint64_t>(
-                                                       std::numeric_limits<std::int64_t>::max())) {
-                        const auto query_start = static_cast<std::int64_t>(location.storage.offset);
+                    if (stack_write_offset && stack_query_offset) {
+                        const auto query_start = *stack_query_offset;
                         const auto write_end = checked_stack_add(*stack_write_offset,
                                                                  static_cast<std::int64_t>(write_size));
                         const auto query_end = checked_stack_add(query_start,
@@ -3167,10 +3213,16 @@ private:
     /// @param value_id SSA identity currently being interpreted.
     /// @param stack_pointer Exact ABI stack-pointer storage slice that defines the expression's base.
     /// @param active_values SSA identities on the recursive evaluation path, used to reject cyclic expressions.
+    /// @param policy Visited-state and call-depth limits for following preserved register values across calls.
+    /// @param active_calls Call boundaries already expanded by the containing query.
+    /// @param call_depth Current explicit interprocedural depth.
+    /// @param additional_states Bounded work spent resolving pre-call values for preserved call effects.
     /// @return Exact signed byte displacement when the expression has one stack base and all PHI inputs agree.
     [[nodiscard]] std::optional<std::int64_t> stack_expression_delta_locked(
         const GlobalDfgLocalGraph& graph, GlobalDfgId value_id, const StorageLocation& stack_pointer,
-        std::set<GlobalDfgId>& active_values) const {
+        std::set<GlobalDfgId>& active_values, const GlobalDfgQueryPolicy& policy,
+        std::set<std::string>& active_calls, std::size_t call_depth,
+        std::size_t& additional_states) const {
         if (!active_values.insert(value_id).second)
             return std::nullopt;
         const auto value = find_value(graph, value_id);
@@ -3186,12 +3238,63 @@ private:
         if (value->kind == GlobalDfgValueKind::phi) {
             std::optional<std::int64_t> common_delta;
             for (const auto input : value->inputs) {
-                const auto input_delta = stack_expression_delta_locked(graph, input, stack_pointer, active_values);
+                const auto input_delta = stack_expression_delta_locked(
+                    graph, input, stack_pointer, active_values, policy, active_calls, call_depth, additional_states);
                 if (!input_delta || (common_delta && *common_delta != *input_delta)) {
                     active_values.erase(value_id);
                     return std::nullopt;
                 }
                 common_delta = input_delta;
+            }
+            active_values.erase(value_id);
+            return common_delta;
+        }
+        if (value->kind == GlobalDfgValueKind::call_effect && value->storage && value->call_site && graph.effect_profile &&
+            graph.effect_profile->convention_is_established &&
+            std::ranges::any_of(graph.effect_profile->preserved_storage, [&](const auto& preserved) {
+                return storage_covers(preserved, *value->storage);
+            }) &&
+            !std::ranges::any_of(graph.effect_profile->volatile_storage, [&](const auto& volatile_slice) {
+                return storage_overlaps(volatile_slice, *value->storage);
+            })) {
+            const auto boundary = std::ranges::find(graph.call_boundaries, *value->call_site,
+                                                    &GlobalDfgCallBoundary::id);
+            if (boundary == graph.call_boundaries.end() || active_calls.contains(boundary->id) ||
+                call_depth >= policy.maximum_call_depth || additional_states >= policy.maximum_visited_states) {
+                active_values.erase(value_id);
+                return std::nullopt;
+            }
+            // The ABI profile makes this post-call register equal to its pre-call value, so derive its stack alias
+            // from the caller's earlier Low P-code definition instead of treating the opaque effect as a new base.
+            auto nested_policy = policy;
+            nested_policy.maximum_visited_states -= additional_states;
+            auto nested_calls = active_calls;
+            const auto before_call = resolve_local_locked(
+                graph, GlobalDfgProgramPoint{boundary->operation, GlobalDfgPointPosition::before,
+                                             graph.graph_version},
+                GlobalDfgLocation{*value->storage, false, {}}, nested_policy, nested_calls, call_depth);
+            if (!before_call || before_call->has_unresolved_remainder || before_call->alternatives.empty() ||
+                before_call->visited_states > nested_policy.maximum_visited_states) {
+                active_values.erase(value_id);
+                return std::nullopt;
+            }
+            additional_states += before_call->visited_states;
+            std::optional<std::int64_t> common_delta;
+            for (const auto& alternative : before_call->alternatives) {
+                std::optional<std::int64_t> delta;
+                if (alternative.value.kind == GlobalDfgValueKind::local_entry &&
+                    alternative.value.storage == stack_pointer) {
+                    delta = 0;
+                } else if (alternative.value.value_id) {
+                    delta = stack_expression_delta_locked(
+                        graph, *alternative.value.value_id, stack_pointer, active_values, policy, active_calls,
+                        call_depth, additional_states);
+                }
+                if (!delta || (common_delta && *common_delta != *delta)) {
+                    active_values.erase(value_id);
+                    return std::nullopt;
+                }
+                common_delta = delta;
             }
             active_values.erase(value_id);
             return common_delta;
@@ -3205,7 +3308,8 @@ private:
         std::optional<std::int64_t> result;
         if (operation != graph.operations.end() && operation->low_pcode.opcode == PcodeOpcode::copy &&
             operation->inputs.size() == 1U) {
-            result = stack_expression_delta_locked(graph, operation->inputs.front(), stack_pointer, active_values);
+            result = stack_expression_delta_locked(graph, operation->inputs.front(), stack_pointer, active_values,
+                                                   policy, active_calls, call_depth, additional_states);
         } else if (operation != graph.operations.end() &&
                    (operation->low_pcode.opcode == PcodeOpcode::int_add ||
                     operation->low_pcode.opcode == PcodeOpcode::int_sub) &&
@@ -3216,8 +3320,9 @@ private:
                 const auto left_constant = signed_constant(*left);
                 const auto right_constant = signed_constant(*right);
                 if (right_constant) {
-                    const auto base_delta = stack_expression_delta_locked(graph, left->id, stack_pointer,
-                                                                          active_values);
+                    const auto base_delta = stack_expression_delta_locked(
+                        graph, left->id, stack_pointer, active_values, policy, active_calls, call_depth,
+                        additional_states);
                     if (base_delta) {
                         result = operation->low_pcode.opcode == PcodeOpcode::int_add
                                      ? checked_stack_add(*base_delta, *right_constant)
@@ -3225,8 +3330,9 @@ private:
                     }
                 }
                 if (!result && operation->low_pcode.opcode == PcodeOpcode::int_add && left_constant) {
-                    const auto base_delta = stack_expression_delta_locked(graph, right->id, stack_pointer,
-                                                                           active_values);
+                    const auto base_delta = stack_expression_delta_locked(
+                        graph, right->id, stack_pointer, active_values, policy, active_calls, call_depth,
+                        additional_states);
                     if (base_delta)
                         result = checked_stack_add(*base_delta, *left_constant);
                 }
@@ -3244,7 +3350,7 @@ private:
     /// @return Exact offset from entry SP, or no result when control, calls, or arithmetic make it ambiguous.
     [[nodiscard]] std::optional<std::int64_t> current_stack_delta_locked(
         const LocatedCall& call, const GlobalDfgQueryPolicy& policy, std::set<std::string>& active_calls,
-        std::size_t call_depth) const {
+        std::size_t call_depth, std::size_t& stack_resolution_states) const {
         if (!call.graph || !call.boundary || !call.graph->effect_profile ||
             !call.graph->effect_profile->stack_pointer)
             return std::nullopt;
@@ -3254,7 +3360,11 @@ private:
                                                                GlobalDfgPointPosition::before},
                                           GlobalDfgLocation{stack_pointer, false, {}}, policy, active_calls,
                                           call_depth);
+        if (state)
+            stack_resolution_states += state->visited_states;
         if (!state || state->has_unresolved_remainder || state->alternatives.empty())
+            return std::nullopt;
+        if (stack_resolution_states > policy.maximum_visited_states)
             return std::nullopt;
         std::optional<std::int64_t> common_delta;
         for (const auto& alternative : state->alternatives) {
@@ -3266,7 +3376,8 @@ private:
             } else if (alternative.value.value_id) {
                 std::set<GlobalDfgId> active_values;
                 delta = stack_expression_delta_locked(*call.graph, *alternative.value.value_id, stack_pointer,
-                                                      active_values);
+                                                      active_values, policy, active_calls, call_depth,
+                                                      stack_resolution_states);
             }
             if (!delta || (common_delta && *common_delta != *delta))
                 return std::nullopt;
@@ -3288,6 +3399,7 @@ private:
         if (!call.boundary || !call.graph)
             return std::unexpected(missing_call_error());
         auto mapped = callee_location;
+        std::size_t stack_resolution_states = 0U;
         if (callee_location.storage.space.name() == "stack") {
             const auto& profile = call.graph->effect_profile;
             const bool tail_transfer = call.boundary->kind == GlobalDfgCallKind::tail;
@@ -3300,11 +3412,15 @@ private:
                                                                  "stack correspondence requires an established call profile"));
                 return unknown;
             }
-            const auto delta = current_stack_delta_locked(call, policy, active_calls, call_depth);
+            const auto delta = current_stack_delta_locked(call, policy, active_calls, call_depth,
+                                                          stack_resolution_states);
             if (!delta) {
                 GlobalDfgResolutionResult unknown;
+                unknown.visited_states = stack_resolution_states;
                 unknown.has_unresolved_remainder = true;
-                unknown.incomplete_reason = "unknown_stack_pointer_transform";
+                unknown.incomplete_reason = stack_resolution_states >= policy.maximum_visited_states
+                                                ? "visited_state_budget"
+                                                : "unknown_stack_pointer_transform";
                 append_alternative(unknown, unknown_alternative(
                                                 call.graph->function, callee_location.storage,
                                                 "dynamic or path-dependent stack-pointer state cannot map this slot"));
@@ -3371,15 +3487,43 @@ private:
                 entry_relative_offset = *combined;
             }
             if (entry_relative_offset < 0) {
-                GlobalDfgResolutionResult unknown;
-                unknown.has_unresolved_remainder = true;
-                unknown.incomplete_reason = "unknown_stack_pointer_transform";
-                append_alternative(unknown, unknown_alternative(
-                                                call.graph->function, callee_location.storage,
-                                                "mapped stack slot lies below the supported entry-frame range"));
-                return unknown;
+                // Local outgoing arguments commonly live below the caller's entry RSP after a stack reservation.
+                // Keep that signed coordinate as a stack-pointer-relative memory query instead of wrapping it into
+                // the unsigned StorageLocation offset and accidentally reading an unrelated upper-frame slot.
+                mapped.memory_contents = true;
+                mapped.memory_base = *profile->stack_pointer;
+                mapped.memory_offset = entry_relative_offset;
+                std::set<std::string> observed_memory_spaces;
+                bool has_unqualified_store = false;
+                bool has_relevant_store = false;
+                for (const auto& operation : call.graph->operations) {
+                    if (operation.low_pcode.opcode != PcodeOpcode::store)
+                        continue;
+                    has_relevant_store = true;
+                    if (!operation.low_pcode.memory_space) {
+                        has_unqualified_store = true;
+                        continue;
+                    }
+                    if (!callee_location.memory_space ||
+                        *callee_location.memory_space == *operation.low_pcode.memory_space)
+                        observed_memory_spaces.insert(operation.low_pcode.memory_space->name());
+                }
+                if (callee_location.memory_space) {
+                    mapped.memory_space = callee_location.memory_space;
+                } else if (observed_memory_spaces.size() == 1U && !has_unqualified_store) {
+                    mapped.memory_space = AddressSpaceId{*observed_memory_spaces.begin()};
+                } else if (has_relevant_store) {
+                    GlobalDfgResolutionResult unknown;
+                    unknown.has_unresolved_remainder = true;
+                    unknown.incomplete_reason = "stack_memory_space_ambiguous";
+                    append_alternative(unknown, unknown_alternative(
+                        call.graph->function, callee_location.storage,
+                        "negative stack argument coordinates require one known STORE address space"));
+                    return unknown;
+                }
+            } else {
+                mapped.storage.offset = static_cast<std::uint64_t>(entry_relative_offset);
             }
-            mapped.storage.offset = static_cast<std::uint64_t>(entry_relative_offset);
             if (mapped.storage.space.name() == "stack") {
                 std::set<std::string> observed_memory_spaces;
                 bool has_unqualified_store = false;
@@ -3419,12 +3563,99 @@ private:
                 }
             }
         }
+        auto input_policy = policy;
+        std::size_t prior_stack_states = 0U;
+        if (callee_location.storage.space.name() == "stack") {
+            // Reuse the stack work already spent on frame mapping so the nested LOAD resolution stays inside the
+            // caller's original per-query budget rather than receiving a second full allowance.
+            prior_stack_states = stack_resolution_states;
+            input_policy.maximum_visited_states -= std::min(input_policy.maximum_visited_states, prior_stack_states);
+        }
         auto result = resolve_local_locked(*call.graph,
                                            GlobalDfgProgramPoint{call.boundary->operation,
                                                                 GlobalDfgPointPosition::before},
-                                           mapped, policy, active_calls, call_depth);
+                                           mapped, input_policy, active_calls, call_depth);
         if (!result)
             return std::unexpected(result.error());
+        result->visited_states += prior_stack_states;
+        if (call.boundary->kind == GlobalDfgCallKind::tail &&
+            callee_location.storage.space.name() == "stack") {
+            const auto callers = incoming_calls_.find(function_key(call.graph->function));
+            if (callers != incoming_calls_.end()) {
+                auto expanded = *result;
+                expanded.alternatives.clear();
+                for (const auto& alternative : result->alternatives) {
+                    const bool is_transit_entry = alternative.value.kind == GlobalDfgValueKind::local_entry &&
+                                                  alternative.value.storage == mapped.storage;
+                    if (!is_transit_entry) {
+                        append_alternative(expanded, alternative);
+                        continue;
+                    }
+                    bool found_caller = false;
+                    for (const auto& caller_site : callers->second) {
+                        const auto caller = locate_call_locked(caller_site);
+                        if (!caller.boundary || !caller.graph)
+                            continue;
+                        const auto [caller_targets, caller_residual, caller_target_version] =
+                            target_keys_locked(caller_site, *caller.boundary);
+                        static_cast<void>(caller_target_version);
+                        if (std::ranges::find(caller_targets, function_key(call.graph->function)) ==
+                            caller_targets.end())
+                            continue;
+                        found_caller = true;
+                        if (call_depth + 1U >= policy.maximum_call_depth || active_calls.contains(caller_site)) {
+                            expanded.has_unresolved_remainder = true;
+                            expanded.incomplete_reason = call_depth + 1U >= policy.maximum_call_depth
+                                                             ? "call_depth_budget"
+                                                             : "tail_input_caller_cycle";
+                            append_alternative(expanded, unknown_alternative(
+                                caller.graph->function, callee_location.storage,
+                                "tail input reached a repeated or depth-limited caller frame"));
+                            continue;
+                        }
+                        auto caller_calls = active_calls;
+                        caller_calls.insert(caller_site);
+                        auto caller_input = resolve_call_input_locked(
+                            caller, GlobalDfgLocation{mapped.storage, false, {}}, policy, caller_calls,
+                            call_depth + 1U);
+                        if (!caller_input) {
+                            expanded.has_unresolved_remainder = true;
+                            if (expanded.incomplete_reason.empty())
+                                expanded.incomplete_reason = "tail_input_caller_resolution_failed";
+                            append_alternative(expanded, unknown_alternative(
+                                caller.graph->function, callee_location.storage,
+                                "tail input could not be mapped through its installed caller"));
+                            continue;
+                        }
+                        expanded.visited_states = std::min(
+                            policy.maximum_visited_states,
+                            expanded.visited_states + std::min(caller_input->visited_states,
+                                policy.maximum_visited_states -
+                                    std::min(expanded.visited_states, policy.maximum_visited_states)));
+                        expanded.summary_cache_hits += caller_input->summary_cache_hits;
+                        const auto target_guard = "target(" + function_key(call.graph->function) + ")";
+                        for (auto caller_alternative : caller_input->alternatives) {
+                            caller_alternative.guard = alternative.guard == "true"
+                                ? caller_alternative.guard
+                                : "(" + alternative.guard + " && " + caller_alternative.guard + ")";
+                            if (!caller_residual)
+                                caller_alternative.guard = caller_alternative.guard == "true"
+                                    ? target_guard
+                                    : "(" + target_guard + " && " + caller_alternative.guard + ")";
+                            append_alternative(expanded, std::move(caller_alternative));
+                        }
+                        expanded.has_unresolved_remainder = expanded.has_unresolved_remainder ||
+                                                            caller_residual ||
+                                                            caller_input->has_unresolved_remainder;
+                        if (expanded.incomplete_reason.empty() && !caller_input->incomplete_reason.empty())
+                            expanded.incomplete_reason = caller_input->incomplete_reason;
+                    }
+                    if (!found_caller)
+                        append_alternative(expanded, alternative);
+                }
+                *result = std::move(expanded);
+            }
+        }
         for (auto& alternative : result->alternatives) {
             alternative.provenance.push_back(GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
                                                               call.boundary->operation, true});
@@ -3617,10 +3848,64 @@ private:
                                                                         : "incomplete_local_cfg";
         }
 
+        const auto reachable_blocks = reachable_block_ids(graph);
         bool saw_exit = false;
         for (const auto& block : graph.blocks) {
-            if (!block.successors.empty())
+            if (!reachable_blocks.contains(block.id))
                 continue;
+            if (!block.successors.empty()) {
+                const auto tail_boundary = std::ranges::find_if(
+                    graph.call_boundaries, [&](const auto& boundary) {
+                        return boundary.block == block.id && boundary.kind == GlobalDfgCallKind::tail;
+                    });
+                if (tail_boundary == graph.call_boundaries.end())
+                    continue;
+                saw_exit = true;
+                if (call_depth >= policy.maximum_call_depth || active_calls.contains(tail_boundary->id)) {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = call_depth >= policy.maximum_call_depth
+                                                       ? "call_depth_budget"
+                                                       : "recursive_tail_transfer_cycle";
+                    append_alternative(result, unknown_alternative(
+                        graph.function, location.storage,
+                        "tail-transfer exit could not be followed within the active call bounds"));
+                    continue;
+                }
+                const auto remaining_states = policy.maximum_visited_states -
+                    std::min(result.visited_states, policy.maximum_visited_states);
+                if (remaining_states == 0U) {
+                    result.has_unresolved_remainder = true;
+                    result.incomplete_reason = "visited_state_budget";
+                    append_alternative(result, unknown_alternative(
+                        graph.function, location.storage, "query budget stopped tail-transfer output resolution"));
+                    break;
+                }
+                auto tail_policy = policy;
+                tail_policy.maximum_visited_states = remaining_states;
+                auto tail_calls = active_calls;
+                tail_calls.insert(tail_boundary->id);
+                const auto tail_call = locate_call_locked(tail_boundary->id);
+                const auto tail_result = resolve_call_output_locked(
+                    tail_call, location, tail_policy, tail_calls, call_depth + 1U);
+                if (!tail_call.boundary || !tail_call.graph) {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "tail_transfer_target_unavailable";
+                    append_alternative(result, unknown_alternative(
+                        graph.function, location.storage, "tail-transfer call owner was not installed"));
+                    continue;
+                }
+                result.visited_states += std::min(tail_result.visited_states, remaining_states);
+                result.summary_cache_hits += tail_result.summary_cache_hits;
+                for (auto alternative : tail_result.alternatives)
+                    append_alternative(result, std::move(alternative));
+                result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                  tail_result.has_unresolved_remainder;
+                if (result.incomplete_reason.empty() && !tail_result.incomplete_reason.empty())
+                    result.incomplete_reason = tail_result.incomplete_reason;
+                continue;
+            }
             saw_exit = true;
             if (block.operations.empty()) {
                 result.has_unresolved_remainder = true;
@@ -3816,9 +4101,133 @@ private:
                                                                    "callee graph is unavailable for memory summary"));
                     continue;
                 }
+                const auto reachable_blocks = reachable_block_ids(*target->second);
+                auto target_memory_location = location;
+                bool target_stores_proven_disjoint = false;
+                if (location.storage.space.name() == "const" && target->second->call_boundaries.empty()) {
+                    bool saw_reachable_store = false;
+                    bool every_store_address_known = true;
+                    bool saw_overlapping_store = false;
+                    std::optional<std::pair<StorageLocation, std::int64_t>> matching_symbolic_address;
+                    const auto query_end = location.storage.offset <=
+                                                   std::numeric_limits<std::uint64_t>::max() - location.storage.size
+                                               ? std::optional<std::uint64_t>{location.storage.offset +
+                                                                             location.storage.size}
+                                               : std::nullopt;
+                    for (const auto& access : target->second->memory_accesses) {
+                        if (!access.is_write || !target->second->operation_blocks.contains(access.operation) ||
+                            !reachable_blocks.contains(target->second->operation_blocks.at(access.operation)))
+                            continue;
+                        const auto operation = find_operation(*target->second, access.operation);
+                        if (operation == target->second->operations.end() ||
+                            operation->low_pcode.opcode != PcodeOpcode::store)
+                            continue;
+                        saw_reachable_store = true;
+                        if (!location.memory_space || operation->low_pcode.memory_space != location.memory_space ||
+                            !access.normalized_base || !access.normalized_offset || access.size_bytes == 0U) {
+                            every_store_address_known = false;
+                            continue;
+                        }
+
+                        std::optional<std::uint64_t> base_address;
+                        if (access.normalized_base->space.name() == "const") {
+                            base_address = access.normalized_base->offset;
+                        } else {
+                            std::set<std::string> input_calls = active_calls;
+                            auto input = resolve_call_input_locked(
+                                call, GlobalDfgLocation{*access.normalized_base, false, {}}, policy, input_calls,
+                                call_depth);
+                            if (!input || input->has_unresolved_remainder || input->alternatives.size() != 1U) {
+                                every_store_address_known = false;
+                                continue;
+                            }
+                            accumulate_nested_cost(input->visited_states);
+                            result.summary_cache_hits += input->summary_cache_hits;
+                            const auto& pointer = input->alternatives.front().value;
+                            base_address = pointer.constant_value;
+                            if (!base_address && pointer.function == call.graph->function && pointer.value_id &&
+                                pointer.graph_version == call.graph->graph_version) {
+                                std::set<GlobalDfgId> active_values;
+                                base_address = evaluate_constant_value_locked(*call.graph, *pointer.value_id,
+                                                                              active_values);
+                            }
+                        }
+                        if (!base_address) {
+                            every_store_address_known = false;
+                            continue;
+                        }
+                        std::optional<std::uint64_t> store_address;
+                        if (*access.normalized_offset >= 0) {
+                            const auto displacement = static_cast<std::uint64_t>(*access.normalized_offset);
+                            if (*base_address <= std::numeric_limits<std::uint64_t>::max() - displacement)
+                                store_address = *base_address + displacement;
+                        } else {
+                            const auto displacement = static_cast<std::uint64_t>(
+                                -(*access.normalized_offset + 1)) + 1U;
+                            if (*base_address >= displacement)
+                                store_address = *base_address - displacement;
+                        }
+                        if (!store_address || !query_end ||
+                            *store_address > std::numeric_limits<std::uint64_t>::max() - access.size_bytes) {
+                            every_store_address_known = false;
+                            continue;
+                        }
+                        const auto store_end = *store_address + access.size_bytes;
+                        const bool overlaps = *store_address < *query_end && location.storage.offset < store_end;
+                        if (!overlaps)
+                            continue;
+                        saw_overlapping_store = true;
+                        if (*store_address != location.storage.offset || access.size_bytes != location.storage.size ||
+                            (matching_symbolic_address &&
+                             *matching_symbolic_address !=
+                                 std::pair{*access.normalized_base, *access.normalized_offset})) {
+                            every_store_address_known = false;
+                            continue;
+                        }
+                        matching_symbolic_address = std::pair{*access.normalized_base, *access.normalized_offset};
+                    }
+                    if (saw_reachable_store && every_store_address_known && !saw_overlapping_store)
+                        target_stores_proven_disjoint = true;
+                    else if (saw_reachable_store && every_store_address_known && saw_overlapping_store &&
+                             matching_symbolic_address) {
+                        target_memory_location.memory_base = matching_symbolic_address->first;
+                        target_memory_location.memory_offset = matching_symbolic_address->second;
+                    }
+                }
+                if (target_stores_proven_disjoint) {
+                    std::set<std::string> caller_calls = active_calls;
+                    auto caller_state = resolve_local_locked(
+                        *call.graph,
+                        GlobalDfgProgramPoint{call.boundary->operation, GlobalDfgPointPosition::before,
+                                              call.graph->graph_version},
+                        location, policy, caller_calls, call_depth);
+                    if (!caller_state) {
+                        result.has_unresolved_remainder = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "caller_memory_base_resolution_failed";
+                        append_alternative(result, unknown_alternative(
+                            call.graph->function, location.storage,
+                            "caller memory before a proven-disjoint callee store could not be resolved"));
+                        continue;
+                    }
+                    accumulate_nested_cost(caller_state->visited_states);
+                    result.summary_cache_hits += caller_state->summary_cache_hits;
+                    const auto target_guard = "target(" + target_key + ")";
+                    for (auto alternative : caller_state->alternatives) {
+                        alternative.guard = target_guard + " && " + alternative.guard;
+                        alternative.provenance.push_back(GlobalDfgNodeRef{
+                            call.graph->function, call.graph->graph_version, call.boundary->operation, true});
+                        append_alternative(result, std::move(alternative));
+                    }
+                    result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                      caller_state->has_unresolved_remainder;
+                    if (result.incomplete_reason.empty() && !caller_state->incomplete_reason.empty())
+                        result.incomplete_reason = caller_state->incomplete_reason;
+                    continue;
+                }
                 bool saw_exit = false;
                 for (const auto& block : target->second->blocks) {
-                    if (!block.successors.empty())
+                    if (!reachable_blocks.contains(block.id) || !block.successors.empty())
                         continue;
                     saw_exit = true;
                     if (block.operations.empty()) {
@@ -3832,7 +4241,7 @@ private:
                         *target->second,
                         GlobalDfgProgramPoint{block.operations.back(), GlobalDfgPointPosition::after,
                                                target->second->graph_version},
-                        location, policy, nested_calls, call_depth + 1U);
+                        target_memory_location, policy, nested_calls, call_depth + 1U);
                     if (!exit_state) {
                         result.has_unresolved_remainder = true;
                         if (result.incomplete_reason.empty())
@@ -3963,6 +4372,18 @@ private:
             return result;
         }
 
+        /// Conjoins call-target and local-path predicates without adding redundant true terms.
+        /// @param first Existing guard accumulated from an outer boundary or CFG edge.
+        /// @param second New guard contributed by this callee exit or caller binding.
+        /// @return Bounded readable conjunction preserving both path conditions.
+        const auto combine_call_guard = [](std::string_view first, std::string_view second) {
+            if (first.empty() || first == "true")
+                return std::string{second.empty() ? "true" : second};
+            if (second.empty() || second == "true")
+                return std::string{first};
+            return "(" + std::string{first} + " && " + std::string{second} + ")";
+        };
+
         bool every_candidate_preserves = !target_keys.empty();
         for (const auto& target_key : target_keys) {
             const auto target = functions_.find(target_key);
@@ -4010,6 +4431,46 @@ private:
                 bool every_exit_value_is_known = !exit_state.has_unresolved_remainder &&
                                                  !exit_state.alternatives.empty();
                 for (auto alternative : exit_state.alternatives) {
+                    if (alternative.value.kind == GlobalDfgValueKind::local_entry &&
+                        alternative.value.storage == location.storage) {
+                        const auto remaining_input_states = policy.maximum_visited_states -
+                            std::min(result.visited_states, policy.maximum_visited_states);
+                        if (remaining_input_states == 0U) {
+                            every_exit_value_is_known = false;
+                            result.incomplete_reason = "visited_state_budget";
+                            continue;
+                        }
+                        auto caller_policy = policy;
+                        caller_policy.maximum_visited_states = remaining_input_states;
+                        std::set<std::string> caller_calls = active_calls;
+                        auto caller_state = resolve_local_locked(
+                            *call.graph,
+                            GlobalDfgProgramPoint{call.boundary->operation, GlobalDfgPointPosition::before,
+                                                  call.graph->graph_version},
+                            GlobalDfgLocation{location.storage, false, {}}, caller_policy, caller_calls,
+                            call_depth);
+                        if (!caller_state || caller_state->alternatives.empty()) {
+                            every_exit_value_is_known = false;
+                            continue;
+                        }
+                        accumulate_nested_cost(caller_state->visited_states);
+                        result.summary_cache_hits += caller_state->summary_cache_hits;
+                        every_exit_value_is_known = every_exit_value_is_known &&
+                                                    !caller_state->has_unresolved_remainder;
+                        const auto target_guard = "target(" + target_key + ")";
+                        for (auto preserved : caller_state->alternatives) {
+                            preserved.guard = combine_call_guard(
+                                target_guard, combine_call_guard(alternative.guard, preserved.guard));
+                            preserved.provenance.push_back(GlobalDfgNodeRef{
+                                call.graph->function, call.graph->graph_version, call.boundary->operation, true});
+                            append_alternative(result, std::move(preserved));
+                        }
+                        result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                          caller_state->has_unresolved_remainder;
+                        if (result.incomplete_reason.empty() && !caller_state->incomplete_reason.empty())
+                            result.incomplete_reason = caller_state->incomplete_reason;
+                        continue;
+                    }
                     const bool is_resolved_definition = alternative.value.kind != GlobalDfgValueKind::unknown &&
                                                         alternative.value.kind != GlobalDfgValueKind::local_entry &&
                                                         alternative.value.function && alternative.value.value_id;
@@ -4416,10 +4877,10 @@ private:
                                                          GlobalDfgEdgeKind::call_effect,
                                                          std::move(guard), certainty});
             };
-            /// Selects call-operation provenance in value-to-caller order for a transit-only return path.
+            /// Selects call-boundary operations in provenance order for interprocedural value and argument routes.
             /// @param provenance Ordered resolver evidence attached to one symbolic result alternative.
-            /// @return Existing call-boundary operations in the order data flows through them.
-            const auto call_return_relays = [&](const std::vector<GlobalDfgNodeRef>& provenance) {
+            /// @return Existing call-boundary operations in the order data flows along the resolved path.
+            const auto call_boundary_relays = [&](const std::vector<GlobalDfgNodeRef>& provenance) {
                 std::vector<GlobalDfgNodeRef> relays;
                 for (const auto& reference : provenance) {
                     if (!reference.is_operation)
@@ -4464,8 +4925,18 @@ private:
                     !graph.effect_profile->return_address_size)
                     return std::nullopt;
                 std::set<GlobalDfgId> active_values;
+                std::set<std::string> active_stack_calls;
+                std::size_t stack_resolution_states = result.visited_states;
                 const auto entry_offset = stack_expression_delta_locked(
-                    graph, *access.address_value, *graph.effect_profile->stack_pointer, active_values);
+                    graph, *access.address_value, *graph.effect_profile->stack_pointer, active_values, policy,
+                    active_stack_calls, 0U, stack_resolution_states);
+                if (stack_resolution_states > policy.maximum_visited_states) {
+                    result.visited_states = policy.maximum_visited_states;
+                    result.incomplete = true;
+                    result.incomplete_reason = "visited_state_budget";
+                    return std::nullopt;
+                }
+                result.visited_states = stack_resolution_states;
                 if (!entry_offset || *entry_offset < 0 ||
                     *entry_offset < static_cast<std::int64_t>(*graph.effect_profile->return_address_size) ||
                     static_cast<std::uint64_t>(*entry_offset) >
@@ -4506,29 +4977,37 @@ private:
                 }
                 return false;
             };
-            /// Records a stack argument's caller STORE, call boundary, and callee LOAD as one ABI-proven route.
+            /// Records a stack argument's source, every call/tail relay, and its callee LOAD as one ABI-proven route.
             /// @param source Caller-side value or STORE that supplies the argument bytes.
-            /// @param call Caller operation that transfers the hidden stack argument.
+            /// @param call_relays Ordered call operations that carry the stack bytes across function boundaries.
             /// @param destination Callee LOAD that reads the entry-frame slot.
             /// @param guard Bounded path predicate for the source, caller, and selected call target.
             /// @param certainty Proof state reported by the caller-input resolver.
             /// @return No value; keeps the visible route oriented in actual caller-to-callee data-flow order.
             const auto append_stack_argument_route = [&](const GlobalDfgNodeRef& source,
-                                                         const GlobalDfgNodeRef& call,
+                                                         const std::vector<GlobalDfgNodeRef>& call_relays,
                                                          const GlobalDfgNodeRef& destination,
                                                          std::string guard,
                                                          GlobalDfgProofState certainty) {
-                if (source == call || call == destination || source == destination)
+                if (source == destination)
                     return;
-                result.nodes.push_back(source);
-                result.nodes.push_back(call);
-                result.nodes.push_back(destination);
-                result.edges.push_back(GlobalDfgSliceEdge{source, call,
-                                                         GlobalDfgEdgeKind::call_argument_binding,
-                                                         guard, certainty});
-                result.edges.push_back(GlobalDfgSliceEdge{call, destination,
-                                                         GlobalDfgEdgeKind::call_argument_binding,
-                                                         std::move(guard), certainty});
+                std::vector<GlobalDfgNodeRef> route{source};
+                for (const auto& relay : call_relays)
+                    if (route.back() != relay)
+                        route.push_back(relay);
+                if (route.back() != destination)
+                    route.push_back(destination);
+                for (std::size_t index = 1U; index < route.size(); ++index) {
+                    const auto& dependency = route[index - 1U];
+                    const auto& dependent = route[index];
+                    if (dependency == dependent)
+                        continue;
+                    result.nodes.push_back(dependency);
+                    result.nodes.push_back(dependent);
+                    result.edges.push_back(GlobalDfgSliceEdge{dependency, dependent,
+                                                             GlobalDfgEdgeKind::call_argument_binding,
+                                                             guard, certainty});
+                }
             };
             std::string serialized_call_context;
             for (const auto& frame : current.call_context)
@@ -4723,48 +5202,56 @@ private:
                     if (access == graph.memory_accesses.end()) {
                         result.incomplete = true;
                     } else if (!forward && operation->low_pcode.opcode == PcodeOpcode::load) {
-                        // The graph stores only the immediate predecessor link. Walk the compact memory chain here
-                        // so may-alias stores remain visible without a quadratic per-access predecessor expansion.
-                        result.incomplete = result.incomplete || access->has_unknown_effect;
-                        std::vector<GlobalDfgId> memory_frontier = access->may_reach_accesses;
-                        std::unordered_set<GlobalDfgId> examined_memory_accesses;
-                        while (!memory_frontier.empty()) {
-                            if (result.visited_states >= policy.maximum_visited_states) {
-                                result.incomplete = true;
-                                result.incomplete_reason = "memory_slice_candidate_budget";
-                                break;
-                            }
-                            const auto prior_id = memory_frontier.back();
-                            memory_frontier.pop_back();
-                            if (!examined_memory_accesses.insert(prior_id).second)
-                                continue;
-                            ++result.visited_states;
-                            const auto prior_index = graph.memory_access_index.find(prior_id);
-                            if (prior_index == graph.memory_access_index.end()) {
-                                result.incomplete = true;
-                                continue;
-                            }
-                            const auto& prior = graph.memory_accesses[prior_index->second];
-                            if (prior.is_write && memory_accesses_may_alias(*access, prior))
-                                enqueue(SliceState{graph.function, prior.operation, false, true, {},
-                                                   current.call_depth, current.call_context, current.guard},
-                                        GlobalDfgEdgeKind::memory_content, GlobalDfgProofState::may);
-                            memory_frontier.insert(memory_frontier.end(), prior.may_reach_accesses.begin(),
-                                                   prior.may_reach_accesses.end());
+                        if (access->has_unknown_effect) {
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "unknown_memory_effect";
                         }
                         if (operation->low_pcode.inputs.size() < 2U) {
                             result.incomplete = true;
                         } else {
                             auto address = operation->low_pcode.inputs[1];
                             address.size = access->size_bytes;
+                            GlobalDfgLocation memory_location{address, true, access->memory_space};
+                            if (access->normalized_base && access->normalized_offset) {
+                                // Keep the same affine base/offset key used by the memory index so an exact later
+                                // STORE can kill older writes instead of treating every historical alias as live.
+                                const auto& base = *access->normalized_base;
+                                const auto displacement = *access->normalized_offset;
+                                std::optional<std::uint64_t> absolute_address;
+                                if (base.space.name() == "const") {
+                                    if (displacement >= 0) {
+                                        const auto delta = static_cast<std::uint64_t>(displacement);
+                                        if (base.offset <= std::numeric_limits<std::uint64_t>::max() - delta)
+                                            absolute_address = base.offset + delta;
+                                    } else {
+                                        const auto magnitude =
+                                            static_cast<std::uint64_t>(-(displacement + 1)) + 1U;
+                                        if (base.offset >= magnitude)
+                                            absolute_address = base.offset - magnitude;
+                                    }
+                                }
+                                if (absolute_address) {
+                                    // Canonicalize constant-base expressions to absolute memory so equivalent
+                                    // `base + offset` and direct-constant addresses share one query identity.
+                                    memory_location.storage =
+                                        StorageLocation{"const", *absolute_address, access->size_bytes};
+                                } else {
+                                    memory_location.storage = StorageLocation{"const", 0U, access->size_bytes};
+                                    memory_location.memory_base = base;
+                                    memory_location.memory_offset = displacement;
+                                }
+                            }
                             std::set<std::string> active_calls;
                             auto contents = resolve_local_locked(
                                 graph, GlobalDfgProgramPoint{operation->id, GlobalDfgPointPosition::before},
-                                GlobalDfgLocation{address, true, access->memory_space}, policy, active_calls,
+                                memory_location, policy, active_calls,
                                 current.call_depth);
                             if (!contents) {
                                 result.incomplete = true;
                             } else {
+                                // Query-point resolution removes stores killed by later exact writes and retains
+                                // only the producer provenance for each byte-level memory alternative.
                                 result.alternatives.insert(result.alternatives.end(), contents->alternatives.begin(),
                                                            contents->alternatives.end());
                                 result.incomplete = result.incomplete || contents->has_unresolved_remainder;
@@ -4846,35 +5333,50 @@ private:
                                         const GlobalDfgNodeRef call_reference{
                                             caller.graph->function, caller.graph->graph_version,
                                             caller.boundary->operation, true};
+                                        auto argument_relays = call_boundary_relays(alternative.provenance);
+                                        if (std::ranges::find(argument_relays, call_reference) ==
+                                            argument_relays.end())
+                                            argument_relays.push_back(call_reference);
                                         bool linked_source = false;
                                         for (const auto& source : alternative.provenance) {
-                                            if (!source.is_operation || source.function != caller.graph->function ||
-                                                source.graph_version != caller.graph->graph_version)
+                                            if (!source.is_operation)
                                                 continue;
-                                            const auto source_operation = find_operation(*caller.graph, source.id);
-                                            if (source_operation == caller.graph->operations.end() ||
+                                            const auto source_graph = functions_.find(function_key(source.function));
+                                            if (source_graph == functions_.end() ||
+                                                source_graph->second->graph_version != source.graph_version)
+                                                continue;
+                                            const auto source_operation = find_operation(*source_graph->second,
+                                                                                         source.id);
+                                            if (source_operation == source_graph->second->operations.end() ||
                                                 source_operation->low_pcode.opcode != PcodeOpcode::store)
                                                 continue;
-                                            append_stack_argument_route(source, call_reference, load_reference,
+                                            append_stack_argument_route(source, argument_relays, load_reference,
                                                                         route_guard, alternative.certainty);
                                             pending.push_back(SliceState{
-                                                caller.graph->function, source.id, false, true, {},
-                                                current.call_depth + 1U, caller_context, route_guard});
+                                                source.function, source.id, false, true, {},
+                                                current.call_depth + argument_relays.size(), caller_context,
+                                                route_guard});
                                             linked_source = true;
                                         }
+                                        const auto value_source_graph = alternative.value.function
+                                            ? functions_.find(function_key(*alternative.value.function))
+                                            : functions_.end();
                                         if (!linked_source && alternative.value.function &&
                                             alternative.value.graph_version && alternative.value.value_id &&
-                                            *alternative.value.function == caller.graph->function &&
-                                            *alternative.value.graph_version == caller.graph->graph_version) {
+                                            value_source_graph != functions_.end() &&
+                                            value_source_graph->second->graph_version ==
+                                                *alternative.value.graph_version &&
+                                            alternative.value.kind != GlobalDfgValueKind::unknown) {
                                             const GlobalDfgNodeRef source_reference{
                                                 *alternative.value.function, *alternative.value.graph_version,
                                                 *alternative.value.value_id, false};
-                                            append_stack_argument_route(source_reference, call_reference,
+                                            append_stack_argument_route(source_reference, argument_relays,
                                                                         load_reference, route_guard,
                                                                         alternative.certainty);
                                             pending.push_back(SliceState{
                                                 *alternative.value.function, *alternative.value.value_id,
-                                                false, false, {}, current.call_depth + 1U, caller_context,
+                                                false, false, {},
+                                                current.call_depth + argument_relays.size(), caller_context,
                                                 route_guard});
                                         }
                                     }
@@ -4883,7 +5385,13 @@ private:
                             }
                         }
                     } else if (forward && operation->low_pcode.opcode == PcodeOpcode::store) {
-                        result.incomplete = result.incomplete || access->has_unknown_effect;
+                        if (access->has_unknown_effect) {
+                            // Preserve an explicit frontier reason when an imprecise STORE may also affect aliases
+                            // outside the call-site-specific stack binding shown by the traversal.
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "unknown_store_aliases";
+                        }
                         std::size_t inspected_loads = 0U;
                         for (const auto& later : graph.memory_accesses) {
                             if (later.is_write || !memory_accesses_may_alias(*access, later))
@@ -4999,7 +5507,8 @@ private:
                                             const GlobalDfgNodeRef load_reference{
                                                 target->second->function, target->second->graph_version,
                                                 target_access.operation, true};
-                                            append_stack_argument_route(store_reference, call_reference,
+                                            append_stack_argument_route(store_reference,
+                                                                        std::vector<GlobalDfgNodeRef>{call_reference},
                                                                         load_reference, route_guard,
                                                                         alternative.certainty);
                                             result.alternatives.push_back(alternative);
@@ -5180,10 +5689,11 @@ private:
                     }
                     const auto storage_space = value->storage ? value->storage->space.name() : std::string{};
                     if (value->storage && storage_space != "const" && storage_space != "unique") {
+                        const auto reachable_blocks = reachable_block_ids(graph);
                         bool reaches_function_exit = false;
                         bool saw_function_exit = false;
                         for (const auto& block : graph.blocks) {
-                            if (!block.successors.empty())
+                            if (!reachable_blocks.contains(block.id) || !block.successors.empty())
                                 continue;
                             saw_function_exit = true;
                             if (block.operations.empty()) {
@@ -5332,7 +5842,7 @@ private:
                                             *alternative.value.graph_version != source.graph_version ||
                                             *alternative.value.value_id != source.id)
                                             continue;
-                                        auto relays = call_return_relays(alternative.provenance);
+                                        auto relays = call_boundary_relays(alternative.provenance);
                                         const GlobalDfgNodeRef child_call_operation{
                                             located.graph->function, located.graph->graph_version,
                                             located.boundary->operation, true};
@@ -5549,9 +6059,10 @@ private:
                             result.incomplete = true;
                             continue;
                         }
+                        const auto reachable_blocks = reachable_block_ids(*target->second);
                         bool found_exit = false;
                         for (const auto& block : target->second->blocks) {
-                            if (!block.successors.empty())
+                            if (!reachable_blocks.contains(block.id) || !block.successors.empty())
                                 continue;
                             found_exit = true;
                             if (block.operations.empty()) {
@@ -5598,7 +6109,7 @@ private:
                                 } else if (alternative.value.function && alternative.value.graph_version &&
                                            alternative.value.value_id &&
                                            alternative.value.kind != GlobalDfgValueKind::unknown) {
-                                    auto relays = call_return_relays(alternative.provenance);
+                                    auto relays = call_boundary_relays(alternative.provenance);
                                     const auto call_operation = std::ranges::find(
                                         graph.operations, value->defining_operation.value_or(0U),
                                         &GlobalDfgOperation::id);

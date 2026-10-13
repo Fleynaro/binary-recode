@@ -18,6 +18,7 @@ import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.global_dfg;
 import recode.service.global_dfg.class_recovery;
+import recode.test_report_snapshots;
 import global_dfg.report_generator;
 import global_dfg.test_support;
 
@@ -1239,42 +1240,17 @@ struct ClassRecoveryPathObservation final {
 /// Writes generated report bytes and compares them with a checked-in golden.
 /// @param name Stable report filename stem.
 /// @param contents Complete deterministic Markdown to write and compare.
-/// @param update_golden True only for a reviewed golden-refresh invocation.
+/// @param update_golden Legacy per-test switch retained for call-site compatibility; CMake snapshot mode is authoritative.
 /// @return No value; GoogleTest records filesystem or complete-text comparison failures.
 void verify_class_recovery_report(std::string_view name, std::string_view contents, bool update_golden = false) {
     const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} /
                                 (std::string{name} + ".md");
     const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} /
                              (std::string{name} + ".md");
-    std::error_code error;
-    std::filesystem::create_directories(generated_path.parent_path(), error);
-    ASSERT_FALSE(error) << error.message();
-    {
-        std::ofstream generated(generated_path, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(generated) << "Unable to create generated report: " << generated_path.string();
-        generated.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-        generated.flush();
-        ASSERT_TRUE(generated) << "Unable to write complete generated report.";
-    }
-    if (update_golden) {
-        std::filesystem::create_directories(golden_path.parent_path(), error);
-        ASSERT_FALSE(error) << error.message();
-        std::ofstream golden(golden_path, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(golden) << "Unable to create golden report: " << golden_path.string();
-        golden.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-        golden.flush();
-        ASSERT_TRUE(golden) << "Unable to write complete golden report.";
-        SUCCEED() << "Updated explicit class-recovery golden: " << golden_path.string();
-        return;
-    }
-    std::ifstream golden(golden_path, std::ios::binary);
-    if (!golden) {
-        ADD_FAILURE() << "Missing class-recovery golden; generated report is at " << generated_path.string();
-        return;
-    }
-    const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
-    ASSERT_EQ(contents, expected) << "Generated class-recovery report differs from its checked-in golden. "
-                                  << "Generated: " << generated_path.string();
+    // CMake chooses VERIFY or REWRITE centrally so individual tests cannot silently update a baseline.
+    static_cast<void>(update_golden);
+    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, contents);
+    EXPECT_TRUE(comparison.success) << comparison.message;
 }
 
 /// Builds an untagged configuration structure method with observed fields at offsets zero and eight.

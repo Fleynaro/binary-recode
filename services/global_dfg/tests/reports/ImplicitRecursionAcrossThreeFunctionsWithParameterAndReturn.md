@@ -480,7 +480,7 @@ F0_V4 -.->|incomplete frontier| F0_V4_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **110**; nodes: **10**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **139**; nodes: **10**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

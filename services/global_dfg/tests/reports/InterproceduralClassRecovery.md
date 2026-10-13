@@ -409,7 +409,7 @@ Each route below is asserted against bounded Global DFG query results. The compa
 
 ### Transitive parameter: entity_parameter_A → entity_parameter_B → entity_access_X
 
-Query status: **Backward slice partial: no_caller_for_implicit_entry; states 14; edges 10**.
+Query status: **Backward slice partial: no_caller_for_implicit_entry; states 12; edges 10**.
 
 ```mermaid
 flowchart LR
@@ -439,7 +439,7 @@ N3 -->|call return| N2
 
 ### Fifth stack pointer: caller STORE → CALL → callee entry LOAD
 
-Query status: **Forward slice complete; states 15; edges 10; backward slice partial: no_caller_for_implicit_entry; states 24; edges 23**.
+Query status: **Forward slice complete; states 15; edges 10; backward slice partial: no_caller_for_implicit_entry; states 23; edges 24**.
 
 ```mermaid
 flowchart LR
