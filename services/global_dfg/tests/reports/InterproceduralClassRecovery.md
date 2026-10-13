@@ -423,7 +423,7 @@ N1 -->|argument binding| N2
 
 ### Transitive RAX return: entity_return_C → entity_return_B → entity_return_A
 
-Query status: **Forward slice complete; states 13; edges 5; backward slice partial: no_caller_for_implicit_entry; states 13; edges 13**.
+Query status: **Forward slice complete; states 9; edges 5; backward slice partial: no_caller_for_implicit_entry; states 13; edges 13**.
 
 ```mermaid
 flowchart LR

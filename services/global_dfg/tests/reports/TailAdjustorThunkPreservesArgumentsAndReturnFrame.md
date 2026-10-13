@@ -573,7 +573,7 @@ F2_V7 -.->|incomplete frontier| F2_V7_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **13**; nodes: **8**; edges: **7**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **9**; nodes: **8**; edges: **7**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

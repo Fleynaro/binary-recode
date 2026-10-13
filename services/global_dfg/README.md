@@ -35,6 +35,21 @@ or residual-target uncertainty stays explicit until graph publication resolves i
 recovered local successors has a tail-transfer boundary for this same late target discovery, while a jump table with
 explicit local successors stays local control flow.
 
+Calling-convention interpretation is optional and belongs to the service contract, not the decompiler. A client may
+set `GlobalDfgServiceOptions::default_calling_convention_profile` for every function built by one service instance or
+set `GlobalDfgFunctionInput::calling_convention_profile` for a single function; the function-level value wins. The
+Windows x64 factory resolves RCX/RDX/R8/R9 and XMM0-XMM3 scalar floating-point argument alternatives, RAX/XMM0
+scalar/vector return locations, and passes 16-byte vector arguments indirectly under the default ABI. It also defines
+the 32-byte shadow area, the first entry-RSP stack argument at `0x28`, and the preserved GP plus XMM6-XMM15 ranges through a provider-supplied
+register resolver. With a target profile, call-input queries do not bind unrelated register reads as formal
+arguments, and call-output queries do not advertise volatile non-return registers as results. A query remains
+explicitly Unknown when Low P-code reads such an unassigned location. Incoming stack slices at or above the first
+argument boundary remain eligible, including byte subranges; the return-address and shadow-space region is excluded.
+Functions with no profile keep the previous broad boundary behavior. Profiles are captured on immutable graph
+revisions and in portable snapshots so resolution and reload do not depend on later process configuration changes.
+Build spans record the effective profile identity, while call-boundary spans and structured debug records identify
+when an input or result was excluded by its convention.
+
 Forward and backward slices retain storage, accumulated guards, and matched call frames in their visited-state keys.
 Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and
 call effects, alongside guarded alternatives and an explicit incomplete reason when a relation cannot be modeled.

@@ -621,7 +621,7 @@ F1_V8 -.->|incomplete frontier| F1_V8_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **4**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -695,7 +695,7 @@ F2_V8 -.->|incomplete frontier| F2_V8_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **4**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

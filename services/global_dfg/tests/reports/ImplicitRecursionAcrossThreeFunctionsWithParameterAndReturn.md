@@ -539,7 +539,7 @@ F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `unresolved_input_summary_fact`; traversed states: **13**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -550,7 +550,7 @@ F0_V1 -->|value / def-use / must| F0_O6
 F0_O6 -->|value / def-use / must| F0_V5
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_FORWARD_NOTE{{"Unresolved remainder: unresolved_input_summary_fact"}}
+F0_V1_FORWARD_NOTE{{"Unresolved remainder: call_depth_or_cycle"}}
 F0_V1 -.->|incomplete frontier| F0_V1_FORWARD_NOTE
 ```
 

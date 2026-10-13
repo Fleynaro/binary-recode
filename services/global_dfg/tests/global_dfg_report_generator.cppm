@@ -11,6 +11,7 @@ module;
 export module global_dfg.report_generator;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.pcode_opcode;
 import recode.core.contracts.global_dfg;
 import recode.service.global_dfg;
@@ -1474,6 +1475,68 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
                << (register_rules.empty() ? "none" : markdown_cell(register_rules)) << " |\n";
     }
     output << "\n";
+    if (std::ranges::any_of(functions, [](const auto& record) {
+            return record.graph->calling_convention_profile.has_value();
+        })) {
+        /// Names the physical value class retained by the resolved profile without implying a source type.
+        /// @param value_class ABI register class stored on one positional slot.
+        /// @return Stable class label for the report table.
+        const auto value_class_text = [](recode::core::AbiValueClass value_class) -> std::string_view {
+            switch (value_class) {
+                case recode::core::AbiValueClass::integer_or_pointer:
+                    return "integer/pointer";
+                case recode::core::AbiValueClass::floating_point:
+                    return "scalar float";
+                case recode::core::AbiValueClass::vector:
+                    return "vector";
+            }
+            return "unknown";
+        };
+        output << "### Resolved function calling conventions\n\n";
+        output << "The service applies an explicit profile when one is configured. Register rows show the profile's "
+                  "physical argument alternatives; stack offsets are relative to callee entry RSP and therefore "
+                  "include the return-address slot. A service default is copied into each built graph, while an "
+                  "input-level profile overrides it.\n\n";
+        output << "| Function | Profile source | Profile | Argument register alternatives | Return registers | "
+                  "Shadow space | First stack argument | Preserved registers |\n"
+                  "|---|---|---|---|---|---:|---|---|\n";
+        for (const auto& record : functions) {
+            const auto& profile = record.graph->calling_convention_profile;
+            if (!profile)
+                continue;
+            std::string argument_slots;
+            for (const auto& slot : profile->argument_register_slots) {
+                if (!argument_slots.empty())
+                    argument_slots += "<br/>";
+                argument_slots += "#" + std::to_string(slot.ordinal) + " " +
+                                  std::string{value_class_text(slot.value_class)} + ": " +
+                                  read_storage_text(slot.storage, record.register_names);
+            }
+            std::string return_slots;
+            for (const auto& slot : profile->return_register_slots) {
+                if (!return_slots.empty())
+                    return_slots += "<br/>";
+                return_slots += std::string{value_class_text(slot.value_class)} + ": " +
+                                read_storage_text(slot.storage, record.register_names);
+            }
+            std::string preserved_registers;
+            for (const auto& storage : profile->callee_preserved_registers) {
+                if (!preserved_registers.empty())
+                    preserved_registers += ", ";
+                preserved_registers += read_storage_text(storage, record.register_names);
+            }
+            output << "| " << markdown_cell(record.input.function.name) << " | "
+                   << (record.input.calling_convention_profile ? "function override" : "service default") << " | `"
+                   << markdown_cell(profile->id) << "` | "
+                   << (argument_slots.empty() ? "none" : argument_slots) << " | "
+                   << (return_slots.empty() ? "none" : return_slots) << " | " << profile->shadow_space_bytes
+                   << " bytes | entry RSP + `0x" << std::format("{:x}",
+                                                                  profile->first_stack_argument_offset_from_entry_sp)
+                   << "`, alignment " << profile->stack_argument_alignment << " bytes | "
+                   << (preserved_registers.empty() ? "none" : preserved_registers) << " |\n";
+        }
+        output << "\n";
+    }
     output << "## Function inventory\n\n";
     output << "| Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |\n"
               "|---|---|---:|---:|---:|---:|---:|---|\n";
@@ -1655,8 +1718,11 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                     << "Every reported consumer endpoint must be part of the returned slice.";
             }
         }
-        EXPECT_FALSE(observation.backward.edges.empty()) << "Backward traversal must expose at least one path edge.";
-        EXPECT_FALSE(observation.forward.edges.empty()) << "Forward traversal must expose at least one path edge.";
+        // An unresolved ABI or budget boundary can legitimately leave only an origin and an explicit partial marker.
+        EXPECT_TRUE(!observation.backward.edges.empty() || observation.backward.incomplete)
+            << "Backward traversal must expose a path edge or explain why no dependency edge is known.";
+        EXPECT_TRUE(!observation.forward.edges.empty() || observation.forward.incomplete)
+            << "Forward traversal must expose a path edge or explain why no consumer edge is known.";
         if (value->kind == recode::core::contracts::GlobalDfgValueKind::phi ||
             value->kind == recode::core::contracts::GlobalDfgValueKind::register_composition) {
             const auto origin_ref = recode::core::contracts::GlobalDfgNodeRef{

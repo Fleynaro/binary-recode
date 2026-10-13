@@ -11,6 +11,7 @@ module;
 export module global_dfg.integration_tests;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.contracts.global_dfg;
 import recode.core.flow;
@@ -37,6 +38,64 @@ namespace telemetry = recode::runtime::telemetry;
                                                                    std::uint64_t target_entry) {
     const auto found = std::ranges::find(graph.call_boundaries, target_entry, &GlobalDfgCallBoundary::direct_target);
     return found == graph.call_boundaries.end() ? nullptr : &*found;
+}
+
+/// Creates a deterministic language-register resolver for the Windows x64 calling-convention integration fixture.
+/// @return Resolver for every GP, preserved, scalar-XMM, and vector-XMM alias required by the profile factory.
+[[nodiscard]] static AbiRegisterStorageResolver microsoft_x64_register_resolver() {
+    std::map<std::string, StorageLocation, std::less<>> registers{
+        {"RAX", storage("register", 0x00U, 8U)}, {"RCX", storage("register", 0x08U, 8U)},
+        {"RDX", storage("register", 0x10U, 8U)}, {"RBX", storage("register", 0x18U, 8U)},
+        {"RSP", storage("register", 0x20U, 8U)}, {"RBP", storage("register", 0x28U, 8U)},
+        {"RSI", storage("register", 0x30U, 8U)}, {"RDI", storage("register", 0x38U, 8U)},
+        {"R8", storage("register", 0x40U, 8U)},   {"R9", storage("register", 0x48U, 8U)},
+        {"R12", storage("register", 0x60U, 8U)},  {"R13", storage("register", 0x68U, 8U)},
+        {"R14", storage("register", 0x70U, 8U)},  {"R15", storage("register", 0x78U, 8U)},
+    };
+    for (std::uint64_t ordinal = 0U; ordinal < 4U; ++ordinal) {
+        const auto suffix = std::to_string(ordinal);
+        const auto offset = 0x100U + ordinal * 8U;
+        registers.emplace("XMM" + suffix + "_Qa", storage("register", offset, 8U));
+        registers.emplace("XMM" + suffix, storage("register", offset, 16U));
+    }
+    for (std::uint64_t ordinal = 6U; ordinal < 16U; ++ordinal) {
+        const auto offset = 0x100U + ordinal * 8U;
+        registers.emplace("XMM" + std::to_string(ordinal), storage("register", offset, 16U));
+    }
+    /// Resolves only exact aliases declared in this provider-map fixture.
+    /// @param name Profile register alias requested by the convention factory.
+    /// @return Exact mapped byte range, or no value when the language does not declare the alias.
+    return [registers = std::move(registers)](std::string_view name) -> std::optional<StorageLocation> {
+        const auto found = registers.find(name);
+        return found == registers.end() ? std::nullopt : std::optional<StorageLocation>{found->second};
+    };
+}
+
+/// Names every register range shown by the Windows x64 profile and the Low P-code operations in its report.
+/// @return Fixture labels keyed by exact provider-relative byte ranges; each alias is unique within one report.
+[[nodiscard]] static std::map<std::string, std::string> microsoft_x64_report_register_names() {
+    std::map<std::string, std::string> names{
+        {"register:0x0:8", "RAX"},  {"register:0x8:8", "RCX"},  {"register:0x10:8", "RDX"},
+        {"register:0x18:8", "RBX"}, {"register:0x20:8", "RSP"},  {"register:0x28:8", "RBP"},
+        {"register:0x30:8", "RSI"}, {"register:0x38:8", "RDI"},  {"register:0x40:8", "R8"},
+        {"register:0x48:8", "R9"},  {"register:0x60:8", "R12"},  {"register:0x68:8", "R13"},
+        {"register:0x70:8", "R14"}, {"register:0x78:8", "R15"},
+    };
+    for (std::uint64_t ordinal = 0U; ordinal < 4U; ++ordinal) {
+        const auto suffix = std::to_string(ordinal);
+        const auto offset = 0x100U + ordinal * 8U;
+        names.emplace("register:0x" + std::format("{:x}", offset) + ":8", "XMM" + suffix + "_Qa");
+        // The default ABI has scalar-XMM argument slots; only XMM0's full range is a vector return location.
+        if (ordinal == 0U)
+            names.emplace("register:0x" + std::format("{:x}", offset) + ":16", "XMM0_vector");
+    }
+    for (std::uint64_t ordinal = 6U; ordinal < 16U; ++ordinal) {
+        const auto offset = 0x100U + ordinal * 8U;
+        names.emplace("register:0x" + std::format("{:x}", offset) + ":16", "XMM" + std::to_string(ordinal));
+    }
+    names.insert_or_assign("register:0x100:4", "XMM0");
+    names.insert_or_assign("register:0x108:4", "XMM1");
+    return names;
 }
 
 /// Assembles deterministic, one-operation-per-instruction Low P-code fixtures with symbolic branch labels.
@@ -1696,6 +1755,7 @@ TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {
 /// The second argument is a 32-bit float in XMM1; arguments five and six map from callee-entry stack LOADs to
 /// caller outgoing STOREs, and the XMM0 return is observed through its call-effect continuation.
 TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument) {
+    telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t caller_entry = 0xd000U;
     constexpr std::uint64_t callee_entry = 0xe000U;
     const auto rcx = storage("register", 0x08U, 8U);
@@ -1703,6 +1763,12 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     const auto r8 = storage("register", 0x40U, 8U);
     const auto r9 = storage("register", 0x48U, 8U);
     const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto xmm6 = storage("register", 0x130U, 16U);
+    const auto rbx = storage("register", 0x18U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto callee_rbx_observation = storage("unique", 0xb8U, 8U);
+    const auto caller_rdx_observation = storage("unique", 0xc0U, 8U);
+    const auto caller_xmm6_observation = storage("unique", 0xc8U, 16U);
     const auto caller_fifth_address = storage("unique", 0x80U, 8U);
     const auto caller_sixth_address = storage("unique", 0x88U, 8U);
     const auto caller_returned_float = storage("unique", 0xb0U, 4U);
@@ -1725,6 +1791,9 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     caller.emit(operation(PcodeOpcode::copy, xmm1, {storage("const", floating_argument_bits, 4U)}));
     caller.emit(operation(PcodeOpcode::copy, r8, {storage("const", 0x33U, 8U)}));
     caller.emit(operation(PcodeOpcode::copy, r9, {storage("const", 0x44U, 8U)}));
+    // RBX is deliberately populated as a tempting extra argument; the ABI profile must not bind it as one.
+    caller.emit(operation(PcodeOpcode::copy, rbx, {storage("const", 0xb0U, 8U)}));
+    caller.emit(operation(PcodeOpcode::copy, xmm6, {storage("const", 0x1234U, 16U)}));
     caller.emit(operation(PcodeOpcode::int_add, caller_fifth_address,
                          {profile.stack_pointer.value(), storage("const", 0x20U, 8U)}));
     caller.emit(operation(PcodeOpcode::store, std::nullopt,
@@ -1738,6 +1807,8 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     caller.call(callee_entry);
     // Retain the returned XMM0 value so a traversal can demonstrate the callee-exit call-effect edge.
     caller.emit(operation(PcodeOpcode::copy, caller_returned_float, {xmm0}));
+    caller.emit(operation(PcodeOpcode::copy, caller_rdx_observation, {rdx}));
+    caller.emit(operation(PcodeOpcode::copy, caller_xmm6_observation, {xmm6}));
     caller.return_from_function();
     auto caller_input = caller.finish();
     caller_input.effect_profile = profile;
@@ -1758,6 +1829,8 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     callee.emit(operation(PcodeOpcode::float_add, fp_second_plus_zero, {xmm1, storage("const", 0U, 4U)}));
     callee.emit(operation(PcodeOpcode::float_int_to_float, fp_third, {r8}));
     callee.emit(operation(PcodeOpcode::float_int_to_float, fp_fourth, {r9}));
+    // A malformed body may read an unassigned volatile register, but the ABI profile must not bind it as an argument.
+    callee.emit(operation(PcodeOpcode::copy, callee_rbx_observation, {rbx}));
     callee.emit(operation(PcodeOpcode::int_add, callee_fifth_address,
                          {profile.stack_pointer.value(), storage("const", 0x28U, 8U)}));
     callee.emit(operation(PcodeOpcode::load, loaded_fifth,
@@ -1774,14 +1847,30 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     callee.emit(operation(PcodeOpcode::float_add, fp_sum_four, {fp_sum_three, fp_fifth}));
     callee.emit(operation(PcodeOpcode::float_add, fp_sum_five, {fp_sum_four, fp_sixth}));
     callee.emit(operation(PcodeOpcode::copy, xmm0, {fp_sum_five}));
+    // Deliberately write a non-return register so query-time call effects can prove it is not a result.
+    callee.emit(operation(PcodeOpcode::copy, rdx, {storage("const", 0xdeadU, 8U)}));
+    // Deliberately violate the XMM6 preservation rule; the caller must still see its pre-call XMM6 state.
+    callee.emit(operation(PcodeOpcode::copy, xmm6, {storage("const", 0xdeadbeefU, 16U)}));
     callee.return_from_function();
     const auto callee_input = callee.finish();
 
-    GlobalDataFlowService service;
+    const auto convention_result = make_microsoft_x64_abi_profile(microsoft_x64_register_resolver());
+    ASSERT_TRUE(convention_result) << (convention_result ? "" : convention_result.error().message);
+    ASSERT_TRUE(convention_result->has_value());
+    GlobalDfgServiceOptions service_options;
+    service_options.default_calling_convention_profile = convention_result->value();
+    // Applying the profile at service scope exercises the global default; neither function input sets an override.
+    GlobalDataFlowService service{std::move(service_options)};
     const auto callee_graph = service.build_function(callee_input);
     ASSERT_TRUE(callee_graph);
     const auto caller_graph = service.build_function(caller_input);
     ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE((*callee_graph)->calling_convention_profile);
+    ASSERT_TRUE((*caller_graph)->calling_convention_profile);
+    EXPECT_EQ((*callee_graph)->calling_convention_profile->id, "microsoft-x64.windows.v1");
+    EXPECT_EQ((*caller_graph)->calling_convention_profile->id, "microsoft-x64.windows.v1");
+    EXPECT_FALSE(caller_input.calling_convention_profile);
+    EXPECT_FALSE(callee_input.calling_convention_profile);
     const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [&](const auto& boundary) {
         return boundary.direct_target == callee_entry;
     });
@@ -1807,6 +1896,49 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         return operation.low_pcode.output == std::optional<StorageLocation>{caller_returned_float};
     });
     ASSERT_NE(caller_return_use, (*caller_graph)->operations.end());
+    const auto caller_rbx_write = std::ranges::find_if((*caller_graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{rbx};
+    });
+    ASSERT_NE(caller_rbx_write, (*caller_graph)->operations.end());
+    const auto caller_rbx_definition = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rbx &&
+               value.defining_operation == caller_rbx_write->id;
+    });
+    ASSERT_NE(caller_rbx_definition, (*caller_graph)->values.end());
+    const auto callee_rbx_entry = std::ranges::find_if((*callee_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rbx;
+    });
+    ASSERT_NE(callee_rbx_entry, (*callee_graph)->values.end());
+    const auto callee_rbx_read = std::ranges::find_if((*callee_graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{callee_rbx_observation};
+    });
+    ASSERT_NE(callee_rbx_read, (*callee_graph)->operations.end());
+    const auto callee_rdx_write = std::ranges::find_if((*callee_graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{rdx};
+    });
+    ASSERT_NE(callee_rdx_write, (*callee_graph)->operations.end());
+    const auto callee_rdx_definition = std::ranges::find_if((*callee_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rdx &&
+               value.defining_operation == callee_rdx_write->id;
+    });
+    ASSERT_NE(callee_rdx_definition, (*callee_graph)->values.end());
+    const auto caller_rdx_call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rdx && value.call_site == call->id;
+    });
+    ASSERT_NE(caller_rdx_call_effect, (*caller_graph)->values.end());
+    const auto caller_rdx_read = std::ranges::find_if((*caller_graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{caller_rdx_observation};
+    });
+    ASSERT_NE(caller_rdx_read, (*caller_graph)->operations.end());
+    const auto caller_xmm6_write = std::ranges::find_if((*caller_graph)->operations, [&](const auto& operation) {
+        return operation.low_pcode.output == std::optional<StorageLocation>{xmm6};
+    });
+    ASSERT_NE(caller_xmm6_write, (*caller_graph)->operations.end());
+    const auto caller_xmm6_definition = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == xmm6 &&
+               value.defining_operation == caller_xmm6_write->id;
+    });
+    ASSERT_NE(caller_xmm6_definition, (*caller_graph)->values.end());
     const GlobalDfgNodeRef callee_xmm0_ref{callee_input.function.key, (*callee_graph)->graph_version,
                                            callee_xmm0_result->id, false};
     const GlobalDfgNodeRef caller_call_effect_ref{caller_input.function.key, (*caller_graph)->graph_version,
@@ -1851,12 +1983,92 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     };
     EXPECT_TRUE(traversal_reaches(callee_xmm1_ref, callee_xmm0_ref));
     EXPECT_TRUE(traversal_reaches(callee_xmm1_ref, caller_return_use_ref));
+    const auto rejected_rbx = service.resolve_call_input(call->id, GlobalDfgLocation{rbx, false, {}});
+    ASSERT_TRUE(rejected_rbx);
+    EXPECT_TRUE(rejected_rbx->has_unresolved_remainder);
+    EXPECT_EQ(rejected_rbx->incomplete_reason, "storage_not_an_argument_for_calling_convention");
+    ASSERT_EQ(rejected_rbx->alternatives.size(), 1U);
+    EXPECT_EQ(rejected_rbx->alternatives.front().value.kind, GlobalDfgValueKind::unknown);
+    EXPECT_FALSE(rejected_rbx->alternatives.front().value.value_id)
+        << "A rejected register must not retain the caller's concrete RBX definition as its argument source.";
+    const auto rejected_rbx_traversal = service.backward_slice(GlobalDfgSliceOrigin{
+        callee_input.function.key, callee_rbx_entry->id, false, (*callee_graph)->graph_version});
+    EXPECT_TRUE(rejected_rbx_traversal.incomplete);
+    EXPECT_FALSE(std::ranges::any_of(rejected_rbx_traversal.nodes, [&](const auto& node) {
+        return node.function == caller_input.function.key &&
+               ((!node.is_operation && node.id == caller_rbx_definition->id) ||
+                (node.is_operation && node.id == caller_rbx_write->id));
+    })) << "A backward slice must not reconnect the unassigned RBX entry to the caller's tempting write.";
+    const auto ignored_rdx_return = service.resolve_call_output(call->id, GlobalDfgLocation{rdx, false, {}});
+    ASSERT_TRUE(ignored_rdx_return);
+    EXPECT_TRUE(ignored_rdx_return->has_unresolved_remainder);
+    EXPECT_EQ(ignored_rdx_return->incomplete_reason, "storage_is_not_a_return_register");
+    EXPECT_FALSE(std::ranges::any_of(ignored_rdx_return->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{callee_input.function.key};
+    })) << "RDX's body-local write must not be advertised as a fastcall return value.";
+    const auto rejected_rdx_traversal = service.backward_slice(GlobalDfgSliceOrigin{
+        caller_input.function.key, caller_rdx_call_effect->id, false, (*caller_graph)->graph_version});
+    EXPECT_TRUE(rejected_rdx_traversal.incomplete);
+    EXPECT_EQ(rejected_rdx_traversal.incomplete_reason, "storage_is_not_a_return_register");
+    EXPECT_FALSE(std::ranges::any_of(rejected_rdx_traversal.nodes, [&](const auto& node) {
+        return node.function == callee_input.function.key &&
+               ((!node.is_operation && node.id == callee_rdx_definition->id) ||
+                (node.is_operation && node.id == callee_rdx_write->id));
+    })) << "A backward slice must not follow a non-return RDX write into the caller's call effect.";
+    const auto preserved_xmm6 = service.resolve_call_output(call->id, GlobalDfgLocation{xmm6, false, {}});
+    ASSERT_TRUE(preserved_xmm6);
+    EXPECT_FALSE(preserved_xmm6->has_unresolved_remainder) << preserved_xmm6->incomplete_reason;
+    ASSERT_EQ(preserved_xmm6->alternatives.size(), 1U);
+    EXPECT_EQ(preserved_xmm6->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(preserved_xmm6->alternatives.front().value.function,
+              std::optional<FunctionKey>{caller_input.function.key});
+    EXPECT_EQ(preserved_xmm6->alternatives.front().value.value_id,
+              std::optional<GlobalDfgId>{caller_xmm6_definition->id});
+    bool saw_global_profile_build_span = false;
+    bool saw_rejected_input_span = false;
+    bool saw_rejected_output_span = false;
+    for (const auto& span : spans.spans()) {
+        if (span.name == "global_dfg.service.build_function") {
+            const auto profile_attribute = std::ranges::find(
+                span.attributes, "recode.global_dfg.calling_convention_profile", &telemetry::Field::key);
+            saw_global_profile_build_span = saw_global_profile_build_span ||
+                (profile_attribute != span.attributes.end() &&
+                 std::holds_alternative<std::string>(profile_attribute->value) &&
+                 std::get<std::string>(profile_attribute->value) == "microsoft-x64.windows.v1");
+        }
+        if (span.name == "global_dfg.query.resolve_call_input") {
+            const auto filter_attribute = std::ranges::find(
+                span.attributes, "recode.global_dfg.calling_convention.filter_applied", &telemetry::Field::key);
+            saw_rejected_input_span = saw_rejected_input_span ||
+                (filter_attribute != span.attributes.end() && std::holds_alternative<bool>(filter_attribute->value) &&
+                 std::get<bool>(filter_attribute->value));
+        }
+        if (span.name == "global_dfg.query.resolve_call_output") {
+            const auto filter_attribute = std::ranges::find(
+                span.attributes, "recode.global_dfg.calling_convention.filter_applied", &telemetry::Field::key);
+            saw_rejected_output_span = saw_rejected_output_span ||
+                (filter_attribute != span.attributes.end() && std::holds_alternative<bool>(filter_attribute->value) &&
+                 std::get<bool>(filter_attribute->value));
+        }
+    }
+    EXPECT_TRUE(saw_global_profile_build_span);
+    EXPECT_TRUE(saw_rejected_input_span);
+    EXPECT_TRUE(saw_rejected_output_span);
+    ASSERT_EQ(callee_rbx_read->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(callee_rbx_read->low_pcode.inputs.front(), rbx);
+    ASSERT_EQ(caller_rdx_read->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(caller_rdx_read->low_pcode.inputs.front(), rdx);
     // RSP makes the stack argument address paths visible; XMM1 follows a callee input through the returned XMM0.
     std::vector<GlobalDfgSliceOrigin> traversal_origins{
         GlobalDfgSliceOrigin{callee_input.function.key, callee_rsp_entry->id, false,
                              (*callee_graph)->graph_version},
         GlobalDfgSliceOrigin{callee_input.function.key, callee_xmm1_entry->id, false,
-                             (*callee_graph)->graph_version}};
+                             (*callee_graph)->graph_version},
+        GlobalDfgSliceOrigin{callee_input.function.key, callee_rbx_entry->id, false,
+                             (*callee_graph)->graph_version},
+        GlobalDfgSliceOrigin{caller_input.function.key, caller_rdx_call_effect->id, false,
+                             (*caller_graph)->graph_version}};
 
     // These pairs spell out the positional Microsoft x64 map: the first four logical arguments use their
     // position-specific registers, and callee stack offsets include the call-pushed return address.
@@ -1868,9 +2080,9 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         std::tuple{callee_argument_five, caller_fifth_address, std::uint64_t{0x55U}},
         std::tuple{callee_argument_six, caller_sixth_address, std::uint64_t{0x66U}},
     };
-    // Keep stack-backed query envelopes for the report because their contents live in the memory layer, not in
-    // fastcall_B's persistent register-entry SSA values.
-    std::vector<report::GlobalDfgCallInputReportObservation> stack_input_observations;
+    // Keep caller-state query envelopes for the report because stack contents live in memory and RBX is explicitly
+    // outside the declared fastcall argument map.
+    std::vector<report::GlobalDfgCallInputReportObservation> call_input_observations;
     for (const auto& [callee_storage, caller_storage, expected_constant] : expected_arguments) {
         const auto resolved = service.resolve_call_input(call->id, GlobalDfgLocation{callee_storage, false, {}});
         ASSERT_TRUE(resolved);
@@ -1892,7 +2104,7 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
                        operation.low_pcode.output == std::optional<StorageLocation>{loaded_storage};
             });
             ASSERT_NE(callee_load, (*callee_graph)->operations.end());
-            stack_input_observations.push_back(
+            call_input_observations.push_back(
                 report::GlobalDfgCallInputReportObservation{
                     call->id, "fastcall_B", GlobalDfgLocation{callee_storage, false, {}}, *resolved,
                     GlobalDfgNodeRef{callee_input.function.key, (*callee_graph)->graph_version, callee_load->id, true}});
@@ -1913,20 +2125,24 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
         EXPECT_EQ(write->low_pcode.inputs.front().offset, expected_constant);
     }
 
+    call_input_observations.push_back(report::GlobalDfgCallInputReportObservation{
+        call->id, "fastcall_B", GlobalDfgLocation{rbx, false, {}}, *rejected_rbx,
+        std::nullopt});
+
     // This fixture explicitly selects register:0x20:8 as its stack pointer, so the report can safely name it RSP.
     report::verify_function_report(
         service,
         "MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument",
         "A calls B with six Microsoft x64 fastcall arguments: positions zero through three use registers, argument two is a 32-bit float, and positions four and five use raw SP-relative STORE/LOAD operations.",
-        {{caller_input, *caller_graph,
-          {{"register:0x8:8", "RCX"}, {"register:0x20:8", "RSP"}, {"register:0x100:4", "XMM0"},
-           {"register:0x108:4", "XMM1"},
-           {"register:0x40:8", "R8"}, {"register:0x48:8", "R9"}},
+        {{caller_input, *caller_graph, microsoft_x64_report_register_names(),
           R"c(float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
                                 uint64_t fourth, uint64_t fifth, uint64_t sixth);
 
 extern uint64_t RCX;
+extern uint64_t RBX;
+extern uint64_t RDX;
 extern float XMM1;
+extern __m128 XMM6_vector;
 extern uint64_t R8;
 extern uint64_t R9;
 
@@ -1936,6 +2152,8 @@ void __fastcall fastcall_A(void) {
     XMM1 = 2.5f;
     R8 = 0x33U;
     R9 = 0x44U;
+    RBX = 0xb0U; // The callee's body reads this, but the selected ABI does not assign it as an argument.
+    XMM6_vector = (__m128){0x1234U};
 
     // Positions four and five are written by stores whose addresses are derived from the pre-call stack pointer.
     uint64_t fifth = 0x55U;
@@ -1943,24 +2161,163 @@ void __fastcall fastcall_A(void) {
     // Keep the callee's XMM0 return observable in the caller continuation.
     volatile float observed_result = fastcall_B(RCX, XMM1, R8, R9, fifth, sixth);
     (void)observed_result;
+    volatile uint64_t ignored_nonreturn_register = RDX;
+    (void)ignored_nonreturn_register;
     return;
 })c"},
-         {callee_input, *callee_graph,
-          {{"register:0x8:8", "RCX"}, {"register:0x20:8", "RSP"}, {"register:0x40:8", "R8"},
-           {"register:0x48:8", "R9"}, {"register:0x100:4", "XMM0"}, {"register:0x108:4", "XMM1"}},
+         {callee_input, *callee_graph, microsoft_x64_report_register_names(),
           R"c(float __fastcall fastcall_B(uint64_t first, float second, uint64_t third,
                                 uint64_t fourth, uint64_t fifth, uint64_t sixth) {
+    extern uint64_t RBX;
+    extern uint64_t RDX;
+    extern __m128 XMM6_vector;
     // The second position arrives as a 32-bit float in XMM1; integer positions are converted only to show their flow.
     // At callee entry, the pushed return address places fifth and sixth at [RSP + 0x28] and [RSP + 0x30].
+    (void)RBX; // Reading an unassigned register remains an unresolved machine-state observation.
+    RDX = 0xdeadU; // RDX is volatile, but this calling convention has no RDX return slot.
+    XMM6_vector = (__m128){0xdeadbeefU}; // XMM6 is preserved, so the caller retains its pre-call state.
     return (float)first + second + (float)third + (float)fourth + (float)fifth + (float)sixth;
 })c"}},
-        {"The four register argument slots resolve to the caller's pre-call writes: RCX, XMM1, R8, and R9.",
+        {"The four register argument positions resolve from RCX, XMM1, R8, and R9; the callee's RBX read is not bound as a formal argument.",
          "Callee stack:0x28 resolves to the caller's outgoing stack:0x20 write after subtracting the 8-byte return address.",
          "Callee stack:0x30 resolves to the caller's outgoing stack:0x28 write after subtracting the 8-byte return address.",
          "Argument two retains the raw 32-bit IEEE-754 representation of the float value 2.5.",
-         "The returned XMM0 value crosses the call-effect boundary and reaches a caller-side observation."},
-        false, {}, std::move(stack_input_observations),
+         "The returned XMM0 value crosses the call-effect boundary and reaches a caller-side observation.",
+         "The callee writes RDX and the caller reads it after the call, but the configured convention returns no RDX value.",
+         "XMM6 is preserved by Windows x64: even though the fixture callee writes it, the caller's post-call value resolves to its own pre-call definition."},
+        false, {}, std::move(call_input_observations),
         std::move(traversal_origins));
+}
+
+/// Verifies an input-level profile overrides the service default and controls that callee's entry binding.
+/// The caller retains the global profile while the target explicitly declares RBX as its parameter register.
+TEST(GlobalDfgCallingConvention, FunctionProfileOverridesServiceDefault) {
+    constexpr std::uint64_t caller_entry = 0x1e000U;
+    constexpr std::uint64_t callee_entry = 0x1f000U;
+    const auto rbx = storage("register", 0x18U, 8U);
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto observed = storage("unique", 0x20U, 8U);
+
+    AbiCallingConventionProfile service_default;
+    service_default.id = "fixture.global.rcx.v1";
+    service_default.compiler_spec_id = "fixture";
+    service_default.stack_argument_alignment = 8U;
+    service_default.argument_register_slots = {
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, rcx},
+    };
+    service_default.return_register_slots = {
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, storage("register", 0x00U, 8U)},
+    };
+
+    auto function_override = service_default;
+    function_override.id = "fixture.function.rbx.v1";
+    function_override.argument_register_slots = {
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, rbx},
+    };
+    function_override.return_register_slots = {
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, storage("register", 0x10U, 8U)},
+    };
+
+    LowPcodeFixture caller{"profile_override_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::copy, rbx, {storage("const", 0x77U, 8U)}));
+    caller.call(callee_entry);
+    caller.return_from_function();
+    auto caller_input = caller.finish();
+
+    LowPcodeFixture callee{"profile_override_callee", callee_entry};
+    callee.emit(operation(PcodeOpcode::copy, observed, {rbx}));
+    callee.return_from_function();
+    auto callee_input = callee.finish();
+    callee_input.calling_convention_profile = function_override;
+
+    GlobalDfgServiceOptions options;
+    options.default_calling_convention_profile = service_default;
+    GlobalDataFlowService service{std::move(options)};
+    const auto callee_graph = service.build_function(callee_input);
+    ASSERT_TRUE(callee_graph);
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE((*caller_graph)->calling_convention_profile);
+    ASSERT_TRUE((*callee_graph)->calling_convention_profile);
+    EXPECT_EQ((*caller_graph)->calling_convention_profile->id, "fixture.global.rcx.v1");
+    EXPECT_EQ((*callee_graph)->calling_convention_profile->id, "fixture.function.rbx.v1");
+
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == callee_entry;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    const auto incoming = service.resolve_call_input(call->id, GlobalDfgLocation{rbx, false, {}});
+    ASSERT_TRUE(incoming);
+    EXPECT_FALSE(incoming->has_unresolved_remainder) << incoming->incomplete_reason;
+    ASSERT_EQ(incoming->alternatives.size(), 1U);
+    EXPECT_EQ(incoming->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(incoming->alternatives.front().value.function,
+              std::optional<FunctionKey>{caller_input.function.key});
+
+    // The portable snapshot must retain both the service default and the function's explicit override.
+    const auto snapshot = service.save_portable_snapshot();
+    ASSERT_TRUE(snapshot) << (snapshot ? "" : snapshot.error().message);
+    GlobalDataFlowService restored_service;
+    ASSERT_TRUE(restored_service.load_portable_snapshot(*snapshot));
+    const auto restored_caller = restored_service.get_local_graph(caller_input.function.key);
+    const auto restored_callee = restored_service.get_local_graph(callee_input.function.key);
+    ASSERT_TRUE(restored_caller);
+    ASSERT_TRUE(restored_callee);
+    ASSERT_TRUE((*restored_caller)->calling_convention_profile);
+    ASSERT_TRUE((*restored_callee)->calling_convention_profile);
+    EXPECT_EQ((*restored_caller)->calling_convention_profile->id, "fixture.global.rcx.v1");
+    EXPECT_EQ((*restored_callee)->calling_convention_profile->id, "fixture.function.rbx.v1");
+}
+
+/// Verifies functions with no convention retain the historical broad register boundary behavior.
+/// RBX reads and RDX writes remain queryable when neither a global nor function-specific profile is supplied.
+TEST(GlobalDfgCallingConvention, MissingProfileKeepsBroadRegisterResolution) {
+    constexpr std::uint64_t caller_entry = 0x20000U;
+    constexpr std::uint64_t callee_entry = 0x21000U;
+    const auto rbx = storage("register", 0x18U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto observed = storage("unique", 0x20U, 8U);
+
+    LowPcodeFixture caller{"broad_policy_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::copy, rbx, {storage("const", 0x55U, 8U)}));
+    caller.call(callee_entry);
+    caller.emit(operation(PcodeOpcode::copy, observed, {rdx}));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    LowPcodeFixture callee{"broad_policy_callee", callee_entry};
+    callee.emit(operation(PcodeOpcode::copy, observed, {rbx}));
+    callee.emit(operation(PcodeOpcode::copy, rdx, {storage("const", 0x99U, 8U)}));
+    callee.return_from_function();
+    const auto callee_input = callee.finish();
+
+    GlobalDataFlowService service;
+    const auto callee_graph = service.build_function(callee_input);
+    ASSERT_TRUE(callee_graph);
+    const auto caller_graph = service.build_function(caller_input);
+    ASSERT_TRUE(caller_graph);
+    EXPECT_FALSE((*callee_graph)->calling_convention_profile);
+    EXPECT_FALSE((*caller_graph)->calling_convention_profile);
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == callee_entry;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+
+    const auto incoming = service.resolve_call_input(call->id, GlobalDfgLocation{rbx, false, {}});
+    ASSERT_TRUE(incoming);
+    EXPECT_FALSE(incoming->has_unresolved_remainder) << incoming->incomplete_reason;
+    ASSERT_EQ(incoming->alternatives.size(), 1U);
+    EXPECT_EQ(incoming->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(incoming->alternatives.front().value.function,
+              std::optional<FunctionKey>{caller_input.function.key});
+
+    const auto outgoing = service.resolve_call_output(call->id, GlobalDfgLocation{rdx, false, {}});
+    ASSERT_TRUE(outgoing);
+    EXPECT_FALSE(outgoing->has_unresolved_remainder) << outgoing->incomplete_reason;
+    ASSERT_EQ(outgoing->alternatives.size(), 1U);
+    EXPECT_EQ(outgoing->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(outgoing->alternatives.front().value.function,
+              std::optional<FunctionKey>{callee_input.function.key});
 }
 
 /// Verifies that local control flow keeps vehicle-only and ped-only field reads under their own type guards.

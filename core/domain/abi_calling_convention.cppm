@@ -170,6 +170,8 @@ make_microsoft_x64_abi_profile(const AbiRegisterStorageResolver& resolve_registe
                                                 floating_registers[ordinal]);
         if (!floating_added)
             return std::unexpected(floating_added.error());
+        // The default Windows x64 ABI passes 16-byte vector arguments indirectly; direct vector-register
+        // argument positions belong to __vectorcall and must not leak into this ordinary fast-call profile.
         if (!*integer_added || !*floating_added)
             return std::optional<AbiCallingConventionProfile>{};
     }
@@ -195,6 +197,19 @@ make_microsoft_x64_abi_profile(const AbiRegisterStorageResolver& resolve_registe
         if (storage->space.empty() || storage->size == 0U)
             return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
                                                "A callee-preserved ABI register resolved to empty storage"));
+        profile.callee_preserved_registers.push_back(*storage);
+    }
+
+    // Windows x64 preserves the low 128-bit XMM6-XMM15 state; upper YMM/ZMM extensions remain outside this profile.
+    for (std::uint32_t ordinal = 6U; ordinal < 16U; ++ordinal) {
+        const auto register_name = "XMM" + std::to_string(ordinal);
+        const auto storage = resolve_register(register_name);
+        if (!storage)
+            return std::optional<AbiCallingConventionProfile>{};
+        if (storage->space.empty() || storage->size != 16U)
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_mismatch,
+                "A Windows x64 preserved XMM register must resolve to its complete 16-byte storage"));
         profile.callee_preserved_registers.push_back(*storage);
     }
     std::ranges::sort(profile.callee_preserved_registers, [](const auto& left, const auto& right) {

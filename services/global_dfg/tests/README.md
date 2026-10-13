@@ -28,7 +28,12 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   cycle with one RCX parameter, a zero-value termination branch, a returned RAX value, and bounded two-way traversal,
   and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
   SP-relative caller STOREs, callee LOADs for its two outgoing stack arguments, and an observed XMM0 return through
-  the call-effect boundary. The XMM memory round-trip case loads one 16-byte vector, updates only its four-byte
+  the call-effect boundary. That fixture applies the convention as a service-wide default, renders the exact
+  positional GP/scalar-XMM argument and stack map plus scalar/vector XMM0 return classes. It checks that a callee RBX
+  read stays unbound, a body-local RDX write is not surfaced as a return value, and a malformed XMM6 clobber does not break
+  preserved-state resolution. Two focused policy cases verify that a
+  per-function profile overrides the global default and survives portable snapshot reload, while the absent-profile
+  path retains broad register input/output resolution. The XMM memory round-trip case loads one 16-byte vector, updates only its four-byte
   `XMM0_Db` lane at byte offset `0x4`, composes the original remaining bytes through an explicit register-effect
   rule, and stores the resulting 16-byte register to a different memory range; its report traverses the loaded
   vector, changed lane, and composed register in both directions. It also reports a local Entity discriminator split
@@ -64,7 +69,9 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
   Mermaid CFG/DFG views, call boundaries, guards, selected resolution traces, and a graph-only Mermaid section for
-  both directions of each selected slice. Traversal diagrams label data and operation nodes, typed edges, guards,
+  both directions of each selected slice. When present, its resolved ABI table shows global defaults versus
+  per-function overrides, exact GP/scalar argument ranges, return classes, shadow space, stack-entry offset,
+  and preserved registers. Traversal diagrams label data and operation nodes, typed edges, guards,
   certainty, and incomplete frontiers without a separate node table. Its input-read table links
   entry-origin byte slices to the consuming operation, SSA value, and raw Low P-code operand; its certainty table
   shows fixture aliases with exact byte coordinates and groups adjacent byte facts only when their proof states agree.

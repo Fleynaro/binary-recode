@@ -421,7 +421,7 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **8**; nodes: **6**; edges: **5**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **6**; edges: **5**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

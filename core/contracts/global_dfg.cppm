@@ -4,6 +4,7 @@
 export module recode.core.contracts.global_dfg;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.diagnostics;
 import recode.core.function;
@@ -100,6 +101,14 @@ struct GlobalDfgFunctionInput final {
     bool cfg_successors_complete{true};
     /// Optional machine-level ABI facts; absent facts never cause eager ABI input creation.
     std::optional<GlobalDfgMachineEffectProfile> effect_profile;
+    /// Optional resolved ABI argument/return map; when absent, the service-level default may be applied.
+    std::optional<recode::core::AbiCallingConventionProfile> calling_convention_profile;
+};
+
+/// Configures optional service-wide defaults while allowing an individual function input to override them.
+struct GlobalDfgServiceOptions final {
+    /// Default resolved ABI profile applied only to functions without a per-function profile.
+    std::optional<recode::core::AbiCallingConventionProfile> default_calling_convention_profile;
 };
 
 /// Distinguishes canonical values from analysis-created SSA and effect values.
@@ -456,6 +465,8 @@ struct GlobalDfgLocalGraph final {
     std::vector<GlobalDfgInputSummary> input_summaries;
     /// Optional machine-level call policy captured with this local graph revision.
     std::optional<GlobalDfgMachineEffectProfile> effect_profile;
+    /// Effective resolved ABI argument/return map for this function revision, if configured.
+    std::optional<recode::core::AbiCallingConventionProfile> calling_convention_profile;
     /// Local path condition for each operation, kept separate from caller contexts.
     std::unordered_map<GlobalDfgId, GlobalDfgGuardResult> operation_guards;
     /// Stable operation-to-block index.
@@ -816,6 +827,8 @@ struct GlobalDfgPortableSnapshot final {
     std::uint32_t schema_version{1U};
     /// Raw function snapshots in canonical function-key order when serialized.
     std::vector<GlobalDfgFunctionInput> functions;
+    /// Service default retained so later function builds after restore use the same optional convention policy.
+    std::optional<recode::core::AbiCallingConventionProfile> default_calling_convention_profile;
     /// Explicit target overlays addressed by caller instruction and Low P-code ordinal.
     std::vector<GlobalDfgPortableCallTargetSet> call_targets;
 };

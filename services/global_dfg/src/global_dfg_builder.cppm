@@ -4,6 +4,7 @@
 export module recode.service.global_dfg.builder;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.diagnostics;
 import recode.core.flow;
@@ -107,11 +108,12 @@ struct OperationPosition final {
 class LocalGraphBuilder final {
 public:
     /// Captures one immutable function snapshot as the source of all graph facts.
-    /// @param input Function body, decoded instructions, and optional architecture effect profile.
+    /// @param input Function body, decoded instructions, and optional architecture ABI profiles.
     explicit LocalGraphBuilder(const GlobalDfgFunctionInput& input) : input_(input) {
         graph_.function = input.function.key;
         graph_.graph_version = input.body_revision;
         graph_.effect_profile = input.effect_profile;
+        graph_.calling_convention_profile = input.calling_convention_profile;
         graph_.cfg_incomplete = !input.cfg_successors_complete;
     }
 
@@ -184,6 +186,12 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                 "Global DFG function identity and body revision must be non-empty",
                                                 "Provide a stable function entity, code address space, and nonzero body revision."));
+        if (input_.calling_convention_profile) {
+            if (const auto valid = recode::core::validate_abi_calling_convention_profile(
+                    *input_.calling_convention_profile);
+                !valid)
+                return std::unexpected(valid.error());
+        }
         std::set<std::uint64_t> requested_starts(input_.function.instruction_starts.begin(),
                                                  input_.function.instruction_starts.end());
         for (const auto& instruction : input_.instructions) {

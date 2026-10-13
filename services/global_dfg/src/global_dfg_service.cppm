@@ -4,6 +4,7 @@
 export module recode.service.global_dfg;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.address_space;
 import recode.core.diagnostics;
@@ -43,6 +44,14 @@ namespace telemetry = recode::runtime::telemetry;
 /// @return Stable composite key for the entry-address index.
 [[nodiscard]] std::string function_entry_key(std::string_view space, std::uint64_t offset) {
     return std::string{space} + ":" + std::to_string(offset);
+}
+
+/// Caps externally supplied identity text before it becomes an indexed telemetry attribute.
+/// @param value Profile or protocol identity from a portable service input.
+/// @return The original bounded label, or its first 128 bytes when the provider supplied an oversized value.
+[[nodiscard]] std::string bounded_telemetry_label(std::string_view value) {
+    constexpr std::size_t maximum_label_bytes = 128U;
+    return std::string{value.substr(0U, std::min(value.size(), maximum_label_bytes))};
 }
 
 /// Attaches bounded function and logical-operation identity to one public service span.
@@ -90,6 +99,42 @@ void annotate_query_identity(telemetry::Span& span, const FunctionKey& function)
     const auto covering_end = covering.offset + covering.size;
     const auto requested_end = requested.offset + requested.size;
     return covering_end >= covering.offset && requested_end >= requested.offset && covering_end >= requested_end;
+}
+
+/// Checks whether one demanded entry storage can carry an argument under a complete ABI profile.
+/// @param profile Resolved register classes and stack-placement facts for the target function.
+/// @param location Requested target-entry value or stack slot.
+/// @return True for a configured argument register or bytes within the incoming stack-argument area; unrelated spaces stay broad.
+[[nodiscard]] bool convention_allows_argument(const recode::core::AbiCallingConventionProfile& profile,
+                                              const GlobalDfgLocation& location) {
+    if (location.memory_contents)
+        return true;
+    if (location.storage.space.name() == "register") {
+        return std::ranges::any_of(profile.argument_register_slots, [&](const auto& slot) {
+            return storage_covers(slot.storage, location.storage);
+        });
+    }
+    if (location.storage.space.name() == "stack") {
+        // A byte-slice query may start inside a wider stack argument, so alignment applies to argument placement,
+        // not to every queried subrange. The profile's first-argument boundary still excludes return/shadow slots.
+        return location.storage.offset >= profile.first_stack_argument_offset_from_entry_sp;
+    }
+    return true;
+}
+
+/// Checks whether one machine register is a declared function result or preserved ABI state.
+/// @param profile Resolved return slots and callee-preserved register ranges for one candidate target.
+/// @param storage Caller register range requested after the call.
+/// @return Pair of return-slot and preserved-register classifications, both false for volatile non-results.
+[[nodiscard]] std::pair<bool, bool> convention_register_effect(
+    const recode::core::AbiCallingConventionProfile& profile, const StorageLocation& storage) {
+    const bool is_return = std::ranges::any_of(profile.return_register_slots, [&](const auto& slot) {
+        return storage_covers(slot.storage, storage);
+    });
+    const bool is_preserved = std::ranges::any_of(profile.callee_preserved_registers, [&](const auto& preserved) {
+        return storage_covers(preserved, storage);
+    });
+    return {is_return, is_preserved};
 }
 
 /// Finds an operation by stable ID through the immutable graph's prebuilt position index.
@@ -495,8 +540,9 @@ struct LocalQueryPoint final {
 /// Provides isolated local graphs, versioned call links, and bounded global query operations.
 class GlobalDataFlowService final : public IGlobalDataFlowService {
 public:
-    /// Constructs an empty project-scoped analysis service with no native decompiler dependency.
-    GlobalDataFlowService() = default;
+    /// Constructs an empty project-scoped service with an optional ABI default for otherwise unannotated functions.
+    /// @param options Global defaults applied only when an individual function does not provide an override.
+    explicit GlobalDataFlowService(GlobalDfgServiceOptions options = {}) : options_(std::move(options)) {}
 
     /// Builds and publishes one immutable local graph from the supplied Low P-code snapshot.
     /// @param input Function metadata, decoded instruction flow, and raw Low P-code machine facts.
@@ -509,6 +555,10 @@ public:
         const auto graph_version = reserve_graph_version(input.body_revision);
         auto revision_input = input;
         revision_input.body_revision = graph_version;
+        // Resolve the service default once per immutable function revision so later target queries never depend on
+        // mutable process configuration and a per-function profile remains an explicit override.
+        if (!revision_input.calling_convention_profile)
+            revision_input.calling_convention_profile = options_.default_calling_convention_profile;
         auto built = build_global_dfg_local_graph(revision_input);
         if (!built) {
             span.fail(built.error(), "local_graph_build");
@@ -523,7 +573,7 @@ public:
             // overlays describe the old machine snapshot, so retire them before exposing the replacement graph.
             invalidated_target_set_count = invalidate_replaced_target_sets_locked(function_key(graph->function));
             functions_.insert_or_assign(function_key(graph->function), graph);
-            source_inputs_.insert_or_assign(function_key(graph->function), input);
+            source_inputs_.insert_or_assign(function_key(graph->function), revision_input);
             discard_orphaned_target_sets_locked();
             rebuild_reverse_callers_locked();
             ++target_snapshot_version_;
@@ -535,6 +585,10 @@ public:
                        static_cast<std::int64_t>(graph->call_boundaries.size()));
         span.attribute("recode.global_dfg.invalidated_call_target_set_count",
                        static_cast<std::int64_t>(invalidated_target_set_count));
+        span.attribute("recode.global_dfg.calling_convention_profile",
+                       graph->calling_convention_profile
+                           ? bounded_telemetry_label(graph->calling_convention_profile->id)
+                           : "none");
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Function-local graph published",
                        std::array{telemetry::Field{"recode.global_dfg.graph_version",
@@ -544,7 +598,11 @@ public:
                                   telemetry::Field{"recode.global_dfg.call_count",
                                                    static_cast<std::int64_t>(graph->call_boundaries.size())},
                                   telemetry::Field{"recode.global_dfg.invalidated_call_target_set_count",
-                                                   static_cast<std::int64_t>(invalidated_target_set_count)}});
+                                                   static_cast<std::int64_t>(invalidated_target_set_count)},
+                                  telemetry::Field{"recode.global_dfg.calling_convention_profile",
+                                                   graph->calling_convention_profile
+                                                       ? bounded_telemetry_label(graph->calling_convention_profile->id)
+                                                       : "none"}});
         return graph;
     }
 
@@ -803,6 +861,7 @@ public:
         GlobalDfgPortableSnapshot snapshot;
         {
             std::shared_lock lock{mutex_};
+            snapshot.default_calling_convention_profile = options_.default_calling_convention_profile;
             snapshot.functions.reserve(source_inputs_.size());
             for (const auto& [key, input] : source_inputs_) {
                 static_cast<void>(key);
@@ -868,7 +927,7 @@ public:
             std::shared_lock lock{mutex_};
             previous_target_snapshot = target_snapshot_version_;
         }
-        GlobalDataFlowService staged;
+        GlobalDataFlowService staged{GlobalDfgServiceOptions{snapshot->default_calling_convention_profile}};
         staged.next_graph_version_.store(first_graph_revision, std::memory_order_relaxed);
         for (const auto& function : snapshot->functions) {
             const auto built = staged.build_function(function);
@@ -925,6 +984,7 @@ public:
         call_site_owners_.swap(staged.call_site_owners_);
         incoming_calls_.swap(staged.incoming_calls_);
         incoming_targets_by_site_.swap(staged.incoming_targets_by_site_);
+        options_ = std::move(staged.options_);
         next_graph_version_.store(staged.next_graph_version_.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
         next_target_revision_ = 0U;
@@ -1062,6 +1122,8 @@ public:
         telemetry::Span span{"global_dfg.query.resolve_call_input", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         span.attribute("recode.global_dfg.query.memory_contents", callee_location.memory_contents);
+        span.attribute("recode.global_dfg.query.storage_space", callee_location.storage.space.name());
+        span.attribute("recode.global_dfg.query.storage_size", static_cast<std::int64_t>(callee_location.storage.size));
         std::shared_lock lock{mutex_};
         const auto call = locate_call_locked(call_site);
         if (!call.boundary) {
@@ -1100,7 +1162,20 @@ public:
                        static_cast<std::int64_t>(result->summary_cache_hits));
         span.attribute("recode.global_dfg.incomplete_reason", result->incomplete_reason);
         span.attribute("recode.global_dfg.unresolved", result->has_unresolved_remainder);
+        const bool convention_filtered =
+            result->incomplete_reason == "storage_not_an_argument_for_calling_convention";
+        span.attribute("recode.global_dfg.calling_convention.filter_applied", convention_filtered);
         span.result(result->has_unresolved_remainder ? "partial" : "ok");
+        if (convention_filtered) {
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Calling convention excluded a requested callee-entry storage from argument binding",
+                           std::array{telemetry::Field{"recode.global_dfg.storage_space",
+                                                       callee_location.storage.space.name()},
+                                      telemetry::Field{"recode.global_dfg.storage_size",
+                                                       static_cast<std::int64_t>(callee_location.storage.size)},
+                                      telemetry::Field{"recode.global_dfg.result_category",
+                                                       result->incomplete_reason}});
+        }
         return result;
     }
 
@@ -1115,6 +1190,8 @@ public:
         telemetry::Span span{"global_dfg.query.resolve_call_output", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         span.attribute("recode.global_dfg.query.memory_contents", caller_location.memory_contents);
+        span.attribute("recode.global_dfg.query.storage_space", caller_location.storage.space.name());
+        span.attribute("recode.global_dfg.query.storage_size", static_cast<std::int64_t>(caller_location.storage.size));
         std::shared_lock lock{mutex_};
         const auto call = locate_call_locked(call_site);
         if (!call.boundary) {
@@ -1149,7 +1226,19 @@ public:
                        static_cast<std::int64_t>(result.summary_cache_hits));
         span.attribute("recode.global_dfg.incomplete_reason", result.incomplete_reason);
         span.attribute("recode.global_dfg.unresolved", result.has_unresolved_remainder);
+        const bool convention_filtered = result.incomplete_reason == "storage_is_not_a_return_register";
+        span.attribute("recode.global_dfg.calling_convention.filter_applied", convention_filtered);
         span.result(result.has_unresolved_remainder ? "partial" : "ok");
+        if (convention_filtered) {
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Calling convention excluded a requested caller register from callee return resolution",
+                           std::array{telemetry::Field{"recode.global_dfg.storage_space",
+                                                       caller_location.storage.space.name()},
+                                      telemetry::Field{"recode.global_dfg.storage_size",
+                                                       static_cast<std::int64_t>(caller_location.storage.size)},
+                                      telemetry::Field{"recode.global_dfg.result_category",
+                                                       result.incomplete_reason}});
+        }
         return result;
     }
 
@@ -3575,6 +3664,34 @@ private:
         std::set<std::string>& active_calls, std::size_t call_depth) const {
         if (!call.boundary || !call.graph)
             return std::unexpected(missing_call_error());
+        const auto [candidate_keys, residual_target, target_revision] =
+            target_keys_locked(call.boundary->id, *call.boundary);
+        static_cast<void>(target_revision);
+        bool every_candidate_rejects_input = !candidate_keys.empty() && !residual_target;
+        for (const auto& candidate_key : candidate_keys) {
+            const auto candidate = functions_.find(candidate_key);
+            if (candidate == functions_.end() || !candidate->second->calling_convention_profile ||
+                convention_allows_argument(*candidate->second->calling_convention_profile, callee_location)) {
+                every_candidate_rejects_input = false;
+                break;
+            }
+        }
+        if (every_candidate_rejects_input) {
+            // A known convention proves that the requested register is not an argument. Keep an explicit unknown
+            // boundary value because hand-written code may still observe machine state outside the formal ABI.
+            GlobalDfgResolutionResult rejected;
+            rejected.has_unresolved_remainder = true;
+            rejected.incomplete_reason = "storage_not_an_argument_for_calling_convention";
+            rejected.target_snapshot_version = target_snapshot_version_;
+            for (const auto& candidate_key : candidate_keys) {
+                auto alternative = unknown_alternative(
+                    call.graph->function, callee_location.storage,
+                    "target calling convention does not assign this storage to an argument");
+                alternative.guard = "target(" + candidate_key + ")";
+                append_alternative(rejected, std::move(alternative));
+            }
+            return rejected;
+        }
         auto mapped = callee_location;
         std::size_t stack_resolution_states = 0U;
         if (callee_location.storage.space.name() == "stack") {
@@ -4582,6 +4699,69 @@ private:
                 append_alternative(result, unknown_alternative(call.graph->function, location.storage,
                                                                "callee graph is unavailable for storage resolution"));
                 continue;
+            }
+            if (target->second->calling_convention_profile && location.storage.space.name() == "register") {
+                const auto [is_return_register, is_preserved_register] = convention_register_effect(
+                    *target->second->calling_convention_profile, location.storage);
+                if (!is_return_register && !is_preserved_register) {
+                    // A volatile non-return register has no ABI value relation to the callee's same-named write.
+                    // Preserve uncertainty instead of presenting an arbitrary register write as a function result.
+                    every_candidate_preserves = false;
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "storage_is_not_a_return_register";
+                    auto alternative = unknown_alternative(
+                        call.graph->function, location.storage,
+                        "target calling convention does not return this register and does not preserve it");
+                    alternative.guard = "target(" + target_key + ")";
+                    append_alternative(result, std::move(alternative));
+                    continue;
+                }
+                if (!is_return_register && is_preserved_register) {
+                    // Callee-preserved registers carry the caller's prior state; their callee-local writes are not
+                    // legitimate ABI outputs even if malformed or hand-authored Low P-code contains one.
+                    every_candidate_preserves = every_candidate_preserves && !residual;
+                    const auto remaining_states = policy.maximum_visited_states -
+                        std::min(result.visited_states, policy.maximum_visited_states);
+                    if (remaining_states == 0U) {
+                        result.has_unresolved_remainder = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "visited_state_budget";
+                        append_alternative(result, unknown_alternative(
+                            call.graph->function, location.storage,
+                            "query budget stopped reading the caller value of a preserved register"));
+                        continue;
+                    }
+                    auto caller_policy = policy;
+                    caller_policy.maximum_visited_states = remaining_states;
+                    auto caller_state = resolve_local_locked(
+                        *call.graph,
+                        GlobalDfgProgramPoint{call.boundary->operation, GlobalDfgPointPosition::before,
+                                              call.graph->graph_version},
+                        location, caller_policy, active_calls, call_depth);
+                    if (!caller_state || caller_state->alternatives.empty()) {
+                        result.has_unresolved_remainder = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "preserved_input_lookup_failed";
+                        append_alternative(result, unknown_alternative(
+                            call.graph->function, location.storage,
+                            "caller state for a preserved register could not be resolved"));
+                        continue;
+                    }
+                    accumulate_nested_cost(caller_state->visited_states);
+                    result.summary_cache_hits += caller_state->summary_cache_hits;
+                    for (auto alternative : caller_state->alternatives) {
+                        alternative.guard = "target(" + target_key + ") && " + alternative.guard;
+                        alternative.provenance.push_back(GlobalDfgNodeRef{
+                            call.graph->function, call.graph->graph_version, call.boundary->operation, true});
+                        append_alternative(result, std::move(alternative));
+                    }
+                    result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                      caller_state->has_unresolved_remainder;
+                    if (result.incomplete_reason.empty() && !caller_state->incomplete_reason.empty())
+                        result.incomplete_reason = caller_state->incomplete_reason;
+                    continue;
+                }
             }
             if (!preservation.preserves) {
                 every_candidate_preserves = false;
@@ -5766,6 +5946,17 @@ private:
                     }
                     if (value->storage && current.call_depth < policy.maximum_call_depth) {
                         for (const auto& boundary : graph.call_boundaries) {
+                            // Interprocedural input queries are anchored before their CALL. A value defined at or
+                            // after that program point cannot feed this boundary, even if its storage overlaps a
+                            // candidate argument register; scanning it would create a backward-in-time data edge.
+                            const auto call_position = graph.operation_index.find(boundary.operation);
+                            const auto definition_position = value->defining_operation
+                                ? graph.operation_index.find(*value->defining_operation)
+                                : graph.operation_index.end();
+                            if (call_position != graph.operation_index.end() &&
+                                definition_position != graph.operation_index.end() &&
+                                call_position->second <= definition_position->second)
+                                continue;
                             LocatedCall caller_call{graph_iterator->second, &boundary};
                             const auto [targets, residual, version] = target_keys_locked(boundary.id, boundary);
                             static_cast<void>(version);
@@ -5865,7 +6056,16 @@ private:
                         result.incomplete_reason = "call_depth_budget";
                     }
                     const auto storage_space = value->storage ? value->storage->space.name() : std::string{};
-                    if (value->storage && storage_space != "const" && storage_space != "unique") {
+                    bool may_escape_through_function_exit = true;
+                    if (value->storage && storage_space == "register" && graph.calling_convention_profile) {
+                        const auto [is_return_register, is_preserved_register] = convention_register_effect(
+                            *graph.calling_convention_profile, *value->storage);
+                        // A volatile, non-return input has no ABI relation to a caller after this function exits.
+                        // Avoid probing a fictitious result path, which otherwise makes a useful local slice partial.
+                        may_escape_through_function_exit = is_return_register || is_preserved_register;
+                    }
+                    if (value->storage && may_escape_through_function_exit &&
+                        storage_space != "const" && storage_space != "unique") {
                         const auto reachable_blocks = reachable_block_ids(graph);
                         bool reaches_function_exit = false;
                         bool saw_function_exit = false;
@@ -6215,6 +6415,40 @@ private:
                             GlobalDfgEdgeKind::value_def_use, GlobalDfgProofState::must);
                 } else if (value->kind == GlobalDfgValueKind::call_effect && value->storage && value->call_site) {
                     const auto call = locate_call_locked(*value->call_site);
+                    if (forward) {
+                        // Local value uses were already queued above. A call result flows from the callee to this
+                        // caller-side effect, so following it forward back into the callee would reverse causality.
+                        if (!call.boundary || !call.graph) {
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "missing_call_owner";
+                            continue;
+                        }
+                        const auto [forward_targets, forward_residual, forward_version] =
+                            target_keys_locked(*value->call_site, *call.boundary);
+                        static_cast<void>(forward_version);
+                        bool every_target_rejects_result = !forward_targets.empty() && !forward_residual;
+                        for (const auto& target_key : forward_targets) {
+                            const auto target = functions_.find(target_key);
+                            if (target == functions_.end() || !target->second->calling_convention_profile) {
+                                every_target_rejects_result = false;
+                                break;
+                            }
+                            const auto [is_return_register, is_preserved_register] = convention_register_effect(
+                                *target->second->calling_convention_profile, *value->storage);
+                            if (is_return_register || is_preserved_register) {
+                                every_target_rejects_result = false;
+                                break;
+                            }
+                        }
+                        if (every_target_rejects_result) {
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "storage_is_not_a_return_register";
+                        }
+                        // A forward slice ends at local consumers; backward slices own callee-result lookup.
+                        continue;
+                    }
                     const auto [targets, residual, version] =
                         call.boundary ? target_keys_locked(*value->call_site, *call.boundary)
                                       : std::tuple<std::vector<std::string>, bool, std::uint64_t>{{}, true, 0U};
@@ -6235,6 +6469,68 @@ private:
                         if (target == functions_.end()) {
                             result.incomplete = true;
                             continue;
+                        }
+                        if (target->second->calling_convention_profile &&
+                            value->storage->space.name() == "register") {
+                            const auto [is_return_register, is_preserved_register] = convention_register_effect(
+                                *target->second->calling_convention_profile, *value->storage);
+                            if (!is_return_register && !is_preserved_register) {
+                                // Do not turn a same-named volatile callee write into a caller result without an ABI slot.
+                                result.incomplete = true;
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = "storage_is_not_a_return_register";
+                                continue;
+                            }
+                            if (!is_return_register && is_preserved_register) {
+                                // Nonvolatile state comes from the caller's pre-call value, not a malformed callee write.
+                                const auto remaining_states = policy.maximum_visited_states -
+                                    std::min(result.visited_states, policy.maximum_visited_states);
+                                if (remaining_states == 0U) {
+                                    result.incomplete = true;
+                                    result.incomplete_reason = "visited_state_budget";
+                                    continue;
+                                }
+                                auto caller_policy = policy;
+                                caller_policy.maximum_visited_states = remaining_states;
+                                std::set<std::string> active_calls;
+                                const auto caller_state = resolve_local_locked(
+                                    *call.graph,
+                                    GlobalDfgProgramPoint{call.boundary->operation,
+                                                          GlobalDfgPointPosition::before,
+                                                          call.graph->graph_version},
+                                    GlobalDfgLocation{*value->storage, false, {}}, caller_policy,
+                                    active_calls, current.call_depth);
+                                if (!caller_state) {
+                                    result.incomplete = true;
+                                    if (result.incomplete_reason.empty())
+                                        result.incomplete_reason = "preserved_input_lookup_failed";
+                                    continue;
+                                }
+                                result.visited_states +=
+                                    std::min(caller_state->visited_states, remaining_states);
+                                for (const auto& alternative : caller_state->alternatives) {
+                                    if (!alternative.value.function || !alternative.value.value_id ||
+                                        alternative.value.kind == GlobalDfgValueKind::unknown) {
+                                        result.incomplete = true;
+                                        if (result.incomplete_reason.empty())
+                                            result.incomplete_reason = "preserved_input_lookup_incomplete";
+                                        continue;
+                                    }
+                                    auto return_guard = combine_guard(current.guard,
+                                                                      "target(" + target_key + ")");
+                                    return_guard = combine_guard(return_guard, alternative.guard);
+                                    enqueue(SliceState{*alternative.value.function,
+                                                       *alternative.value.value_id, false, false, {},
+                                                       current.call_depth, current.call_context,
+                                                       std::move(return_guard)},
+                                            GlobalDfgEdgeKind::call_effect, alternative.certainty);
+                                }
+                                result.incomplete = result.incomplete || caller_state->has_unresolved_remainder;
+                                if (result.incomplete_reason.empty() &&
+                                    !caller_state->incomplete_reason.empty())
+                                    result.incomplete_reason = caller_state->incomplete_reason;
+                                continue;
+                            }
                         }
                         const auto reachable_blocks = reachable_block_ids(*target->second);
                         bool found_exit = false;
@@ -6503,6 +6799,8 @@ private:
     /// Serializes multi-step publication and replacement operations before they acquire the graph-state lock.
     /// This keeps staged persistence reloads and ordinary mutations from publishing over one another.
     mutable std::mutex publication_mutex_;
+    /// Immutable service defaults except during an atomic portable-snapshot replacement under mutex_.
+    GlobalDfgServiceOptions options_;
     /// Lock protecting graph publication, target snapshots, and all cross-function indexes.
     mutable std::shared_mutex mutex_;
     /// Immutable function graphs indexed by canonical function identity.
@@ -6544,9 +6842,11 @@ private:
 export namespace recode::services::global_dfg {
 
 /// Implements the standalone type-independent interprocedural Low P-code graph service.
+/// @param options Optional service-wide ABI defaults; per-function inputs may override them.
 /// @return One service instance with project-local graph, target, and reverse-caller indexes.
-[[nodiscard]] std::shared_ptr<recode::core::contracts::IGlobalDataFlowService> make_global_dfg_service() {
-    return std::make_shared<recode::services::global_dfg::detail::GlobalDataFlowService>();
+[[nodiscard]] std::shared_ptr<recode::core::contracts::IGlobalDataFlowService> make_global_dfg_service(
+    recode::core::contracts::GlobalDfgServiceOptions options = {}) {
+    return std::make_shared<recode::services::global_dfg::detail::GlobalDataFlowService>(std::move(options));
 }
 
 /// Provides a concrete service type for stack allocation and focused service tests.

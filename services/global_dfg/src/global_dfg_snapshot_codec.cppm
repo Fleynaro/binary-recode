@@ -8,6 +8,7 @@ module;
 export module recode.service.global_dfg.snapshot_codec;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.address_space;
 import recode.core.contracts.global_dfg;
@@ -24,6 +25,9 @@ namespace recode::services::global_dfg::snapshot_detail {
 
 using recode::core::Address;
 using recode::core::AddressSpaceId;
+using recode::core::AbiCallingConventionProfile;
+using recode::core::AbiRegisterSlot;
+using recode::core::AbiValueClass;
 using recode::core::EntityId;
 using recode::core::Error;
 using recode::core::FlowInfo;
@@ -115,6 +119,73 @@ using Json = nlohmann::json;
 /// @return Optional storage identity.
 [[nodiscard]] std::optional<StorageLocation> decode_optional_storage(const Json& value) {
     return value.is_null() ? std::nullopt : std::optional<StorageLocation>{decode_storage(value)};
+}
+
+/// Encodes one resolved argument/return convention without process-local register handles.
+/// @param profile Optional exact convention selected for a function or as a service default.
+/// @return A portable JSON object or null when the caller leaves ABI boundaries unrestricted.
+[[nodiscard]] Json encode_calling_convention_profile(
+    const std::optional<AbiCallingConventionProfile>& profile) {
+    if (!profile)
+        return {};
+    const auto encode_slots = [](std::span<const AbiRegisterSlot> slots) {
+        Json values = Json::array();
+        for (const auto& slot : slots)
+            values.push_back(Json{{"ordinal", slot.ordinal},
+                                  {"valueClass", static_cast<std::uint8_t>(slot.value_class)},
+                                  {"storage", encode_storage(slot.storage)}});
+        return values;
+    };
+    Json preserved = Json::array();
+    for (const auto& storage : profile->callee_preserved_registers)
+        preserved.push_back(encode_storage(storage));
+    return Json{{"id", profile->id},
+                {"compilerSpecId", profile->compiler_spec_id},
+                {"argumentRegisterSlots", encode_slots(profile->argument_register_slots)},
+                {"returnRegisterSlots", encode_slots(profile->return_register_slots)},
+                {"calleePreservedRegisters", std::move(preserved)},
+                {"shadowSpaceBytes", profile->shadow_space_bytes},
+                {"firstStackArgumentOffsetFromEntrySp", profile->first_stack_argument_offset_from_entry_sp},
+                {"stackArgumentAlignment", profile->stack_argument_alignment},
+                {"variadicFloatRegisterMirror", profile->variadic_float_register_mirror}};
+}
+
+/// Decodes and validates one portable calling-convention profile before it can affect interprocedural relations.
+/// @param value JSON object emitted by encode_calling_convention_profile, or null for no convention.
+/// @return Optional exact register/stack ABI profile.
+[[nodiscard]] std::optional<AbiCallingConventionProfile> decode_calling_convention_profile(const Json& value) {
+    if (value.is_null())
+        return std::nullopt;
+    AbiCallingConventionProfile profile;
+    profile.id = value.at("id").get<std::string>();
+    profile.compiler_spec_id = value.at("compilerSpecId").get<std::string>();
+    /// Restores each register alternative only when its serialized class belongs to the contract vocabulary.
+    /// @param encoded JSON list holding position, class, and exact byte storage.
+    /// @return Validated register-slot records, or throws for an unsupported class value.
+    const auto decode_slots = [](const Json& encoded) {
+        std::vector<AbiRegisterSlot> slots;
+        for (const auto& item : encoded) {
+            const auto value_class = item.at("valueClass").get<std::uint8_t>();
+            if (value_class > static_cast<std::uint8_t>(AbiValueClass::vector))
+                throw std::invalid_argument("calling-convention value class is invalid");
+            slots.push_back(AbiRegisterSlot{item.at("ordinal").get<std::uint32_t>(),
+                                            static_cast<AbiValueClass>(value_class),
+                                            decode_storage(item.at("storage"))});
+        }
+        return slots;
+    };
+    profile.argument_register_slots = decode_slots(value.at("argumentRegisterSlots"));
+    profile.return_register_slots = decode_slots(value.at("returnRegisterSlots"));
+    for (const auto& storage : value.at("calleePreservedRegisters"))
+        profile.callee_preserved_registers.push_back(decode_storage(storage));
+    profile.shadow_space_bytes = value.at("shadowSpaceBytes").get<std::uint32_t>();
+    profile.first_stack_argument_offset_from_entry_sp =
+        value.at("firstStackArgumentOffsetFromEntrySp").get<std::uint32_t>();
+    profile.stack_argument_alignment = value.at("stackArgumentAlignment").get<std::uint32_t>();
+    profile.variadic_float_register_mirror = value.at("variadicFloatRegisterMirror").get<bool>();
+    if (const auto valid = recode::core::validate_abi_calling_convention_profile(profile); !valid)
+        throw std::invalid_argument("calling-convention profile failed validation");
+    return profile;
 }
 
 /// Encodes an optional code address as an object or null.
@@ -302,6 +373,7 @@ using Json = nlohmann::json;
                 {"bodyRevision", input.body_revision},
                 {"cfgSuccessorsComplete", input.cfg_successors_complete},
                 {"effectProfile", encode_effect_profile(input.effect_profile)},
+                {"callingConventionProfile", encode_calling_convention_profile(input.calling_convention_profile)},
                 {"explicitSuccessors", std::move(successors)},
                 {"instructions", std::move(instructions)}};
 }
@@ -316,6 +388,8 @@ using Json = nlohmann::json;
     input.body_revision = value.at("bodyRevision").get<std::uint64_t>();
     input.cfg_successors_complete = value.at("cfgSuccessorsComplete").get<bool>();
     input.effect_profile = decode_effect_profile(value.at("effectProfile"));
+    if (value.contains("callingConventionProfile"))
+        input.calling_convention_profile = decode_calling_convention_profile(value.at("callingConventionProfile"));
     for (const auto& successor_value : value.at("explicitSuccessors")) {
         const auto predicate = successor_value.at("predicate").get<std::uint8_t>();
         if (predicate > static_cast<std::uint8_t>(recode::core::contracts::GlobalDfgEdgePredicate::unknown))
@@ -406,6 +480,8 @@ export namespace recode::services::global_dfg {
                                            {"residualUnknown", target_set->residual_unknown}});
         }
         return Json{{"schemaVersion", snapshot.schema_version},
+                    {"defaultCallingConventionProfile",
+                     encode_calling_convention_profile(snapshot.default_calling_convention_profile)},
                     {"functions", std::move(encoded_functions)},
                     {"callTargets", std::move(encoded_targets)}}.dump();
     } catch (const std::exception&) {
@@ -432,6 +508,9 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
             root.at("callTargets").size() > maximum_target_count)
             return std::unexpected(invalid_snapshot_error());
         GlobalDfgPortableSnapshot snapshot;
+        if (root.contains("defaultCallingConventionProfile"))
+            snapshot.default_calling_convention_profile =
+                decode_calling_convention_profile(root.at("defaultCallingConventionProfile"));
         snapshot.functions.reserve(root.at("functions").size());
         std::set<std::string> function_keys;
         for (const auto& function_value : root.at("functions")) {
