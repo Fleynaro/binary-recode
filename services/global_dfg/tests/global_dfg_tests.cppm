@@ -1101,8 +1101,8 @@ TEST(GlobalDfgCallBoundary, KnownPreservingTargetRefinesCallOutputWithoutRebuild
     EXPECT_EQ((*after)->operations.front().id, stable_id);
 }
 
-/// Verifies rebuilding a caller cannot keep target knowledge from the prior call instruction's machine semantics.
-/// Revision-bearing call-site IDs reject the old handle and force the new boundary to use its current target.
+/// Verifies rebuilding a caller invalidates its old call overlay and resolves a newly installed exact callee write.
+/// Revision-bearing call-site IDs reject the old handle, while the replacement must expose the new SSA definition.
 TEST(GlobalDfgCallBoundary, BodyMutationInvalidatesCallTargetOverlay) {
     constexpr std::uint64_t caller_entry = 0x3a00U;
     constexpr std::uint64_t preserving_entry = 0x3b00U;
@@ -1137,7 +1137,12 @@ TEST(GlobalDfgCallBoundary, BodyMutationInvalidatesCallTargetOverlay) {
                                    return_flow())});
     GlobalDataFlowService service;
     ASSERT_TRUE(service.build_function(preserving));
-    ASSERT_TRUE(service.build_function(writing));
+    const auto writing_graph = service.build_function(writing);
+    ASSERT_TRUE(writing_graph);
+    const auto writing_definition = std::ranges::find_if((*writing_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.output == std::optional<StorageLocation>{rcx};
+    });
+    ASSERT_NE(writing_definition, (*writing_graph)->operations.end());
     const auto original = service.build_function(caller);
     ASSERT_TRUE(original);
     const auto* original_call = find_direct_call(**original, preserving_entry);
@@ -1167,9 +1172,13 @@ TEST(GlobalDfgCallBoundary, BodyMutationInvalidatesCallTargetOverlay) {
     EXPECT_FALSE(stale) << "A call-site handle from the previous graph revision must not be reinterpreted";
     const auto after = service.resolve_call_output(replacement_call->id, GlobalDfgLocation{rcx, false, {}});
     ASSERT_TRUE(after);
-    EXPECT_TRUE(after->has_unresolved_remainder);
-    EXPECT_EQ(after->incomplete_reason, "candidate_may_modify_storage");
-    EXPECT_TRUE(std::ranges::any_of(after->alternatives, [](const auto& alternative) {
+    EXPECT_FALSE(after->has_unresolved_remainder) << after->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(after->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == writing.function.key &&
+               alternative.value.value_id == writing_definition->output;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(after->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
     const auto old_definition = (*original)->operations.front().output;
@@ -1225,7 +1234,7 @@ TEST(GlobalDfgCallBoundary, UnknownNestedCallCannotClaimPreservation) {
     const auto output = service.resolve_call_output(call->id, GlobalDfgLocation{rcx, false, {}});
     ASSERT_TRUE(output);
     EXPECT_TRUE(output->has_unresolved_remainder);
-    EXPECT_EQ(output->incomplete_reason, "candidate_may_modify_storage");
+    EXPECT_EQ(output->incomplete_reason, "residual_unknown_call_target");
     EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
@@ -1235,7 +1244,7 @@ TEST(GlobalDfgCallBoundary, UnknownNestedCallCannotClaimPreservation) {
         call->id, GlobalDfgLocation{rcx, false, {}}, omit_unknown_policy);
     ASSERT_TRUE(omitted_unknown);
     EXPECT_TRUE(omitted_unknown->has_unresolved_remainder);
-    EXPECT_EQ(omitted_unknown->incomplete_reason, "candidate_may_modify_storage");
+    EXPECT_EQ(omitted_unknown->incomplete_reason, "residual_unknown_call_target");
     EXPECT_TRUE(std::ranges::none_of(omitted_unknown->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
@@ -1245,7 +1254,7 @@ TEST(GlobalDfgCallBoundary, UnknownNestedCallCannotClaimPreservation) {
 }
 
 /// Verifies a known callee write is a hard reaching-state barrier for the caller's pre-call constant.
-/// A writing target must yield its unresolved effect alternative without also returning the impossible old value.
+/// The exact post-call definition must replace the old value without an artificial unknown remainder.
 TEST(GlobalDfgCallBoundary, DefiniteCalleeWriteStopsOlderCallerDefinition) {
     constexpr std::uint64_t caller_entry = 0x4ff0U;
     constexpr std::uint64_t callee_entry = 0x4fe0U;
@@ -1272,7 +1281,12 @@ TEST(GlobalDfgCallBoundary, DefiniteCalleeWriteStopsOlderCallerDefinition) {
                                    operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
                                    return_flow())});
     GlobalDataFlowService service;
-    ASSERT_TRUE(service.build_function(callee));
+    const auto callee_graph = service.build_function(callee);
+    ASSERT_TRUE(callee_graph);
+    const auto callee_definition = std::ranges::find_if((*callee_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.output == std::optional<StorageLocation>{rcx};
+    });
+    ASSERT_NE(callee_definition, (*callee_graph)->operations.end());
     const auto graph = service.build_function(caller);
     ASSERT_TRUE(graph);
     const auto use = std::ranges::find_if((*graph)->operations, [&](const auto& operation) {
@@ -1283,9 +1297,11 @@ TEST(GlobalDfgCallBoundary, DefiniteCalleeWriteStopsOlderCallerDefinition) {
         caller.function.key, GlobalDfgProgramPoint{use->id, GlobalDfgPointPosition::before},
         GlobalDfgLocation{rcx, false, {}});
     ASSERT_TRUE(output);
-    ASSERT_TRUE(output->has_unresolved_remainder);
-    EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
-        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    EXPECT_FALSE(output->has_unresolved_remainder) << output->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(output->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == callee.function.key &&
+               alternative.value.value_id == callee_definition->output;
     }));
     EXPECT_FALSE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
         return alternative.value.constant_value == std::optional<std::uint64_t>{100U};
@@ -1858,9 +1874,9 @@ TEST(GlobalDfgSlice, ForwardSliceTraversesPhiInputs) {
     })) << "The arm-to-PHI path must retain its exact incoming-edge relation type";
 }
 
-/// Verifies complete indirect candidates join a preserving target with a mutating target's unknown effect.
-/// The output contains both possibilities instead of selecting a single callee based on registry order.
-TEST(GlobalDfgCallBoundary, MultipleTargetsJoinPreservedAndUnknownEffects) {
+/// Verifies complete indirect candidates join the caller's preserved definition with an exact callee write.
+/// Both operation-output references must remain guarded by their selected target, independent of registry order.
+TEST(GlobalDfgCallBoundary, MultipleTargetsJoinPreservedAndExactWriteEffects) {
     constexpr std::uint64_t caller_entry = 0x4300U;
     constexpr std::uint64_t preserving_entry = 0x4400U;
     constexpr std::uint64_t writing_entry = 0x4500U;
@@ -1897,22 +1913,44 @@ TEST(GlobalDfgCallBoundary, MultipleTargetsJoinPreservedAndUnknownEffects) {
                                    return_flow())});
     GlobalDataFlowService service;
     ASSERT_TRUE(service.build_function(preserving));
-    ASSERT_TRUE(service.build_function(writing));
+    const auto writing_graph = service.build_function(writing);
+    ASSERT_TRUE(writing_graph);
+    const auto writing_definition = std::ranges::find_if((*writing_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.output == std::optional<StorageLocation>{rcx};
+    });
+    ASSERT_NE(writing_definition, (*writing_graph)->operations.end());
     const auto caller_graph = service.build_function(caller);
     ASSERT_TRUE(caller_graph);
     const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [](const auto& boundary) {
         return boundary.kind == GlobalDfgCallKind::indirect;
     });
     ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    const auto caller_definition = std::ranges::find_if((*caller_graph)->operations, [&](const auto& item) {
+        return item.low_pcode.output == std::optional<StorageLocation>{rcx};
+    });
+    ASSERT_NE(caller_definition, (*caller_graph)->operations.end());
     ASSERT_TRUE(service.update_call_targets(call->id,
                                             {preserving.function.key, writing.function.key}, false));
     const auto output = service.resolve_call_output(call->id, GlobalDfgLocation{rcx, false, {}});
     ASSERT_TRUE(output);
-    EXPECT_TRUE(output->has_unresolved_remainder);
-    EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
-        return alternative.value.kind == GlobalDfgValueKind::operation_output;
-    }));
-    EXPECT_TRUE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
+    EXPECT_FALSE(output->has_unresolved_remainder) << output->incomplete_reason;
+    const auto preserved_value = std::ranges::find_if(output->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == caller.function.key &&
+               alternative.value.value_id == caller_definition->output;
+    });
+    const auto written_value = std::ranges::find_if(output->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == writing.function.key &&
+               alternative.value.value_id == writing_definition->output;
+    });
+    ASSERT_NE(preserved_value, output->alternatives.end());
+    ASSERT_NE(written_value, output->alternatives.end());
+    EXPECT_TRUE(preserved_value->guard.starts_with("target("));
+    EXPECT_TRUE(written_value->guard.starts_with("target("));
+    EXPECT_NE(preserved_value->guard, written_value->guard)
+        << "Each exact value must remain associated with its distinct indirect-target branch";
+    EXPECT_FALSE(std::ranges::any_of(output->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
 }
@@ -4766,15 +4804,17 @@ TEST(GlobalDfgCallBoundary, RecursiveStorageSummaryConvergesAndInvalidatesOnTarg
     const auto after_target_change = service.resolve_call_output(call_site, location);
     ASSERT_TRUE(after_target_change);
     EXPECT_TRUE(after_target_change->has_unresolved_remainder);
-    EXPECT_EQ(after_target_change->incomplete_reason, "candidate_may_modify_storage");
-    EXPECT_EQ(after_target_change->summary_cache_hits, 0U);
+    EXPECT_EQ(after_target_change->incomplete_reason, "call_depth_or_cycle");
+    EXPECT_GT(after_target_change->summary_cache_hits, 0U)
+        << "Nested members of the new SCC may reuse summaries even though its root dependency key changed";
     EXPECT_TRUE(std::ranges::any_of(after_target_change->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     }));
     const auto cached_clobber = service.resolve_call_output(call_site, location);
     ASSERT_TRUE(cached_clobber);
     EXPECT_TRUE(cached_clobber->has_unresolved_remainder);
-    EXPECT_EQ(cached_clobber->summary_cache_hits, 1U);
+    EXPECT_GT(cached_clobber->summary_cache_hits, after_target_change->summary_cache_hits)
+        << "The repeated query should additionally reuse the completed root summary";
     std::vector<std::int64_t> observed_cache_hits;
     for (const auto& span : spans.spans()) {
         if (span.name != "global_dfg.query.resolve_call_output")
@@ -4785,7 +4825,10 @@ TEST(GlobalDfgCallBoundary, RecursiveStorageSummaryConvergesAndInvalidatesOnTarg
         ASSERT_TRUE(std::holds_alternative<std::int64_t>(hit->value));
         observed_cache_hits.push_back(std::get<std::int64_t>(hit->value));
     }
-    EXPECT_EQ(observed_cache_hits, (std::vector<std::int64_t>{0, 1, 1, 0, 1}));
+    EXPECT_EQ(observed_cache_hits,
+              (std::vector<std::int64_t>{0, 1, 1,
+                                         static_cast<std::int64_t>(after_target_change->summary_cache_hits),
+                                         static_cast<std::int64_t>(cached_clobber->summary_cache_hits)}));
 }
 
 /// Verifies stage-level telemetry and the graph-build span attributes emitted by a completed graph build.

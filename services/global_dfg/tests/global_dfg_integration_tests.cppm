@@ -533,9 +533,9 @@ TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
         return edge.dependency == b_call_ref && edge.dependent == c_entry_ref &&
                edge.kind == GlobalDfgEdgeKind::call_argument_binding;
     }));
-    // The argument route reaches C, but the bounded transit-return expansion cannot prove its return source.
-    EXPECT_TRUE(forward_slice.incomplete);
-    EXPECT_EQ(forward_slice.incomplete_reason, "transit_return_source_not_reached");
+    // C consumes the transit value, while its caller's completed exit query proves this value is not returned onward.
+    EXPECT_FALSE(forward_slice.incomplete) << forward_slice.incomplete_reason;
+    EXPECT_TRUE(forward_slice.incomplete_reason.empty());
     std::vector<GlobalDfgSliceOrigin> traversal_origins{
         GlobalDfgSliceOrigin{function_a.function.key, a_definition->id, false, (*graph_a)->graph_version},
         GlobalDfgSliceOrigin{function_c.function.key, c_local_entry->id, false, (*graph_c)->graph_version}};
@@ -578,7 +578,7 @@ uint32_t transit_C(void) {
          "C's real RCX address use materializes one local entry value.",
          "B's effective MayReadInput(RCX) is may because C consumes the transit value.",
          "Backward slicing from C's local RCX entry crosses both call boundaries and reaches function transit_A.",
-         "Forward slicing from A's RCX definition reaches C's RCX use but remains partial because the transit-return expansion cannot prove the source value at B's exit (transit_return_source_not_reached).",
+         "Forward slicing from A's RCX definition reaches C's RCX use and completes because a fully resolved caller exit proves the value is not returned onward.",
          "The load remains a local memory-access fact; its contents are not claimed to resolve to a concrete store."},
         false, {}, {}, std::move(traversal_origins));
 }
@@ -1801,10 +1801,9 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
     const auto returned_value_slice = service.forward_slice(
         GlobalDfgSliceOrigin{callee_input.function.key, callee_xmm1_entry->id, false,
                              (*callee_graph)->graph_version});
-    // The returned value and its caller use are connected, while the service reports its unresolved transit-return
-    // frontier instead of claiming a complete interprocedural proof.
-    EXPECT_TRUE(returned_value_slice.incomplete);
-    EXPECT_EQ(returned_value_slice.incomplete_reason, "transit_return_source_not_reached");
+    // The returned value and its caller use form a complete path; no additional source relay is needed past that use.
+    EXPECT_FALSE(returned_value_slice.incomplete) << returned_value_slice.incomplete_reason;
+    EXPECT_TRUE(returned_value_slice.incomplete_reason.empty());
     EXPECT_TRUE(std::ranges::any_of(returned_value_slice.edges, [&](const auto& edge) {
         return edge.dependency == callee_xmm0_ref && edge.dependent == caller_call_effect_ref &&
                edge.kind == GlobalDfgEdgeKind::call_effect;
@@ -1817,7 +1816,7 @@ TEST(GlobalDfgLowPcodeReports, MicrosoftX64FastcallSixArgumentsWithFloatSecondAr
                                            callee_xmm1_entry->id, false};
     const GlobalDfgNodeRef caller_return_use_ref{caller_input.function.key, (*caller_graph)->graph_version,
                                                 caller_return_use->id, true};
-    // Confirm the partial result still contains a connected path from the parameter lane through XMM0 to its caller.
+    // Confirm the complete result contains a connected path from the parameter lane through XMM0 to its caller.
     // @param start Function-qualified value where the edge walk begins.
     // @param goal Function-qualified node whose reachability is being checked.
     // @return True if the returned dependency-to-consumer edges connect the two nodes.

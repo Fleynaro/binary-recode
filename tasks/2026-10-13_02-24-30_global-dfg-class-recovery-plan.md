@@ -1,0 +1,104 @@
+# Global DFG Reliability and Class Recovery Plan
+
+## Objective
+
+Complete the three phases below in order. Do not begin a later phase until the previous phase meets its acceptance criteria and its changes have been committed. The overall objective is complete only when all three phases are implemented, validated, and committed, and the recovery report demonstrates high-accuracy reconstruction against the fixture's source model.
+
+## Phase 1 — Repair the Six Failing Global DFG Tests
+
+### Starting failures
+
+The last full Global DFG run reported 92 passing and six failing cases:
+
+1. `GlobalDfgCallBoundary.BodyMutationInvalidatesCallTargetOverlay`
+2. `GlobalDfgCallBoundary.UnknownNestedCallCannotClaimPreservation`
+3. `GlobalDfgCallBoundary.DefiniteCalleeWriteStopsOlderCallerDefinition`
+4. `GlobalDfgCallBoundary.ForwardSliceFollowsBoundCallerStateIntoCallee`
+5. `GlobalDfgCallBoundary.MultipleTargetsJoinPreservedAndUnknownEffects`
+6. `GlobalDfgCallBoundary.RecursiveStorageSummaryConvergesAndInvalidatesOnTargetChange`
+
+Treat these as observed starting failures, not as proof that their current causes are identical. Reproduce each against the current source before changing code. Separate implementation regressions from stale expectations, nondeterminism, test contamination, and environment failures.
+
+### Work
+
+- [x] Re-run each failing test alone and capture its exact assertion, return category, and relevant telemetry.
+- [x] Trace each failure to the responsible call-target overlay, preservation/clobber summary, recursive summary cache, or traversal behavior.
+- [x] Fix production behavior when the test exposes a behavioral defect. Change expectations only when a test is demonstrably stale, and document the actual contract and evidence.
+- [x] Add or refine narrow regression assertions so each repaired behavior remains independently covered.
+- [x] Run the six tests individually, then the complete `global_dfg` target test suite.
+- [x] Review generated reports, test output, telemetry, and the final diff; confirm all six are resolved and no new regressions were introduced.
+- [ ] Commit the Phase 1 changes only after the entire target test suite passes. Record the commit hash in the execution report and continue to Phase 2.
+
+### Acceptance gate
+
+`.\build.bat global_dfg --test` passes all registered Global DFG tests, including all six cases above. The successful run has completed with 98/98 cases; record the Phase 1 commit hash before Phase 2 begins.
+
+## Phase 2 — Add Five Missing Boundary-Case Tests
+
+### Coverage audit
+
+- [ ] Read the Global DFG design and public query contracts, then inventory existing unit and Low P-code integration scenarios. Include current tests for call outputs, implicit inputs, traversal, memory, guards/discriminators, recursion, stack arguments, array addressing, incomplete targets, and snapshots.
+- [ ] Identify five important boundary cases that are not already covered in substance. Avoid duplicating an existing test under a new name. Record the gap and the failure mode each new case is meant to catch.
+- [ ] Finalize five distinct tests from the audit. Candidate areas to evaluate include: partial-width return-register preservation; ambiguous or residual callee targets mixed with exact targets; stack-argument provenance across nested/transit calls; traversal under recursive call-context widening; and discriminator guards invalidated by a write or call. Select the final set from evidence in the existing suite, not from this candidate list alone.
+
+### Work
+
+- [ ] Implement five independently named regression tests using minimal hand-authored Low P-code fixtures where possible.
+- [ ] For interprocedural cases, assert exact function-qualified values, edge kinds, guards/certainty, and completeness reasons instead of only checking node presence.
+- [ ] Add focused telemetry checks when a case covers an instrumented operation or diagnostic boundary.
+- [ ] Run each new case alone and the complete Global DFG target suite; fix any failures before continuing.
+- [ ] Update test documentation and any golden reports deliberately after inspecting generated diffs.
+- [ ] Commit the Phase 2 changes only after the complete Global DFG target passes. Record the commit hash before Phase 3 begins.
+
+### Acceptance gate
+
+Five genuinely new coverage gaps are closed, all five tests pass, and `.\build.bat global_dfg --test` passes. The Phase 2 changes are committed before Phase 3 begins.
+
+## Phase 3 — Interprocedural Class and Structure Recovery
+
+### Architecture and implementation
+
+- [ ] Study the current Global DFG APIs, traversal semantics, call/input/output resolution, memory facts, discriminator analysis, telemetry conventions, CMake targets, and generated-report workflow before designing the recovery layer.
+- [ ] Implement the class/structure recovery analyzer in its own `.cppm` module, separate from the large integration-test fixture. Keep its input/output model explicit and strongly typed. Extend service contracts only where a concrete query or evidence requirement cannot be met by existing interfaces.
+- [ ] Instrument meaningful recovery boundaries with OpenTelemetry spans, bounded attributes, structured outcome/failure logs, and correlation with the active operation/context. Add focused instrumentation tests for important spans, attributes, and failure diagnostics. Do not emit raw binary or full fixture payloads.
+- [ ] Keep the implementation and comments in English. Add module-purpose, API, type/member, helper, and test documentation comments required by repository rules. Update relevant module documentation and CMake registration.
+
+### Source-model fixture
+
+- [ ] Add a separate large integration-test `.cppm` file containing a deterministic hand-authored Low P-code program and an independently specified source-model oracle. The analyzer must see only Low P-code and Global DFG facts; source declarations/sketches are used only as the test oracle and explanatory report material.
+- [ ] Define two independent tagged hierarchies. Each hierarchy has a base type with a `type` discriminator and at least two variants. Include variant-specific fields that must be separated by discriminator evidence.
+- [ ] Define two additional standalone classes/structures that do not have a discriminator.
+- [ ] Include a shared pointed-to `XXX`-like structure used by classes in both hierarchies. Give it a field at offset `0x20`, and include nested access with the shape `p->field_0x10->field_0x20`. Require aggregation to infer that separate contexts reference the same pointed-to type when their evidence agrees.
+- [ ] Implement methods as ordinary functions whose first argument is an instance pointer. Include field reads and writes, pointer-field reads, and address-derived memory accesses.
+- [ ] Include guarded interprocedural contexts: functions Y and Z call shared function X with the same receiver shape but distinct path guards (`type == 1` for one variant and `type == 2` for another). Assert that X's evidence is attributed to both variants and that the enclosing base/entity type is concluded only during final aggregation.
+- [ ] Include transitive parameter and return flows modeled after `TransitRegisterAcrossThreeFunctions.md` and `TransitiveRaxReturnAcrossThreeFunctions.md`. Assert traversals cross each relay and preserve provenance/completeness accurately.
+- [ ] Include at least one five-argument function where the fifth argument is a pointer to a class instance, is passed via the configured ABI stack slot, and is dereferenced to produce field evidence. Assert its caller STORE, callee stack LOAD, recovered instance type, and traversal route.
+- [ ] Include an implicit recursive call cycle with a terminating condition. Assert that analysis terminates within explicit budgets, reports any conservative widening/partial result, and does not merge incompatible call contexts.
+- [ ] Include an indexed array access represented by `field_offset + i1 * s1` (a one-dimensional array is sufficient). Assert recovered base offset, index source, and element stride separately; do not infer an array from a lone unexplained displacement.
+
+### Evidence aggregation and output
+
+- [ ] Aggregate field evidence from reads and writes through pointer-derived addresses. Retain evidence kind, access width, field offset, pointer chain, function/call context, guard, confidence/completeness, and source graph/value references.
+- [ ] Use discriminator evidence to keep variant-specific fields separate inside each hierarchy. Aggregate fields shared by variants into their base type only when the oracle and evidence support that conclusion. Keep the two hierarchies distinct unless there is explicit common-type evidence; merge the shared `XXX` target only when pointer-field evidence proves a common target shape.
+- [ ] Keep untagged class recovery independent of discriminator inference and explain its evidence confidence.
+- [ ] Compare the recovered result against the source-model oracle field by field. Define exact expected offsets, widths, pointer targets, array stride, discriminator cases, and shared fields. Report missing fields, spurious fields, wrong variant attribution, incorrect merges, and unsupported inferences. Set a high-accuracy acceptance threshold before interpreting results and require all critical layout/type assertions to pass.
+- [ ] Generate two deterministic golden Markdown reports from the integration test:
+  1. The existing `global_dfg_report_generator.cppm` report, covering local CFG/DFG, operations, calls, memory, and selected traversals for the fixture functions.
+  2. A new class-recovery report, showing the oracle model, recovered hierarchy diagrams, field layout tables, read/write evidence, nested pointer chains, discriminator contexts, array formula/stride, transit and recursion paths, uncertainty, and an oracle-versus-recovered comparison.
+- [ ] Keep the traversal section at the end of traversal-focused reports. Use Mermaid diagrams for call/data paths and class relationships; validate generated Markdown fences and Mermaid syntax, and visually inspect rendered output when a parser/preview tool is available.
+- [ ] Keep generated output deterministic and compare complete report text to checked-in goldens. Inspect every diff before updating baselines.
+- [ ] Run focused analyzer/integration/telemetry tests and the complete Global DFG target suite. Fix failures and improve evidence modeling until the source classes are reconstructed with high accuracy, not merely until the report looks plausible.
+- [ ] Commit Phase 3 after its tests, oracle comparison, telemetry assertions, documentation, and both golden reports pass review.
+
+### Acceptance gate
+
+The separate recovery module reconstructs the fixture's two tagged hierarchies, two untagged classes, shared nested `XXX` structure, discriminated field groups, fifth stack argument, transitive call flows, bounded recursion behavior, and indexed array stride at the predeclared high-accuracy threshold. The two generated reports match their checked-in goldens, relevant telemetry is asserted, and the full Global DFG suite passes.
+
+## Completion Record
+
+- Goal status: active until all three phase gates pass.
+- Phase 1 test gate: passed, 98/98 tests; commit pending.
+- Phase 1 commit: pending.
+- Phase 2 commit: pending.
+- Phase 3 commit: pending.
+- Final suite result and oracle accuracy: pending.

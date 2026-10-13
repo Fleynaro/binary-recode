@@ -5044,9 +5044,9 @@ private:
                                             current.call_depth + 1U});
                                     }
                                     if (relay_pending.empty()) {
-                                        result.incomplete = true;
-                                        if (result.incomplete_reason.empty())
-                                            result.incomplete_reason = "transit_return_source_not_reached";
+                                        // A completed exit query with no matching source proves that this value is
+                                        // not returned through the caller. Absence of a return relay is a valid
+                                        // stopping point; only an unresolved exit state above makes it partial.
                                         continue;
                                     }
 
