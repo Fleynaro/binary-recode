@@ -310,11 +310,14 @@ def function_instruction_counts(program: object, function: object) -> tuple[int,
     return instruction_count, operation_count, pcode_error_count
 
 
-def function_inventory_entry(program: object, function: object) -> dict[str, object]:
+def function_inventory_entry(
+    program: object, function: object, relationships: dict[str, object]
+) -> dict[str, object]:
     """Create compact JSON metadata for one analyzed local function.
 
     @param program Analyzed program supplying the instruction listing.
     @param function Non-external function whose report metadata is summarized.
+    @param relationships Cached local caller/callee sets and query diagnostics.
     @return JSON-serializable identity, prototype, body, and instruction counts.
     """
     instruction_count, operation_count, pcode_error_count = function_instruction_counts(
@@ -325,7 +328,9 @@ def function_inventory_entry(program: object, function: object) -> dict[str, obj
         for start, end in body_ranges(function)
     ]
     is_thunk = bool(function.isThunk())
-    return {
+    called_functions = relationships["called_functions"]
+    calling_functions = relationships["calling_functions"]
+    entry = {
         "entry_address": address_text(function.getEntryPoint()),
         "name": str(function.getName()),
         "namespace": str(function.getParentNamespace()),
@@ -339,7 +344,19 @@ def function_inventory_entry(program: object, function: object) -> dict[str, obj
         "original_instruction_count": instruction_count,
         "pcode_operation_count": operation_count,
         "pcode_extraction_error_count": pcode_error_count,
+        "called_function_count": len(called_functions) if called_functions is not None else None,
+        "calling_function_count": len(calling_functions) if calling_functions is not None else None,
     }
+    errors = {
+        key: relationships[f"{key}_error"]
+        for key in ("called_functions", "calling_functions")
+        if relationships[f"{key}_error"]
+    }
+    if errors:
+        # A null count plus its query error distinguishes unavailable graph
+        # data from a confirmed function with no local relationships.
+        entry["call_relationship_errors"] = errors
+    return entry
 
 
 def render_function_inventory_json(
@@ -384,41 +401,74 @@ def function_report_filename(function: object) -> str:
     return f"FUN_{address_value(function.getEntryPoint()):X}.md"
 
 
-def render_function_call_relationships(function: object, exported_addresses: set[int]) -> list[str]:
-    """Render caller and callee call-reference rows as address-based report links.
+def function_call_relationships(function: object) -> dict[str, object]:
+    """Query unique local callees and callers once for reuse in all artifacts.
 
     Ghidra owns call-reference semantics, so these rows use its caller/callee
     queries. External functions are omitted because this exporter creates
-    function Markdown only for local functions in the loaded image.
+    function reports and inventory counts only for local functions.
 
-    @param function Function whose incoming and outgoing call references are shown.
-    @param exported_addresses Entry offsets with reports in the current sample.
-    @return A collapsible section with stable links and sample-export notes.
+    @param function Local function whose outgoing and incoming relationships are queried.
+    @return Called/calling function lists and per-query diagnostics. A failed
+        query has a null list so it cannot be mistaken for a confirmed zero.
     """
     from ghidra.util.task import TaskMonitor
 
-    lines = [
-        "## Call relationships",
-        "",
-        "<details>",
-        "<summary>Show called and calling functions</summary>",
-        "",
-    ]
+    relationships = {}
     relationship_queries = (
-        ("### Functions called", function.getCalledFunctions),
-        ("### Calling functions", function.getCallingFunctions),
+        ("called_functions", function.getCalledFunctions),
+        ("calling_functions", function.getCallingFunctions),
     )
-    for heading, query in relationship_queries:
-        lines.extend([heading, ""])
+    for key, query in relationship_queries:
         try:
-            related_functions = [related for related in query(TaskMonitor.DUMMY) if not related.isExternal()]
+            related_functions = [
+                related for related in query(TaskMonitor.DUMMY) if not related.isExternal()
+            ]
             related_functions.sort(
                 key=lambda related: (
                     address_value(related.getEntryPoint()),
                     str(related.getName()),
                 )
             )
+            relationships[key] = related_functions
+            relationships[f"{key}_error"] = None
         except Exception as error:
+            # Keep caller and callee failures independent so one successful
+            # direction remains useful when the other Ghidra query fails.
+            relationships[key] = None
+            relationships[f"{key}_error"] = str(error) or error.__class__.__name__
+    return relationships
+
+
+def render_function_call_relationships(
+    exported_addresses: set[int],
+    relationships: dict[str, object],
+) -> list[str]:
+    """Render relationship counts and collapsible address-based report links.
+
+    @param exported_addresses Entry offsets with reports in the current sample.
+    @param relationships Cached local caller/callee sets and query diagnostics.
+    @return Markdown lines with counts outside the collapsible function lists.
+    """
+    lines = [
+        "## Call relationships",
+        "",
+        f"- **Called local functions:** `{len(relationships['called_functions']) if relationships['called_functions'] is not None else 'unavailable'}`",
+        f"- **Calling local functions:** `{len(relationships['calling_functions']) if relationships['calling_functions'] is not None else 'unavailable'}`",
+        "",
+        "<details>",
+        "<summary>Show called and calling functions</summary>",
+        "",
+    ]
+    relationship_queries = (
+        ("### Functions called", "called_functions"),
+        ("### Calling functions", "calling_functions"),
+    )
+    for heading, key in relationship_queries:
+        lines.extend([heading, ""])
+        related_functions = relationships[key]
+        if related_functions is None:
+            error = relationships[f"{key}_error"]
             lines.extend([f"- <call-reference query failed: {markdown_cell(error)}>", ""])
             continue
 
@@ -546,7 +596,11 @@ def decompile_function(decompiler: object, function: object, task_monitor: objec
 
 
 def render_function_report(
-    program: object, function: object, decompiler: object, exported_addresses: set[int]
+    program: object,
+    function: object,
+    decompiler: object,
+    exported_addresses: set[int],
+    relationships: dict[str, object],
 ) -> str:
     """Assemble one complete Markdown artifact for a local function.
 
@@ -554,6 +608,7 @@ def render_function_report(
     @param function Function to render, identified by its entry point.
     @param decompiler Open Ghidra decompiler for this program.
     @param exported_addresses Entry offsets whose reports are written by this run.
+    @param relationships Cached local caller/callee sets for this function.
     @return UTF-8-ready Markdown report with metadata, low p-code, and C output.
     """
     from ghidra.util.task import TaskMonitor
@@ -563,7 +618,7 @@ def render_function_report(
         "",
     ]
     lines.extend(render_function_information(function))
-    lines.extend(render_function_call_relationships(function, exported_addresses))
+    lines.extend(render_function_call_relationships(exported_addresses, relationships))
     pcode_lines, _, _ = render_low_pcode(program, function)
     lines.extend(pcode_lines)
     lines.extend(["## Decompiled C", "", code_fence(decompile_function(decompiler, function, TaskMonitor.DUMMY), "c"), ""])
@@ -650,7 +705,7 @@ def render_summary(
     parameters: dict[str, list[tuple[str, str, str]]],
     shuffle: bool,
     functions_json: bool,
-    run_seconds: float,
+    timings: dict[str, float],
 ) -> str:
     """Render the run manifest and index of generated function reports.
 
@@ -665,12 +720,18 @@ def render_summary(
     @param parameters Captured analyzer parameter values by analyzer name.
     @param shuffle Whether the selected subset was sampled randomly.
     @param functions_json Whether the complete JSON inventory was generated.
-    @param run_seconds Elapsed time from project import through report creation.
+    @param timings Measured stage durations in seconds for analysis and export.
     @return Summary Markdown including environment, binary, architecture, and index.
     """
     properties = ghidra_properties()
     language = program.getLanguage()
     compiler_spec = program.getCompilerSpec()
+    json_timing = f"{timings['functions_json_seconds']:.2f}" if functions_json else "disabled"
+    analysis_pipeline_seconds = (
+        timings["program_setup_seconds"]
+        + timings["analyzer_configuration_seconds"]
+        + timings["auto_analysis_seconds"]
+    )
     binary_path = input_path.resolve()
     try:
         relative_input = binary_path.relative_to(repo_root.resolve()).as_posix()
@@ -693,7 +754,21 @@ def render_summary(
         f"- **Ghidra release:** `{properties.get('application.release.name', '<unknown>')}`",
         f"- **Ghidra build date:** `{properties.get('application.build.date', '<unknown>')}`",
         f"- **Ghidra revision:** `{properties.get('application.revision.ghidra', '<unknown>')}`",
-        f"- **Elapsed import, analysis, and export time:** `{run_seconds:.2f}` seconds",
+        "",
+        "## Timing (seconds)",
+        "",
+        "The Ghidra auto-analysis duration is the measured `project.analyze()` call. Report generation includes metadata/call-graph collection, per-function Markdown, and JSON generation when enabled; it excludes writing this summary file. Pipeline timing begins after PyGhidra startup.",
+        "",
+        f"- **Project creation, executable import, and program setup:** `{timings['program_setup_seconds']:.2f}`",
+        f"- **Pre-analysis inventory and analyzer configuration:** `{timings['analyzer_configuration_seconds']:.2f}`",
+        f"- **Ghidra automatic analysis (`project.analyze`):** `{timings['auto_analysis_seconds']:.2f}`",
+        f"- **Total Ghidra setup, configuration, and automatic analysis:** `{analysis_pipeline_seconds:.2f}`",
+        f"- **Function metadata and call-graph collection:** `{timings['function_metadata_seconds']:.2f}`",
+        f"- **Per-function Markdown reports:** `{timings['markdown_reports_seconds']:.2f}`",
+        f"- **Complete functions.json:** `{json_timing}`",
+        f"- **Total report generation (metadata, Markdown, JSON):** `{timings['report_generation_seconds']:.2f}`",
+        f"- **Analyzed program database save:** `{timings['program_save_seconds']:.2f}`",
+        f"- **Total Ghidra project pipeline through report artifacts (summary write excluded):** `{timings['pipeline_seconds']:.2f}`",
         "",
         "## Architecture",
         "",
@@ -853,6 +928,7 @@ def main() -> int:
         # reference keeps those modules available in a standalone PyGhidra run.
         GhidraScriptUtil.acquireBundleHostReference()
         script_host_acquired = True
+        program_setup_started = time.perf_counter()
         project = GhidraProject.createProject(str(project_parent), "analyzers_integration", False)
         imported = project.importProgram(File(str(input_path)))
         if imported is None:
@@ -862,10 +938,20 @@ def main() -> int:
         program = project.openProgram("/", input_path.name, False)
         if program is None:
             raise RuntimeError("Ghidra failed to reopen the imported analyzer integration executable")
+        program_setup_seconds = time.perf_counter() - program_setup_started
 
+        analyzer_configuration_started = time.perf_counter()
         before_count = len(function_rows(program))
         enabled, missing, parameters = configure_analysis(project, program)
+        analyzer_configuration_seconds = time.perf_counter() - analyzer_configuration_started
+
+        # Keep the exact Ghidra auto-analysis call separate from import and
+        # export work so the resulting value is comparable with ReCode analysis.
+        analysis_started = time.perf_counter()
         project.analyze(program)
+        auto_analysis_seconds = time.perf_counter() - analysis_started
+
+        function_metadata_started = time.perf_counter()
         functions = function_rows(program)
         # A zero limit requests the full ordered inventory; shuffle applies
         # only when the limit would otherwise omit functions from the reports.
@@ -880,9 +966,19 @@ def main() -> int:
             )
         else:
             selected = functions[: arguments.max_functions]
-        function_entries = [function_inventory_entry(program, function) for function in functions]
+        relationships_by_address = {}
+        function_entries = []
+        metadata_functions = functions if arguments.functions_json else selected
+        for function in metadata_functions:
+            address = address_value(function.getEntryPoint())
+            relationships = function_call_relationships(function)
+            relationships_by_address[address] = relationships
+            if arguments.functions_json:
+                function_entries.append(function_inventory_entry(program, function, relationships))
+        function_metadata_seconds = time.perf_counter() - function_metadata_started
         exported_addresses = {address_value(function.getEntryPoint()) for function in selected}
 
+        markdown_reports_started = time.perf_counter()
         decompiler = DecompInterface()
         if not decompiler.openProgram(program):
             raise RuntimeError(f"Ghidra decompiler could not open the program: {decompiler.getLastMessage()}")
@@ -903,21 +999,46 @@ def main() -> int:
             address = address_value(function.getEntryPoint())
             report_path = output_dir / f"FUN_{address:X}.md"
             report_path.write_text(
-                render_function_report(program, function, decompiler, exported_addresses),
+                render_function_report(
+                    program,
+                    function,
+                    decompiler,
+                    exported_addresses,
+                    relationships_by_address[address],
+                ),
                 encoding="utf-8",
                 newline="\n",
             )
             print(f"[+] Wrote {report_path}")
+        markdown_reports_seconds = time.perf_counter() - markdown_reports_started
 
+        program_save_started = time.perf_counter()
         project.save(program)
+        program_save_seconds = time.perf_counter() - program_save_started
+        functions_json_seconds = 0.0
         if arguments.functions_json:
+            functions_json_started = time.perf_counter()
             inventory_json_path.write_text(
                 render_function_inventory_json(input_path, repo_root, program, function_entries),
                 encoding="utf-8",
                 newline="\n",
             )
+            functions_json_seconds = time.perf_counter() - functions_json_started
             print(f"[+] Wrote {inventory_json_path}")
-        elapsed = time.perf_counter() - started
+        report_generation_seconds = (
+            function_metadata_seconds + markdown_reports_seconds + functions_json_seconds
+        )
+        timings = {
+            "program_setup_seconds": program_setup_seconds,
+            "analyzer_configuration_seconds": analyzer_configuration_seconds,
+            "auto_analysis_seconds": auto_analysis_seconds,
+            "function_metadata_seconds": function_metadata_seconds,
+            "markdown_reports_seconds": markdown_reports_seconds,
+            "functions_json_seconds": functions_json_seconds,
+            "report_generation_seconds": report_generation_seconds,
+            "program_save_seconds": program_save_seconds,
+            "pipeline_seconds": time.perf_counter() - started,
+        }
         summary_path = output_dir / "SUMMARY.md"
         summary_path.write_text(
             render_summary(
@@ -932,12 +1053,14 @@ def main() -> int:
                 parameters,
                 arguments.shuffle,
                 arguments.functions_json,
-                elapsed,
+                timings,
             ),
             encoding="utf-8",
             newline="\n",
         )
         print(f"[+] Analyzed {len(functions)} local functions; exported {len(selected)}")
+        print(f"[+] Ghidra auto-analysis: {auto_analysis_seconds:.2f} seconds")
+        print(f"[+] Report generation: {report_generation_seconds:.2f} seconds")
         print(f"[+] Wrote {summary_path}")
         return 0
     finally:

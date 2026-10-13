@@ -75,20 +75,31 @@ scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --
 
 - `SUMMARY.md` records the input hash and format, Ghidra build, architecture,
   analyzer configuration, complete local-function inventory, selected sample,
-  and sample-selection mode.
+  and sample-selection mode. Its timing section separates project setup/import,
+  analyzer configuration, Ghidra's `project.analyze()` duration, function
+  metadata and call-graph collection, Markdown report generation, JSON
+  generation, database save, total artifact generation, total load/configure/
+  analyze duration, and total pipeline time before the summary write. The
+  automatic-analysis value measures only `project.analyze()`, making it the
+  direct Ghidra analysis duration to compare with ReCode.
 - `FUN_<hex-address>.md` contains function identity and prototype, call
-  relationships, disassembly with low p-code, original instruction and p-code
-  operation counts, and Ghidra's decompiled C. The reports do not include a
-  `Memory blocks` section.
+  relationship counts outside the collapsible caller/callee lists, disassembly
+  with low p-code, original instruction and p-code operation counts, and
+  Ghidra's decompiled C. Caller/callee counts cover unique local functions;
+  external functions are omitted from both counts and lists. The reports do
+  not include a `Memory blocks` section.
 - `functions.json` contains compact metadata for **every** local function,
   even when `--max-functions` limits the Markdown reports. It includes the
   Function information fields (entry address, name, namespace, signature, body
   ranges and size, function kind, thunk and no-return flags, calling
-  convention) plus original instruction count and p-code operation count. It
-  does not include low p-code text or decompiled source. When p-code extraction
-  fails for an instruction, the count includes readable operations and
-  `pcode_extraction_error_count` records how many instructions could not be
-  counted.
+  convention), original instruction count, p-code operation count, and counts
+  of unique local callees (`called_function_count`) and callers
+  (`calling_function_count`). It does not include low p-code text or
+  decompiled source. When p-code extraction fails for an instruction, the
+  count includes readable operations and `pcode_extraction_error_count`
+  records how many instructions could not be counted. If a call-graph query
+  fails, its count is `null` and `call_relationship_errors` explains which
+  direction could not be read; this is distinct from a confirmed zero.
 
 The JSON object also records `schema_version`, generation time, input path,
 SHA-256, executable format, language ID, and total function count. Function
