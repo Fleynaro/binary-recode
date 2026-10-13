@@ -20,6 +20,7 @@ Create a Markdown plan and complete it fully in three ordered phases. First, fix
 - **2026-10-13 02:48 UTC:** The five focused integration cases passed together and then individually. Ran ` .\build.bat global_dfg --test`; the complete target passed. Reviewed the final code and plan diffs and confirmed no new Markdown golden was needed for these non-report tests.
 - **2026-10-13 02:50 UTC:** Tried a stricter assertion that the residual-target context also proved the receiver-to-field object binding. The fixture has a known target and retained access context, but no matching object-tag evidence, so that assertion exceeded the contextual API's proof contract. Removed the overclaim while preserving checks for the known call chain, unresolved context flag, residual reason, and span attributes.
 - **2026-10-13 02:51 UTC:** Reran the complete target after the final assertion change. The build completed and CTest passed in 4.29 s; all 103 Global DFG cases passed.
+- **2026-10-13 02:51 UTC:** Committed Phase 2 as `15e4dfaf` (`test(global-dfg): cover boundary resolution cases`) after the final full-target run passed. Phase 3 may now begin.
 
 ## Implementation Details
 
@@ -41,6 +42,7 @@ Create a Markdown plan and complete it fully in three ordered phases. First, fix
 - The residual-target context case retains the known caller edge, marks the result and context unresolved, checks the stable `context_residual_target` reason, and verifies the contextual-access span attributes and partial outcome.
 - The residual-target fixture deliberately does not claim `object_binding_proven`: its known indirect target and local field access do not include matching object-tag evidence. An attempted stronger assertion failed in 11.3 s, was removed after checking the context-search proof rule, and the final target was rerun successfully.
 - Phase 2 required no service behavior change and no golden report update. The first failing assertions were refined to match documented current graph/query semantics; all five final cases pass against those semantics.
+- Phase 2 checkpoint commit: `15e4dfaf` (`test(global-dfg): cover boundary resolution cases`), containing the five tests and the corresponding plan/execution-report updates.
 
 ## Problems and Resolutions
 
@@ -71,9 +73,9 @@ Create a Markdown plan and complete it fully in three ordered phases. First, fix
 - Full-suite run #4 took 6.73 s and passed 98/98. A compile-only root invocation without `--test` then failed in 5.29 s because it reconfigured CMake without the `global_dfg_tests` target. Reconfiguring through the documented `--test` mode restored that target.
 - Final full-suite validation after the test rename: `\.\build.bat global_dfg --test`, 6.67 s command wall time, CTest 4.73 s, all 98/98 GoogleTest cases passed. `git diff --check` passed. Formatting and static analysis were not run because repository instructions require explicit user request for those tools.
 - Focused and complete runs also exercised report generation and the existing span-capture assertions; no telemetry regression appeared in the passing suite.
-- Phase 2 focused build/test: ` .\build.bat global_dfg --test --gtest_filter=GlobalDfgBoundaryIntegration.*` passed all five new cases; final command wall time was 11.9 s and GoogleTest suite time was 0.05 s. Earlier focused iterations are detailed in Performance and Process Reflection below.
+- Phase 2 focused build/test: `.\build.bat global_dfg --test --gtest_filter=GlobalDfgBoundaryIntegration.*` passed all five new cases; final command wall time was 11.9 s and GoogleTest suite time was 0.05 s. Earlier focused iterations are detailed in Performance and Process Reflection below.
 - Each new case was then run alone with `build/services/global_dfg/tests/global_dfg_tests.exe --gtest_filter=<suite.case>`; all five passed, at approximately 0.03 s command wall time per invocation and 3 ms per case.
-- Complete Phase 2 validation: ` .\build.bat global_dfg --test` exited successfully after the final source change. CTest passed `global_dfg_tests` in 4.29 s (4.31 s total); the target contained the original 98 cases plus the five additions, 103 cases total. A prior complete run also passed in 5.05 s.
+- Complete Phase 2 validation: `.\build.bat global_dfg --test` exited successfully after the final source change. CTest passed `global_dfg_tests` in 4.29 s (4.31 s total); the target contained the original 98 cases plus the five additions, 103 cases total. A prior complete run also passed in 5.05 s.
 - `git diff --check` passed after the final source/report edits. No formatting or static-analysis command was run because project rules require an explicit user request.
 
 ## Performance and Process Reflection
@@ -83,7 +85,7 @@ Create a Markdown plan and complete it fully in three ordered phases. First, fix
 - A first build waited the full 30 s tool limit and needed one 7.6 s continuation to return a compile diagnostic. This is the only prolonged wait; subsequent commands used finite synchronous limits. The wrapper-path and tests-disabled failures cost about 5.3 s combined. Overall build/test command wall time was about 2 minutes 25 seconds, including the compile and golden iterations listed above.
 - No parallel agents, worktree conflicts, rebases, blocked files, or duplicated edits occurred. The requested isolated worktree is the only checkout used.
 - For similar tasks, first inspect build-wrapper paths and model result types before writing assertions, then run focused cases, run each required test independently, and only then regenerate goldens. This would have avoided the path and SSA-value-shape retries.
-- Phase 2 elapsed time from the Phase 1 commit/audit handoff to the final green suite was about 18 minutes (approximately 02:33–02:51 UTC); the full task has taken about 26 minutes 59 seconds through this checkpoint. Estimated Phase 2 active audit/investigation was 5–6 minutes, implementation and refinement 7–8 minutes, validation command time about 2 minutes 25 seconds, and remaining time was diff review, reports, and tool interaction.
+- Phase 2 elapsed time from the Phase 1 commit/audit handoff to the final green suite and commit was about 19 minutes (approximately 02:33–02:52 UTC); the full task has taken about 27 minutes 35 seconds through this checkpoint. Estimated Phase 2 active audit/investigation was 5–6 minutes, implementation and refinement 7–8 minutes, validation command time about 2 minutes 25 seconds, and remaining time was diff review, reports, and tool interaction.
 - Phase 2 validation command durations: the initial focused build failed to compile after 40.4 s total including one continuation; the first successful compilation/filter took 11.7 s and passed 2/5; a temporary diagnostic syntax attempt failed compilation in 5.2 s; its corrected diagnostic run took 10.5 s and again showed the same three semantic assertion mismatches; subsequent focused runs took 10.9 s (3/5), 11.0 s (5/5), and 11.9 s (5/5). Five standalone invocations took about 0.03 s each. The over-strong object-binding assertion filter took 11.3 s and failed as expected after proof-contract inspection. Complete target runs took 7.0 s (CTest 5.05 s) and 14.8 s after the final source edit (CTest 4.29 s).
 - The focused retries were useful to distinguish service behavior from incorrect fixture assertions. The main avoidable cost was expecting branch-specific guards on each resolver alternative before inspecting the API's joined-guard representation; in future, print or inspect exact resolver output before encoding the test contract. No tests or builds were run more than needed to establish a failing fact or a final passing gate.
 
@@ -91,6 +93,6 @@ Create a Markdown plan and complete it fully in three ordered phases. First, fix
 
 - **Completed:** Created the plan and active goal. Reproduced and classified all six initial failures, corrected stale assertions and cache-metric expectations, fixed the forward-traversal completeness bug, updated affected standard integration reports, and passed all six standalone cases plus the complete 98/98 Global DFG suite.
 - **Completed:** Phase 1 is committed as `982c744f` after 98/98 tests passed.
-- **Completed:** Phase 2 adds five boundary integration cases. All five pass individually and together, and the final full Global DFG target passes with 103/103 cases. Phase 2 changes are ready for their required commit.
-- **Still required by the active goal:** Commit Phase 2, then implement the class-recovery module, large source-model fixture, both golden reports, telemetry, and high-accuracy oracle validation before the final commit.
+- **Completed:** Phase 2 adds five boundary integration cases. All five pass individually and together, and the final full Global DFG target passes with 103/103 cases. Phase 2 is committed as `15e4dfaf`.
+- **Still required by the active goal:** Implement the class-recovery module, large source-model fixture, both golden reports, telemetry, and high-accuracy oracle validation before the final commit.
 - **Goal status:** Active.

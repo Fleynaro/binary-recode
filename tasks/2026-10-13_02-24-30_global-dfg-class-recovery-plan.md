@@ -58,7 +58,7 @@ The shared-callsite test confirms the current contract precisely: the resolver r
 - [x] Add focused telemetry checks when a case covers an instrumented operation or diagnostic boundary.
 - [x] Run each new case alone and the complete Global DFG target suite; fix any failures before continuing.
 - [x] Update test documentation and any golden reports deliberately after inspecting generated diffs. No new report golden was required for these five cases; existing report goldens remained unchanged and passed in the complete target run.
-- [ ] Commit the Phase 2 changes only after the complete Global DFG target passes. Record the commit hash before Phase 3 begins.
+- [x] Commit the Phase 2 changes only after the complete Global DFG target passes. Phase 2 was committed as `15e4dfaf` before Phase 3 begins.
 
 ### Acceptance gate
 
@@ -110,6 +110,6 @@ The separate recovery module reconstructs the fixture's two tagged hierarchies, 
 - Phase 1 test gate: passed, 98/98 tests.
 - Phase 1 commit: `982c744f` (`fix(global-dfg): correct transit slice completeness`).
 - Phase 2 test gate: passed; all five new cases pass individually and the complete Global DFG target passes.
-- Phase 2 commit: pending.
+- Phase 2 commit: `15e4dfaf` (`test(global-dfg): cover boundary resolution cases`).
 - Phase 3 commit: pending.
 - Final suite result and oracle accuracy: pending.
