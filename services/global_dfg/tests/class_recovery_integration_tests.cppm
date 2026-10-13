@@ -1031,37 +1031,103 @@ void verify_class_recovery_report(std::string_view name, std::string_view conten
     return fixture.finish();
 }
 
-/// Returns a concise explanatory source sketch for one graph section in the ordinary Global DFG report.
+/// Returns a readable multi-line source sketch for one ordinary Global DFG report section.
 /// @param name Stable fixture function name.
-/// @return Commented C-like explanation that does not participate in graph or recovery construction.
+/// @return Indented C-like fixture explanation; line breaks are preserved by the report's fenced code block.
 [[nodiscard]] std::string source_sketch(std::string_view name) {
+    // The report generator writes sketches verbatim inside a code fence, so author each example in its final readable form.
     if (name == "entity_access_X")
-        return "void entity_access_X(Entity *p) { read p->id; switch (p->type) { case 1: read p->vehicle_value; read p->field_0x10->field_0x20; break; case 2: read p->ped_value; write p->field_0x10->field_0x20; break; } }";
+        return R"c(void entity_access_X(Entity *p) {
+    read p->id;
+    switch (p->type) {
+        case 1:
+            read p->vehicle_value;
+            read p->field_0x10->field_0x20;
+            break;
+        case 2:
+            read p->ped_value;
+            write p->field_0x10->field_0x20;
+            break;
+    }
+})c";
     if (name == "actor_access_X")
-        return "void actor_access_X(Actor *p) { read p->id; switch (p->type) { case 10: read p->player_value; read p->field_0x10->field_0x20; break; case 11: read p->npc_value; write p->field_0x10->field_0x20; break; } }";
+        return R"c(void actor_access_X(Actor *p) {
+    read p->id;
+    switch (p->type) {
+        case 10:
+            read p->player_value;
+            read p->field_0x10->field_0x20;
+            break;
+        case 11:
+            read p->npc_value;
+            write p->field_0x10->field_0x20;
+            break;
+    }
+})c";
     if (name == "entity_nested_writer" || name == "actor_nested_writer")
-        return "void nested_writer(Parent *p) { write p->field_0x10->field_0x20; }";
+        return R"c(void nested_writer(Parent *p) {
+    write p->field_0x10->field_0x20;
+})c";
     if (name == "camera_sample")
-        return "void camera_sample(Camera *p, uint32_t i) { read p->zoom; write p->mode; read p->samples[i]; write p->samples[i]; }";
+        return R"c(void camera_sample(Camera *p, uint32_t i) {
+    read p->zoom;
+    write p->mode;
+    read p->samples[i];
+    write p->samples[i];
+})c";
     if (name == "fifth_argument_method")
-        return "void fifth_argument_method(uint64_t a, uint64_t b, uint64_t c, uint64_t d, Payload *p) { read p->field_0x40; }";
+        return R"c(void fifth_argument_method(
+    uint64_t a,
+    uint64_t b,
+    uint64_t c,
+    uint64_t d,
+    Payload *p) {
+    read p->field_0x40;
+})c";
     if (name == "recursive_A")
-        return "uint64_t recursive_A(Node *p) { if (p->remaining == 0) return 0; return recursive_B(p); }";
+        return R"c(uint64_t recursive_A(Node *p) {
+    if (p->remaining == 0) {
+        return 0;
+    }
+    return recursive_B(p);
+})c";
     if (name.starts_with("entity_return_"))
-        return "uint64_t entity_return_method(Entity *p) { return p->id; }";
+        return R"c(uint64_t entity_return_method(Entity *p) {
+    return p->id;
+})c";
     if (name.starts_with("entity_parameter_"))
-        return "void entity_parameter_relay(Entity *p) { entity_access_X(p); }";
+        return R"c(void entity_parameter_relay(Entity *p) {
+    entity_access_X(p);
+})c";
     if (name.starts_with("handle_vehicle") || name.starts_with("handle_ped"))
-        return "void guarded_entity_caller(Entity *p) { if (p->type == expected_type) entity_access_X(p); }";
+        return R"c(void guarded_entity_caller(Entity *p) {
+    if (p->type == expected_type) {
+        entity_access_X(p);
+    }
+})c";
     if (name.starts_with("actor_player") || name.starts_with("actor_npc"))
-        return "void guarded_actor_caller(Actor *p) { if (p->type == expected_type) actor_access_X(p); }";
+        return R"c(void guarded_actor_caller(Actor *p) {
+    if (p->type == expected_type) {
+        actor_access_X(p);
+    }
+})c";
     if (name == "configuration_read_write")
-        return "void configuration_read_write(Configuration *p) { read p->enabled; write p->mask; }";
+        return R"c(void configuration_read_write(Configuration *p) {
+    read p->enabled;
+    write p->mask;
+})c";
     if (name == "fifth_argument_caller")
-        return "void fifth_argument_caller(void) { Payload payload; fifth_argument_method(0, 0, 0, 0, &payload); }";
+        return R"c(void fifth_argument_caller(void) {
+    Payload payload;
+    fifth_argument_method(0, 0, 0, 0, &payload);
+})c";
     if (name.starts_with("recursive_"))
-        return "uint64_t recursive_relay(Node *p) { return recursive_child(p); }";
-    return "void fixture_function(void) { /* The graph section below shows this function's raw Low P-code. */ }";
+        return R"c(uint64_t recursive_relay(Node *p) {
+    return recursive_child(p);
+})c";
+    return R"c(void fixture_function(void) {
+    /* The graph section below shows this function's raw Low P-code. */
+})c";
 }
 
 /// Reconstructs two discriminator hierarchies, untagged classes, nested targets, arrays, stack parameters, and returns.
@@ -1263,19 +1329,65 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     EXPECT_EQ(entity_base->discriminator_offset, std::optional<std::int64_t>{8});
     EXPECT_EQ(actor_base->discriminator_offset, std::optional<std::int64_t>{8});
 
-    // The oracle is written independently of the analyzer input and enumerates every expected recovered byte range.
-    const std::string source_model = R"cpp(
-struct XXX { unsigned char reserved[0x20]; unsigned int field_0x20; };
-struct Entity { unsigned long long id; unsigned int type; unsigned int reserved_0c; XXX *field_0x10; };
-struct Vehicle : Entity { unsigned long long vehicle_value; };
-struct Ped : Entity { unsigned int ped_value; };
-struct Actor { unsigned long long id; unsigned int type; unsigned int reserved_0c; XXX *field_0x10; };
-struct Player : Actor { unsigned long long player_value; };
-struct NPC : Actor { unsigned int npc_value; };
-struct Camera { unsigned int zoom; unsigned int reserved_04; unsigned int mode; unsigned char reserved_0c[0x34]; unsigned int samples[8]; };
-struct Configuration { unsigned int enabled; unsigned char reserved_04[4]; unsigned long long mask; };
-struct Payload { unsigned char reserved[0x40]; unsigned long long field_0x40; };
-struct Node { unsigned char reserved[8]; unsigned int remaining; };
+    // The oracle remains independent of analyzer inputs while using one declaration and field per line for report readability.
+    const std::string source_model = R"cpp(struct XXX {
+    unsigned char reserved[0x20];
+    unsigned int field_0x20;
+};
+
+struct Entity {
+    unsigned long long id;
+    unsigned int type;
+    unsigned int reserved_0c;
+    XXX *field_0x10;
+};
+
+struct Vehicle : Entity {
+    unsigned long long vehicle_value;
+};
+
+struct Ped : Entity {
+    unsigned int ped_value;
+};
+
+struct Actor {
+    unsigned long long id;
+    unsigned int type;
+    unsigned int reserved_0c;
+    XXX *field_0x10;
+};
+
+struct Player : Actor {
+    unsigned long long player_value;
+};
+
+struct NPC : Actor {
+    unsigned int npc_value;
+};
+
+struct Camera {
+    unsigned int zoom;
+    unsigned int reserved_04;
+    unsigned int mode;
+    unsigned char reserved_0c[0x34];
+    unsigned int samples[8];
+};
+
+struct Configuration {
+    unsigned int enabled;
+    unsigned char reserved_04[4];
+    unsigned long long mask;
+};
+
+struct Payload {
+    unsigned char reserved[0x40];
+    unsigned long long field_0x40;
+};
+
+struct Node {
+    unsigned char reserved[8];
+    unsigned int remaining;
+};
 )cpp";
     const std::vector<OracleField> oracle_fields{
         {"Entity.id", entity_base->type_id, 0x00, 8U, false, {}, false, false, true},
@@ -1550,6 +1662,10 @@ struct Node { unsigned char reserved[8]; unsigned int remaining; };
             input, graphs_by_name.at(input.function.name), std::move(register_names),
             source_sketch(input.function.name)});
     }
+    // The ordinary report preserves source-sketch newlines verbatim; keep the guarded function readable in its golden.
+    const auto entity_code_sketch = source_sketch("entity_access_X");
+    EXPECT_NE(entity_code_sketch.find("\n    switch (p->type)"), std::string::npos);
+    EXPECT_NE(entity_code_sketch.find("\n            read p->field_0x10->field_0x20;"), std::string::npos);
     const auto& camera_graph = graph_named("camera_sample");
     const auto camera_element_operation = std::ranges::find_if(camera_graph.operations, [](const auto& item) {
         return item.low_pcode.opcode == PcodeOpcode::load && item.low_pcode.output &&
@@ -1643,6 +1759,8 @@ struct Node { unsigned char reserved[8]; unsigned int remaining; };
     auto recovery_report = render_class_recovery_report(recovered, source_model, comparisons, extra_recovered_ranges,
                                                         context_observations, call_input_observations,
                                                         path_observations);
+    EXPECT_NE(recovery_report.find("struct XXX {\n    unsigned char reserved[0x20];"), std::string::npos);
+    EXPECT_NE(recovery_report.find("struct Camera {\n    unsigned int zoom;"), std::string::npos);
     const std::string mermaid_fence(3U, static_cast<char>(96));
     // Count triple-fence markers rather than backtick characters because inline equations use single backticks too.
     std::size_t fenced_block_delimiters = 0U;

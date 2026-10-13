@@ -21,18 +21,64 @@ No recovery budget or modeling limit was reported.
 The declarations below explain the fixture only; they are never parsed by the analyzer.
 
 ```cpp
+struct XXX {
+    unsigned char reserved[0x20];
+    unsigned int field_0x20;
+};
 
-struct XXX { unsigned char reserved[0x20]; unsigned int field_0x20; };
-struct Entity { unsigned long long id; unsigned int type; unsigned int reserved_0c; XXX *field_0x10; };
-struct Vehicle : Entity { unsigned long long vehicle_value; };
-struct Ped : Entity { unsigned int ped_value; };
-struct Actor { unsigned long long id; unsigned int type; unsigned int reserved_0c; XXX *field_0x10; };
-struct Player : Actor { unsigned long long player_value; };
-struct NPC : Actor { unsigned int npc_value; };
-struct Camera { unsigned int zoom; unsigned int reserved_04; unsigned int mode; unsigned char reserved_0c[0x34]; unsigned int samples[8]; };
-struct Configuration { unsigned int enabled; unsigned char reserved_04[4]; unsigned long long mask; };
-struct Payload { unsigned char reserved[0x40]; unsigned long long field_0x40; };
-struct Node { unsigned char reserved[8]; unsigned int remaining; };
+struct Entity {
+    unsigned long long id;
+    unsigned int type;
+    unsigned int reserved_0c;
+    XXX *field_0x10;
+};
+
+struct Vehicle : Entity {
+    unsigned long long vehicle_value;
+};
+
+struct Ped : Entity {
+    unsigned int ped_value;
+};
+
+struct Actor {
+    unsigned long long id;
+    unsigned int type;
+    unsigned int reserved_0c;
+    XXX *field_0x10;
+};
+
+struct Player : Actor {
+    unsigned long long player_value;
+};
+
+struct NPC : Actor {
+    unsigned int npc_value;
+};
+
+struct Camera {
+    unsigned int zoom;
+    unsigned int reserved_04;
+    unsigned int mode;
+    unsigned char reserved_0c[0x34];
+    unsigned int samples[8];
+};
+
+struct Configuration {
+    unsigned int enabled;
+    unsigned char reserved_04[4];
+    unsigned long long mask;
+};
+
+struct Payload {
+    unsigned char reserved[0x40];
+    unsigned long long field_0x40;
+};
+
+struct Node {
+    unsigned char reserved[8];
+    unsigned int remaining;
+};
 
 ```
 

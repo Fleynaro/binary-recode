@@ -126,7 +126,19 @@ Entry: ram:0x10000; local graph revision: 1; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void entity_access_X(Entity *p) { read p->id; switch (p->type) { case 1: read p->vehicle_value; read p->field_0x10->field_0x20; break; case 2: read p->ped_value; write p->field_0x10->field_0x20; break; } }
+void entity_access_X(Entity *p) {
+    read p->id;
+    switch (p->type) {
+        case 1:
+            read p->vehicle_value;
+            read p->field_0x10->field_0x20;
+            break;
+        case 2:
+            read p->ped_value;
+            write p->field_0x10->field_0x20;
+            break;
+    }
+}
 ```
 
 ### Input Low P-code
@@ -469,7 +481,9 @@ Entry: ram:0x15000; local graph revision: 2; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void nested_writer(Parent *p) { write p->field_0x10->field_0x20; }
+void nested_writer(Parent *p) {
+    write p->field_0x10->field_0x20;
+}
 ```
 
 ### Input Low P-code
@@ -598,7 +612,19 @@ Entry: ram:0x20000; local graph revision: 3; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void actor_access_X(Actor *p) { read p->id; switch (p->type) { case 10: read p->player_value; read p->field_0x10->field_0x20; break; case 11: read p->npc_value; write p->field_0x10->field_0x20; break; } }
+void actor_access_X(Actor *p) {
+    read p->id;
+    switch (p->type) {
+        case 10:
+            read p->player_value;
+            read p->field_0x10->field_0x20;
+            break;
+        case 11:
+            read p->npc_value;
+            write p->field_0x10->field_0x20;
+            break;
+    }
+}
 ```
 
 ### Input Low P-code
@@ -943,7 +969,9 @@ Entry: ram:0x25000; local graph revision: 4; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void nested_writer(Parent *p) { write p->field_0x10->field_0x20; }
+void nested_writer(Parent *p) {
+    write p->field_0x10->field_0x20;
+}
 ```
 
 ### Input Low P-code
@@ -1072,7 +1100,9 @@ Entry: ram:0x14000; local graph revision: 5; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-uint64_t entity_return_method(Entity *p) { return p->id; }
+uint64_t entity_return_method(Entity *p) {
+    return p->id;
+}
 ```
 
 ### Input Low P-code
@@ -1189,7 +1219,12 @@ Entry: ram:0x30000; local graph revision: 6; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void camera_sample(Camera *p, uint32_t i) { read p->zoom; write p->mode; read p->samples[i]; write p->samples[i]; }
+void camera_sample(Camera *p, uint32_t i) {
+    read p->zoom;
+    write p->mode;
+    read p->samples[i];
+    write p->samples[i];
+}
 ```
 
 ### Input Low P-code
@@ -1382,7 +1417,10 @@ Entry: ram:0x31000; local graph revision: 7; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void configuration_read_write(Configuration *p) { read p->enabled; write p->mask; }
+void configuration_read_write(Configuration *p) {
+    read p->enabled;
+    write p->mask;
+}
 ```
 
 ### Input Low P-code
@@ -1557,7 +1595,14 @@ Entry: ram:0x40000; local graph revision: 8; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void fifth_argument_method(uint64_t a, uint64_t b, uint64_t c, uint64_t d, Payload *p) { read p->field_0x40; }
+void fifth_argument_method(
+    uint64_t a,
+    uint64_t b,
+    uint64_t c,
+    uint64_t d,
+    Payload *p) {
+    read p->field_0x40;
+}
 ```
 
 ### Input Low P-code
@@ -1693,7 +1738,12 @@ Entry: ram:0x50000; local graph revision: 9; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-uint64_t recursive_A(Node *p) { if (p->remaining == 0) return 0; return recursive_B(p); }
+uint64_t recursive_A(Node *p) {
+    if (p->remaining == 0) {
+        return 0;
+    }
+    return recursive_B(p);
+}
 ```
 
 ### Input Low P-code
@@ -1863,7 +1913,9 @@ Entry: ram:0x50100; local graph revision: 10; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-uint64_t recursive_relay(Node *p) { return recursive_child(p); }
+uint64_t recursive_relay(Node *p) {
+    return recursive_child(p);
+}
 ```
 
 ### Input Low P-code
@@ -1961,7 +2013,9 @@ Entry: ram:0x50200; local graph revision: 11; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-uint64_t recursive_relay(Node *p) { return recursive_child(p); }
+uint64_t recursive_relay(Node *p) {
+    return recursive_child(p);
+}
 ```
 
 ### Input Low P-code
@@ -2059,7 +2113,9 @@ Entry: ram:0x50300; local graph revision: 12; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void fixture_function(void) { /* The graph section below shows this function's raw Low P-code. */ }
+void fixture_function(void) {
+    /* The graph section below shows this function's raw Low P-code. */
+}
 ```
 
 ### Input Low P-code
@@ -2157,7 +2213,11 @@ Entry: ram:0x11000; local graph revision: 13; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void guarded_entity_caller(Entity *p) { if (p->type == expected_type) entity_access_X(p); }
+void guarded_entity_caller(Entity *p) {
+    if (p->type == expected_type) {
+        entity_access_X(p);
+    }
+}
 ```
 
 ### Input Low P-code
@@ -2304,7 +2364,11 @@ Entry: ram:0x12000; local graph revision: 14; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void guarded_entity_caller(Entity *p) { if (p->type == expected_type) entity_access_X(p); }
+void guarded_entity_caller(Entity *p) {
+    if (p->type == expected_type) {
+        entity_access_X(p);
+    }
+}
 ```
 
 ### Input Low P-code
@@ -2451,7 +2515,11 @@ Entry: ram:0x21000; local graph revision: 15; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void guarded_actor_caller(Actor *p) { if (p->type == expected_type) actor_access_X(p); }
+void guarded_actor_caller(Actor *p) {
+    if (p->type == expected_type) {
+        actor_access_X(p);
+    }
+}
 ```
 
 ### Input Low P-code
@@ -2598,7 +2666,11 @@ Entry: ram:0x22000; local graph revision: 16; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void guarded_actor_caller(Actor *p) { if (p->type == expected_type) actor_access_X(p); }
+void guarded_actor_caller(Actor *p) {
+    if (p->type == expected_type) {
+        actor_access_X(p);
+    }
+}
 ```
 
 ### Input Low P-code
@@ -2745,7 +2817,9 @@ Entry: ram:0x13000; local graph revision: 17; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void entity_parameter_relay(Entity *p) { entity_access_X(p); }
+void entity_parameter_relay(Entity *p) {
+    entity_access_X(p);
+}
 ```
 
 ### Input Low P-code
@@ -2843,7 +2917,9 @@ Entry: ram:0x13100; local graph revision: 18; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void entity_parameter_relay(Entity *p) { entity_access_X(p); }
+void entity_parameter_relay(Entity *p) {
+    entity_access_X(p);
+}
 ```
 
 ### Input Low P-code
@@ -2941,7 +3017,9 @@ Entry: ram:0x14100; local graph revision: 19; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-uint64_t entity_return_method(Entity *p) { return p->id; }
+uint64_t entity_return_method(Entity *p) {
+    return p->id;
+}
 ```
 
 ### Input Low P-code
@@ -3039,7 +3117,9 @@ Entry: ram:0x14200; local graph revision: 20; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-uint64_t entity_return_method(Entity *p) { return p->id; }
+uint64_t entity_return_method(Entity *p) {
+    return p->id;
+}
 ```
 
 ### Input Low P-code
@@ -3147,7 +3227,10 @@ Entry: ram:0x40100; local graph revision: 21; incomplete CFG: no.
 This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
 
 ```c
-void fifth_argument_caller(void) { Payload payload; fifth_argument_method(0, 0, 0, 0, &payload); }
+void fifth_argument_caller(void) {
+    Payload payload;
+    fifth_argument_method(0, 0, 0, 0, &payload);
+}
 ```
 
 ### Input Low P-code
