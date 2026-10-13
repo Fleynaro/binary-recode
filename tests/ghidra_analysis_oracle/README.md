@@ -72,17 +72,41 @@ executable path, writes the same report types, and never starts auto-analysis.
 
 Call Ghidra MCP's `run_ghidra_script` with the Java script path and the exact
 open program name. Its `args` value is `<output-directory> [max-functions]
-[shuffle]`; the default limit is 10, `0` exports every local function, and
-`true` randomizes a limited sample. Quote the output path if it contains
-spaces.
+[shuffle] [--skip-existing]`; the default limit is 10, `0` exports every local
+function, and `true` randomizes a limited sample. Quote the output path if it
+contains spaces.
 
-For example, to write 10 reports under a fresh folder while retaining the
-complete inventory for the already-open integration executable:
+For a long full-program export, pass `0` and `--skip-existing`. The script
+creates `export_progress.json` in the destination and refreshes it during
+enumeration, metadata collection, report generation, and final JSON/summary
+writing. The exporter checks at function and phase boundaries and persists
+progress when five seconds have elapsed; the first report and functions with
+at least 1,000 instructions or 5,000 p-code operations force a checkpoint
+before processing. It records the
+phase, total and completed counts, the current function, elapsed time, and any
+failure. The progress file is replaced atomically and remains in the directory
+with a `completed` status after a successful run. A single slow report can
+leave the last checkpoint unchanged until its decompilation returns or reaches
+the 120-second per-function timeout.
+
+`--skip-existing` preserves any existing `FUN_<ADDRESS>.md` report instead of
+decompiling and rewriting it. Each new report is first written to a sibling
+temporary file and renamed into place only after the complete Markdown has
+been produced. If the script stops, run the same command again with
+`--skip-existing`; completed reports will be retained and unfinished reports
+will be generated. `functions.json` and `SUMMARY.md` are regenerated after the
+function report pass so their inventory reflects the current open program.
+Timing entries in `SUMMARY.md` describe only that invocation; a resume pass
+reports its own file checks and JSON generation and does not include time from
+an earlier attempt.
+
+For example, to export every function from an already-open GTA5 program and
+resume safely if a previous attempt stopped:
 
 ```text
 script_name = C:\RE\re\tests\ghidra_analysis_oracle\data\RunGhidraMcpReportExport.java
-program     = test_analyzers_integration.exe
-args        = C:\RE\re\tests\ghidra_analysis_oracle\data\report\ghidra_mcp 10 false
+program     = GTA5.exe
+args        = C:\RE\re\tests\ghidra_analysis_oracle\data\report\gta5 0 false --skip-existing
 ```
 
 Select the intended program explicitly when several are open. The executable
