@@ -28,6 +28,107 @@ using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 namespace report = recode::services::global_dfg::report;
 
+/// Compiled layout counterpart for the Entity declarations printed in the independent source-model report.
+/// The typed oracle makes the target compiler's inherited-member offsets observable to the integration test.
+struct ClassRecoveryEntityLayoutOracle {
+    /// Eight-byte identifier at the beginning of the common Entity prefix.
+    std::uint64_t id{};
+    /// Four-byte discriminator immediately following the identifier.
+    std::uint32_t type{};
+    /// Four-byte reserved slot that keeps the pointer aligned at byte offset 0x10.
+    std::uint32_t reserved_0c{};
+    /// Pointer-sized stand-in for the source model's XXX pointer field.
+    void* field_0x10{};
+};
+
+/// Compiled Vehicle layout whose explicit reserved bytes place the value at the fixture's offset 0x20.
+struct ClassRecoveryVehicleLayoutOracle final : ClassRecoveryEntityLayoutOracle {
+    /// Eight reserved bytes covering offsets 0x18 through 0x1f after the Entity base.
+    std::uint8_t reserved_18[8U]{};
+    /// Eight-byte vehicle-specific value at offset 0x20.
+    std::uint64_t vehicle_value{};
+};
+
+/// Compiled Ped layout whose explicit reserved bytes place the value at the fixture's offset 0x24.
+struct ClassRecoveryPedLayoutOracle final : ClassRecoveryEntityLayoutOracle {
+    /// Twelve reserved bytes covering offsets 0x18 through 0x23 after the Entity base.
+    std::uint8_t reserved_18[12U]{};
+    /// Four-byte ped-specific value at offset 0x24.
+    std::uint32_t ped_value{};
+};
+
+/// Compiled layout counterpart for the Actor declarations printed in the independent source-model report.
+struct ClassRecoveryActorLayoutOracle {
+    /// Eight-byte identifier at the beginning of the common Actor prefix.
+    std::uint64_t id{};
+    /// Four-byte discriminator immediately following the identifier.
+    std::uint32_t type{};
+    /// Four-byte reserved slot that keeps the pointer aligned at byte offset 0x10.
+    std::uint32_t reserved_0c{};
+    /// Pointer-sized stand-in for the source model's XXX pointer field.
+    void* field_0x10{};
+};
+
+/// Compiled Player layout whose explicit reserved bytes place the value at the fixture's offset 0x30.
+struct ClassRecoveryPlayerLayoutOracle final : ClassRecoveryActorLayoutOracle {
+    /// Twenty-four reserved bytes covering offsets 0x18 through 0x2f after the Actor base.
+    std::uint8_t reserved_18[24U]{};
+    /// Eight-byte player-specific value at offset 0x30.
+    std::uint64_t player_value{};
+};
+
+/// Compiled NPC layout whose explicit reserved bytes place the value at the fixture's offset 0x34.
+struct ClassRecoveryNpcLayoutOracle final : ClassRecoveryActorLayoutOracle {
+    /// Twenty-eight reserved bytes covering offsets 0x18 through 0x33 after the Actor base.
+    std::uint8_t reserved_18[28U]{};
+    /// Four-byte NPC-specific value at offset 0x34.
+    std::uint32_t npc_value{};
+};
+
+/// Shared byte counts keep Low P-code accesses and oracle rows aligned with the compiled source-model layouts.
+inline constexpr std::int64_t entity_base_layout_size_bytes =
+    static_cast<std::int64_t>(sizeof(ClassRecoveryEntityLayoutOracle));
+/// Reserved Entity-derived payload before the Vehicle-specific value.
+inline constexpr std::int64_t vehicle_padding_after_base_bytes = 8;
+/// Reserved Entity-derived payload before the Ped-specific value.
+inline constexpr std::int64_t ped_padding_after_base_bytes = 12;
+/// Reserved Actor-derived payload before the Player-specific value.
+inline constexpr std::int64_t player_padding_after_base_bytes = 24;
+/// Reserved Actor-derived payload before the NPC-specific value.
+inline constexpr std::int64_t npc_padding_after_base_bytes = 28;
+/// Byte offset of the Vehicle-specific field shared by the fixture and oracle.
+inline constexpr std::int64_t vehicle_value_offset_bytes =
+    entity_base_layout_size_bytes + vehicle_padding_after_base_bytes;
+/// Byte offset of the Ped-specific field shared by the fixture and oracle.
+inline constexpr std::int64_t ped_value_offset_bytes =
+    entity_base_layout_size_bytes + ped_padding_after_base_bytes;
+/// Byte offset of the Player-specific field shared by the fixture and oracle.
+inline constexpr std::int64_t player_value_offset_bytes =
+    static_cast<std::int64_t>(sizeof(ClassRecoveryActorLayoutOracle)) + player_padding_after_base_bytes;
+/// Byte offset of the NPC-specific field shared by the fixture and oracle.
+inline constexpr std::int64_t npc_value_offset_bytes =
+    static_cast<std::int64_t>(sizeof(ClassRecoveryActorLayoutOracle)) + npc_padding_after_base_bytes;
+
+static_assert(entity_base_layout_size_bytes == 0x18);
+static_assert(sizeof(ClassRecoveryActorLayoutOracle) == 0x18);
+static_assert(vehicle_value_offset_bytes == 0x20);
+static_assert(ped_value_offset_bytes == 0x24);
+static_assert(player_value_offset_bytes == 0x30);
+static_assert(npc_value_offset_bytes == 0x34);
+
+/// Computes a direct member's byte offset within its complete fixture object using the active target ABI.
+/// @tparam TObject Complete object type containing the member.
+/// @tparam TMember Direct member type used to obtain the member address.
+/// @param object Complete object whose base address defines offset zero.
+/// @param member Direct data member whose byte position is being checked.
+/// @return Nonnegative byte displacement from the complete object to the member.
+template <typename TObject, typename TMember>
+[[nodiscard]] std::int64_t class_layout_member_offset(const TObject& object, const TMember& member) noexcept {
+    const auto object_address = reinterpret_cast<std::uintptr_t>(&object);
+    const auto member_address = reinterpret_cast<std::uintptr_t>(&member);
+    return static_cast<std::int64_t>(member_address - object_address);
+}
+
 /// Assembles deterministic one-operation-per-instruction fixtures and resolves symbolic local branch labels.
 /// The helper emits the same core-owned decoded instruction records consumed by service graph construction.
 class ClassRecoveryFixture final {
@@ -227,17 +328,17 @@ void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::
     fixture.cbranch("ped", ped_condition);
     fixture.return_from_function();
     fixture.label("vehicle");
-    static_cast<void>(emit_field_load(fixture, receiver, 0x20, 8U, entry + 0x200U,
+    static_cast<void>(emit_field_load(fixture, receiver, vehicle_value_offset_bytes, 8U, entry + 0x200U,
                                      storage("unique", entry + 0x210U, 8U)));
     static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, false,
                                              storage("unique", entry + 0x230U, 4U)));
-    emit_field_store(fixture, receiver, 0x20, 8U, entry + 0x240U, 0x101U);
+    emit_field_store(fixture, receiver, vehicle_value_offset_bytes, 8U, entry + 0x240U, 0x101U);
     fixture.return_from_function();
     fixture.label("ped");
-    static_cast<void>(emit_field_load(fixture, receiver, 0x24, 4U, entry + 0x300U,
+    static_cast<void>(emit_field_load(fixture, receiver, ped_value_offset_bytes, 4U, entry + 0x300U,
                                      storage("unique", entry + 0x310U, 4U)));
     static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, false));
-    emit_field_store(fixture, receiver, 0x24, 4U, entry + 0x340U, 0x202U);
+    emit_field_store(fixture, receiver, ped_value_offset_bytes, 4U, entry + 0x340U, 0x202U);
     fixture.return_from_function();
     return fixture.finish();
 }
@@ -284,17 +385,17 @@ void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::
     fixture.cbranch("npc", npc_condition);
     fixture.return_from_function();
     fixture.label("player");
-    static_cast<void>(emit_field_load(fixture, receiver, 0x30, 8U, entry + 0x200U,
+    static_cast<void>(emit_field_load(fixture, receiver, player_value_offset_bytes, 8U, entry + 0x200U,
                                      storage("unique", entry + 0x210U, 8U)));
     static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, false,
                                              storage("unique", entry + 0x230U, 4U)));
-    emit_field_store(fixture, receiver, 0x30, 8U, entry + 0x250U, 0x303U);
+    emit_field_store(fixture, receiver, player_value_offset_bytes, 8U, entry + 0x250U, 0x303U);
     fixture.return_from_function();
     fixture.label("npc");
-    static_cast<void>(emit_field_load(fixture, receiver, 0x34, 4U, entry + 0x300U,
+    static_cast<void>(emit_field_load(fixture, receiver, npc_value_offset_bytes, 4U, entry + 0x300U,
                                      storage("unique", entry + 0x310U, 4U)));
     static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, false));
-    emit_field_store(fixture, receiver, 0x34, 4U, entry + 0x350U, 0x404U);
+    emit_field_store(fixture, receiver, npc_value_offset_bytes, 4U, entry + 0x350U, 0x404U);
     fixture.return_from_function();
     return fixture.finish();
 }
@@ -1218,12 +1319,22 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
         return *graphs_by_name.at(std::string{name});
     };
 
+    // Verify that the explicit reserved bytes in the typed source-model oracle produce the Low P-code offsets.
+    ClassRecoveryVehicleLayoutOracle vehicle_layout{};
+    ClassRecoveryPedLayoutOracle ped_layout{};
+    ClassRecoveryPlayerLayoutOracle player_layout{};
+    ClassRecoveryNpcLayoutOracle npc_layout{};
+    EXPECT_EQ(class_layout_member_offset(vehicle_layout, vehicle_layout.vehicle_value), vehicle_value_offset_bytes);
+    EXPECT_EQ(class_layout_member_offset(ped_layout, ped_layout.ped_value), ped_value_offset_bytes);
+    EXPECT_EQ(class_layout_member_offset(player_layout, player_layout.player_value), player_value_offset_bytes);
+    EXPECT_EQ(class_layout_member_offset(npc_layout, npc_layout.npc_value), npc_value_offset_bytes);
+
     const auto entity_graph = graphs_by_name.at("entity_access_X");
     const auto actor_graph = graphs_by_name.at("actor_access_X");
-    const auto entity_vehicle_access = find_access(*entity_graph, 0x20, false);
-    const auto entity_ped_access = find_access(*entity_graph, 0x24, false);
-    const auto actor_player_access = find_access(*actor_graph, 0x30, false);
-    const auto actor_npc_access = find_access(*actor_graph, 0x34, false);
+    const auto entity_vehicle_access = find_access(*entity_graph, vehicle_value_offset_bytes, false);
+    const auto entity_ped_access = find_access(*entity_graph, ped_value_offset_bytes, false);
+    const auto actor_player_access = find_access(*actor_graph, player_value_offset_bytes, false);
+    const auto actor_npc_access = find_access(*actor_graph, npc_value_offset_bytes, false);
     ASSERT_NE(entity_vehicle_access, entity_graph->memory_accesses.end());
     ASSERT_NE(entity_ped_access, entity_graph->memory_accesses.end());
     ASSERT_NE(actor_player_access, actor_graph->memory_accesses.end());
@@ -1343,10 +1454,14 @@ struct Entity {
 };
 
 struct Vehicle : Entity {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x20.
+    unsigned char reserved_18[8];
     unsigned long long vehicle_value;
 };
 
 struct Ped : Entity {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x24.
+    unsigned char reserved_18[12];
     unsigned int ped_value;
 };
 
@@ -1358,10 +1473,14 @@ struct Actor {
 };
 
 struct Player : Actor {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x30.
+    unsigned char reserved_18[24];
     unsigned long long player_value;
 };
 
 struct NPC : Actor {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x34.
+    unsigned char reserved_18[28];
     unsigned int npc_value;
 };
 
@@ -1389,17 +1508,55 @@ struct Node {
     unsigned int remaining;
 };
 )cpp";
+
+    // Tie all four printable padding declarations to the same sizes used by typed layouts and P-code addresses.
+    const auto vehicle_source_declaration = std::format(
+        "struct Vehicle : Entity {{\n"
+        "    // Explicit fixture padding keeps this member at the Low P-code displacement 0x20.\n"
+        "    unsigned char reserved_18[{}];\n"
+        "    unsigned long long vehicle_value;",
+        vehicle_padding_after_base_bytes);
+    const auto ped_source_declaration = std::format(
+        "struct Ped : Entity {{\n"
+        "    // Explicit fixture padding keeps this member at the Low P-code displacement 0x24.\n"
+        "    unsigned char reserved_18[{}];\n"
+        "    unsigned int ped_value;",
+        ped_padding_after_base_bytes);
+    const auto player_source_declaration = std::format(
+        "struct Player : Actor {{\n"
+        "    // Explicit fixture padding keeps this member at the Low P-code displacement 0x30.\n"
+        "    unsigned char reserved_18[{}];\n"
+        "    unsigned long long player_value;",
+        player_padding_after_base_bytes);
+    const auto npc_source_declaration = std::format(
+        "struct NPC : Actor {{\n"
+        "    // Explicit fixture padding keeps this member at the Low P-code displacement 0x34.\n"
+        "    unsigned char reserved_18[{}];\n"
+        "    unsigned int npc_value;",
+        npc_padding_after_base_bytes);
+    EXPECT_NE(source_model.find(vehicle_source_declaration),
+              std::string::npos);
+    EXPECT_NE(source_model.find(ped_source_declaration),
+              std::string::npos);
+    EXPECT_NE(source_model.find(player_source_declaration),
+              std::string::npos);
+    EXPECT_NE(source_model.find(npc_source_declaration),
+              std::string::npos);
     const std::vector<OracleField> oracle_fields{
         {"Entity.id", entity_base->type_id, 0x00, 8U, false, {}, false, false, true},
         {"Entity.type", entity_base->type_id, 0x08, 4U, false, {}, true, false, true},
         {"Entity.field_0x10", entity_base->type_id, 0x10, 8U, false, {}, false, true, true},
-        {"Vehicle.vehicle_value", "recovered:family-entity:variant:1", 0x20, 8U, false, {}, false, false, false},
-        {"Ped.ped_value", "recovered:family-entity:variant:2", 0x24, 4U, false, {}, false, false, false},
+        {"Vehicle.vehicle_value", "recovered:family-entity:variant:1", vehicle_value_offset_bytes,
+         8U, false, {}, false, false, false},
+        {"Ped.ped_value", "recovered:family-entity:variant:2", ped_value_offset_bytes,
+         4U, false, {}, false, false, false},
         {"Actor.id", actor_base->type_id, 0x00, 8U, false, {}, false, false, true},
         {"Actor.type", actor_base->type_id, 0x08, 4U, false, {}, true, false, true},
         {"Actor.field_0x10", actor_base->type_id, 0x10, 8U, false, {}, false, true, true},
-        {"Player.player_value", "recovered:family-actor:variant:10", 0x30, 8U, false, {}, false, false, false},
-        {"NPC.npc_value", "recovered:family-actor:variant:11", 0x34, 4U, false, {}, false, false, false},
+        {"Player.player_value", "recovered:family-actor:variant:10", player_value_offset_bytes,
+         8U, false, {}, false, false, false},
+        {"NPC.npc_value", "recovered:family-actor:variant:11", npc_value_offset_bytes,
+         4U, false, {}, false, false, false},
         {"XXX.field_0x20", nested_layout->type_id, 0x20, 4U, false, {}, false, false, false},
         {"Camera.zoom", camera_layout->type_id, 0x00, 4U, false, {}, false, false, false},
         {"Camera.mode", camera_layout->type_id, 0x08, 4U, false, {}, false, false, false},

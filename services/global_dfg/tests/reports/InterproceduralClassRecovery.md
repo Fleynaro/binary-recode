@@ -34,10 +34,14 @@ struct Entity {
 };
 
 struct Vehicle : Entity {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x20.
+    unsigned char reserved_18[8];
     unsigned long long vehicle_value;
 };
 
 struct Ped : Entity {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x24.
+    unsigned char reserved_18[12];
     unsigned int ped_value;
 };
 
@@ -49,10 +53,14 @@ struct Actor {
 };
 
 struct Player : Actor {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x30.
+    unsigned char reserved_18[24];
     unsigned long long player_value;
 };
 
 struct NPC : Actor {
+    // Explicit fixture padding keeps this member at the Low P-code displacement 0x34.
+    unsigned char reserved_18[28];
     unsigned int npc_value;
 };
 
