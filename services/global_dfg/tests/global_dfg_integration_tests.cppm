@@ -580,6 +580,232 @@ uint32_t transit_C(void) {
         false, {}, {}, std::move(traversal_origins));
 }
 
+/// Verifies the resolver carries a computed RAX return through a transit function with no local read or self-copy.
+/// The report starts at A's real call effect so its backward diagram exposes B's CALL relay and C's producer.
+TEST(GlobalDfgLowPcodeReports, TransitiveRaxReturnAcrossThreeFunctions) {
+    constexpr std::uint64_t a_entry = 0x12000U;
+    constexpr std::uint64_t b_entry = 0x12100U;
+    constexpr std::uint64_t c_entry = 0x12200U;
+    const auto rax = storage("register", 0U, 8U);
+    const auto c_computed = storage("unique", 0x20U, 8U);
+    const auto a_observed = storage("unique", 0x28U, 8U);
+
+    // A consumes the result returned through B so both the call effect and an ordinary local use are observable.
+    LowPcodeFixture a{"return_A", a_entry};
+    a.call(b_entry);
+    a.emit(operation(PcodeOpcode::copy, a_observed, {rax}));
+    a.return_from_function();
+    auto function_a = a.finish();
+
+    // B has no synthetic self-copy: its post-call RAX is meaningful only through the resolver's callee-exit query.
+    LowPcodeFixture b{"return_B", b_entry};
+    b.call(c_entry);
+    b.return_from_function();
+    auto function_b = b.finish();
+
+    // C computes a nontrivial result before placing the final value in the architectural return register.
+    LowPcodeFixture c{"return_C", c_entry};
+    c.emit(operation(PcodeOpcode::int_add, c_computed,
+                     {storage("const", 0x20U, 8U), storage("const", 0x22U, 8U)}));
+    c.emit(operation(PcodeOpcode::copy, rax, {c_computed}));
+    c.return_from_function();
+    auto function_c = c.finish();
+
+    GlobalDataFlowService service;
+    // Register callees before callers so each later direct call can be linked to a concrete immutable graph.
+    const auto graph_c = service.build_function(function_c);
+    ASSERT_TRUE(graph_c);
+    const auto graph_b = service.build_function(function_b);
+    ASSERT_TRUE(graph_b);
+    const auto graph_a = service.build_function(function_a);
+    ASSERT_TRUE(graph_a);
+
+    const auto call_a_b = std::ranges::find_if((*graph_a)->call_boundaries, [&](const auto& call) {
+        return call.direct_target == b_entry;
+    });
+    const auto call_b_c = std::ranges::find_if((*graph_b)->call_boundaries, [&](const auto& call) {
+        return call.direct_target == c_entry;
+    });
+    ASSERT_NE(call_a_b, (*graph_a)->call_boundaries.end());
+    ASSERT_NE(call_b_c, (*graph_b)->call_boundaries.end());
+
+    // Select exact call and value identities so the test cannot pass by reaching a similarly named node.
+    const auto c_return_value = std::ranges::find_if((*graph_c)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    const auto a_return_effect = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
+               value.call_site == call_a_b->id;
+    });
+    const auto b_call_operation = std::ranges::find_if((*graph_b)->operations, [](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::call;
+    });
+    const auto b_return_operation = std::ranges::find_if((*graph_b)->operations, [](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::return_op;
+    });
+    const auto a_observed_value = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == a_observed;
+    });
+    ASSERT_NE(c_return_value, (*graph_c)->values.end());
+    ASSERT_NE(a_return_effect, (*graph_a)->values.end());
+    ASSERT_NE(b_call_operation, (*graph_b)->operations.end());
+    ASSERT_NE(b_return_operation, (*graph_b)->operations.end());
+    ASSERT_NE(a_observed_value, (*graph_a)->values.end());
+    ASSERT_TRUE(c_return_value->defining_operation);
+    ASSERT_TRUE(a_observed_value->defining_operation);
+    const auto a_observer_operation = std::ranges::find(
+        (*graph_a)->operations, *a_observed_value->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(a_observer_operation, (*graph_a)->operations.end());
+    EXPECT_EQ((*graph_b)->operations.size(), 2U)
+        << "The transit fixture must contain only CALL and RETURN, with no artificial RAX self-copy.";
+    EXPECT_EQ(std::ranges::count_if((*graph_b)->values, [&](const auto& value) {
+                  return value.storage == rax &&
+                         (value.kind == GlobalDfgValueKind::operation_output ||
+                          value.kind == GlobalDfgValueKind::call_effect);
+              }), 0U)
+        << "B has no local RAX read or write; its return must be obtained from the child call's exit state.";
+    ASSERT_EQ(a_observer_operation->inputs.size(), 1U);
+    EXPECT_EQ(a_observer_operation->inputs.front(), a_return_effect->id)
+        << "A's observation must consume the call-to-B RAX effect.";
+
+    // The child call's exit state, rather than a local RAX read in B, supplies the requested return-register value.
+    const auto b_exit = service.resolve_value_at(
+        function_b.function.key,
+        GlobalDfgProgramPoint{b_return_operation->id, GlobalDfgPointPosition::after, (*graph_b)->graph_version},
+        GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(b_exit);
+    const auto b_call_return = service.resolve_call_output(call_b_c->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(b_call_return);
+    const auto a_call_return = service.resolve_call_output(call_a_b->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(a_call_return);
+    const auto is_c_return = [&](const GlobalDfgResolutionAlternative& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{function_c.function.key} &&
+               alternative.value.graph_version == (*graph_c)->graph_version &&
+               alternative.value.value_id == c_return_value->id && alternative.value.storage == rax;
+    };
+    EXPECT_FALSE(b_exit->has_unresolved_remainder) << b_exit->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(b_exit->alternatives, is_c_return))
+        << "B's queried exit RAX must resolve to C's concrete RAX definition despite having no local RAX read.";
+    EXPECT_FALSE(b_call_return->has_unresolved_remainder) << b_call_return->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(b_call_return->alternatives, is_c_return));
+    EXPECT_FALSE(a_call_return->has_unresolved_remainder) << a_call_return->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(a_call_return->alternatives, is_c_return))
+        << "The returned value must compose through B into A at query time.";
+
+    const GlobalDfgNodeRef c_return_ref{function_c.function.key, (*graph_c)->graph_version,
+                                        c_return_value->id, false};
+    const GlobalDfgNodeRef b_call_operation_ref{function_b.function.key, (*graph_b)->graph_version,
+                                                b_call_operation->id, true};
+    const GlobalDfgNodeRef a_call_effect_ref{function_a.function.key, (*graph_a)->graph_version,
+                                             a_return_effect->id, false};
+    const auto a_call_operation = std::ranges::find(
+        (*graph_a)->operations, call_a_b->operation, &GlobalDfgOperation::id);
+    ASSERT_NE(a_call_operation, (*graph_a)->operations.end());
+    const GlobalDfgNodeRef a_call_operation_ref{function_a.function.key, (*graph_a)->graph_version,
+                                                a_call_operation->id, true};
+    const GlobalDfgNodeRef a_observer_operation_ref{
+        function_a.function.key, (*graph_a)->graph_version, *a_observed_value->defining_operation, true};
+
+    // The forward query must materialize B's call instruction as the relay when no local call-effect value exists.
+    const auto forward = service.forward_slice(GlobalDfgSliceOrigin{
+        function_c.function.key, c_return_value->id, false, (*graph_c)->graph_version});
+    EXPECT_FALSE(forward.incomplete) << forward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(forward.nodes, b_call_operation_ref) != forward.nodes.end())
+        << "B has no local RAX effect node, so its CALL operation must visibly relay C's result.";
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == c_return_ref && edge.dependent == b_call_operation_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    })) << "C's RAX result must flow through B's CALL even though B has no local COPY.";
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == b_call_operation_ref && edge.dependent == a_call_operation_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    })) << "B's transit call must connect to the CALL B boundary in A.";
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == a_call_operation_ref && edge.dependent == a_call_effect_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    })) << "The caller-side RAX call effect must be derived from B's returned state.";
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == a_call_effect_ref && edge.dependent == a_observer_operation_ref &&
+               edge.kind == GlobalDfgEdgeKind::value_def_use;
+    })) << "A's post-call COPY must consume the returned RAX call effect.";
+    EXPECT_FALSE(std::ranges::any_of(forward.edges, [](const auto& edge) {
+        return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "A return-value path must not be mistaken for an input-argument binding.";
+
+    // Reverse traversal from the caller's consumer must resolve both nested callee exits to C's producer.
+    const auto backward = service.backward_slice(GlobalDfgSliceOrigin{
+        function_a.function.key, a_observed_value->id, false, (*graph_a)->graph_version});
+    EXPECT_FALSE(backward.incomplete) << backward.incomplete_reason;
+    EXPECT_TRUE(std::ranges::find(backward.nodes, b_call_operation_ref) != backward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(backward.nodes, c_return_ref) != backward.nodes.end())
+        << "The backward query must reach C's actual RAX producer through B's return.";
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == c_return_ref && edge.dependent == b_call_operation_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == b_call_operation_ref && edge.dependent == a_call_operation_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == a_call_operation_ref && edge.dependent == a_call_effect_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    }));
+
+    // A's explicit post-call value is the nearest real SSA node; it exposes the resolved return path backward and its use forward.
+    const GlobalDfgSliceOrigin return_effect_origin{
+        function_a.function.key, a_return_effect->id, false, (*graph_a)->graph_version};
+    const auto middle_backward = service.backward_slice(return_effect_origin);
+    const auto middle_forward = service.forward_slice(return_effect_origin);
+    EXPECT_TRUE(std::ranges::find(middle_backward.nodes, c_return_ref) != middle_backward.nodes.end());
+    EXPECT_TRUE(std::ranges::any_of(middle_backward.edges, [&](const auto& edge) {
+        return edge.dependency == c_return_ref && edge.dependent == b_call_operation_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_effect;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(middle_forward.edges, [&](const auto& edge) {
+        return edge.dependency == a_call_effect_ref && edge.dependent == a_observer_operation_ref &&
+               edge.kind == GlobalDfgEdgeKind::value_def_use;
+    }));
+
+    // The report starts from A's real call-effect SSA node because B intentionally has no local RAX SSA value.
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{return_effect_origin};
+    report::verify_function_report(
+        service,
+        "TransitiveRaxReturnAcrossThreeFunctions",
+        "return_C computes 0x42 in RAX, return_B returns directly from its child call without a local RAX copy, and return_A observes the value after both direct calls.",
+        {{function_a, *graph_a, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t return_B(void);
+
+void return_A(void) {
+    // Preserve the returned value in a local observation so the call effect has a real Low P-code consumer.
+    uint64_t observed = return_B();
+    (void)observed;
+    return;
+})c"},
+         {function_b, *graph_b, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t return_C(void);
+
+uint64_t return_B(void) {
+    // The child call's RAX is the return state even though no local Low P-code instruction reads or copies it.
+    return return_C();
+})c"},
+         {function_c, *graph_c, {{"register:0x0:8", "RAX"}},
+          R"c(uint64_t return_C(void) {
+    // The Low P-code computes a concrete result, then copies it into the ABI return register RAX.
+    return UINT64_C(0x20) + UINT64_C(0x22);
+})c"}},
+        {"C's arithmetic result is copied into the eight-byte RAX return slice.",
+         "B contains only CALL and RETURN; no local read, write, or synthetic call-effect SSA value is created for RAX.",
+         "A's query-time RAX resolution crosses B's exit, reaches C's concrete RAX definition, and returns that value to A.",
+         "The forward and backward slices show B's CALL operation as the relay between C's value and A's caller-side call effect.",
+         "The full forward slice reaches A's post-call COPY without inventing a B-local RAX definition.",
+         "The backward slice from A's observation reaches C's producer through the transit-only B call boundary.",
+         "B has no local entry-read row for RAX because its Low P-code has no RAX operand; query-time return resolution is a separate fact that reaches C's definition.",
+         "A's post-call read consumes the caller-side effect; B's return value comes from query-time callee-exit resolution, not a parameter binding."},
+        false, {}, {}, std::move(traversal_origins));
+}
+
 /// Verifies a two-arm diamond joins distinct definitions through a PHI indexed by both incoming CFG edges.
 /// The report keeps the edge slots visible so the merge can be checked against the true and false predecessor paths.
 TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {

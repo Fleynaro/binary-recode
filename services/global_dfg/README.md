@@ -41,6 +41,10 @@ remain `Unknown`. Register-preservation summaries use a finite descending workli
 recursive components without a clobber converge to preservation while one clobber invalidates its callers; completed
 facts use a bounded cache keyed by the transitive graph and target revision closure. Value-specific return and memory
 effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice.
+For a requested non-preserved register, call-output resolution inspects the callee's modeled exit states and can
+return a nested call's concrete value even when a transit function has no local read or copy of that register; its
+slice path uses the transit CALL operation instead of inventing an SSA definition. Unwritten or uncertain exit paths
+remain explicit unknown alternatives.
 Context searches map object storage through each caller, conjoin path guards,
 filter definite same-field equality/inequality contradictions, and retain `Unknown` when predicates or bindings are
 unsupported. This tag matcher currently recognizes rendered constant `==` and `!=` comparisons on one normalized

@@ -3569,6 +3569,86 @@ private:
         return result;
     }
 
+    /// Resolves a requested storage slice at every modeled terminating exit of one known function.
+    /// @param graph Immutable callee graph whose exit state is queried.
+    /// @param location Exact register or memory location whose state is requested.
+    /// @param policy Shared state, depth, and alias budgets for nested resolution.
+    /// @param active_calls Call boundaries already active on the current resolution path.
+    /// @param call_depth Current explicit summary depth.
+    /// @return Joined exit alternatives, retaining uncertainty from missing exits and incomplete local control flow.
+    [[nodiscard]] GlobalDfgResolutionResult resolve_function_exit_locked(
+        const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
+        const std::set<std::string>& active_calls, std::size_t call_depth) const {
+        GlobalDfgResolutionResult result;
+        result.graph_version = graph.graph_version;
+        result.target_snapshot_version = target_snapshot_version_;
+        if (graph.cfg_incomplete || graph.has_unmodeled_control_flow) {
+            result.has_unresolved_remainder = true;
+            result.incomplete_reason = graph.has_unmodeled_control_flow ? "unmodeled_local_control_flow"
+                                                                        : "incomplete_local_cfg";
+        }
+
+        bool saw_exit = false;
+        for (const auto& block : graph.blocks) {
+            if (!block.successors.empty())
+                continue;
+            saw_exit = true;
+            if (block.operations.empty()) {
+                result.has_unresolved_remainder = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "empty_callee_exit";
+                append_alternative(result, unknown_alternative(graph.function, location.storage,
+                                                               "callee has an empty modeled exit block"));
+                continue;
+            }
+
+            const auto remaining_states = policy.maximum_visited_states -
+                std::min(result.visited_states, policy.maximum_visited_states);
+            if (remaining_states == 0U) {
+                result.has_unresolved_remainder = true;
+                result.incomplete_reason = "visited_state_budget";
+                break;
+            }
+            auto exit_policy = policy;
+            exit_policy.maximum_visited_states = remaining_states;
+            auto nested_calls = active_calls;
+            const auto exit = resolve_local_locked(
+                graph,
+                GlobalDfgProgramPoint{block.operations.back(), GlobalDfgPointPosition::after, graph.graph_version},
+                location, exit_policy, nested_calls, call_depth);
+            if (!exit) {
+                result.has_unresolved_remainder = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "callee_exit_resolution_failed";
+                append_alternative(result, unknown_alternative(graph.function, location.storage,
+                                                               "callee exit state could not be resolved"));
+                continue;
+            }
+            result.visited_states += std::min(exit->visited_states, remaining_states);
+            result.summary_cache_hits += exit->summary_cache_hits;
+            for (const auto& alternative : exit->alternatives)
+                append_alternative(result, alternative);
+            result.has_unresolved_remainder = result.has_unresolved_remainder || exit->has_unresolved_remainder;
+            if (result.incomplete_reason.empty() && !exit->incomplete_reason.empty())
+                result.incomplete_reason = exit->incomplete_reason;
+        }
+
+        if (!saw_exit) {
+            result.has_unresolved_remainder = true;
+            if (result.incomplete_reason.empty())
+                result.incomplete_reason = "callee_has_no_reachable_exit";
+            append_alternative(result, unknown_alternative(graph.function, location.storage,
+                                                           "callee has no modeled terminating exit"));
+        } else if (result.alternatives.empty()) {
+            result.has_unresolved_remainder = true;
+            if (result.incomplete_reason.empty())
+                result.incomplete_reason = "callee_exit_has_no_value_alternative";
+            append_alternative(result, unknown_alternative(graph.function, location.storage,
+                                                           "callee exit produced no value alternative"));
+        }
+        return result;
+    }
+
     /// Produces call-output alternatives from the current target-set snapshot and established preservation facts.
     /// @param call Exact call boundary and immutable caller graph.
     /// @param location Caller storage slice requested after the operation.
@@ -3867,17 +3947,72 @@ private:
                 if (preservation.cache_hit)
                     ++result.summary_cache_hits;
             }
-            if (target == functions_.end() || !preservation.preserves) {
+            if (target == functions_.end()) {
                 every_candidate_preserves = false;
                 result.has_unresolved_remainder = true;
                 if (result.incomplete_reason.empty())
-                    result.incomplete_reason = target == functions_.end()
-                                                   ? "candidate_graph_unavailable"
-                                               : !preservation.incomplete_reason.empty()
-                                                   ? preservation.incomplete_reason
-                                                   : "candidate_may_modify_storage";
+                    result.incomplete_reason = "candidate_graph_unavailable";
                 append_alternative(result, unknown_alternative(call.graph->function, location.storage,
-                                                               "candidate callee may overwrite requested storage"));
+                                                               "callee graph is unavailable for storage resolution"));
+                continue;
+            }
+            if (!preservation.preserves) {
+                every_candidate_preserves = false;
+                const auto remaining_exit_states = policy.maximum_visited_states -
+                    std::min(result.visited_states, policy.maximum_visited_states);
+                if (remaining_exit_states == 0U) {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "visited_state_budget";
+                    append_alternative(result, unknown_alternative(
+                        call.graph->function, location.storage,
+                        "query budget stopped callee exit-state resolution"));
+                    continue;
+                }
+
+                // A clobber summary only says that the callee may change this slice. Inspecting its actual exits can
+                // still prove a return value, including a nested call's value, without manufacturing a local read.
+                auto exit_policy = policy;
+                exit_policy.maximum_visited_states = remaining_exit_states;
+                const auto exit_state = resolve_function_exit_locked(
+                    *target->second, location, exit_policy, active_calls, call_depth + 1U);
+                accumulate_nested_cost(exit_state.visited_states);
+                result.summary_cache_hits += exit_state.summary_cache_hits;
+                bool every_exit_value_is_known = !exit_state.has_unresolved_remainder &&
+                                                 !exit_state.alternatives.empty();
+                for (auto alternative : exit_state.alternatives) {
+                    const bool is_resolved_definition = alternative.value.kind != GlobalDfgValueKind::unknown &&
+                                                        alternative.value.kind != GlobalDfgValueKind::local_entry &&
+                                                        alternative.value.function && alternative.value.value_id;
+                    if (!is_resolved_definition) {
+                        every_exit_value_is_known = false;
+                        continue;
+                    }
+                    const auto target_guard = "target(" + target_key + ")";
+                    alternative.guard = alternative.guard == "true"
+                                            ? target_guard
+                                            : "(" + target_guard + " && " + alternative.guard + ")";
+                    // Provenance follows the value toward the caller: nested call relays precede this boundary.
+                    alternative.provenance.push_back(GlobalDfgNodeRef{
+                        call.graph->function, call.graph->graph_version, call.boundary->operation, true});
+                    append_alternative(result, std::move(alternative));
+                }
+                result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                  exit_state.has_unresolved_remainder;
+                if (!every_exit_value_is_known) {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = !preservation.incomplete_reason.empty()
+                                                       ? preservation.incomplete_reason
+                                                       : !exit_state.incomplete_reason.empty()
+                                                             ? exit_state.incomplete_reason
+                                                             : "candidate_may_modify_storage";
+                    append_alternative(result, unknown_alternative(
+                        call.graph->function, location.storage,
+                        "callee may change the requested storage without a proven exit value"));
+                } else if (result.incomplete_reason.empty() && !exit_state.incomplete_reason.empty()) {
+                    result.incomplete_reason = exit_state.incomplete_reason;
+                }
                 continue;
             }
             const auto remaining_input_states = policy.maximum_visited_states -
@@ -4234,6 +4369,59 @@ private:
                     result.edges.push_back(std::move(edge));
                 }
                 pending.push_back(std::move(next));
+            };
+            /// Appends one interprocedural return edge and keeps both endpoints in the public node set.
+            /// @param dependency Value or operation that supplies the returned bits.
+            /// @param dependent Value or operation whose result receives those bits.
+            /// @param guard Predicate under which this return relation holds.
+            /// @param certainty Proof strength attached to the modeled call-target path.
+            /// @return No value; records the semantic edge unless it would be a self-loop.
+            const auto append_return_edge = [&](const GlobalDfgNodeRef& dependency,
+                                                const GlobalDfgNodeRef& dependent, std::string guard,
+                                                GlobalDfgProofState certainty) {
+                if (dependency == dependent)
+                    return;
+                result.nodes.push_back(dependency);
+                result.nodes.push_back(dependent);
+                result.edges.push_back(GlobalDfgSliceEdge{dependency, dependent,
+                                                         GlobalDfgEdgeKind::call_effect,
+                                                         std::move(guard), certainty});
+            };
+            /// Selects call-operation provenance in value-to-caller order for a transit-only return path.
+            /// @param provenance Ordered resolver evidence attached to one symbolic result alternative.
+            /// @return Existing call-boundary operations in the order data flows through them.
+            const auto call_return_relays = [&](const std::vector<GlobalDfgNodeRef>& provenance) {
+                std::vector<GlobalDfgNodeRef> relays;
+                for (const auto& reference : provenance) {
+                    if (!reference.is_operation)
+                        continue;
+                    const auto owner = functions_.find(function_key(reference.function));
+                    if (owner == functions_.end() || owner->second->graph_version != reference.graph_version)
+                        continue;
+                    const auto boundary = std::ranges::find(owner->second->call_boundaries, reference.id,
+                                                            &GlobalDfgCallBoundary::operation);
+                    if (boundary != owner->second->call_boundaries.end())
+                        relays.push_back(reference);
+                }
+                return relays;
+            };
+            /// Draws a resolved return-value route through call instructions and into its consumer effect.
+            /// @param source Exact SSA value returned from the deepest known callee.
+            /// @param relays Call operations traversed from that value toward the caller.
+            /// @param destination Final call-effect value or local consumer node.
+            /// @param guard Conjunction explaining the selected target and local path.
+            /// @param certainty Confidence that the complete route exists under the guard.
+            /// @return No value; records every route edge without scheduling relay calls as ordinary operands.
+            const auto append_return_route = [&](const GlobalDfgNodeRef& source,
+                                                 const std::vector<GlobalDfgNodeRef>& relays,
+                                                 const GlobalDfgNodeRef& destination, std::string guard,
+                                                 GlobalDfgProofState certainty) {
+                auto dependency = source;
+                for (const auto& relay : relays) {
+                    append_return_edge(dependency, relay, guard, certainty);
+                    dependency = relay;
+                }
+                append_return_edge(dependency, destination, std::move(guard), certainty);
             };
             std::string serialized_call_context;
             for (const auto& frame : current.call_context)
@@ -4768,25 +4956,239 @@ private:
                                                    candidate.call_site == site &&
                                                    candidate.storage == value->storage;
                                         });
-                                    if (returned == located.graph->values.end())
+                                    if (returned != located.graph->values.end()) {
+                                        auto return_guard = current.guard;
+                                        const auto call_guard =
+                                            located.graph->operation_guards.find(located.boundary->operation);
+                                        if (call_guard == located.graph->operation_guards.end() ||
+                                            !call_guard->second.complete ||
+                                            call_guard->second.expression.starts_with("unknown")) {
+                                            return_guard = "unknown(return_context_guard)";
+                                            result.incomplete = true;
+                                            if (result.incomplete_reason.empty())
+                                                result.incomplete_reason = "incomplete_return_context_guard";
+                                        } else {
+                                            return_guard = combine_guard(return_guard,
+                                                                         call_guard->second.expression);
+                                        }
+                                        enqueue(SliceState{located.graph->function, returned->id, false, false,
+                                                           {}, current.call_depth + 1U, caller_context,
+                                                           std::move(return_guard)},
+                                                GlobalDfgEdgeKind::call_effect, GlobalDfgProofState::may);
                                         continue;
-                                    auto return_guard = current.guard;
-                                    const auto call_guard =
-                                        located.graph->operation_guards.find(located.boundary->operation);
-                                    if (call_guard == located.graph->operation_guards.end() ||
-                                        !call_guard->second.complete ||
-                                        call_guard->second.expression.starts_with("unknown")) {
-                                        return_guard = "unknown(return_context_guard)";
+                                    }
+
+                                    // No local read means the builder correctly omitted B's opaque call-effect
+                                    // value. Prove that B's exit still carries this exact child result, then relay
+                                    // it through B's CALL operation to any callers that do observe the result.
+                                    struct PendingReturnRelay final {
+                                        /// Transit-only function whose returned storage is the original source value.
+                                        FunctionKey function;
+                                        /// Call operations from the source value toward this function's exit.
+                                        std::vector<GlobalDfgNodeRef> relays;
+                                        /// Guard accumulated across the child return and this transit function.
+                                        std::string guard;
+                                        /// Remaining outer call frames after the source function's caller was matched.
+                                        std::vector<SliceCallFrame> call_context;
+                                        /// Interprocedural depth already spent before this relay is expanded.
+                                        std::size_t depth{};
+                                    };
+                                    std::vector<PendingReturnRelay> relay_pending;
+                                    const GlobalDfgNodeRef source{
+                                        graph.function, graph.graph_version, current.node, false};
+                                    const GlobalDfgLocation returned_location{*value->storage, false, {}};
+                                    std::set<std::string> active_return_calls;
+                                    const auto relay_exit = resolve_function_exit_locked(
+                                        *located.graph, returned_location, policy, active_return_calls,
+                                        current.call_depth + 1U);
+                                    if (relay_exit.visited_states >
+                                        policy.maximum_visited_states -
+                                            std::min(result.visited_states, policy.maximum_visited_states)) {
+                                        result.visited_states = policy.maximum_visited_states;
+                                        result.incomplete = true;
+                                        result.incomplete_reason = "visited_state_budget";
+                                    } else {
+                                        result.visited_states += relay_exit.visited_states;
+                                    }
+                                    if (relay_exit.has_unresolved_remainder) {
                                         result.incomplete = true;
                                         if (result.incomplete_reason.empty())
-                                            result.incomplete_reason = "incomplete_return_context_guard";
-                                    } else {
-                                        return_guard = combine_guard(return_guard, call_guard->second.expression);
+                                            result.incomplete_reason = relay_exit.incomplete_reason.empty()
+                                                                           ? "incomplete_transit_return_exit"
+                                                                           : relay_exit.incomplete_reason;
                                     }
-                                    enqueue(SliceState{located.graph->function, returned->id, false, false,
-                                                       {}, current.call_depth + 1U, caller_context,
-                                                       std::move(return_guard)},
-                                            GlobalDfgEdgeKind::call_effect, GlobalDfgProofState::may);
+                                    for (const auto& alternative : relay_exit.alternatives) {
+                                        if (!alternative.value.function || !alternative.value.graph_version ||
+                                            !alternative.value.value_id ||
+                                            function_key(*alternative.value.function) !=
+                                                function_key(source.function) ||
+                                            *alternative.value.graph_version != source.graph_version ||
+                                            *alternative.value.value_id != source.id)
+                                            continue;
+                                        auto relays = call_return_relays(alternative.provenance);
+                                        const GlobalDfgNodeRef child_call_operation{
+                                            located.graph->function, located.graph->graph_version,
+                                            located.boundary->operation, true};
+                                        if (std::ranges::find(relays, child_call_operation) == relays.end())
+                                            relays.push_back(child_call_operation);
+                                        if (relays.empty()) {
+                                            result.incomplete = true;
+                                            if (result.incomplete_reason.empty())
+                                                result.incomplete_reason = "missing_transitive_return_provenance";
+                                            continue;
+                                        }
+                                        relay_pending.push_back(PendingReturnRelay{
+                                            located.graph->function, std::move(relays),
+                                            combine_guard(current.guard, alternative.guard),
+                                            caller_context,
+                                            current.call_depth + 1U});
+                                    }
+                                    if (relay_pending.empty()) {
+                                        result.incomplete = true;
+                                        if (result.incomplete_reason.empty())
+                                            result.incomplete_reason = "transit_return_source_not_reached";
+                                        continue;
+                                    }
+
+                                    std::set<std::string> expanded_return_relays;
+                                    while (!relay_pending.empty()) {
+                                        if (result.visited_states >= policy.maximum_visited_states) {
+                                            result.incomplete = true;
+                                            result.incomplete_reason = "visited_state_budget";
+                                            break;
+                                        }
+                                        auto relay = std::move(relay_pending.back());
+                                        relay_pending.pop_back();
+                                        std::string relay_key = function_key(relay.function) + "/" + relay.guard;
+                                        for (const auto& reference : relay.relays)
+                                            relay_key += "/" + function_key(reference.function) + ":" +
+                                                         std::to_string(reference.id);
+                                        for (const auto& frame : relay.call_context)
+                                            relay_key += "/ctx:" + std::to_string(frame.call_site.size()) + ":" +
+                                                         frame.call_site + ":" + frame.callee_key;
+                                        if (!expanded_return_relays.insert(relay_key).second)
+                                            continue;
+                                        ++result.visited_states;
+                                        if (relay.depth >= policy.maximum_call_depth) {
+                                            result.incomplete = true;
+                                            if (result.incomplete_reason.empty())
+                                                result.incomplete_reason = "call_depth_budget";
+                                            continue;
+                                        }
+                                        const auto outer_callers = incoming_calls_.find(function_key(relay.function));
+                                        if (outer_callers == incoming_calls_.end())
+                                            continue;
+                                        auto caller_context = relay.call_context;
+                                        std::vector<std::string> matching_outer_sites;
+                                        if (caller_context.empty()) {
+                                            matching_outer_sites = outer_callers->second;
+                                        } else if (caller_context.back().callee_key ==
+                                                   function_key(relay.function)) {
+                                            matching_outer_sites.push_back(caller_context.back().call_site);
+                                            caller_context.pop_back();
+                                        } else {
+                                            result.incomplete = true;
+                                            if (result.incomplete_reason.empty())
+                                                result.incomplete_reason = "call_context_mismatch";
+                                            continue;
+                                        }
+                                        for (const auto& outer_site : matching_outer_sites) {
+                                            const auto outer_call = locate_call_locked(outer_site);
+                                            if (!outer_call.graph || !outer_call.boundary) {
+                                                result.incomplete = true;
+                                                continue;
+                                            }
+                                            const auto [outer_targets, outer_residual, outer_revision] =
+                                                target_keys_locked(outer_site, *outer_call.boundary);
+                                            static_cast<void>(outer_revision);
+                                            if (std::ranges::find(outer_targets, function_key(relay.function)) ==
+                                                outer_targets.end())
+                                                continue;
+                                            if (outer_residual) {
+                                                result.incomplete = true;
+                                                if (result.incomplete_reason.empty())
+                                                    result.incomplete_reason = "residual_return_target";
+                                            }
+                                            auto outer_guard = combine_guard(
+                                                relay.guard, "target(" + function_key(relay.function) + ")");
+                                            const auto outer_operation_guard =
+                                                outer_call.graph->operation_guards.find(outer_call.boundary->operation);
+                                            if (outer_operation_guard == outer_call.graph->operation_guards.end() ||
+                                                !outer_operation_guard->second.complete ||
+                                                outer_operation_guard->second.expression.starts_with("unknown")) {
+                                                outer_guard = "unknown(return_context_guard)";
+                                                result.incomplete = true;
+                                                if (result.incomplete_reason.empty())
+                                                    result.incomplete_reason = "incomplete_return_context_guard";
+                                            } else {
+                                                outer_guard = combine_guard(
+                                                    outer_guard, outer_operation_guard->second.expression);
+                                            }
+                                            const auto outer_effect = std::ranges::find_if(
+                                                outer_call.graph->values, [&](const GlobalDfgValue& candidate) {
+                                                    return candidate.kind == GlobalDfgValueKind::call_effect &&
+                                                           candidate.call_site == outer_site &&
+                                                           candidate.storage == value->storage;
+                                                });
+                                            auto outer_relays = relay.relays;
+                                            outer_relays.push_back(GlobalDfgNodeRef{
+                                                outer_call.graph->function, outer_call.graph->graph_version,
+                                                outer_call.boundary->operation, true});
+                                            if (outer_effect != outer_call.graph->values.end()) {
+                                                append_return_route(
+                                                    source, outer_relays,
+                                                    GlobalDfgNodeRef{outer_call.graph->function,
+                                                                     outer_call.graph->graph_version,
+                                                                     outer_effect->id, false},
+                                                    outer_guard, GlobalDfgProofState::may);
+                                                pending.push_back(SliceState{
+                                                    outer_call.graph->function, outer_effect->id, false, false, {},
+                                                    relay.depth + 1U, caller_context, outer_guard});
+                                                continue;
+                                            }
+
+                                            // A second transit-only caller is followed only when its complete
+                                            // exit-state query confirms the same originating SSA value.
+                                            std::set<std::string> outer_active_calls;
+                                            const auto outer_exit = resolve_function_exit_locked(
+                                                *outer_call.graph, returned_location, policy, outer_active_calls,
+                                                relay.depth + 1U);
+                                            if (outer_exit.visited_states >
+                                                policy.maximum_visited_states -
+                                                    std::min(result.visited_states,
+                                                             policy.maximum_visited_states)) {
+                                                result.visited_states = policy.maximum_visited_states;
+                                                result.incomplete = true;
+                                                result.incomplete_reason = "visited_state_budget";
+                                            } else {
+                                                result.visited_states += outer_exit.visited_states;
+                                            }
+                                            if (outer_exit.has_unresolved_remainder) {
+                                                result.incomplete = true;
+                                                if (result.incomplete_reason.empty())
+                                                    result.incomplete_reason = outer_exit.incomplete_reason.empty()
+                                                                                   ? "incomplete_transit_return_exit"
+                                                                                   : outer_exit.incomplete_reason;
+                                            }
+                                            for (const auto& alternative : outer_exit.alternatives) {
+                                                const bool carries_source = alternative.value.function &&
+                                                                            alternative.value.graph_version &&
+                                                                            alternative.value.value_id &&
+                                                                            function_key(*alternative.value.function) ==
+                                                                                function_key(source.function) &&
+                                                                            *alternative.value.graph_version ==
+                                                                                source.graph_version &&
+                                                                            *alternative.value.value_id == source.id;
+                                                if (!carries_source)
+                                                    continue;
+                                                relay_pending.push_back(PendingReturnRelay{
+                                                    outer_call.graph->function, outer_relays,
+                                                    combine_guard(outer_guard, alternative.guard),
+                                                    caller_context,
+                                                    relay.depth + 1U});
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4862,7 +5264,10 @@ private:
                             const auto context = enter_call(current, *value->call_site, target_key);
                             for (const auto& alternative : exit_state->alternatives) {
                                 result.alternatives.push_back(alternative);
-                                const auto return_guard = combine_guard(current.guard, alternative.guard);
+                                // Preserve both the caller's selected callee and any nested target guards returned
+                                // while resolving that callee's exit state.
+                                auto return_guard = combine_guard(current.guard, "target(" + target_key + ")");
+                                return_guard = combine_guard(return_guard, alternative.guard);
                                 if (alternative.value.function &&
                                     function_key(*alternative.value.function) == target_key &&
                                     alternative.value.value_id) {
@@ -4878,6 +5283,63 @@ private:
                                                        value->storage, current.call_depth + 1U, context,
                                                        return_guard},
                                             GlobalDfgEdgeKind::call_effect, alternative.certainty);
+                                } else if (alternative.value.function && alternative.value.graph_version &&
+                                           alternative.value.value_id &&
+                                           alternative.value.kind != GlobalDfgValueKind::unknown) {
+                                    auto relays = call_return_relays(alternative.provenance);
+                                    const auto call_operation = std::ranges::find(
+                                        graph.operations, value->defining_operation.value_or(0U),
+                                        &GlobalDfgOperation::id);
+                                    if (value->defining_operation && call_operation != graph.operations.end() &&
+                                        std::ranges::any_of(graph.call_boundaries, [&](const auto& boundary) {
+                                            return boundary.operation == call_operation->id;
+                                        }))
+                                        relays.push_back(GlobalDfgNodeRef{
+                                            graph.function, graph.graph_version, call_operation->id, true});
+                                    if (relays.empty()) {
+                                        result.incomplete = true;
+                                        if (result.incomplete_reason.empty())
+                                            result.incomplete_reason = "missing_transitive_return_provenance";
+                                        continue;
+                                    }
+
+                                    // A callee may return a nested call's value without creating any local RAX SSA
+                                    // node. Keep its CALL operation as the explicit relay instead of inventing a
+                                    // COPY or attributing the source to the callee's uncertain entry register.
+                                    const GlobalDfgNodeRef source{
+                                        *alternative.value.function, *alternative.value.graph_version,
+                                        *alternative.value.value_id, false};
+                                    const GlobalDfgNodeRef dependent{
+                                        graph.function, graph.graph_version, current.node, false};
+                                    append_return_route(source, relays, dependent, return_guard,
+                                                        alternative.certainty);
+
+                                    auto source_context = context;
+                                    auto context_state = current;
+                                    context_state.call_context = source_context;
+                                    // The current call frame already covers the outermost call effect; only nested
+                                    // relay calls need to be appended before the source value is expanded.
+                                    for (std::size_t relay_index = relays.size(); relay_index > 0U; --relay_index) {
+                                        const auto& relay = relays[relay_index - 1U];
+                                        const auto relay_owner = functions_.find(function_key(relay.function));
+                                        if (relay_owner == functions_.end())
+                                            continue;
+                                        const auto relay_call = std::ranges::find(
+                                            relay_owner->second->call_boundaries, relay.id,
+                                            &GlobalDfgCallBoundary::operation);
+                                        if (relay_call == relay_owner->second->call_boundaries.end() ||
+                                            relay_call->id == *value->call_site)
+                                            continue;
+                                        const auto callee_key = relay_index > 1U
+                                                                    ? function_key(relays[relay_index - 2U].function)
+                                                                    : function_key(*alternative.value.function);
+                                        context_state.call_context = source_context;
+                                        source_context = enter_call(context_state, relay_call->id, callee_key);
+                                        context_state.call_context = source_context;
+                                    }
+                                    pending.push_back(SliceState{
+                                        *alternative.value.function, *alternative.value.value_id, false, false, {},
+                                        current.call_depth + relays.size(), std::move(source_context), return_guard});
                                 } else {
                                     result.incomplete = true;
                                 }

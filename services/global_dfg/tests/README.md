@@ -16,7 +16,8 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   `build/test-reports/global_dfg/MillionNodeIndexedQueries.performance.md`.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
-  edge-indexed PHI diamond, and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
+  edge-indexed PHI diamond, a three-function transitive RAX return-value chain, and a six-argument Microsoft x64
+  `__fastcall` call with a floating-point second argument,
   SP-relative caller STOREs, callee LOADs for its two outgoing stack arguments, and an observed XMM0 return through
   the call-effect boundary. The XMM memory round-trip case loads one 16-byte vector, updates only its four-byte
   `XMM0_Db` lane at byte offset `0x4`, composes the original remaining bytes through an explicit register-effect
@@ -28,8 +29,12 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   C source sketch beside its Low P-code fixture so reports can explain the behavior in familiar terms. These sketches are explanatory
   only; graph inputs are rebuilt as portable service fixtures and do not depend on decompiler state or recovered
   type metadata. Every integration report also starts a backward and forward slice from a selected data value and
-  follows all returned alternatives. The transit case renders both A-to-C and C-to-A traversals through B's virtual
-  register entry; the fastcall case includes both callee entry binding and returned call-effect flow; the diamond and
+  follows all returned alternatives. The parameter transit case renders both A-to-C and C-to-A traversals through
+  B's virtual register entry; the RAX return case starts at A's real call-effect value, traversing backward to C's
+  definition and forward to A's post-call use. B contains only CALL and RETURN, so its return-register state is
+  resolved from the child callee exit and its CALL operation appears as the visible transit relay instead of an
+  artificial self-copy; the fastcall
+  case includes both callee entry binding and returned call-effect flow; the diamond and
   loop cases assert that every selected PHI input reaches the backward graph.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
