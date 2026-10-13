@@ -43,6 +43,45 @@ namespace telemetry = recode::runtime::telemetry;
     return std::ranges::find(graph.operations, id, &GlobalDfgOperation::id);
 }
 
+/// Resolves a local value to one direct callee whose return effect supplies it without ambiguity.
+/// @param graph Immutable graph containing the value, its definitions, and call boundaries.
+/// @param value_id SSA value being checked as a possible constructor-produced pointer.
+/// @param visited Value identities already explored, used to stop malformed or cyclic SSA relations.
+/// @return Direct target entry when every path is the same call result; no value for mixed or unsupported sources.
+[[nodiscard]] std::optional<std::uint64_t> direct_call_target_for_value(
+    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id, std::unordered_set<GlobalDfgId>& visited) {
+    if (!visited.insert(value_id).second || visited.size() > 64U)
+        return std::nullopt;
+    const auto value = find_value(graph, value_id);
+    if (value == graph.values.end())
+        return std::nullopt;
+    if (value->kind == GlobalDfgValueKind::call_effect && value->call_site) {
+        const auto boundary = std::ranges::find(graph.call_boundaries, *value->call_site,
+                                                &GlobalDfgCallBoundary::id);
+        return boundary != graph.call_boundaries.end() ? boundary->direct_target : std::nullopt;
+    }
+
+    std::vector<GlobalDfgId> sources = value->inputs;
+    if (sources.empty() && value->defining_operation) {
+        const auto definition = find_operation(graph, *value->defining_operation);
+        if (definition != graph.operations.end() && definition->low_pcode.opcode == PcodeOpcode::copy)
+            sources = definition->inputs;
+    }
+    if (sources.empty())
+        return std::nullopt;
+
+    // A PHI or copied register is constructor-backed only if every reaching source resolves to the same callee.
+    std::optional<std::uint64_t> common_target;
+    for (const auto source : sources) {
+        auto branch_visited = visited;
+        const auto target = direct_call_target_for_value(graph, source, branch_visited);
+        if (!target || (common_target && *common_target != *target))
+            return std::nullopt;
+        common_target = target;
+    }
+    return common_target;
+}
+
 /// Interprets a width-tagged Low P-code constant as a signed byte displacement.
 /// @param value SSA constant whose width defines its signed interpretation.
 /// @return Sign-extended displacement or no value for unsupported widths and nonconstants.
@@ -345,7 +384,7 @@ public:
     explicit GlobalDfgClassRecoveryAnalyzer(
         const recode::core::contracts::IGlobalDataFlowService& service) noexcept : service_(&service) {}
 
-    /// Collects pointer-based access evidence and aggregates discriminator variants and nested layouts.
+    /// Collects pointer-based access evidence, applies bounded same-block constructor tags, and aggregates variants.
     /// @param candidates Candidate receiver roots and opaque family grouping keys supplied by the caller.
     /// @param policy Explicit candidate, evidence, pointer-depth, and nested query budgets.
     /// @return Machine-derived recovered layouts, raw evidence, and any bounded incompleteness.
@@ -360,7 +399,9 @@ public:
         using class_recovery_detail::add_incomplete_reason;
         using class_recovery_detail::aggregate_fields;
         using class_recovery_detail::depends_on_candidate;
+        using class_recovery_detail::direct_call_target_for_value;
         using class_recovery_detail::find_operation;
+        using class_recovery_detail::find_value;
         using class_recovery_detail::resolve_address;
 
         telemetry::Span span{"global_dfg.class_recovery.run", telemetry::current_operation_id(),
@@ -381,12 +422,25 @@ public:
         std::map<std::string, std::vector<GlobalDfgClassFieldEvidence>> evidence_by_family;
         using NestedLayoutKey = std::pair<std::string, std::vector<std::int64_t>>;
         std::map<NestedLayoutKey, std::vector<GlobalDfgClassFieldEvidence>> evidence_by_nested_layout;
+        using FamilyOffsetKey = std::pair<std::string, std::int64_t>;
+        std::map<FamilyOffsetKey, std::set<std::uint64_t>> constructor_targets_by_pointer_field;
+        std::map<FamilyOffsetKey, std::set<std::uint64_t>> self_pointer_tags_by_field;
+        std::set<FamilyOffsetKey> untagged_self_pointer_fields;
         std::map<std::string, std::set<std::uint64_t>> discriminator_values_by_family;
         std::map<std::string, std::set<std::int64_t>> discriminator_offsets_by_family;
         std::uint64_t expected_target_snapshot = 0U;
         bool have_target_snapshot = false;
         std::size_t scanned_accesses = 0U;
 
+        /// Retains one coherent graph/query revision so family discriminator facts are known before any field scan.
+        struct CandidateFacts final {
+            /// Immutable local graph retained for field collection after the discriminator prepass.
+            std::shared_ptr<const GlobalDfgLocalGraph> graph;
+            /// Cached caller/local discriminator proof used by field classification.
+            GlobalDfgDiscriminatorEvidenceResult discriminator;
+        };
+        std::vector<CandidateFacts> candidate_facts;
+        candidate_facts.reserve(candidates.size());
         std::size_t candidate_ordinal = 0U;
         for (const auto& candidate : candidates) {
             telemetry::Span candidate_span{"global_dfg.class_recovery.candidate",
@@ -425,7 +479,7 @@ public:
             GlobalDfgObjectFamilyCandidate object_candidate{
                 candidate.function, candidate.base_storage, candidate.first_field_offset,
                 candidate.end_field_offset, graph.graph_version};
-            const auto discriminator = service_->analyze_discriminator(object_candidate, query_policy);
+            auto discriminator = service_->analyze_discriminator(object_candidate, query_policy);
             if (!have_target_snapshot) {
                 expected_target_snapshot = discriminator.target_snapshot_version;
                 have_target_snapshot = true;
@@ -443,7 +497,33 @@ public:
                                      discriminator.incomplete);
             candidate_span.result(discriminator.incomplete ? "partial" : "ok");
             result.visited_states += discriminator.evidence.size();
+            for (const auto& observation : discriminator.evidence) {
+                if (!observation.same_object_proven)
+                    continue;
+                if (observation.discriminator_value)
+                    discriminator_values_by_family[candidate.family_id].insert(*observation.discriminator_value);
+                if (observation.discriminator_offset)
+                    discriminator_offsets_by_family[candidate.family_id].insert(*observation.discriminator_offset);
+            }
+            candidate_facts.push_back(CandidateFacts{*loaded, std::move(discriminator)});
+        }
 
+        // Precollecting discriminator facts makes constructor field classification independent of candidate order.
+        std::size_t field_candidate_ordinal = 0U;
+        for (std::size_t candidate_index = 0U; candidate_index < candidates.size(); ++candidate_index) {
+            const auto& candidate = candidates[candidate_index];
+            const auto& graph = *candidate_facts[candidate_index].graph;
+            const auto& discriminator = candidate_facts[candidate_index].discriminator;
+            telemetry::Span field_span{"global_dfg.class_recovery.field_candidate",
+                                       telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "global_dfg"};
+            field_span.attribute("recode.global_dfg.recovery.candidate_ordinal",
+                                 static_cast<std::int64_t>(field_candidate_ordinal++));
+            field_span.attribute("recode.global_dfg.graph_version",
+                                 static_cast<std::int64_t>(graph.graph_version));
+            field_span.attribute("recode.global_dfg.recovery.local_access_count",
+                                 static_cast<std::int64_t>(graph.memory_accesses.size()));
+            const auto evidence_count_before_candidate = result.evidence.size();
             std::map<GlobalDfgId, std::vector<GlobalDfgDiscriminatorEvidence>> discriminator_by_access;
             for (const auto& observation : discriminator.evidence) {
                 discriminator_by_access[observation.field_access].push_back(observation);
@@ -452,6 +532,18 @@ public:
                 if (observation.same_object_proven && observation.discriminator_offset)
                     discriminator_offsets_by_family[candidate.family_id].insert(*observation.discriminator_offset);
             }
+            std::optional<std::uint64_t> active_local_discriminator;
+            std::optional<GlobalDfgNodeRef> active_discriminator_store;
+            std::optional<GlobalDfgId> active_discriminator_block;
+            std::size_t operation_scan_index = 0U;
+            const auto family_tags = discriminator_values_by_family.find(candidate.family_id);
+            const auto family_offsets = discriminator_offsets_by_family.find(candidate.family_id);
+            const bool has_exact_family_discriminator =
+                family_tags != discriminator_values_by_family.end() && !family_tags->second.empty() &&
+                family_offsets != discriminator_offsets_by_family.end() && family_offsets->second.size() == 1U;
+            const auto discriminator_offset = has_exact_family_discriminator
+                                                  ? std::optional<std::int64_t>{*family_offsets->second.begin()}
+                                                  : std::nullopt;
             for (const auto& access : graph.memory_accesses) {
                 if (scanned_accesses >= policy.maximum_evidence ||
                     result.evidence.size() >= policy.maximum_evidence) {
@@ -460,9 +552,31 @@ public:
                 }
                 ++scanned_accesses;
                 ++result.visited_states;
+                while (operation_scan_index < graph.operations.size() &&
+                       graph.operations[operation_scan_index].id != access.operation) {
+                    const auto& skipped_operation = graph.operations[operation_scan_index++];
+                    // A tag store is only propagated inside one basic block; a different block may be conditional.
+                    if (active_discriminator_block &&
+                        *active_discriminator_block != skipped_operation.parent_block) {
+                        active_local_discriminator.reset();
+                        active_discriminator_store.reset();
+                    }
+                    active_discriminator_block = skipped_operation.parent_block;
+                    // Calls can mutate the object through aliases, so only a later explicit tag store restores proof.
+                    if (skipped_operation.low_pcode.opcode == PcodeOpcode::call) {
+                        active_local_discriminator.reset();
+                        active_discriminator_store.reset();
+                    }
+                }
                 const auto operation = find_operation(graph, access.operation);
                 if (operation == graph.operations.end() || !access.address_value || access.size_bytes == 0U)
                     continue;
+                ++operation_scan_index;
+                if (active_discriminator_block && *active_discriminator_block != operation->parent_block) {
+                    active_local_discriminator.reset();
+                    active_discriminator_store.reset();
+                }
+                active_discriminator_block = operation->parent_block;
                 std::unordered_set<GlobalDfgId> visited;
                 auto expression = resolve_address(graph, *access.address_value, candidate.base_storage,
                                                    policy.maximum_pointer_depth, visited, 0U);
@@ -478,6 +592,14 @@ public:
                 const auto field_offset = expression->offset;
                 if (field_offset < candidate.first_field_offset || field_offset >= candidate.end_field_offset)
                     continue;
+                const bool writes_discriminator = access.is_write && discriminator_offset &&
+                                                  field_offset == *discriminator_offset &&
+                                                  expression->pointer_chain.empty();
+                // A new root-object tag write replaces previous facts before its own evidence is classified.
+                if (writes_discriminator) {
+                    active_local_discriminator.reset();
+                    active_discriminator_store.reset();
+                }
                 GlobalDfgClassFieldEvidence evidence;
                 evidence.family_id = candidate.family_id;
                 evidence.function = graph.function;
@@ -518,15 +640,112 @@ public:
                     const auto unique_end = std::ranges::unique(evidence.discriminator_values).begin();
                     evidence.discriminator_values.erase(unique_end, evidence.discriminator_values.end());
                 }
+                if (active_local_discriminator && discriminator_offset) {
+                    evidence.discriminator_values.push_back(*active_local_discriminator);
+                    evidence.discriminator_offset = discriminator_offset;
+                    if (active_discriminator_store)
+                        evidence.provenance.push_back(*active_discriminator_store);
+                    std::ranges::sort(evidence.discriminator_values);
+                    const auto unique_end = std::ranges::unique(evidence.discriminator_values).begin();
+                    evidence.discriminator_values.erase(unique_end, evidence.discriminator_values.end());
+                }
                 if (evidence.context_incomplete)
                     add_incomplete_reason(result, "field_context_incomplete");
+
+                // A direct constructor return stored in a pointer slot is a machine-grounded pointee identity.
+                if (evidence.is_write && evidence.pointer_chain.empty() && access.content_value &&
+                    access.size_bytes == candidate.base_storage.size) {
+                    std::unordered_set<GlobalDfgId> return_visited;
+                    if (const auto target = direct_call_target_for_value(graph, *access.content_value,
+                                                                         return_visited))
+                        constructor_targets_by_pointer_field[FamilyOffsetKey{candidate.family_id, field_offset}]
+                            .insert(*target);
+
+                    // A stored address resolving exactly to the candidate root establishes a self-pointer field.
+                    std::unordered_set<GlobalDfgId> pointer_visited;
+                    const auto stored_address = resolve_address(graph, *access.content_value, candidate.base_storage,
+                                                                policy.maximum_pointer_depth, pointer_visited, 0U);
+                    if (stored_address && stored_address->rooted && stored_address->offset == 0 &&
+                        stored_address->pointer_chain.empty() && !stored_address->indexed) {
+                        const FamilyOffsetKey key{candidate.family_id, field_offset};
+                        if (evidence.discriminator_values.empty())
+                            untagged_self_pointer_fields.insert(key);
+                        else {
+                            auto& tags = self_pointer_tags_by_field[key];
+                            tags.insert(evidence.discriminator_values.begin(), evidence.discriminator_values.end());
+                        }
+                    }
+                }
                 evidence_by_family[candidate.family_id].push_back(evidence);
-                if (!evidence.pointer_chain.empty())
-                    evidence_by_nested_layout[NestedLayoutKey{candidate.family_id, evidence.pointer_chain}]
-                        .push_back(evidence);
                 result.evidence.push_back(std::move(evidence));
+                // Only a complete, exact write of a discriminator value already observed in this family can start
+                // local constructor context; arbitrary constants do not create a new class variant by themselves.
+                if (writes_discriminator && access.content_value && !graph.cfg_incomplete &&
+                    !graph.has_unmodeled_control_flow &&
+                    guard != graph.operation_guards.end() && guard->second.complete) {
+                    const auto stored_tag = find_value(graph, *access.content_value);
+                    if (stored_tag != graph.values.end() && stored_tag->constant_value && stored_tag->storage &&
+                        stored_tag->storage->size == access.size_bytes &&
+                        family_tags != discriminator_values_by_family.end() &&
+                        family_tags->second.contains(*stored_tag->constant_value)) {
+                        active_local_discriminator = *stored_tag->constant_value;
+                        active_discriminator_store =
+                            GlobalDfgNodeRef{graph.function, graph.graph_version, access.operation, true};
+                    }
+                }
             }
+            field_span.attribute("recode.global_dfg.recovery.collected_evidence_count",
+                                 static_cast<std::int64_t>(result.evidence.size() - evidence_count_before_candidate));
+            field_span.result(result.incomplete ? "partial" : "ok");
         }
+
+        // Rebase reads through a proven self pointer to the same object so they do not fabricate a nested type.
+        for (auto& [family_id, family_evidence] : evidence_by_family)
+            for (auto& evidence : family_evidence) {
+                if (evidence.pointer_chain.empty() || evidence.context_incomplete)
+                    continue;
+                const FamilyOffsetKey key{family_id, evidence.pointer_chain.front()};
+                const auto self_tags = self_pointer_tags_by_field.find(key);
+                if (self_tags == self_pointer_tags_by_field.end() || self_tags->second.empty() ||
+                    self_tags->second.size() != 1U)
+                    continue;
+                bool same_variant = std::ranges::all_of(evidence.discriminator_values, [&](const auto tag) {
+                    return self_tags->second.contains(tag);
+                });
+                if (evidence.discriminator_values.empty() && evidence.local_guard != "true" &&
+                    !evidence.local_guard.starts_with("unknown")) {
+                    // A dereference through the self field normalizes to the loaded pointer, so the discriminator
+                    // query may not attach its tag directly. Reuse only a same-function root-field proof under the
+                    // exact same complete guard; matching a numeric constant by itself would not prove the object.
+                    const auto guarded_root_evidence = std::ranges::find_if(
+                        family_evidence, [&](const auto& candidate_evidence) {
+                            return candidate_evidence.pointer_chain.empty() &&
+                                   candidate_evidence.function == evidence.function &&
+                                   candidate_evidence.graph_version == evidence.graph_version &&
+                                   candidate_evidence.local_guard == evidence.local_guard &&
+                                   std::ranges::any_of(candidate_evidence.discriminator_values, [&](const auto tag) {
+                                       return self_tags->second.contains(tag);
+                                   });
+                        });
+                    same_variant = guarded_root_evidence != family_evidence.end();
+                    if (same_variant) {
+                        // Preserve the proven variant on the rebased field; leaving it untagged would incorrectly
+                        // move a Vehicle member into the shared base layout during the later aggregation pass.
+                        evidence.discriminator_values.assign(self_tags->second.begin(), self_tags->second.end());
+                        evidence.provenance.insert(evidence.provenance.end(), guarded_root_evidence->provenance.begin(),
+                                                   guarded_root_evidence->provenance.end());
+                        const auto offsets = discriminator_offsets_by_family.find(family_id);
+                        if (offsets != discriminator_offsets_by_family.end() && offsets->second.size() == 1U)
+                            evidence.discriminator_offset = *offsets->second.begin();
+                    }
+                }
+                if (same_variant)
+                    evidence.pointer_chain.erase(evidence.pointer_chain.begin());
+            }
+        for (const auto& [family_id, family_evidence] : evidence_by_family)
+            for (const auto& evidence : family_evidence)
+                if (!evidence.pointer_chain.empty())
+                    evidence_by_nested_layout[NestedLayoutKey{family_id, evidence.pointer_chain}].push_back(evidence);
 
         telemetry::Span aggregation_span{"global_dfg.class_recovery.aggregate",
                                          telemetry::current_operation_id(),
@@ -602,23 +821,28 @@ public:
             }
         }
 
-        // Keep opaque family IDs and pointer paths as structured keys; delimiter parsing would corrupt caller IDs.
-        using NestedFields = std::map<
-            std::tuple<std::int64_t, std::uint32_t, bool, std::optional<std::uint32_t>>, GlobalDfgRecoveredField>;
+        // Constructor identity can join partial field observations; otherwise require equal machine field shapes.
         using NestedShapeKey = std::pair<std::vector<std::int64_t>, std::string>;
-        std::map<NestedShapeKey, std::map<NestedLayoutKey, NestedFields>> shapes_by_signature;
-        std::map<NestedShapeKey, std::set<std::string>> families_by_signature;
+        std::map<NestedShapeKey, std::vector<NestedLayoutKey>> paths_by_identity;
+        std::map<NestedShapeKey, std::set<std::string>> families_by_identity;
         for (const auto& [family_path, nested_evidence] : evidence_by_nested_layout) {
             auto fields = aggregate_fields(nested_evidence);
-            const auto signature = NestedShapeKey{family_path.second,
-                                                  class_recovery_detail::nested_shape_key(fields)};
-            families_by_signature[signature].insert(family_path.first);
-            shapes_by_signature[signature].insert_or_assign(family_path, std::move(fields));
+            std::string identity = "shape:" + class_recovery_detail::nested_shape_key(fields);
+            if (!family_path.second.empty()) {
+                const auto constructor = constructor_targets_by_pointer_field.find(
+                    FamilyOffsetKey{family_path.first, family_path.second.front()});
+                if (constructor != constructor_targets_by_pointer_field.end() && constructor->second.size() == 1U)
+                    identity = "constructor:" + std::to_string(*constructor->second.begin());
+            }
+            const NestedShapeKey signature{family_path.second, std::move(identity)};
+            families_by_identity[signature].insert(family_path.first);
+            paths_by_identity[signature].push_back(family_path);
         }
         std::map<NestedLayoutKey, std::string> nested_type_for_family_path;
         std::size_t nested_ordinal = 0U;
-        for (auto& [signature, family_shapes] : shapes_by_signature) {
-            const auto& families = families_by_signature[signature];
+        std::size_t constructor_linked_nested_target_count = 0U;
+        for (const auto& [signature, family_paths] : paths_by_identity) {
+            const auto& families = families_by_identity[signature];
             GlobalDfgRecoveredType nested;
             nested.nested_pointer_target = true;
             nested.contributing_families.assign(families.begin(), families.end());
@@ -626,18 +850,23 @@ public:
                                                         std::to_string(++nested_ordinal)
                                                   : "recovered:nested-pointer-target:" +
                                                         std::to_string(++nested_ordinal);
-            for (const auto& [range, field] : family_shapes.begin()->second) {
+            std::vector<GlobalDfgClassFieldEvidence> merged_evidence;
+            for (const auto& family_path : family_paths) {
+                const auto& path_evidence = evidence_by_nested_layout.at(family_path);
+                merged_evidence.insert(merged_evidence.end(), path_evidence.begin(), path_evidence.end());
+                nested_type_for_family_path.emplace(family_path, nested.type_id);
+            }
+            const auto fields = aggregate_fields(merged_evidence);
+            for (const auto& [range, field] : fields) {
                 static_cast<void>(range);
                 nested.fields.push_back(field);
             }
-            for (const auto& [family_path, fields] : family_shapes) {
-                static_cast<void>(fields);
-                nested_type_for_family_path.emplace(family_path, nested.type_id);
-            }
+            if (signature.second.starts_with("constructor:") && families.size() > 1U)
+                ++constructor_linked_nested_target_count;
             result.types.push_back(std::move(nested));
         }
 
-        // Link root or variant pointer fields only when every matching observed path names one target layout.
+        // Link constructor-backed self pointers to their own variant before considering nested pointer paths.
         for (auto& type : result.types) {
             if (type.nested_pointer_target)
                 continue;
@@ -653,7 +882,27 @@ public:
                     if (family_path.second.front() == field.offset)
                         linked_targets.insert(nested_type);
                 }
-                if (linked_targets.size() == 1U) {
+                std::optional<std::string> self_target;
+                for (const auto& family_id : type.contributing_families) {
+                    const FamilyOffsetKey key{family_id, field.offset};
+                    const auto tags = self_pointer_tags_by_field.find(key);
+                    if (tags != self_pointer_tags_by_field.end() && tags->second.size() == 1U) {
+                        const auto target_variant = std::ranges::find_if(result.types, [&](const auto& candidate) {
+                            return !candidate.nested_pointer_target && candidate.discriminator_value &&
+                                   *candidate.discriminator_value == *tags->second.begin() &&
+                                   candidate.type_id == "recovered:" + family_id + ":variant:" +
+                                                           std::to_string(*tags->second.begin());
+                        });
+                        if (target_variant != result.types.end())
+                            self_target = target_variant->type_id;
+                    } else if (untagged_self_pointer_fields.contains(key)) {
+                        self_target = "recovered:" + family_id;
+                    }
+                }
+                if (self_target) {
+                    field.pointer = true;
+                    field.pointer_target_type_id = *self_target;
+                } else if (linked_targets.size() == 1U) {
                     field.pointer = true;
                     field.pointer_target_type_id = *linked_targets.begin();
                 }
@@ -670,6 +919,8 @@ public:
         });
         aggregation_span.attribute("recode.global_dfg.recovery.output_type_count",
                                    static_cast<std::int64_t>(result.types.size()));
+        aggregation_span.attribute("recode.global_dfg.recovery.constructor_linked_nested_target_count",
+                                   static_cast<std::int64_t>(constructor_linked_nested_target_count));
         aggregation_span.attribute("recode.global_dfg.recovery.output_evidence_count",
                                    static_cast<std::int64_t>(result.evidence.size()));
         aggregation_span.attribute("recode.global_dfg.recovery.incomplete", result.incomplete);

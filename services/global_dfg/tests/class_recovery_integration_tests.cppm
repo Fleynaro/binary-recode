@@ -28,6 +28,16 @@ using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 namespace report = recode::services::global_dfg::report;
 
+/// Compiled XXX layout counterpart used to check field displacements inferred through Entity and Actor pointers.
+struct ClassRecoveryXxxLayoutOracle {
+    /// Reserved prefix covering bytes before the first machine-observed field.
+    std::uint8_t reserved[0x20U]{};
+    /// Four-byte field observed only through Entity-family code.
+    std::uint32_t field_0x20{};
+    /// Four-byte field observed only through Actor-family code.
+    std::uint32_t field_0x24{};
+};
+
 /// Compiled layout counterpart for the Entity declarations printed in the independent source-model report.
 /// The typed oracle makes the target compiler's inherited-member offsets observable to the integration test.
 struct ClassRecoveryEntityLayoutOracle {
@@ -47,6 +57,8 @@ struct ClassRecoveryVehicleLayoutOracle final : ClassRecoveryEntityLayoutOracle 
     std::uint8_t reserved_18[8U]{};
     /// Eight-byte vehicle-specific value at offset 0x20.
     std::uint64_t vehicle_value{};
+    /// Pointer that refers back to this same complete Vehicle object.
+    ClassRecoveryVehicleLayoutOracle* self_reference{};
 };
 
 /// Compiled Ped layout whose explicit reserved bytes place the value at the fixture's offset 0x24.
@@ -108,10 +120,13 @@ inline constexpr std::int64_t player_value_offset_bytes =
 /// Byte offset of the NPC-specific field shared by the fixture and oracle.
 inline constexpr std::int64_t npc_value_offset_bytes =
     static_cast<std::int64_t>(sizeof(ClassRecoveryActorLayoutOracle)) + npc_padding_after_base_bytes;
+/// Byte offset of Vehicle's pointer back to its own instance.
+inline constexpr std::int64_t vehicle_self_reference_offset_bytes = vehicle_value_offset_bytes + 8;
 
 static_assert(entity_base_layout_size_bytes == 0x18);
 static_assert(sizeof(ClassRecoveryActorLayoutOracle) == 0x18);
 static_assert(vehicle_value_offset_bytes == 0x20);
+static_assert(vehicle_self_reference_offset_bytes == 0x28);
 static_assert(ped_value_offset_bytes == 0x24);
 static_assert(player_value_offset_bytes == 0x30);
 static_assert(npc_value_offset_bytes == 0x34);
@@ -271,22 +286,47 @@ void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::
                            {storage("const", 1U), address, storage("const", bits, width)}, memory_space("ram")));
 }
 
-/// Emits a field_0x10 pointer load followed by a field_0x20 access on the pointed-to XXX-like object.
+/// Emits a pointer-based field STORE whose content comes from an existing SSA storage value.
+/// This form preserves call-return and self-pointer provenance that a constant-only store would erase.
+/// @param fixture Function receiving the generated address and memory operation.
+/// @param base Exact storage slice holding the object pointer or a saved copy of it.
+/// @param field_offset Signed constant byte offset added to base.
+/// @param width Access width in bytes; it must match the value slice's width or fixture creation fails.
+/// @param temporary Unique-space seed for the computed address.
+/// @param value Storage containing the value written to memory.
+/// @return No value; the memory access remains inspectable in the immutable graph.
+void emit_field_store_value(ClassRecoveryFixture& fixture, StorageLocation base, std::int64_t field_offset,
+                            std::uint32_t width, std::uint64_t temporary, StorageLocation value) {
+    // A mismatched slice would silently produce Low P-code whose report width disagrees with the requested field.
+    if (value.size != width)
+        throw std::invalid_argument("Class-recovery fixture STORE width must match its source value slice");
+    const auto address = storage("unique", temporary, 8U);
+    fixture.emit(operation(PcodeOpcode::int_add, address,
+                           {std::move(base), storage("const", std::bit_cast<std::uint64_t>(field_offset), 8U)}));
+    fixture.emit(operation(PcodeOpcode::store, std::nullopt,
+                           {storage("const", 1U), address, std::move(value)}, memory_space("ram")));
+}
+
+/// Emits a pointer-field LOAD followed by one access on the pointed-to object.
 /// @param fixture Function receiving the nested pointer chain.
-/// @param receiver Candidate class pointer whose field_0x10 stores the nested pointer.
+/// @param receiver Candidate class pointer whose selected field stores the nested pointer.
 /// @param temporary Unique-space seed that keeps every generated pointer and address distinct.
+/// @param pointer_field_offset Parent-object offset of the pointer being followed.
+/// @param nested_field_offset Offset of the field accessed through that pointer.
 /// @param write_nested True to STORE the nested field; false to LOAD and retain its value.
 /// @param consumer Optional register/unique destination that keeps a nested LOAD live for traversal.
 /// @return Memory access content storage for the nested LOAD, or an empty unique slice after a STORE.
 [[nodiscard]] StorageLocation emit_nested_xxx_access(ClassRecoveryFixture& fixture, StorageLocation receiver,
-                                                     std::uint64_t temporary, bool write_nested,
+                                                     std::uint64_t temporary, std::int64_t pointer_field_offset,
+                                                     std::int64_t nested_field_offset, bool write_nested,
                                                      std::optional<StorageLocation> consumer = std::nullopt) {
-    const auto pointer = emit_field_load(fixture, std::move(receiver), 0x10, 8U, temporary);
+    const auto pointer = emit_field_load(fixture, std::move(receiver), pointer_field_offset, 8U, temporary);
     if (write_nested) {
-        emit_field_store(fixture, pointer, 0x20, 4U, temporary + 0x20U, 0x55U);
+        emit_field_store(fixture, pointer, nested_field_offset, 4U, temporary + 0x20U, 0x55U);
         return storage("unique", temporary + 0x28U, 4U);
     }
-    return emit_field_load(fixture, pointer, 0x20, 4U, temporary + 0x20U, std::move(consumer));
+    return emit_field_load(fixture, pointer, nested_field_offset, 4U, temporary + 0x20U,
+                           std::move(consumer));
 }
 
 /// Locates a direct call boundary by its raw absolute target value.
@@ -330,14 +370,18 @@ void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::
     fixture.label("vehicle");
     static_cast<void>(emit_field_load(fixture, receiver, vehicle_value_offset_bytes, 8U, entry + 0x200U,
                                      storage("unique", entry + 0x210U, 8U)));
-    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, false,
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, 0x10, 0x20, false,
                                              storage("unique", entry + 0x230U, 4U)));
+    const auto self_reference = emit_field_load(fixture, receiver, vehicle_self_reference_offset_bytes, 8U,
+                                                entry + 0x238U);
+    // This second LOAD follows Vehicle* back to Vehicle::vehicle_value, so it keeps the full eight-byte field width.
+    static_cast<void>(emit_field_load(fixture, self_reference, vehicle_value_offset_bytes, 8U, entry + 0x258U));
     emit_field_store(fixture, receiver, vehicle_value_offset_bytes, 8U, entry + 0x240U, 0x101U);
     fixture.return_from_function();
     fixture.label("ped");
     static_cast<void>(emit_field_load(fixture, receiver, ped_value_offset_bytes, 4U, entry + 0x300U,
                                      storage("unique", entry + 0x310U, 4U)));
-    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, false));
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, 0x10, 0x20, false));
     emit_field_store(fixture, receiver, ped_value_offset_bytes, 4U, entry + 0x340U, 0x202U);
     fixture.return_from_function();
     return fixture.finish();
@@ -367,6 +411,30 @@ void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::
     return fixture.finish();
 }
 
+/// Builds a guarded constructor caller whose type check directly dominates the constructor call.
+/// @param name Stable caller name retained in interprocedural context evidence.
+/// @param entry Caller function entry address.
+/// @param constructor_entry Direct target of the derived constructor.
+/// @param receiver Exact first-argument storage containing the object pointer.
+/// @param discriminator Tag constant required to call the constructor.
+/// @return Low P-code function that returns immediately after the guarded constructor call.
+[[nodiscard]] GlobalDfgFunctionInput build_guarded_constructor_caller(std::string name, std::uint64_t entry,
+                                                                      std::uint64_t constructor_entry,
+                                                                      StorageLocation receiver,
+                                                                      std::uint64_t discriminator) {
+    const auto condition = storage("unique", entry + 0x28U, 1U);
+    ClassRecoveryFixture fixture{std::move(name), entry};
+    const auto tag = emit_field_load(fixture, receiver, 0x08, 4U, entry + 0x100U);
+    fixture.emit(operation(PcodeOpcode::int_equal, condition,
+                           {tag, storage("const", discriminator, 4U)}));
+    fixture.cbranch("construct", condition);
+    fixture.return_from_function();
+    fixture.label("construct");
+    fixture.call(constructor_entry);
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
 /// Builds a second independent discriminator hierarchy with structurally matching nested XXX accesses.
 /// @param entry Shared Actor method address.
 /// @param receiver Exact first-argument storage slice representing Actor* this.
@@ -387,14 +455,14 @@ void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::
     fixture.label("player");
     static_cast<void>(emit_field_load(fixture, receiver, player_value_offset_bytes, 8U, entry + 0x200U,
                                      storage("unique", entry + 0x210U, 8U)));
-    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, false,
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x220U, 0x10, 0x24, false,
                                              storage("unique", entry + 0x230U, 4U)));
     emit_field_store(fixture, receiver, player_value_offset_bytes, 8U, entry + 0x250U, 0x303U);
     fixture.return_from_function();
     fixture.label("npc");
     static_cast<void>(emit_field_load(fixture, receiver, npc_value_offset_bytes, 4U, entry + 0x300U,
                                      storage("unique", entry + 0x310U, 4U)));
-    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, false));
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x320U, 0x10, 0x24, false));
     emit_field_store(fixture, receiver, npc_value_offset_bytes, 4U, entry + 0x350U, 0x404U);
     fixture.return_from_function();
     return fixture.finish();
@@ -404,11 +472,119 @@ void emit_field_store(ClassRecoveryFixture& fixture, StorageLocation base, std::
 /// @param name Stable function name identifying the parent hierarchy in graph provenance.
 /// @param entry Function code entry address.
 /// @param receiver Exact first-argument storage slice holding the parent object pointer.
-/// @return Portable Low P-code function storing four bytes at parent->field_0x10->field_0x20.
+/// @param field_offset Nested XXX field displacement stored by this function.
+/// @return Portable Low P-code function storing four bytes through the selected nested pointer field.
 [[nodiscard]] GlobalDfgFunctionInput build_nested_xxx_writer(std::string name, std::uint64_t entry,
-                                                             StorageLocation receiver) {
+                                                             StorageLocation receiver,
+                                                             std::int64_t field_offset) {
     ClassRecoveryFixture fixture{std::move(name), entry};
-    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x100U, true));
+    static_cast<void>(emit_nested_xxx_access(fixture, receiver, entry + 0x100U, 0x10,
+                                             field_offset, true));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds the XXX constructor that returns its incoming instance pointer without touching any XXX field.
+/// @param entry Constructor function code entry.
+/// @param receiver First-argument storage containing XXX* this.
+/// @return Low P-code function whose RAX return is an unchanged copy of the incoming instance address.
+[[nodiscard]] GlobalDfgFunctionInput build_xxx_constructor(std::uint64_t entry, StorageLocation receiver) {
+    ClassRecoveryFixture fixture{"xxx_constructor", entry};
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {std::move(receiver)}));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds the Entity constructor, which initializes its base fields and adopts the XXX constructor's return value.
+/// @param entry Entity constructor code entry.
+/// @param xxx_constructor_entry Direct target of the shared XXX constructor.
+/// @param receiver First-argument storage containing Entity* this.
+/// @return Low P-code function with id, discriminator, and nested-pointer stores before returning this.
+[[nodiscard]] GlobalDfgFunctionInput build_entity_constructor(std::uint64_t entry,
+                                                               std::uint64_t xxx_constructor_entry,
+                                                               StorageLocation receiver) {
+    const auto saved_receiver = storage("unique", entry + 0x100U, 8U);
+    ClassRecoveryFixture fixture{"entity_constructor", entry};
+    fixture.emit(operation(PcodeOpcode::copy, saved_receiver, {receiver}));
+    fixture.emit(operation(PcodeOpcode::copy, receiver, {storage("register", 0x10U, 8U)}));
+    fixture.call(xxx_constructor_entry);
+    emit_field_store(fixture, saved_receiver, 0x00, 8U, entry + 0x110U, 0U);
+    emit_field_store(fixture, saved_receiver, 0x08, 4U, entry + 0x120U, 0U);
+    emit_field_store_value(fixture, saved_receiver, 0x10, 8U, entry + 0x130U,
+                           storage("register", 0x00U, 8U));
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {saved_receiver}));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds Vehicle construction by initializing Entity state before guarded Vehicle-specific fields.
+/// @param entry Vehicle constructor code entry.
+/// @param entity_constructor_entry Direct target of the Entity base constructor.
+/// @param receiver First-argument storage containing Vehicle* this.
+/// @return Low P-code function that initializes base state, records the Vehicle tag, and writes a self pointer.
+[[nodiscard]] GlobalDfgFunctionInput build_vehicle_constructor(std::uint64_t entry,
+                                                               std::uint64_t entity_constructor_entry,
+                                                               StorageLocation receiver) {
+    const auto saved_receiver = storage("unique", entry + 0x100U, 8U);
+    const auto saved_nested = storage("unique", entry + 0x108U, 8U);
+    ClassRecoveryFixture fixture{"vehicle_constructor", entry};
+    fixture.emit(operation(PcodeOpcode::copy, saved_receiver, {receiver}));
+    fixture.emit(operation(PcodeOpcode::copy, saved_nested, {storage("register", 0x10U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::copy, receiver, {saved_receiver}));
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x10U, 8U), {saved_nested}));
+    fixture.call(entity_constructor_entry);
+    // The base call may alter object memory, so the derived constructor establishes its discriminator afterward.
+    emit_field_store(fixture, saved_receiver, 0x08, 4U, entry + 0x110U, 1U);
+    emit_field_store(fixture, saved_receiver, vehicle_value_offset_bytes, 8U, entry + 0x118U, 0x101U);
+    emit_field_store_value(fixture, saved_receiver, vehicle_self_reference_offset_bytes, 8U, entry + 0x128U,
+                           saved_receiver);
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {saved_receiver}));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds the Actor constructor, initializing its common fields and shared XXX pointer through call-return data.
+/// @param entry Actor constructor code entry.
+/// @param xxx_constructor_entry Direct target of the shared XXX constructor.
+/// @param receiver First-argument storage containing Actor* this.
+/// @return Low P-code function with Actor base-field stores and an identity return.
+[[nodiscard]] GlobalDfgFunctionInput build_actor_constructor(std::uint64_t entry,
+                                                              std::uint64_t xxx_constructor_entry,
+                                                              StorageLocation receiver) {
+    const auto saved_receiver = storage("unique", entry + 0x100U, 8U);
+    ClassRecoveryFixture fixture{"actor_constructor", entry};
+    fixture.emit(operation(PcodeOpcode::copy, saved_receiver, {receiver}));
+    fixture.emit(operation(PcodeOpcode::copy, receiver, {storage("register", 0x10U, 8U)}));
+    fixture.call(xxx_constructor_entry);
+    emit_field_store(fixture, saved_receiver, 0x00, 8U, entry + 0x110U, 0U);
+    emit_field_store(fixture, saved_receiver, 0x08, 4U, entry + 0x120U, 0U);
+    emit_field_store_value(fixture, saved_receiver, 0x10, 8U, entry + 0x130U,
+                           storage("register", 0x00U, 8U));
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {saved_receiver}));
+    fixture.return_from_function();
+    return fixture.finish();
+}
+
+/// Builds Player construction by initializing Actor state before guarded Player-specific fields.
+/// @param entry Player constructor code entry.
+/// @param actor_constructor_entry Direct target of the Actor base constructor.
+/// @param receiver First-argument storage containing Player* this.
+/// @return Low P-code function that delegates common initialization, tags Player, and returns the original pointer.
+[[nodiscard]] GlobalDfgFunctionInput build_player_constructor(std::uint64_t entry,
+                                                              std::uint64_t actor_constructor_entry,
+                                                              StorageLocation receiver) {
+    const auto saved_receiver = storage("unique", entry + 0x100U, 8U);
+    const auto saved_nested = storage("unique", entry + 0x108U, 8U);
+    ClassRecoveryFixture fixture{"player_constructor", entry};
+    fixture.emit(operation(PcodeOpcode::copy, saved_receiver, {receiver}));
+    fixture.emit(operation(PcodeOpcode::copy, saved_nested, {storage("register", 0x10U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::copy, receiver, {saved_receiver}));
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x10U, 8U), {saved_nested}));
+    fixture.call(actor_constructor_entry);
+    // The Actor call can change object memory, so the derived constructor establishes its discriminator afterward.
+    emit_field_store(fixture, saved_receiver, 0x08, 4U, entry + 0x110U, 10U);
+    emit_field_store(fixture, saved_receiver, player_value_offset_bytes, 8U, entry + 0x120U, 0x303U);
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {saved_receiver}));
     fixture.return_from_function();
     return fixture.finish();
 }
@@ -616,6 +792,8 @@ struct OracleField final {
     bool pointer{};
     /// True when the field is shared across two or more observed tag values.
     bool shared{};
+    /// Optional target identity expected when pointer provenance proves a unique pointee layout.
+    std::optional<std::string> pointer_target_type_id;
 };
 
 /// Stores an expected source-model field and its actual comparison result.
@@ -810,6 +988,11 @@ struct ClassRecoveryPathObservation final {
     }
     output << "## Independent source-model oracle\n\n"
            << "The declarations below explain the fixture only; they are never parsed by the analyzer.\n\n"
+           << "The XXX constructor returns its incoming instance address and performs no field writes. Entity and "
+              "Actor field uses therefore supply separate XXX field evidence; their pointer slots resolve to one "
+              "nested target because both store the return of the same direct constructor call. Vehicle's "
+              "self-reference is linked back to its discriminator variant because the constructor stores the "
+              "known tag before the self-pointer field.\n\n"
            << fence << "cpp\n" << oracle_source << "\n" << fence << "\n\n"
            << "## Recovered layout relationships\n\n" << fence << "mermaid\nflowchart LR\n";
     for (std::size_t index = 0; index < result.types.size(); ++index) {
@@ -878,7 +1061,9 @@ struct ClassRecoveryPathObservation final {
     }
     output << "## Memory-access evidence\n\n"
            << "Each row is one machine LOAD or STORE. Pointer-chain offsets show the nested dereferences from a "
-              "candidate root; caller and local guards remain explicit machine evidence.\n\n"
+              "candidate root; caller and local guards remain explicit machine evidence. A prior exact STORE of a "
+              "family-known discriminator can tag later accesses in the same basic block; a call or block transition "
+              "clears that local constructor fact. The tag source operation is retained in evidence provenance.\n\n"
            << "| Family | Function / operation | Graph revision | Access | Object path | Offset | Width | Local guard | Tags | Index × stride | Context |\n"
               "|---|---|---:|---|---|---:|---:|---|---|---|---|\n";
     for (const auto& evidence : result.evidence) {
@@ -1137,16 +1322,63 @@ void verify_class_recovery_report(std::string_view name, std::string_view conten
 /// @return Indented C-like fixture explanation; line breaks are preserved by the report's fenced code block.
 [[nodiscard]] std::string source_sketch(std::string_view name) {
     // The report generator writes sketches verbatim inside a code fence, so author each example in its final readable form.
+    if (name == "xxx_constructor")
+        return R"c(XXX *xxx_constructor(XXX *self) {
+    // Return the instance address without writing either XXX data field.
+    return self;
+})c";
+    if (name == "entity_constructor")
+        return R"c(Entity *entity_constructor(Entity *self, XXX *nested) {
+    self->id = 0;
+    self->type = 0;
+    self->field_0x10 = xxx_constructor(nested);
+    return self;
+})c";
+    if (name == "vehicle_constructor")
+        return R"c(Vehicle *vehicle_constructor(Vehicle *self, XXX *nested) {
+    entity_constructor(self, nested);
+    self->type = 1;
+    self->vehicle_value = 0x101;
+    self->self_reference = self;
+    return self;
+})c";
+    if (name == "actor_constructor")
+        return R"c(Actor *actor_constructor(Actor *self, XXX *nested) {
+    self->id = 0;
+    self->type = 0;
+    self->field_0x10 = xxx_constructor(nested);
+    return self;
+})c";
+    if (name == "player_constructor")
+        return R"c(Player *player_constructor(Player *self, XXX *nested) {
+    actor_constructor(self, nested);
+    self->type = 10;
+    self->player_value = 0x303;
+    return self;
+})c";
+    if (name == "construct_vehicle_guarded")
+        return R"c(void construct_vehicle_guarded(Vehicle *self, XXX *nested) {
+    if (self->type == 1) {
+        vehicle_constructor(self, nested);
+    }
+})c";
+    if (name == "construct_player_guarded")
+        return R"c(void construct_player_guarded(Player *self, XXX *nested) {
+    if (self->type == 10) {
+        player_constructor(self, nested);
+    }
+})c";
     if (name == "entity_access_X")
         return R"c(void entity_access_X(Entity *p) {
     read p->id;
     switch (p->type) {
         case 1:
-            read p->vehicle_value;
+            read ((Vehicle *)p)->vehicle_value;
             read p->field_0x10->field_0x20;
+            read ((Vehicle *)p)->self_reference->vehicle_value;
             break;
         case 2:
-            read p->ped_value;
+            read ((Ped *)p)->ped_value;
             write p->field_0x10->field_0x20;
             break;
     }
@@ -1156,18 +1388,22 @@ void verify_class_recovery_report(std::string_view name, std::string_view conten
     read p->id;
     switch (p->type) {
         case 10:
-            read p->player_value;
-            read p->field_0x10->field_0x20;
+            read ((Player *)p)->player_value;
+            read p->field_0x10->field_0x24;
             break;
         case 11:
-            read p->npc_value;
-            write p->field_0x10->field_0x20;
+            read ((NPC *)p)->npc_value;
+            write p->field_0x10->field_0x24;
             break;
     }
 })c";
-    if (name == "entity_nested_writer" || name == "actor_nested_writer")
+    if (name == "entity_nested_writer")
         return R"c(void nested_writer(Parent *p) {
     write p->field_0x10->field_0x20;
+})c";
+    if (name == "actor_nested_writer")
+        return R"c(void nested_writer(Parent *p) {
+    write p->field_0x10->field_0x24;
 })c";
     if (name == "camera_sample")
         return R"c(void camera_sample(Camera *p, uint32_t i) {
@@ -1200,13 +1436,25 @@ void verify_class_recovery_report(std::string_view name, std::string_view conten
         return R"c(void entity_parameter_relay(Entity *p) {
     entity_access_X(p);
 })c";
-    if (name.starts_with("handle_vehicle") || name.starts_with("handle_ped"))
+    if (name == "handle_vehicle")
+        return R"c(void guarded_entity_caller(Vehicle *p, XXX *nested) {
+    if (p->type == expected_type) {
+        entity_access_X(p);
+    }
+})c";
+    if (name == "handle_ped")
         return R"c(void guarded_entity_caller(Entity *p) {
     if (p->type == expected_type) {
         entity_access_X(p);
     }
 })c";
-    if (name.starts_with("actor_player") || name.starts_with("actor_npc"))
+    if (name.starts_with("actor_player"))
+        return R"c(void guarded_actor_caller(Player *p, XXX *nested) {
+    if (p->type == expected_type) {
+        actor_access_X(p);
+    }
+})c";
+    if (name.starts_with("actor_npc"))
         return R"c(void guarded_actor_caller(Actor *p) {
     if (p->type == expected_type) {
         actor_access_X(p);
@@ -1240,6 +1488,10 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     constexpr std::uint64_t parameter_b_entry = 0x13000U;
     constexpr std::uint64_t parameter_a_entry = 0x13100U;
     constexpr std::uint64_t entity_nested_entry = 0x15000U;
+    constexpr std::uint64_t xxx_constructor_entry = 0x16000U;
+    constexpr std::uint64_t entity_constructor_entry = 0x16100U;
+    constexpr std::uint64_t vehicle_constructor_entry = 0x16200U;
+    constexpr std::uint64_t construct_vehicle_entry = 0x17000U;
     constexpr std::uint64_t return_c_entry = 0x14000U;
     constexpr std::uint64_t return_b_entry = 0x14100U;
     constexpr std::uint64_t return_a_entry = 0x14200U;
@@ -1247,6 +1499,9 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     constexpr std::uint64_t player_entry = 0x21000U;
     constexpr std::uint64_t npc_entry = 0x22000U;
     constexpr std::uint64_t actor_nested_entry = 0x25000U;
+    constexpr std::uint64_t actor_constructor_entry = 0x26000U;
+    constexpr std::uint64_t player_constructor_entry = 0x26100U;
+    constexpr std::uint64_t construct_player_entry = 0x27000U;
     constexpr std::uint64_t camera_entry = 0x30000U;
     constexpr std::uint64_t configuration_entry = 0x31000U;
     constexpr std::uint64_t fifth_method_entry = 0x40000U;
@@ -1270,10 +1525,15 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     // Install the shared targets and leaf producers before their callers so direct call edges are available
     // immediately; the recursive component is completed after all three local graphs have been published.
     std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.push_back(build_xxx_constructor(xxx_constructor_entry, receiver));
+    inputs.push_back(build_entity_constructor(entity_constructor_entry, xxx_constructor_entry, receiver));
+    inputs.push_back(build_vehicle_constructor(vehicle_constructor_entry, entity_constructor_entry, receiver));
+    inputs.push_back(build_actor_constructor(actor_constructor_entry, xxx_constructor_entry, receiver));
+    inputs.push_back(build_player_constructor(player_constructor_entry, actor_constructor_entry, receiver));
     inputs.push_back(build_entity_access(entity_x_entry, receiver));
-    inputs.push_back(build_nested_xxx_writer("entity_nested_writer", entity_nested_entry, receiver));
+    inputs.push_back(build_nested_xxx_writer("entity_nested_writer", entity_nested_entry, receiver, 0x20));
     inputs.push_back(build_actor_access(actor_x_entry, receiver));
-    inputs.push_back(build_nested_xxx_writer("actor_nested_writer", actor_nested_entry, receiver));
+    inputs.push_back(build_nested_xxx_writer("actor_nested_writer", actor_nested_entry, receiver, 0x24));
     inputs.push_back(build_return_leaf("entity_return_C", return_c_entry, receiver, 0, return_c_entry + 0x100U));
     inputs.push_back(build_camera_array_method(camera_entry, receiver, array_index));
     inputs.push_back(build_configuration_method(configuration_entry, receiver));
@@ -1288,6 +1548,10 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     inputs.push_back(build_guarded_caller("handle_ped", ped_entry, entity_x_entry, receiver, 2U));
     inputs.push_back(build_actor_caller("actor_player_guard", player_entry, actor_x_entry, receiver, 10U));
     inputs.push_back(build_actor_caller("actor_npc_guard", npc_entry, actor_x_entry, receiver, 11U));
+    inputs.push_back(build_guarded_constructor_caller("construct_vehicle_guarded", construct_vehicle_entry,
+                                                      vehicle_constructor_entry, receiver, 1U));
+    inputs.push_back(build_guarded_constructor_caller("construct_player_guarded", construct_player_entry,
+                                                      player_constructor_entry, receiver, 10U));
 
     // These two call relays prove the receiver argument can cross an otherwise transparent A-to-B-to-X path.
     inputs.push_back(build_parameter_relay("entity_parameter_B", parameter_b_entry, entity_x_entry));
@@ -1319,12 +1583,37 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
         return *graphs_by_name.at(std::string{name});
     };
 
+    const auto& xxx_constructor_graph = graph_named("xxx_constructor");
+    EXPECT_TRUE(xxx_constructor_graph.memory_accesses.empty())
+        << "The XXX constructor must not make its two context-specific fields appear initialized here.";
+    const auto xxx_identity_return = std::ranges::find_if(xxx_constructor_graph.operations, [&](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::copy &&
+               item.low_pcode.output == std::optional<StorageLocation>{rax} &&
+               item.low_pcode.inputs.size() == 1U &&
+               item.low_pcode.inputs.front() == receiver;
+    });
+    ASSERT_NE(xxx_identity_return, xxx_constructor_graph.operations.end())
+        << "The XXX constructor must return the exact instance address supplied as its first argument.";
+    const auto& entity_constructor_graph = graph_named("entity_constructor");
+    const auto& vehicle_constructor_graph = graph_named("vehicle_constructor");
+    const auto& actor_constructor_graph = graph_named("actor_constructor");
+    const auto& player_constructor_graph = graph_named("player_constructor");
+    ASSERT_NE(direct_call(entity_constructor_graph, xxx_constructor_entry), nullptr);
+    ASSERT_NE(direct_call(vehicle_constructor_graph, entity_constructor_entry), nullptr);
+    ASSERT_NE(direct_call(actor_constructor_graph, xxx_constructor_entry), nullptr);
+    ASSERT_NE(direct_call(player_constructor_graph, actor_constructor_entry), nullptr);
+
     // Verify that the explicit reserved bytes in the typed source-model oracle produce the Low P-code offsets.
+    ClassRecoveryXxxLayoutOracle xxx_layout{};
     ClassRecoveryVehicleLayoutOracle vehicle_layout{};
     ClassRecoveryPedLayoutOracle ped_layout{};
     ClassRecoveryPlayerLayoutOracle player_layout{};
     ClassRecoveryNpcLayoutOracle npc_layout{};
+    EXPECT_EQ(class_layout_member_offset(xxx_layout, xxx_layout.field_0x20), 0x20);
+    EXPECT_EQ(class_layout_member_offset(xxx_layout, xxx_layout.field_0x24), 0x24);
     EXPECT_EQ(class_layout_member_offset(vehicle_layout, vehicle_layout.vehicle_value), vehicle_value_offset_bytes);
+    EXPECT_EQ(class_layout_member_offset(vehicle_layout, vehicle_layout.self_reference),
+              vehicle_self_reference_offset_bytes);
     EXPECT_EQ(class_layout_member_offset(ped_layout, ped_layout.ped_value), ped_value_offset_bytes);
     EXPECT_EQ(class_layout_member_offset(player_layout, player_layout.player_value), player_value_offset_bytes);
     EXPECT_EQ(class_layout_member_offset(npc_layout, npc_layout.npc_value), npc_value_offset_bytes);
@@ -1358,6 +1647,35 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     GlobalDfgQueryPolicy query_policy;
     query_policy.maximum_call_depth = 12U;
     query_policy.maximum_visited_states = 4096U;
+    // Return resolution and argument binding must agree that XXX construction returns its unchanged second argument.
+    const auto* entity_nested_call = direct_call(entity_constructor_graph, xxx_constructor_entry);
+    ASSERT_NE(entity_nested_call, nullptr);
+    const auto entity_nested_argument = service.resolve_call_input(
+        entity_nested_call->id, GlobalDfgLocation{receiver, false, {}}, query_policy);
+    const auto entity_nested_return = service.resolve_call_output(
+        entity_nested_call->id, GlobalDfgLocation{rax, false, {}}, query_policy);
+    ASSERT_TRUE(entity_nested_argument);
+    ASSERT_TRUE(entity_nested_return);
+    EXPECT_FALSE(entity_nested_argument->has_unresolved_remainder) << entity_nested_argument->incomplete_reason;
+    EXPECT_FALSE(entity_nested_return->has_unresolved_remainder) << entity_nested_return->incomplete_reason;
+    ASSERT_EQ(entity_nested_argument->alternatives.size(), 1U);
+    ASSERT_EQ(entity_nested_return->alternatives.size(), 1U);
+    const auto forwarded_nested_pointer = std::ranges::find_if(entity_constructor_graph.operations,
+                                                                 [&](const auto& item) {
+        return item.low_pcode.opcode == PcodeOpcode::copy &&
+               item.low_pcode.output == std::optional<StorageLocation>{receiver} &&
+               item.low_pcode.inputs == std::vector<StorageLocation>{storage("register", 0x10U, 8U)};
+    });
+    ASSERT_NE(forwarded_nested_pointer, entity_constructor_graph.operations.end());
+    ASSERT_TRUE(forwarded_nested_pointer->output);
+    EXPECT_EQ(entity_nested_argument->alternatives.front().value.function,
+              std::optional<FunctionKey>{entity_constructor_graph.function});
+    EXPECT_EQ(entity_nested_return->alternatives.front().value.function,
+              std::optional<FunctionKey>{xxx_constructor_graph.function});
+    EXPECT_EQ(entity_nested_argument->alternatives.front().value.value_id,
+              forwarded_nested_pointer->output);
+    EXPECT_EQ(entity_nested_return->alternatives.front().value.value_id, xxx_identity_return->output)
+        << "The return-only XXX constructor must source RAX from its untouched RCX instance argument.";
     GlobalDfgClassRecoveryPolicy recovery_policy;
     recovery_policy.query = query_policy;
     recovery_policy.maximum_evidence = 4096U;
@@ -1381,12 +1699,24 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     EXPECT_EQ(entity_id_caller_tags, (std::set<std::uint64_t>{1U, 2U}))
         << "Both guarded caller paths must classify the same unguarded Entity.id read as common base evidence.";
     std::vector<GlobalDfgClassRecoveryCandidate> candidates{
+        recovery_candidate("family-entity", inputs_by_name.at("entity_constructor"), receiver, 0x80,
+                           graphs_by_name.at("entity_constructor")->graph_version),
+        // Use the constructor's materialized receiver copy as the candidate anchor so local tag loads and
+        // guarded field stores share the exact storage identity consumed by the graph's memory index.
+        recovery_candidate("family-entity", inputs_by_name.at("vehicle_constructor"),
+                           storage("unique", vehicle_constructor_entry + 0x100U, 8U), 0x80,
+                           graphs_by_name.at("vehicle_constructor")->graph_version),
         recovery_candidate("family-entity", inputs_by_name.at("entity_access_X"), receiver, 0x80,
                            entity_graph->graph_version),
         recovery_candidate("family-entity", inputs_by_name.at("entity_nested_writer"), receiver, 0x80,
                            graphs_by_name.at("entity_nested_writer")->graph_version),
         recovery_candidate("family-actor", inputs_by_name.at("actor_access_X"), receiver, 0x80,
                            actor_graph->graph_version),
+        recovery_candidate("family-actor", inputs_by_name.at("actor_constructor"), receiver, 0x80,
+                           graphs_by_name.at("actor_constructor")->graph_version),
+        recovery_candidate("family-actor", inputs_by_name.at("player_constructor"),
+                           storage("unique", player_constructor_entry + 0x100U, 8U), 0x80,
+                           graphs_by_name.at("player_constructor")->graph_version),
         recovery_candidate("family-actor", inputs_by_name.at("actor_nested_writer"), receiver, 0x80,
                            graphs_by_name.at("actor_nested_writer")->graph_version),
         recovery_candidate("family-camera", inputs_by_name.at("camera_sample"), receiver, 0x80,
@@ -1433,18 +1763,96 @@ TEST(GlobalDfgClassRecovery, ReconstructsInterproceduralLayoutsFromLowPcode) {
     const std::set<std::string> actual_nested_families(nested_layout->contributing_families.begin(),
                                                        nested_layout->contributing_families.end());
     EXPECT_EQ(actual_nested_families, (std::set<std::string>{"family-actor", "family-entity"}));
-    ASSERT_NE(recovered_type(recovered, "recovered:family-entity:variant:1"), nullptr);
+    const auto* entity_context_nested_field = recovered_field(*nested_layout, 0x20, 4U);
+    const auto* actor_context_nested_field = recovered_field(*nested_layout, 0x24, 4U);
+    ASSERT_NE(entity_context_nested_field, nullptr)
+        << "Entity-family evidence must supply the first field without an XXX-constructor default write.";
+    ASSERT_NE(actor_context_nested_field, nullptr)
+        << "Actor-family evidence must supply the second field without an XXX-constructor default write.";
+    EXPECT_GT(entity_context_nested_field->read_count + entity_context_nested_field->write_count, 0U);
+    EXPECT_GT(actor_context_nested_field->read_count + actor_context_nested_field->write_count, 0U);
+    const auto entity_nested_use = std::ranges::any_of(recovered.evidence, [](const auto& evidence) {
+        return evidence.family_id == "family-entity" && evidence.pointer_chain == std::vector<std::int64_t>{0x10} &&
+               evidence.field_offset == 0x20;
+    });
+    const auto actor_nested_use = std::ranges::any_of(recovered.evidence, [](const auto& evidence) {
+        return evidence.family_id == "family-actor" && evidence.pointer_chain == std::vector<std::int64_t>{0x10} &&
+               evidence.field_offset == 0x24;
+    });
+    EXPECT_TRUE(entity_nested_use);
+    EXPECT_TRUE(actor_nested_use);
+    EXPECT_FALSE(std::ranges::any_of(recovered.evidence, [](const auto& evidence) {
+        return evidence.family_id == "family-actor" && evidence.pointer_chain == std::vector<std::int64_t>{0x10} &&
+               evidence.field_offset == 0x20;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(recovered.evidence, [](const auto& evidence) {
+        return evidence.family_id == "family-entity" && evidence.pointer_chain == std::vector<std::int64_t>{0x10} &&
+               evidence.field_offset == 0x24;
+    }));
+    const auto* vehicle_variant = recovered_type(recovered, "recovered:family-entity:variant:1");
+    ASSERT_NE(vehicle_variant, nullptr);
     ASSERT_NE(recovered_type(recovered, "recovered:family-entity:variant:2"), nullptr);
     ASSERT_NE(recovered_type(recovered, "recovered:family-actor:variant:10"), nullptr);
     ASSERT_NE(recovered_type(recovered, "recovered:family-actor:variant:11"), nullptr);
+    const auto* vehicle_self_pointer = recovered_field(*vehicle_variant, vehicle_self_reference_offset_bytes, 8U);
+    std::ostringstream self_pointer_diagnostic;
+    for (const auto& type : recovered.types) {
+        if (type.nested_pointer_target ||
+            std::ranges::find(type.contributing_families, "family-entity") == type.contributing_families.end())
+            continue;
+        self_pointer_diagnostic << type.type_id << " fields=";
+        for (const auto& field : type.fields)
+            self_pointer_diagnostic << "[0x" << std::hex << field.offset << ":" << std::dec << field.width_bytes
+                                    << ",tags=" << discriminator_text(field.discriminator_values) << "]";
+        self_pointer_diagnostic << "; ";
+    }
+    for (const auto& evidence : recovered.evidence)
+        if (evidence.family_id == "family-entity" && evidence.field_offset == vehicle_self_reference_offset_bytes)
+            self_pointer_diagnostic << evidence.function.entity.value() << " tags="
+                                    << discriminator_text(evidence.discriminator_values) << " incomplete="
+                                    << evidence.context_incomplete << " guard=" << evidence.local_guard << "; ";
+    ASSERT_NE(vehicle_self_pointer, nullptr) << self_pointer_diagnostic.str();
+    EXPECT_TRUE(vehicle_self_pointer->pointer);
+    EXPECT_EQ(vehicle_self_pointer->pointer_target_type_id,
+              std::optional<std::string>{vehicle_variant->type_id})
+        << "The pointer initialized from Vehicle.this must close a recovered self-reference edge.";
+    // Derived constructors write their discriminator after a potentially memory-writing base call; later member
+    // STOREs must inherit that exact same-block tag and retain provenance to the STORE that established it.
+    const auto vehicle_tag_store = find_access(vehicle_constructor_graph, 0x08, true);
+    const auto player_tag_store = find_access(player_constructor_graph, 0x08, true);
+    ASSERT_NE(vehicle_tag_store, vehicle_constructor_graph.memory_accesses.end());
+    ASSERT_NE(player_tag_store, player_constructor_graph.memory_accesses.end());
+    const auto vehicle_value_initialization = std::ranges::find_if(recovered.evidence, [&](const auto& evidence) {
+        return evidence.function == vehicle_constructor_graph.function && evidence.field_offset == 0x20 &&
+               evidence.is_write;
+    });
+    const auto player_value_initialization = std::ranges::find_if(recovered.evidence, [&](const auto& evidence) {
+        return evidence.function == player_constructor_graph.function && evidence.field_offset == 0x30 &&
+               evidence.is_write;
+    });
+    ASSERT_NE(vehicle_value_initialization, recovered.evidence.end());
+    ASSERT_NE(player_value_initialization, recovered.evidence.end());
+    EXPECT_EQ(vehicle_value_initialization->local_guard, "true");
+    EXPECT_EQ(vehicle_value_initialization->discriminator_values, (std::vector<std::uint64_t>{1U}));
+    EXPECT_TRUE(std::ranges::any_of(vehicle_value_initialization->provenance, [&](const auto& source) {
+        return source.id == vehicle_tag_store->operation && source.is_operation;
+    }));
+    EXPECT_EQ(player_value_initialization->local_guard, "true");
+    EXPECT_EQ(player_value_initialization->discriminator_values, (std::vector<std::uint64_t>{10U}));
+    EXPECT_TRUE(std::ranges::any_of(player_value_initialization->provenance, [&](const auto& source) {
+        return source.id == player_tag_store->operation && source.is_operation;
+    }));
     EXPECT_EQ(entity_base->discriminator_offset, std::optional<std::int64_t>{8});
     EXPECT_EQ(actor_base->discriminator_offset, std::optional<std::int64_t>{8});
 
-    // The oracle remains independent of analyzer inputs while using one declaration and field per line for report readability.
+    // This oracle describes expected layouts and API relationships only; the analyzer receives Low P-code instead.
     const std::string source_model = R"cpp(struct XXX {
     unsigned char reserved[0x20];
     unsigned int field_0x20;
+    unsigned int field_0x24;
 };
+// Returns self unchanged; the XXX constructor deliberately writes no field defaults.
+XXX *xxx_constructor(XXX *self);
 
 struct Entity {
     unsigned long long id;
@@ -1452,18 +1860,31 @@ struct Entity {
     unsigned int reserved_0c;
     XXX *field_0x10;
 };
+Entity *entity_constructor(Entity *self, XXX *nested);
+void entity_access_X(Entity *self);
+void entity_nested_writer(Entity *self);
+void entity_parameter_B(Entity *self);
+void entity_parameter_A(Entity *self);
+unsigned long long entity_return_C(Entity *self);
+unsigned long long entity_return_B(Entity *self);
+unsigned long long entity_return_A(Entity *self);
 
 struct Vehicle : Entity {
     // Explicit fixture padding keeps this member at the Low P-code displacement 0x20.
     unsigned char reserved_18[8];
     unsigned long long vehicle_value;
+    Vehicle *self_reference;
 };
+Vehicle *vehicle_constructor(Vehicle *self, XXX *nested);
+void handle_vehicle(Vehicle *self, XXX *nested);
+void construct_vehicle_guarded(Vehicle *self, XXX *nested);
 
 struct Ped : Entity {
     // Explicit fixture padding keeps this member at the Low P-code displacement 0x24.
     unsigned char reserved_18[12];
     unsigned int ped_value;
 };
+void handle_ped(Ped *self);
 
 struct Actor {
     unsigned long long id;
@@ -1471,18 +1892,25 @@ struct Actor {
     unsigned int reserved_0c;
     XXX *field_0x10;
 };
+Actor *actor_constructor(Actor *self, XXX *nested);
+void actor_access_X(Actor *self);
+void actor_nested_writer(Actor *self);
 
 struct Player : Actor {
     // Explicit fixture padding keeps this member at the Low P-code displacement 0x30.
     unsigned char reserved_18[24];
     unsigned long long player_value;
 };
+Player *player_constructor(Player *self, XXX *nested);
+void actor_player_guard(Player *self, XXX *nested);
+void construct_player_guarded(Player *self, XXX *nested);
 
 struct NPC : Actor {
     // Explicit fixture padding keeps this member at the Low P-code displacement 0x34.
     unsigned char reserved_18[28];
     unsigned int npc_value;
 };
+void actor_npc_guard(NPC *self);
 
 struct Camera {
     unsigned int zoom;
@@ -1491,22 +1919,33 @@ struct Camera {
     unsigned char reserved_0c[0x34];
     unsigned int samples[8];
 };
+void camera_sample(Camera *self, unsigned int index);
 
 struct Configuration {
     unsigned int enabled;
     unsigned char reserved_04[4];
     unsigned long long mask;
 };
+void configuration_read_write(Configuration *self);
 
 struct Payload {
     unsigned char reserved[0x40];
     unsigned long long field_0x40;
 };
+unsigned long long fifth_argument_method(
+    unsigned long long arg0,
+    unsigned long long arg1,
+    unsigned long long arg2,
+    unsigned long long arg3,
+    Payload *self);
 
 struct Node {
     unsigned char reserved[8];
     unsigned int remaining;
 };
+unsigned long long recursive_A(Node *self);
+unsigned long long recursive_B(Node *self);
+unsigned long long recursive_C(Node *self);
 )cpp";
 
     // Tie all four printable padding declarations to the same sizes used by typed layouts and P-code addresses.
@@ -1514,7 +1953,8 @@ struct Node {
         "struct Vehicle : Entity {{\n"
         "    // Explicit fixture padding keeps this member at the Low P-code displacement 0x20.\n"
         "    unsigned char reserved_18[{}];\n"
-        "    unsigned long long vehicle_value;",
+        "    unsigned long long vehicle_value;\n"
+        "    Vehicle *self_reference;",
         vehicle_padding_after_base_bytes);
     const auto ped_source_declaration = std::format(
         "struct Ped : Entity {{\n"
@@ -1545,19 +1985,24 @@ struct Node {
     const std::vector<OracleField> oracle_fields{
         {"Entity.id", entity_base->type_id, 0x00, 8U, false, {}, false, false, true},
         {"Entity.type", entity_base->type_id, 0x08, 4U, false, {}, true, false, true},
-        {"Entity.field_0x10", entity_base->type_id, 0x10, 8U, false, {}, false, true, true},
+        {"Entity.field_0x10", entity_base->type_id, 0x10, 8U, false, {}, false, true, true,
+         nested_layout->type_id},
         {"Vehicle.vehicle_value", "recovered:family-entity:variant:1", vehicle_value_offset_bytes,
          8U, false, {}, false, false, false},
+        {"Vehicle.self_reference", "recovered:family-entity:variant:1", vehicle_self_reference_offset_bytes,
+         8U, false, {}, false, true, false, "recovered:family-entity:variant:1"},
         {"Ped.ped_value", "recovered:family-entity:variant:2", ped_value_offset_bytes,
          4U, false, {}, false, false, false},
         {"Actor.id", actor_base->type_id, 0x00, 8U, false, {}, false, false, true},
         {"Actor.type", actor_base->type_id, 0x08, 4U, false, {}, true, false, true},
-        {"Actor.field_0x10", actor_base->type_id, 0x10, 8U, false, {}, false, true, true},
+        {"Actor.field_0x10", actor_base->type_id, 0x10, 8U, false, {}, false, true, true,
+         nested_layout->type_id},
         {"Player.player_value", "recovered:family-actor:variant:10", player_value_offset_bytes,
          8U, false, {}, false, false, false},
         {"NPC.npc_value", "recovered:family-actor:variant:11", npc_value_offset_bytes,
          4U, false, {}, false, false, false},
         {"XXX.field_0x20", nested_layout->type_id, 0x20, 4U, false, {}, false, false, false},
+        {"XXX.field_0x24", nested_layout->type_id, 0x24, 4U, false, {}, false, false, false},
         {"Camera.zoom", camera_layout->type_id, 0x00, 4U, false, {}, false, false, false},
         {"Camera.mode", camera_layout->type_id, 0x08, 4U, false, {}, false, false, false},
         {"Camera.samples[i]", camera_layout->type_id, 0x40, 4U, true, 4U, false, false, false},
@@ -1574,7 +2019,9 @@ struct Node {
                                  : nullptr;
         const bool matched = field && field->discriminator == expected.discriminator &&
                              field->pointer == expected.pointer &&
-                             field->shared_across_variants == expected.shared;
+                             field->shared_across_variants == expected.shared &&
+                             (!expected.pointer_target_type_id ||
+                              field->pointer_target_type_id == expected.pointer_target_type_id);
         comparisons.push_back(OracleComparison{expected, matched});
     }
     const auto matched_count = std::ranges::count_if(comparisons, [](const auto& row) { return row.matched; });
@@ -1902,11 +2349,13 @@ struct Node {
             << "Every report route must include query-returned call edges or its asserted recursion cycle.";
     report::verify_function_report(
         service, "InterproceduralClassRecoveryGlobalDfg",
-        "A large hand-authored Low P-code program exercises two discriminator families, nested XXX pointers, untagged layouts, an indexed field array, a fifth stack pointer argument, a three-function parameter relay, a three-function RAX return relay, and a terminating recursive call cycle.",
+        "A large hand-authored Low P-code program exercises constructor-linked nested XXX fields across two discriminator families, a recursive Vehicle pointer, untagged layouts, an indexed field array, a fifth stack pointer argument, parameter and return relays, and a terminating recursive call cycle.",
         std::move(report_functions),
         {"Local and contextual discriminator evidence remains machine-derived.",
          "Class recovery consumes no source declaration, semantic field name, or prototype.",
          "The fifth class pointer is written at caller RSP+0x20 and loaded at callee entry RSP+0x28.",
+         "Entity and Actor field_0x10 stores share the same direct XXX-constructor return identity.",
+         "Vehicle.self_reference stores Vehicle.this and the report links that pointer back to the Vehicle variant.",
          "Backward and forward slices show the fifth-argument route through the caller STORE, CALL, and callee LOAD.",
          "The return relay contains no artificial RAX self-copy in its middle function.",
          "Recursive output resolution retains the zero-counter base case within bounded query work."},
@@ -1917,6 +2366,12 @@ struct Node {
                                                         context_observations, call_input_observations,
                                                         path_observations);
     EXPECT_NE(recovery_report.find("struct XXX {\n    unsigned char reserved[0x20];"), std::string::npos);
+    EXPECT_NE(recovery_report.find("unsigned int field_0x20;\n    unsigned int field_0x24;"), std::string::npos);
+    EXPECT_NE(recovery_report.find("XXX *xxx_constructor(XXX *self);"), std::string::npos);
+    EXPECT_NE(recovery_report.find("Entity *entity_constructor(Entity *self, XXX *nested);"), std::string::npos);
+    EXPECT_NE(recovery_report.find("Player *player_constructor(Player *self, XXX *nested);"), std::string::npos);
+    EXPECT_NE(recovery_report.find("tag source operation is retained in evidence provenance"), std::string::npos);
+    EXPECT_NE(recovery_report.find("Vehicle *self_reference;"), std::string::npos);
     EXPECT_NE(recovery_report.find("struct Camera {\n    unsigned int zoom;"), std::string::npos);
     const std::string mermaid_fence(3U, static_cast<char>(96));
     // Count triple-fence markers rather than backtick characters because inline equations use single backticks too.
@@ -1928,6 +2383,9 @@ struct Node {
         << "The oracle, layout diagram, and every traversal route require paired triple-backtick fences.";
     EXPECT_NE(recovery_report.find("flowchart LR"), std::string::npos);
     EXPECT_NE(recovery_report.find("XXX.field_0x20"), std::string::npos);
+    EXPECT_NE(recovery_report.find("XXX.field_0x24"), std::string::npos);
+    EXPECT_NE(recovery_report.find("Pointer target for 0x28: recovered:family-entity:variant:1."),
+              std::string::npos);
     EXPECT_NE(recovery_report.find("Camera.samples[i]"), std::string::npos);
     EXPECT_NE(recovery_report.find("Interprocedural discriminator contexts"), std::string::npos);
     EXPECT_NE(recovery_report.find("0x40 + RDX_index (register:0x10:4) * 4"), std::string::npos);
@@ -1974,9 +2432,27 @@ struct Node {
     EXPECT_TRUE(std::ranges::any_of(span_capture.spans(), [](const auto& span) {
         return span.name == "global_dfg.class_recovery.candidate";
     }));
+    // Field-collection spans expose bounded evidence counts separately from discriminator-query work.
+    const auto field_collection_span = std::ranges::find_if(span_capture.spans(), [](const auto& span) {
+        return span.name == "global_dfg.class_recovery.field_candidate";
+    });
+    ASSERT_NE(field_collection_span, span_capture.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(field_collection_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.recovery.collected_evidence_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value);
+    }));
     EXPECT_TRUE(std::ranges::any_of(span_capture.spans(), [](const auto& span) {
         return span.name == "global_dfg.class_recovery.aggregate";
     }));
+    const auto constructor_merge_span = std::ranges::find_if(span_capture.spans(), [](const auto& span) {
+        return span.name == "global_dfg.class_recovery.aggregate" && span.outcome == "ok";
+    });
+    ASSERT_NE(constructor_merge_span, span_capture.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(constructor_merge_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.recovery.constructor_linked_nested_target_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) > 0;
+    })) << "Aggregation telemetry must show that the shared XXX target was linked from constructor identity.";
 }
 
 } // namespace recode::services::global_dfg::tests
