@@ -9,6 +9,6 @@ This directory contains the Windows DbgEng implementation of the generic debugge
 - [`CMakeLists.txt`](CMakeLists.txt) builds both service modules as `ReCode::WinDbgEng` and links the Windows-provided `dbgeng` library only for MSVC builds.
 - [`tests/CMakeLists.txt`](tests/CMakeLists.txt) builds `win_dbg_eng_tests`; [`tests/data/build.bat`](tests/data/build.bat) rebuilds its prebuilt debuggee fixture with MSVC symbols. The RPC runtime-patch fixture enables `/Zi`, `/DEBUG:FULL`, `/Od`, and `/Oy-` only on its test EXE and DLL targets so production targets keep their normal symbol settings.
 - The parent [`../CMakeLists.txt`](../CMakeLists.txt) registers this backend with the service graph; [`../../CMakeLists.txt`](../../CMakeLists.txt) aggregates it with the other services.
-- The backend uses [`../../../runtime/telemetry.cppm`](../../../runtime/telemetry.cppm) to retain explicit operation/trace snapshots across engine-thread commands and stop callbacks; it remains independent of the project/runtime lifecycle APIs.
+- The backend uses [`../../../observability/cpp/telemetry.cppm`](../../../observability/cpp/telemetry.cppm) to retain explicit operation/trace snapshots across engine-thread commands and stop callbacks; it remains independent of the project/runtime lifecycle APIs.
 
 `core/contracts/debugger.cppm` and `core/domain/debugger.cppm` are backend-independent. This service is the adapter that maps DbgEng's `IDebugClient`, `IDebugControl`, `IDebugRegisters`, `IDebugDataSpaces`, `IDebugSymbols`, `IDebugSystemObjects`, and callbacks to those values.

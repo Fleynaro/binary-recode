@@ -9,7 +9,7 @@ import pe_loader;
 import recode.core;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.project.config;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 namespace recode::runtime::project::analysis {
@@ -131,7 +131,7 @@ export namespace recode::runtime::project::analysis {
 
 namespace core = recode::core;
 namespace legacy = recode::analyzer;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Carries the legacy analyzer outcomes and optional canonical event drafts back to the session commit lane.
 /// The vectors own their contents; event publication remains the caller's responsibility.

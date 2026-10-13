@@ -1,7 +1,7 @@
 export module analyzer_variadic_function_signature_override;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Ported behavior is traced to
@@ -38,7 +38,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Skips one bounded decimal field.

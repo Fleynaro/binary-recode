@@ -1,10 +1,13 @@
 export module recode.service.bsim;
 
 import std;
+
 import recode.core.contracts.bsim;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.service.bsim.resource;
 import recode.service.bsim.vector_factory;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 // Ported orchestration from Ghidra/Features/BSim/src/main/java/ghidra/features/bsim/query/GenSignatures.java.
 
@@ -15,8 +18,8 @@ class BsimService final : public recode::core::contracts::IFunctionSimilaritySer
 public:
     /// Constructs the service and loads the architecture-selected Ghidra weight resource.
     explicit BsimService(recode::core::contracts::SimilarityOptions options = {}) : options_(std::move(options)) {
-        recode::runtime::telemetry::Span span{"bsim.initialize", recode::runtime::telemetry::current_operation_id(),
-                                              recode::runtime::telemetry::SpanKind::internal, "bsim"};
+        recode::observability::telemetry::Span span{"bsim.initialize", recode::observability::telemetry::current_operation_id(),
+                                              recode::observability::telemetry::SpanKind::internal, "bsim"};
         if (options_.resource_directory.empty()) {
 #ifdef BSIM_RESOURCE_DIRECTORY
             options_.resource_directory = BSIM_RESOURCE_DIRECTORY;
@@ -39,12 +42,12 @@ public:
             weights.set_significance_parameters(13.0, 0.2, 20.0, 0.2, 20.0, 1.0, 0.0);
             IDFLookup lookup;
             factory.set(weights, lookup, options_.settings);
-            recode::runtime::telemetry::log(
-                recode::runtime::telemetry::Severity::warning, "bsim",
+            recode::observability::telemetry::log(
+                recode::observability::telemetry::Severity::warning, "bsim",
                 "BSim resource unavailable; deterministic fallback weights are active",
                 std::array{
-                    recode::runtime::telemetry::Field{"recode.bsim.resource", resource.filename().string()},
-                    recode::runtime::telemetry::Field{"recode.result.reason", std::string{"resource_fallback"}}});
+                    recode::observability::telemetry::Field{"recode.bsim.resource", resource.filename().string()},
+                    recode::observability::telemetry::Field{"recode.result.reason", std::string{"resource_fallback"}}});
         }
         vector_factory_ = std::move(factory);
         span.attribute("recode.bsim.resource_loaded", loaded_resource_);
@@ -69,8 +72,8 @@ public:
     /// Validates and canonicalizes the sorted feature result produced by the Decompiler.
     [[nodiscard]] recode::core::Result<recode::core::contracts::FunctionSimilarityFeatures>
     generate_signature(const recode::core::contracts::FunctionSimilarityFeatures& features) const override {
-        recode::runtime::telemetry::Span span{"bsim.signature", recode::runtime::telemetry::current_operation_id(),
-                                              recode::runtime::telemetry::SpanKind::internal, "bsim"};
+        recode::observability::telemetry::Span span{"bsim.signature", recode::observability::telemetry::current_operation_id(),
+                                              recode::observability::telemetry::SpanKind::internal, "bsim"};
         if (features.function)
             span.attribute("recode.function.id", features.function->entity.value());
         span.attribute("recode.bsim.feature_count", static_cast<std::int64_t>(features.hashes.size()));
@@ -98,8 +101,8 @@ public:
     /// Generates a weighted sparse vector from one analyzed function result.
     [[nodiscard]] recode::core::Result<recode::core::contracts::SimilarityVector>
     generate_vector(const recode::core::contracts::FunctionSimilarityFeatures& features) const override {
-        recode::runtime::telemetry::Span span{"bsim.vectorize", recode::runtime::telemetry::current_operation_id(),
-                                              recode::runtime::telemetry::SpanKind::internal, "bsim"};
+        recode::observability::telemetry::Span span{"bsim.vectorize", recode::observability::telemetry::current_operation_id(),
+                                              recode::observability::telemetry::SpanKind::internal, "bsim"};
         auto signature = generate_signature(features);
         if (!signature) {
             span.fail("BSim signature creation failed");
@@ -114,8 +117,8 @@ public:
     /// Generates both the canonical feature result and weighted vector without recomputing the graph.
     [[nodiscard]] recode::core::Result<recode::core::contracts::FunctionSimilarityResult>
     analyze(const recode::core::contracts::FunctionSimilarityFeatures& features) const override {
-        recode::runtime::telemetry::Span span{"bsim.analyze", recode::runtime::telemetry::current_operation_id(),
-                                              recode::runtime::telemetry::SpanKind::internal, "bsim"};
+        recode::observability::telemetry::Span span{"bsim.analyze", recode::observability::telemetry::current_operation_id(),
+                                              recode::observability::telemetry::SpanKind::internal, "bsim"};
         auto signature = generate_signature(features);
         if (!signature) {
             span.fail("BSim signature creation failed");
@@ -133,8 +136,8 @@ public:
     [[nodiscard]] recode::core::Result<recode::core::contracts::SimilarityComparison>
     compare(const recode::core::contracts::SimilarityVector& first,
             const recode::core::contracts::SimilarityVector& second) const override {
-        recode::runtime::telemetry::Span span{"bsim.compare", recode::runtime::telemetry::current_operation_id(),
-                                              recode::runtime::telemetry::SpanKind::internal, "bsim"};
+        recode::observability::telemetry::Span span{"bsim.compare", recode::observability::telemetry::current_operation_id(),
+                                              recode::observability::telemetry::SpanKind::internal, "bsim"};
         auto result = vector_factory_.compare(first, second);
         span.attribute("recode.bsim.similarity_score", result.cosine);
         span.attribute("recode.bsim.intersection_count", static_cast<std::int64_t>(result.intersect_count));

@@ -6,7 +6,7 @@ export module analyzer_call_convention_id;
 
 import analyzer;
 import decompiler;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import sleigh_runtime;
 import std;
 
@@ -34,7 +34,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Supplies PE bytes to the decompiler's immutable memory boundary.

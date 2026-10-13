@@ -6,13 +6,13 @@ import recode.core;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.listing_row;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;

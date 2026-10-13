@@ -17,14 +17,14 @@ export module recode.service.debugger.win_ttd.recorder;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 export namespace recode::services::debugger::win_ttd::recorder {
 
 namespace core = recode::core;
 namespace api = recode::core::contracts;
 namespace model = recode::core::trace_recording;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 namespace detail {
 

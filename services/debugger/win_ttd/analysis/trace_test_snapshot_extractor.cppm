@@ -5,13 +5,13 @@ export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extra
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import :replay;
 
 export namespace recode::services::debugger::win_ttd::analysis {
 
 namespace snapshot_core = recode::core;
-namespace operation_telemetry = recode::runtime::telemetry;
+namespace operation_telemetry = recode::observability::telemetry;
 /// Implements one ordered TTD replay operation for one or many generated function-test targets.
 class WinTtdFunctionTestSnapshotService final : public snapshot_core::contracts::ITraceTestSnapshotService {
 public:

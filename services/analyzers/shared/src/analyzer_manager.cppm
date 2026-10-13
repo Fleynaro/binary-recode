@@ -8,7 +8,7 @@ import analyzer_cancellation_token;
 import analyzer_context;
 import analyzer_registry;
 import analyzer_types;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // MSVC does not emit inline definitions from independently compiled named
@@ -21,7 +21,7 @@ import std;
 
 export namespace recode::analyzer {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 class AutoAnalysisManager;
 

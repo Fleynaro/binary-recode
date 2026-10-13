@@ -4,7 +4,7 @@
 export module analyzer_windows_resource_reference;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Original sources:
@@ -24,7 +24,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Returns a case-insensitive copy of a symbol name.

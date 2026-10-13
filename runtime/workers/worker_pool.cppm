@@ -3,10 +3,13 @@
 export module recode.runtime.workers.pool;
 
 import std;
+
 import recode.core.contracts.operation;
 import recode.core.diagnostics;
 import recode.core.identifiers;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::runtime::workers {
 

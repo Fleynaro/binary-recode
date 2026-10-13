@@ -10,13 +10,13 @@ import std;
 import recode.core;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.pcode_decoder;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.workers.pool;
 import recode.service.decompiler;
 
 namespace recode::services::decompiler::tests {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Supplies unused provider contracts so service setup can reach a deliberately invalid architecture snapshot.
 class SetupFailurePcodeDecoder final : public core::contracts::IPCodeDecoder {

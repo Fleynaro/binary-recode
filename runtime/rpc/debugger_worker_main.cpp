@@ -1,9 +1,12 @@
 import std;
+
 import recode.runtime.rpc.backend_service;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 /// Runs the private stdio-only worker that owns exactly one isolated live debugger session.
 /// @param argc Number of command-line arguments supplied by the process launcher.
@@ -11,8 +14,8 @@ import recode.runtime.telemetry;
 /// @return Process exit status from the worker JSON-RPC server.
 int main(int argc, char** argv) {
     using namespace recode::runtime::rpc;
-    using recode::runtime::telemetry::initialize;
-    using recode::runtime::telemetry::shutdown;
+    using recode::observability::telemetry::initialize;
+    using recode::observability::telemetry::shutdown;
 
     std::filesystem::path environment_file;
     if (argc > 0 && argv != nullptr && argv[0] != nullptr && argv[0][0] != '\0') {

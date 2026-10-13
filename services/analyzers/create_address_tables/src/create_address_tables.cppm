@@ -5,13 +5,13 @@
 export module analyzer_create_address_tables;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the Create Address Tables analyzer declaration and implementation.
 export namespace recode::analyzer {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 class CreateAddressTablesAnalyzer final : public Analyzer {
 public:
     /// Returns the AddressTableAnalyzer-compatible contract.

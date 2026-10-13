@@ -4,14 +4,14 @@ export module recode.runtime.rpc.trace_recording;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 export namespace recode::runtime::rpc {
 
 namespace core = recode::core;
 namespace contracts = recode::core::contracts;
 namespace model = recode::core::trace_recording;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Coordinates provider-independent validation, naming, lifecycle, limits, and progress sampling.
 class TraceRecordingCoordinator final {

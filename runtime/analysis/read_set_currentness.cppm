@@ -9,7 +9,7 @@ export module recode.runtime.analysis.read_set_currentness;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 export namespace recode::runtime::analysis {
 
@@ -96,7 +96,7 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
 
 namespace recode::runtime::analysis {
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 namespace {
 

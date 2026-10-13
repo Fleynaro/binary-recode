@@ -5,7 +5,7 @@
 export module analyzer_demangler_microsoft;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Original sources:
@@ -1118,7 +1118,7 @@ std::optional<std::string> MicrosoftDemangler::demangle_type(std::string_view na
 }
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 namespace {
 

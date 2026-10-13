@@ -9,7 +9,7 @@ target_sources(analyzer_shared
             src/analyzer_registry.cppm
             src/analyzer_manager.cppm
 )
-target_link_libraries(analyzer_shared PUBLIC ReCode::RuntimeTelemetry)
+target_link_libraries(analyzer_shared PUBLIC ReCode::Observability)
 
 add_subdirectory(test_support)
 add_subdirectory(tests)

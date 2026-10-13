@@ -8,7 +8,7 @@ module;
 
 module decompiler;
 import std;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.decompiler;
 import recode.decompiler.paramid;
 import recode.decompiler.signature;
@@ -19,7 +19,7 @@ import sleigh_runtime;
 // source files mapped by services/decompiler/CMakeLists.txt.
 
 namespace recode::decompiler {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace detail {
 
 /// Identifies the versioned JSON envelope used to persist a portable High-Pcode graph snapshot.

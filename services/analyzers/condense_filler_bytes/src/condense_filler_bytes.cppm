@@ -5,7 +5,7 @@
 export module analyzer_condense_filler_bytes;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the Condense Filler Bytes analyzer declaration and implementation.
@@ -26,7 +26,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Reports whether a byte belongs to an existing code or data listing unit.

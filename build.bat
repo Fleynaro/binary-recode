@@ -76,6 +76,11 @@ if /I "%MODE%"=="runtime" (
     set "TEST_FILTER=^recode_runtime_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="observability" (
+    set "BUILD_TARGET=recode_observability_tests"
+    set "TEST_FILTER=^recode_observability_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="patch" (
     set "BUILD_TARGET=recode_patch_sdk recode_patch_sdk_tests recode_patch_sdk_runtime_tests"
     set "TEST_FILTER=^recode_patch_sdk(_runtime)?_tests$"
@@ -412,6 +417,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="hello" set "BUILD_TARGET=hello_service"
     if /I "%MODE%"=="core" set "BUILD_TARGET=recode_core"
     if /I "%MODE%"=="runtime" set "BUILD_TARGET=recode_runtime"
+    if /I "%MODE%"=="observability" set "BUILD_TARGET=recode_observability"
     if /I "%MODE%"=="patch" set "BUILD_TARGET=recode_patch_sdk"
     if /I "%MODE%"=="rpc" set "BUILD_TARGET=recode-backend"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_services"

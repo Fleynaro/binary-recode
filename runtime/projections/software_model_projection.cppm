@@ -5,6 +5,7 @@
 export module recode.runtime.projections.software_model;
 
 import std;
+
 import recode.core;
 import recode.core.contracts.projection;
 import recode.core.contracts.project_query;
@@ -13,7 +14,9 @@ import recode.core.events.symbol;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.projections.software_model.model_fingerprint;
 import recode.runtime.hypotheses.store;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 namespace project_model_telemetry_detail {
 

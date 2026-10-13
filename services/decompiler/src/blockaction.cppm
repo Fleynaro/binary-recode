@@ -4,9 +4,9 @@
 module recode.decompiler;
 import std;
 import recode.decompiler.block_switch;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 // Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/blockaction.cc.
 // The implementation is preserved from the original native decompiler source.
 /* ###

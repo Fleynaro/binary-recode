@@ -1,0 +1,52 @@
+# Shared C++ Observability
+
+This module owns the backend-wide OpenTelemetry facade used by runtime,
+services, RPC, storage, and debugger code. It centralizes provider lifecycle,
+W3C trace context propagation, logical operation identity, structured logging,
+bounded span attributes, and aggregate metrics. OpenTelemetry SDK and OTLP
+exporter headers stay private to the implementation module.
+
+## Modules and navigation
+
+- Parent package and local collector/viewer assets: [`../README.md`](../README.md),
+  [`../compose.yaml`](../compose.yaml), and [`../grafana/`](../grafana/).
+- Public provider/context/span/log facade: [`telemetry.cppm`](telemetry.cppm).
+- Re-exported `SpanKind`, `Severity`, and owning `Field` values:
+  [`types.cppm`](types.cppm).
+- Focused identity, context extraction, and span restoration coverage:
+  [`tests/`](tests/README.md).
+- Historical extraction review: [`review/2026-10-01_report.md`](review/2026-10-01_report.md).
+- Parent target graph: [`CMakeLists.txt`](CMakeLists.txt), registered from
+  [`../../CMakeLists.txt`](../../CMakeLists.txt) before runtime and services.
+- Related runtime queue/context integration:
+  [`../../runtime/workers/`](../../runtime/workers/README.md) and
+  [`../../runtime/tests/`](../../runtime/tests/README.md).
+- Backend telemetry policy and Collector workflow:
+  [`../../docs/OBSERVABILITY.md`](../../docs/OBSERVABILITY.md).
+- Package manifest and focused build entry point:
+  [`../../vcpkg.json`](../../vcpkg.json) and
+  [`../../build.bat`](../../build.bat).
+
+## Dependencies and ownership
+
+`recode_observability` exports the `ReCode::Observability` CMake target and the
+`recode.observability.telemetry` and `recode.observability.telemetry.types`
+C++ modules. It depends on `ReCode::Core`, `ReCode::Std`, and vcpkg's
+`opentelemetry-cpp[otlp-http]` package. Runtime and service targets link this
+shared target directly; it has no dependency on the runtime target.
+
+Provider state, exporters, configuration loading, and shutdown are owned by
+the process-wide facade. Callers own structured `Field` values. Context
+snapshots retain opaque propagation state so asynchronous workers can restore a
+parent trace without sharing SDK internals across module boundaries. Backend
+tracer/logger/meter instrumentation scope is `recode.backend`; the existing
+`recode.runtime.*` operation metric names remain stable for query compatibility.
+
+## Build and tests
+
+Run `build.bat observability` for the focused library build and
+`build.bat observability --test` for its tests. The focused CTest entry is
+`recode_observability_tests`; runtime worker restoration remains covered by
+`build.bat runtime --test`. The OpenTelemetry dependency is resolved through
+CMake and the vcpkg manifest. The module does not require formatting or static
+analysis as part of normal validation.

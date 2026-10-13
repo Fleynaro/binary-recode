@@ -12,9 +12,9 @@ import :dataflow;
 import :prototypes;
 import :analysis;
 import :runtime;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 export namespace ghidra {
 // Converted declaration source: ruleaction_interface.cppm

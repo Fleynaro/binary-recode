@@ -13,9 +13,9 @@ import :rendering;
 import :dataflow;
 import :prototypes;
 import :analysis;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 export namespace ghidra {
 // Restored declaration source: block.hh; textual includes and guard removed for the aggregate module.

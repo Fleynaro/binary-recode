@@ -2,7 +2,7 @@ export module analyzer_function_id;
 
 import analyzer;
 import function_id;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Original sources:
@@ -40,7 +40,7 @@ private:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Adds every configured `.fidb` file or directory entry to the query list.

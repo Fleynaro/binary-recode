@@ -2,7 +2,7 @@ export module analyzer_decompiler_switch_analysis;
 
 import analyzer;
 import decompiler;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Ported behavior is traced to
@@ -28,7 +28,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Supplies mapped PE bytes to the native frontend.

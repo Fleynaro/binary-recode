@@ -28,6 +28,7 @@ if /I "%MODE%"=="trace_recorder" set "SOURCE_DIR=%SCRIPT_DIR%services\trace_reco
 if /I "%MODE%"=="analyzer" set "SOURCE_DIR=%SCRIPT_DIR%services\analyzers"
 if /I "%MODE%"=="core" set "SOURCE_DIR=%SCRIPT_DIR%core"
 if /I "%MODE%"=="runtime" set "SOURCE_DIR=%SCRIPT_DIR%runtime"
+if /I "%MODE%"=="observability" set "SOURCE_DIR=%SCRIPT_DIR%observability\cpp"
 if /I "%MODE%"=="patch" set "SOURCE_DIR=%SCRIPT_DIR%sdk\patch"
 if /I "%MODE%"=="services" set "SOURCE_DIR=%SCRIPT_DIR%services"
 if /I "%MODE%"=="tests" set "SOURCE_DIR=%SCRIPT_DIR%tests"
@@ -97,7 +98,7 @@ endlocal
 exit /b 0
 
 :usage
- echo Usage: tidy.bat [all^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings^|rpc] [--check^|--fix]
+ echo Usage: tidy.bat [all^|observability^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings^|rpc] [--check^|--fix]
 echo.
 echo Default mode: all, check only. Use --fix to apply clang-tidy fixes.
 echo --check is optional; --fix may be supplied as the first argument or after a mode selector.

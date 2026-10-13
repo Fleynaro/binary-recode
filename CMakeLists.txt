@@ -93,6 +93,8 @@ if(WIN32)
     # Build the user SDK as an independent Windows target; backend targets do not link it.
     add_subdirectory(sdk/patch)
 endif()
+# Shared telemetry and structured logging serve runtime, services, and debugger consumers.
+add_subdirectory(observability/cpp)
 add_subdirectory(runtime)
 add_subdirectory(services)
 add_subdirectory(runtime/project)

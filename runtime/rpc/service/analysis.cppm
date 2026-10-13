@@ -5,13 +5,13 @@ export module recode.runtime.rpc.service.analysis;
 import analyzer;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
 
 namespace legacy = recode::analyzer;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;

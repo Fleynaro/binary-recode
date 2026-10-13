@@ -5,12 +5,12 @@ export module recode.service.analyzers.entry_materialization;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 export namespace recode::services::analyzers {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Verifies that loader/disassembler materialization produced a coherent entry function.
 class EntryMaterializationAnalyzer final : public core::contracts::IAnalyzer {

@@ -6,9 +6,12 @@ import recode.runtime.rpc.json;
 export import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.protocol.methods;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.core.identifiers;
 import std;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
+
 
 export namespace recode::runtime::rpc {
 

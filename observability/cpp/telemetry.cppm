@@ -43,14 +43,14 @@ module;
 #define RECODE_BUILD_CONFIGURATION "unknown"
 #endif
 
-export module recode.runtime.telemetry;
+export module recode.observability.telemetry;
 
 import recode.core.identifiers;
 import recode.core.diagnostics;
-export import recode.runtime.telemetry.types;
+export import recode.observability.telemetry.types;
 import std;
 
-export namespace recode::runtime::telemetry {
+export namespace recode::observability::telemetry {
 
 /// Tracks required ERROR emission within one synchronous boundary to prevent duplicate propagation logs.
 class RequiredErrorCaptureScope final {
@@ -232,12 +232,12 @@ private:
 
     /// Retains a copied OpenTelemetry Context behind an ABI-independent boundary.
     /// @param context Opaque OpenTelemetry context handle to retain with the snapshot.
-    /// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+    /// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
     ContextSnapshot(std::shared_ptr<void> context, core::OperationId operation_id);
 
     /// Context captured or propagated by this operation.
     std::shared_ptr<void> context_;
-    /// Logical operation identity propagated across runtime boundaries.
+    /// Logical operation identity propagated across asynchronous execution boundaries.
     core::OperationId operation_id_;
     /// Test-only required-diagnostic buffer captured with the current operation, when enabled.
     std::shared_ptr<void> diagnostic_capture_context_;
@@ -309,7 +309,7 @@ class Span final {
 public:
     /// Starts a span under the current context or the supplied captured parent.
     /// @param name Name to resolve, look up, or assign.
-    /// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+    /// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
     /// @param kind Telemetry span kind assigned when the span is created.
     /// @param component Telemetry component name used for filtering and attribution.
     /// @param parent Captured parent telemetry context for the new span.
@@ -412,13 +412,13 @@ void shutdown() noexcept;
 [[nodiscard]] core::OperationId make_operation_id();
 
 /// Captures the current OpenTelemetry context and logical operation identity by value.
-/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+/// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
 [[nodiscard]] ContextSnapshot capture_context(core::OperationId operation_id = {});
 
 /// Extracts a validated W3C trace context and operation ID from RPC metadata.
 /// @param traceparent W3C traceparent header value received with the request.
 /// @param tracestate W3C tracestate header value received with the request.
-/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+/// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
 [[nodiscard]] ContextSnapshot extract_context(std::string_view traceparent, std::string_view tracestate,
                                               core::OperationId operation_id);
 
@@ -477,9 +477,9 @@ void log_diagnostic(Severity severity, std::string_view component, std::string_v
 /// @param component Telemetry component name used for filtering and attribution.
 [[nodiscard]] bool enabled(Severity severity, std::string_view component) noexcept;
 
-} // namespace recode::runtime::telemetry
+} // namespace recode::observability::telemetry
 
-namespace recode::runtime::telemetry {
+namespace recode::observability::telemetry {
 namespace {
 
 namespace otel = opentelemetry;
@@ -670,7 +670,7 @@ read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
     return "INFO";
 }
 
-/// Owns providers, log filtering and the named runtime instrumentation scopes.
+/// Owns providers, log filtering, and the shared backend instrumentation scope.
 struct State {
     /// Guards one-time initialization of telemetry providers and log filtering.
     std::once_flag initialize_once;
@@ -680,21 +680,21 @@ struct State {
     std::shared_ptr<otel::sdk::trace::TracerProvider> tracer_provider;
     /// OpenTelemetry SDK provider that creates structured loggers.
     std::shared_ptr<otel::sdk::logs::LoggerProvider> logger_provider;
-    /// OpenTelemetry SDK provider that exports low-cardinality runtime measurements.
+    /// OpenTelemetry SDK provider that exports low-cardinality backend measurements.
     std::shared_ptr<otel::sdk::metrics::MeterProvider> meter_provider;
     /// Retained handler that bounds SDK-level exporter failure reporting to stderr.
     std::shared_ptr<SdkInternalLogHandler> sdk_internal_log_handler;
-    /// Tracer used to create spans for runtime operations.
+    /// Tracer used to create spans for backend operations.
     otel::nostd::shared_ptr<otel::trace::Tracer> tracer;
-    /// Logger used to emit structured runtime records.
+    /// Logger used to emit structured backend records.
     otel::nostd::shared_ptr<otel::logs::Logger> logger;
     /// Meter used to construct stable operation counters and duration histograms.
     otel::nostd::shared_ptr<otel::metrics::Meter> meter;
-    /// Counts completed runtime spans by normalized bounded result category.
+    /// Counts completed backend spans by normalized bounded result category.
     otel::nostd::unique_ptr<otel::metrics::Counter<std::uint64_t>> operations_completed;
     /// Counts completed top-level native function runs by bounded result category.
     otel::nostd::unique_ptr<otel::metrics::Counter<std::uint64_t>> decompiler_functions_completed;
-    /// Measures instrumented runtime span duration in milliseconds.
+    /// Measures instrumented backend span duration in milliseconds.
     otel::nostd::unique_ptr<otel::metrics::Histogram<double>> operation_duration;
     /// Measures top-level native function duration in milliseconds.
     otel::nostd::unique_ptr<otel::metrics::Histogram<double>> decompiler_function_duration;
@@ -733,7 +733,7 @@ struct DiagnosticCaptureBuffer final {
 
     /// Retains one required structured log for deterministic cross-thread test assertions.
     /// @param severity Severity assigned by the mandatory logging call.
-    /// @param component Owning runtime component.
+    /// @param component Owning backend component.
     /// @param message Human-readable log body before the standard capture limit.
     /// @param fields Typed attributes emitted with the log.
     void capture_log(Severity severity, std::string_view component, std::string_view message,
@@ -1359,11 +1359,11 @@ struct ComponentLevelParseSummary final {
     std::size_t malformed_count{};
     /// Number of assignments whose level used the INFO fallback.
     std::size_t invalid_severity_count{};
-    /// Number of accepted assignments for components outside the documented runtime catalogue.
+    /// Number of accepted assignments for components outside the documented component catalogue.
     std::size_t unknown_component_count{};
 };
 
-/// Checks whether a component is part of the runtime's published default severity catalogue.
+/// Checks whether a component is part of the shared published severity catalogue.
 /// @param component Component identifier supplied in a per-component log override.
 /// @return True when the component is documented as a built-in override target.
 [[nodiscard]] bool known_component(std::string_view component) noexcept {
@@ -1585,7 +1585,7 @@ ContextScope::ContextScope(const ContextSnapshot& snapshot) {
     state_ = std::move(scope);
 }
 
-/// Releases resources owned by the runtime operation.
+/// Releases resources owned by the traced operation.
 ContextScope::~ContextScope() {
     state_.reset();
 }
@@ -1649,7 +1649,7 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
     }
 }
 
-/// Releases resources owned by the runtime operation.
+/// Releases resources owned by the traced operation.
 Span::~Span() {
     state_.reset();
 }
@@ -2034,7 +2034,7 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
             otel::trace::Provider::SetTracerProvider(trace_provider);
             // The instrumentation-scope version is intentionally empty because this facade has no independent
             // package version; publishing the product release here would assign the wrong ownership semantics.
-            current.tracer = otel::trace::Provider::GetTracerProvider()->GetTracer("recode.runtime", "");
+            current.tracer = otel::trace::Provider::GetTracerProvider()->GetTracer("recode.backend", "");
 
             auto log_exporter = otel::exporter::otlp::OtlpHttpLogRecordExporterFactory::Create();
             auto log_processor = std::make_unique<otel::sdk::logs::BatchLogRecordProcessor>(std::move(log_exporter));
@@ -2043,7 +2043,7 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
             const otel::nostd::shared_ptr<otel::logs::LoggerProvider> log_provider{
                 std::static_pointer_cast<otel::logs::LoggerProvider>(current.logger_provider)};
             otel::logs::Provider::SetLoggerProvider(log_provider);
-            current.logger = otel::logs::Provider::GetLoggerProvider()->GetLogger("recode.runtime", "ReCode", "");
+            current.logger = otel::logs::Provider::GetLoggerProvider()->GetLogger("recode.backend", "ReCode", "");
 
             // Report configuration mistakes only after the logger exists; invalid entries keep their documented
             // INFO fallback or accepted extension component so telemetry remains available during diagnosis.
@@ -2080,12 +2080,12 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
             const otel::nostd::shared_ptr<otel::metrics::MeterProvider> meter_provider{
                 std::static_pointer_cast<otel::metrics::MeterProvider>(current.meter_provider)};
             otel::metrics::Provider::SetMeterProvider(meter_provider);
-            current.meter = otel::metrics::Provider::GetMeterProvider()->GetMeter("recode.runtime", "");
+            current.meter = otel::metrics::Provider::GetMeterProvider()->GetMeter("recode.backend", "");
             current.operations_completed = current.meter->CreateUInt64Counter(
-                "recode.runtime.operations.completed", "Completed runtime spans by bounded component and outcome.",
+                "recode.runtime.operations.completed", "Completed backend spans by bounded component and outcome.",
                 "{operation}");
             current.operation_duration = current.meter->CreateDoubleHistogram(
-                "recode.runtime.operation.duration", "Duration of instrumented runtime spans.", "ms");
+                "recode.runtime.operation.duration", "Duration of instrumented backend spans.", "ms");
             current.decompiler_stage_duration = current.meter->CreateDoubleHistogram(
                 "recode.decompiler.stage.duration",
                 "Duration of decompiler stages by bounded stage, result, processor family, and input size.", "ms");
@@ -2188,7 +2188,7 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
     }
 }
 
-/// Flushes telemetry providers and releases their runtime resources.
+/// Flushes telemetry providers and releases their process-owned resources.
 void shutdown() noexcept {
     auto& current = state();
     try {
@@ -2231,7 +2231,7 @@ double decompiler_restart_amplification_threshold() noexcept {
     return state().restart_amplification_threshold;
 }
 
-/// Generates a unique logical identity for one runtime operation.
+/// Generates a unique logical identity for one traced backend operation.
 core::OperationId make_operation_id() {
     static std::atomic_uint64_t sequence{};
     std::array<std::uint32_t, 4> words{};
@@ -2253,7 +2253,7 @@ core::OperationId make_operation_id() {
 }
 
 /// Captures the active trace context and logical operation identity.
-/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+/// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
 ContextSnapshot capture_context(core::OperationId operation_id) {
     if (operation_id.empty())
         operation_id = active_operation_id();
@@ -2264,7 +2264,7 @@ ContextSnapshot capture_context(core::OperationId operation_id) {
 /// Extracts W3C trace context and logical operation identity from request metadata.
 /// @param traceparent W3C traceparent header value received with the request.
 /// @param tracestate W3C tracestate header value received with the request.
-/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+/// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
 ContextSnapshot extract_context(std::string_view traceparent, std::string_view tracestate,
                                 core::OperationId operation_id) {
     return extract_context_diagnostic(traceparent, tracestate, std::move(operation_id)).context;
@@ -2526,4 +2526,4 @@ bool enabled(Severity severity, std::string_view component) noexcept {
     }
 }
 
-} // namespace recode::runtime::telemetry
+} // namespace recode::observability::telemetry

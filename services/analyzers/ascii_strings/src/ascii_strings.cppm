@@ -1,7 +1,7 @@
 export module analyzer_ascii_strings;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Original Ghidra sources:
@@ -12,7 +12,7 @@ import std;
 /// Finds null-terminated ASCII strings in initialized, accessible PE memory.
 export namespace recode::analyzer {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 class AsciiStringsAnalyzer final : public Analyzer {
 public:
     /// Returns the original analyzer name, late data-type priority, and event contract.

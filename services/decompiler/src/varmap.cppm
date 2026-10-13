@@ -3,9 +3,9 @@
 // function-level variable-mapping boundary.
 module recode.decompiler;
 import std;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 // Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/varmap.cc.
 // The implementation is preserved from the original native decompiler source.

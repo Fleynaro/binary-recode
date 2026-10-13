@@ -30,8 +30,11 @@ import analyzer_variadic_function_signature_override;
 import analyzer_windows_pe_x86_propagate_external_parameters;
 import analyzer_windows_resource_reference;
 import analyzer_x86_constant_reference;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
+
 
 namespace recode::analyzer {
 
@@ -39,8 +42,8 @@ namespace recode::analyzer {
 /// Individual analyzer libraries intentionally do not depend on this aggregate
 /// registration unit, allowing their focused builds and tests to remain isolated.
 void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
-    recode::runtime::telemetry::Span span{"analysis.legacy_registry", recode::runtime::telemetry::current_operation_id(),
-                                          recode::runtime::telemetry::SpanKind::internal, "analyzer"};
+    recode::observability::telemetry::Span span{"analysis.legacy_registry", recode::observability::telemetry::current_operation_id(),
+                                          recode::observability::telemetry::SpanKind::internal, "analyzer"};
     constexpr std::int64_t expected_builtin_count = 34;
     const std::size_t count_before = manager.registry().analyzers().size();
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
@@ -99,12 +102,12 @@ void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
                    static_cast<std::int64_t>(function_start_phase_count));
     if (registered_count != static_cast<std::size_t>(expected_builtin_count)) {
         span.fail("Built-in analyzer registration count differs from the expected profile");
-        recode::runtime::telemetry::log(
-            recode::runtime::telemetry::Severity::warning, "analyzer",
+        recode::observability::telemetry::log(
+            recode::observability::telemetry::Severity::warning, "analyzer",
             "Built-in analyzer registration does not match the expected profile",
-            std::array{recode::runtime::telemetry::Field{"recode.analysis.registered_analyzer_count",
+            std::array{recode::observability::telemetry::Field{"recode.analysis.registered_analyzer_count",
                                                           static_cast<std::int64_t>(registered_count)},
-                       recode::runtime::telemetry::Field{"recode.analysis.expected_analyzer_count",
+                       recode::observability::telemetry::Field{"recode.analysis.expected_analyzer_count",
                                                           expected_builtin_count}});
     } else {
         span.result("registered");

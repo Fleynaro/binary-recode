@@ -5,13 +5,13 @@ export module recode.service.pe_loader;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import pe_loader;
 
 export namespace recode::services::pe_loader {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Owns a parsed PE image, its generic region view, and their shared stable content identity.
 /// The shared image remains immutable for the provider lifetime, and every fingerprint describes those exact source

@@ -7,7 +7,7 @@ import recode.runtime.rpc.debugger.dto;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.protocol.parameters;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::debugger {
@@ -16,7 +16,7 @@ namespace core = recode::core;
 namespace model = recode::core::debugger;
 namespace replay = recode::core::replay;
 namespace protocol = recode::runtime::rpc::protocol;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Supplies one replay session and the narrow state operations shared with its registry.
 /// Callbacks retain the registry's structured error mapping and synchronize record-owned breakpoint state.

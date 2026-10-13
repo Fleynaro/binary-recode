@@ -5,7 +5,7 @@
 export module pe_loader;
 
 import std;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 // Ported/adapted from Ghidra:
 // ../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java
@@ -17,7 +17,7 @@ import recode.runtime.telemetry;
 
 export namespace pe {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// One byte from the original PE file or its mapped image; bytes are retained verbatim unless a parsed value is
 /// derived.

@@ -4,6 +4,7 @@
 export module recode.runtime.project.session;
 
 import std;
+
 import recode.core;
 import analyzer;
 import recode.runtime.event_bus;
@@ -15,7 +16,7 @@ import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
 import recode.runtime.workers.pool;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.service.decompiler;
 import recode.service.pe_loader;
 import recode.service.sleigh;
@@ -25,6 +26,8 @@ import recode.runtime.project.state;
 import recode.runtime.project.loading.primary_binary_loader;
 import recode.runtime.project.analysis.coordinator;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::runtime::project {
 

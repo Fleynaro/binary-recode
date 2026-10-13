@@ -1,7 +1,7 @@
 export module analyzer_subroutine_references;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the direct-call function discovery analyzer declaration and implementation.
@@ -17,7 +17,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Returns the Subroutine References priority and code/reference event contract.
 AnalyzerDescriptor SubroutineReferencesAnalyzer::descriptor() const {

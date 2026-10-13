@@ -9,7 +9,7 @@ export module recode.service.debugger.win_ttd.analysis;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 // Microsoft reference: TEST/debugger/TTD/ReplayApi/TraceAnalysis/TraceAnalysis.cpp.
 // The implementation follows its TLS -> continuity queue -> progress merge model.
@@ -19,7 +19,7 @@ export namespace recode::services::debugger::win_ttd::analysis {
 namespace core = recode::core;
 namespace api = recode::core::contracts;
 namespace model = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 namespace detail {
 

@@ -4,9 +4,12 @@
 export module recode.runtime.hypotheses.resolver;
 
 import std;
+
 import recode.core;
 import recode.runtime.hypotheses.store;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::runtime::hypotheses {
 

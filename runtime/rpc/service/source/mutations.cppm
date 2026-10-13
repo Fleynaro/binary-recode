@@ -4,7 +4,7 @@ export module recode.runtime.rpc.service.source.mutations;
 
 import recode.core;
 import recode.runtime.api.project;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.protocol.parameters;
@@ -17,7 +17,7 @@ export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
 namespace api = recode::runtime::api;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;

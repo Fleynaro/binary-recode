@@ -13,7 +13,7 @@ import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.config;
 import recode.runtime.project.state;
 import recode.runtime.projections.software_model;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.service.pe_loader;
 import recode.service.sleigh;
 import std;
@@ -52,19 +52,19 @@ public:
                 project_, run_, std::move(terminal_status), correlation_);
             const auto result = commit_(std::span{&terminal, 1}, state_.revision);
             if (!result)
-                recode::runtime::telemetry::log(
-                    recode::runtime::telemetry::Severity::error, "analysis",
+                recode::observability::telemetry::log(
+                    recode::observability::telemetry::Severity::error, "analysis",
                     "Could not persist the terminal status for an incomplete analysis run",
-                    std::array{recode::runtime::telemetry::Field{"recode.program.id", project_.value()},
-                               recode::runtime::telemetry::Field{"recode.analysis.run_id", run_.value()},
-                               recode::runtime::telemetry::Field{"recode.error.code",
+                    std::array{recode::observability::telemetry::Field{"recode.program.id", project_.value()},
+                               recode::observability::telemetry::Field{"recode.analysis.run_id", run_.value()},
+                               recode::observability::telemetry::Field{"recode.error.code",
                                                                  static_cast<std::int64_t>(result.error().code)}});
         } catch (...) {
-            recode::runtime::telemetry::log(
-                recode::runtime::telemetry::Severity::error, "analysis",
+            recode::observability::telemetry::log(
+                recode::observability::telemetry::Severity::error, "analysis",
                 "Could not construct or commit the terminal status for an incomplete analysis run",
-                std::array{recode::runtime::telemetry::Field{"recode.program.id", project_.value()},
-                           recode::runtime::telemetry::Field{"recode.analysis.run_id", run_.value()}});
+                std::array{recode::observability::telemetry::Field{"recode.program.id", project_.value()},
+                           recode::observability::telemetry::Field{"recode.analysis.run_id", run_.value()}});
         }
     }
 
@@ -104,7 +104,7 @@ namespace core = recode::core;
 namespace legacy = recode::analyzer;
 namespace event_store = recode::runtime::event_store;
 namespace projections = recode::runtime::projections;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace pe_service = recode::services::pe_loader;
 namespace sleigh_service = recode::services::sleigh;
 

@@ -58,7 +58,8 @@ The core remains independent of files, databases, thread pools, Ghidra native en
 | `core/contracts` | Read-only providers and service, project-query, operation, command, event-store, projection, and event-bus contracts | [`core/contracts/README.md`](core/contracts/README.md) |
 | `core/events` | Typed, serializable changes to project state | [`core/events/README.md`](core/events/README.md) |
 | `services` | PE loading, Sleigh decoding, decompilation, Function ID, BSim, analyzers, and debugger implementations | [`services/README.md`](services/README.md) |
-| `runtime` | Worker pool, project lifecycle, analysis orchestration, event history, projections, SQLite storage, resources, and telemetry | [`runtime/README.md`](runtime/README.md) |
+| `runtime` | Worker pool, project lifecycle, analysis orchestration, event history, projections, SQLite storage, and resources | [`runtime/README.md`](runtime/README.md) |
+| `observability/cpp` | Shared backend OpenTelemetry providers, context propagation, spans, structured logs, and metrics | [`observability/cpp/README.md`](observability/cpp/README.md) |
 | `bindings/cpp` | Stable native C++ handles and copied query/result values for client code | [`bindings/cpp/README.md`](bindings/cpp/README.md) |
 | `runtime/rpc` | JSON-RPC 2.0 process boundary for the extension and local automation clients | [`runtime/rpc/README.md`](runtime/rpc/README.md), [`runtime/rpc/API.md`](runtime/rpc/API.md) |
 
@@ -158,7 +159,7 @@ Per-project files are created under the configured project directory. Current co
 
 [`runtime/workers`](runtime/workers/README.md) supplies one bounded runtime-owned pool. It orders queued work by priority and enqueue sequence, reports queue saturation, supports cooperative cancellation, and carries operation/trace context into worker execution. Cheap queries and single-instruction decoding can remain synchronous; decompilation, batches, and broad analysis use queued work.
 
-[`runtime/telemetry`](runtime/telemetry/README.md) provides structured OpenTelemetry spans and logs. Meaningful boundaries include RPC dispatch, project load/analysis, service work, worker queue/execution, persistence, and debugger operations. The code records bounded metadata and avoids logging raw executable contents or full request/response payloads. [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) describes the local collector and Grafana/Loki/Tempo workflow.
+[`observability/cpp`](observability/cpp/README.md) provides shared structured OpenTelemetry spans and logs to runtime, services, RPC, storage, and debugger code. Meaningful boundaries include RPC dispatch, project load/analysis, service work, worker queue/execution, persistence, and debugger operations. The code records bounded metadata and avoids logging raw executable contents or full request/response payloads. [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) describes the local collector and Grafana/Loki/Tempo workflow.
 
 ## Service Catalogue
 
@@ -261,10 +262,14 @@ The VS Code project is a separate sibling checkout. This backend exposes its int
 | [`runtime/storage`](runtime/storage/README.md) | SQLite connections, statements, projection rows, event identities, and checkpoints. |
 | [`runtime/resources`](runtime/resources/README.md) | Resource manager, leases, and caches for SLA, compiler specs, and FID data. |
 | [`runtime/api`](runtime/api/README.md) | Native `ProjectFacade` over the runtime project session. |
-| [`runtime/telemetry`](runtime/telemetry/README.md) | Structured OpenTelemetry API, provider, context, spans, and logs. |
 | [`runtime/rpc`](runtime/rpc/README.md) | Real backend process adapter: JSON/JSON-RPC, HTTP, endpoint services, generated-source support, debugger sessions/workers, API reference, and RPC tests. |
 | [`runtime/tests`](runtime/tests/README.md) | Worker, operation context, event recovery, projection checkpoint, and trigger tests. |
 
+### `observability/`
+
+| Folder | Contents |
+|---|---|
+| [`observability/cpp`](observability/cpp/README.md) | Shared backend OpenTelemetry providers, context propagation, spans, structured logs, metrics, and focused contract tests. |
 ### `services/`
 
 | Folder | Contents |

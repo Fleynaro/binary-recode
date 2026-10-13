@@ -9,13 +9,13 @@ export module recode.runtime.storage.sqlite_connection;
 
 import std;
 import recode.core.diagnostics;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.storage.sqlite.statement;
 
 namespace recode::runtime::storage::sqlite_query_telemetry {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Reports whether a byte can continue a SQL identifier or named parameter.
 /// @param value Byte from the SQL text being scanned.
@@ -312,6 +312,8 @@ void fail_query_span(telemetry::Span& span, const core::Error& error, std::strin
 export namespace recode::runtime::storage {
 
 namespace core = recode::core;
+/// Keeps the storage implementation bound directly to the shared telemetry facade.
+namespace telemetry = recode::observability::telemetry;
 
 /// Owns one SQLite connection and translates SQLite failures into core errors.
 class SqliteConnection final {

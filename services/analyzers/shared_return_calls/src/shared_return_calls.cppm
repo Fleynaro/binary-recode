@@ -1,7 +1,7 @@
 export module analyzer_shared_return_calls;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the Shared Return Calls analyzer declaration and implementation.
@@ -17,7 +17,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Reports whether a reference is one of the jump categories considered by Ghidra.

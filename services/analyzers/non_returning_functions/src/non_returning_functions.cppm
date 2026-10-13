@@ -5,7 +5,7 @@
 export module analyzer_non_returning_functions;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns both no-return analysis phases provided by this feature module.
@@ -58,7 +58,7 @@ private:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Returns whether a reference carries a direct or computed call flow.

@@ -1,7 +1,7 @@
 export module analyzer_call_fixup_installer;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Original source:
@@ -38,7 +38,7 @@ private:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Produces a stable identity for compiler-spec rules without exporting rule or function names.
