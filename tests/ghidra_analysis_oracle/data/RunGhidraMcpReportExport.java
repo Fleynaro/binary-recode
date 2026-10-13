@@ -392,7 +392,8 @@ public class RunGhidraMcpReportExport extends GhidraScript {
         long offset = varnode.getAddress().getOffset();
         int size = varnode.getSize();
         if (varnode.isConstant()) {
-            return "0x" + Long.toHexString(offset).toUpperCase(Locale.ROOT) + ":" + size;
+            // The Python oracle formats signed Java offsets with a leading minus, so preserve that text contract.
+            return "0x" + Long.toString(offset, 16).toUpperCase(Locale.ROOT) + ":" + size;
         }
         if (varnode.isRegister()) {
             try {
