@@ -761,12 +761,19 @@ public:
             return listing_rpc_service().settings_set(params);
         if (method == "source/tree") {
             bool background_generation{};
+            bool generate_all{};
             if (const auto* parameter = params.find("backgroundGeneration"); parameter != nullptr) {
                 if (!parameter->is_boolean())
                     throw RpcError{-32602, "backgroundGeneration must be a boolean"};
                 background_generation = parameter->boolean();
             }
-            return source_tree(background_generation);
+            if (const auto* parameter = params.find("generateAll"); parameter != nullptr) {
+                // This opt-in is intentionally separate from ordinary tree refreshes so a large project stays lazy.
+                if (!parameter->is_boolean())
+                    throw RpcError{-32602, "generateAll must be a boolean"};
+                generate_all = parameter->boolean();
+            }
+            return source_tree(background_generation, generate_all);
         }
         if (method == "source/tree/status")
             return source_tree_status();
@@ -4485,8 +4492,9 @@ private:
 
     /// Adapts canonical query values and backend renderers to the generated source-tree publisher.
     /// @param background_generation Starts/reuses nonblocking materialization instead of awaiting missing functions.
+    /// @param generate_all Explicitly bypasses the automatic project-size limit for full function generation.
     /// @return Canonical generated file inventory and current function-generation progress.
-    [[nodiscard]] JsonValue source_tree(bool background_generation = false) {
+    [[nodiscard]] JsonValue source_tree(bool background_generation = false, bool generate_all = false) {
         telemetry::Span span{"source.tree", telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
         if (!project_state_.facade) {
             span.result("no_project");
@@ -4514,6 +4522,12 @@ private:
         const auto current_source_version = source_version();
         const auto project_id = project_state_.descriptor.id;
         const auto generated_root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
+        // Ordinary reads never launch a whole-project pass above the limit; the command opts in through generateAll.
+        const bool full_function_generation_allowed =
+            source::should_generate_all_functions(query_state_.functions.size(), generate_all);
+        const bool background_generation_allowed = background_generation && full_function_generation_allowed;
+        span.attribute("recode.source.tree.generate_all_requested", generate_all);
+        span.attribute("recode.source.tree.full_generation_allowed", full_function_generation_allowed);
         const bool manifest_current =
             function_generation_allowed && source::GeneratedSourceRepository::has_current_function_manifest(
                                               generated_root, current_source_version, query_state_.functions);
@@ -4589,7 +4603,7 @@ private:
             pending_keys.push_back(function.key);
         }
 
-        if (function_generation_allowed && background_generation && !source_state_.generation_pending &&
+        if (function_generation_allowed && background_generation_allowed && !source_state_.generation_pending &&
             !source_state_.generation_complete && pending_keys.empty()) {
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
@@ -4597,8 +4611,9 @@ private:
             source_state_.generation_total_functions = query_state_.functions.size();
         }
         const bool generation_revision_matches =
-            source_state_.generation_complete && source_state_.generation_source_version == current_source_version;
-        if (function_generation_allowed && background_generation && !manifest_current &&
+            source_state_.generation_complete && source_state_.generation_source_version == current_source_version &&
+            (!generate_all || source_state_.generation_errors.empty());
+        if (function_generation_allowed && background_generation_allowed && !manifest_current &&
             !source_state_.generation_worker_running && !generation_revision_matches && !pending_keys.empty()) {
             if (source_generation_worker_.joinable() &&
                 source_generation_worker_.get_id() != std::this_thread::get_id())
@@ -4628,11 +4643,12 @@ private:
             }
         }
 
-        const bool defer_function_materialization = !function_generation_allowed || source_state_.generation_pending ||
-                                                    (background_generation && !source_state_.generation_complete) ||
-                                                    !source_state_.generation_errors.empty();
-        const bool synchronous_generation = function_generation_allowed && !defer_function_materialization &&
-                                            !manifest_current;
+        const bool defer_function_materialization =
+            !function_generation_allowed || !full_function_generation_allowed || source_state_.generation_pending ||
+            (background_generation_allowed && !source_state_.generation_complete) ||
+            !source_state_.generation_errors.empty();
+        const bool synchronous_generation = function_generation_allowed && full_function_generation_allowed &&
+                                            !defer_function_materialization && !manifest_current;
         const auto generation_state =
             !function_generation_allowed ? std::string{"idle"}
             : source_state_.generation_pending
@@ -4657,6 +4673,7 @@ private:
                        static_cast<std::int64_t>(query_state_.functions.size() - pending_keys.size()));
         span.attribute("recode.source.tree.generation_mode",
                        !function_generation_allowed      ? "deferred_until_analysis"
+                       : !full_function_generation_allowed ? "deferred_over_function_limit"
                        : source_state_.generation_pending ? "background"
                        : synchronous_generation         ? "synchronous"
                                                         : "cached");
@@ -4670,7 +4687,7 @@ private:
             .cached_function_artifact_count = cached_function_artifact_count,
             .materialized_function_file_count = materialized_function_file_count,
             .generation_candidate_count = pending_keys.size(),
-            .allow_single_missing_artifact_repair = function_generation_allowed && background_generation &&
+            .allow_single_missing_artifact_repair = function_generation_allowed && background_generation_allowed &&
                                                     source_state_.generation_complete &&
                                                     source_state_.generation_errors.empty(),
             .function_generation = generation,

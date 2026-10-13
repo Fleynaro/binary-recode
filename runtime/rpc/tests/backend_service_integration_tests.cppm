@@ -2901,6 +2901,8 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      "must be boolean");
     expect_rpc_error([&] { return service().handle("listing/settings/set", JsonValue{nullptr}); }, -32602,
                      "must be an object");
+    expect_rpc_error([&] { return service().handle("source/tree", object({{"generateAll", "true"}})); }, -32602,
+                     "generateAll must be a boolean");
 }
 
 /// Verifies source-tree returns promptly, concurrent RPCs remain available, function files materialize in the
@@ -2961,7 +2963,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_TRUE(status.at("errors").array().empty()) << status.stringify();
 
     const auto reused_tree_started = std::chrono::steady_clock::now();
-    const auto tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto tree = service().handle(
+        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
     EXPECT_LT(std::chrono::steady_clock::now() - reused_tree_started, std::chrono::seconds{2})
         << "A matching generated-source manifest must avoid repeating native decompilation";
     EXPECT_FALSE(tree.at("generationPending").boolean());

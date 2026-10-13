@@ -61,11 +61,20 @@ checks array edits through `source/setSymbolType`, while the snapshot pointer
 fixture verifies that an int8-selected local still gets a pointer cast at its
 LOAD use.
 
-For listing navigation, `BackendService` handles `source/refreshEntity` for a
-function directly: it resolves one analyzed function, obtains its interactive
-decompilation artifact, and publishes that function's `.cpp` and `.h` without
-waiting for the low-priority whole-project source worker. Non-function refreshes
-continue through `SourceMutationCoordinator`.
+For Listing and Global Search navigation, `BackendService` handles
+`source/refreshEntity` for a function directly: it resolves one analyzed
+function, obtains its interactive decompilation artifact, and publishes that
+function's `.cpp` and `.h` without waiting for the low-priority whole-project
+source worker. Non-function refreshes continue through
+`SourceMutationCoordinator`.
+
+After analysis, automatic full-project function generation is retained for
+projects with at most 500 functions. Larger projects publish the generated
+file inventory but leave missing function artifacts deferred; opening a
+function requests only its own source. The typed `source/tree` `generateAll`
+flag is reserved for the explicit **ReCode: Generate All Function Sources**
+Command Palette action, which reuses the existing low-priority worker and
+generation-status endpoint.
 
 ## Navigation
 

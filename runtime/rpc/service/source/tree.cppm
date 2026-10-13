@@ -15,6 +15,18 @@ export namespace recode::runtime::rpc::service::source {
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 
+/// Maximum project function count for automatic full-source generation after analysis.
+inline constexpr std::size_t automatic_function_generation_limit{500U};
+
+/// Decides whether a source-tree request may generate every function in the project.
+/// @param function_count Number of analyzed functions represented by the requested source tree.
+/// @param generate_all True when the user explicitly requested full project generation.
+/// @return True for automatic generation at or below the limit, or for any explicit full-generation request.
+[[nodiscard]] constexpr bool should_generate_all_functions(std::size_t function_count,
+                                                           bool generate_all) noexcept {
+    return generate_all || function_count <= automatic_function_generation_limit;
+}
+
 /// Supplies one data-type-file binding and the canonical type records that should appear in that file.
 struct SourceTreeTypeFile final {
     /// Canonical identity, project-relative path, and order for this generated header.

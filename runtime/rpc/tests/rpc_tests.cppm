@@ -20,6 +20,7 @@ import recode.runtime.rpc.service.source.artifact_change_set;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.service.source.text_builder;
 import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.service.runtime_patch;
@@ -42,6 +43,14 @@ namespace http = recode::runtime::rpc::http;
 namespace rpc_service = recode::runtime::rpc::service;
 namespace runtime_api = recode::runtime::api;
 namespace runtime_project = recode::runtime::project;
+
+/// Verifies that the automatic policy stops above 500 functions and that explicit user choice bypasses the limit.
+TEST(SourceTreeGenerationPolicy, DefersLargeProjectsUnlessGenerationIsExplicit) {
+    EXPECT_EQ(source::automatic_function_generation_limit, 500U);
+    EXPECT_TRUE(source::should_generate_all_functions(500U, false));
+    EXPECT_FALSE(source::should_generate_all_functions(501U, false));
+    EXPECT_TRUE(source::should_generate_all_functions(501U, true));
+}
 
 /// Builds one generated-function artifact with production declaration rendering and isolated empty project state.
 /// @param function Canonical function snapshot whose name and optional signature should appear in the artifact.
