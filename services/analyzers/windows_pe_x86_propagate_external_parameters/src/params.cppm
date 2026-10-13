@@ -1,7 +1,7 @@
 export module analyzer_windows_pe_x86_propagate_external_parameters;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Original source:
@@ -20,7 +20,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Returns whether an instruction is the x86 stack-argument PUSH operation.

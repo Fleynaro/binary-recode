@@ -4,7 +4,7 @@
 export module analyzer_reference;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the p-code memory-reference analyzer declaration and implementation.
@@ -23,7 +23,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Accepts provider memory/address kinds and textual x86 memory qualifiers.

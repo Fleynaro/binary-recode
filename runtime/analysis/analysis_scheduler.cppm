@@ -3,12 +3,15 @@
 export module recode.runtime.analysis.scheduler;
 
 import std;
+
 import recode.core;
 import recode.runtime.analysis.registry;
 import recode.runtime.analysis.coalescer;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::runtime::analysis {
 

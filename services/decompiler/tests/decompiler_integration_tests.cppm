@@ -9,7 +9,7 @@ export module decompiler_integration_tests;
 import decompiler;
 import decompiler.report.generator;
 import recode.decompiler;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import sleigh_runtime;
 import std;
 
@@ -24,7 +24,7 @@ namespace recode::decompiler::tests {
 
 using namespace recode::decompiler::test_support;
 namespace report = recode::decompiler::report;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace low_pcode = recode::core::low_pcode;
 using PcodeOp = recode::core::PcodeOp;
 using StorageLocation = recode::core::StorageLocation;

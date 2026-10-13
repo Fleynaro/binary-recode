@@ -1,13 +1,13 @@
 export module analyzer_constant_propagation;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the p-code constant propagation analyzer declaration and implementation.
 export namespace recode::analyzer {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 class ConstantPropagationAnalyzer final : public Analyzer {
 public:

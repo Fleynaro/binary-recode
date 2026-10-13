@@ -63,7 +63,7 @@ target_sources(recode_decompiler
         FILES ${RECODE_DECOMPILER_INTERFACE_MODULE}
     PRIVATE ${RECODE_DECOMPILER_IMPLEMENTATION_MODULES}
 )
-target_link_libraries(recode_decompiler PRIVATE pugixml::pugixml ReCode::RuntimeTelemetry PUBLIC ReCode::Std)
+target_link_libraries(recode_decompiler PRIVATE pugixml::pugixml ReCode::Observability PUBLIC ReCode::Std)
 target_include_directories(recode_decompiler PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(recode_decompiler PUBLIC cxx_std_23)
 
@@ -77,7 +77,7 @@ target_include_directories(recode_decompiler_frontend PRIVATE "${CMAKE_CURRENT_S
 target_compile_features(recode_decompiler_frontend PUBLIC cxx_std_23)
 target_link_libraries(recode_decompiler_frontend PUBLIC ReCode::Core ReCode::Decompiler ReCode::SleighRuntime
                                                             PRIVATE nlohmann_json::nlohmann_json pugixml::pugixml
-                                                                    ReCode::RuntimeTelemetry)
+                                                                    ReCode::Observability)
 
 add_executable(decompiler_cli cli/decompiler_cli.cppm)
 set_target_properties(decompiler_cli PROPERTIES OUTPUT_NAME "recode_decompiler")

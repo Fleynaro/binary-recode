@@ -7,13 +7,13 @@ module;
 export module decompiler_architecture_tests;
 
 import decompiler;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import sleigh_runtime;
 import std;
 
 namespace recode::decompiler::architecture_tests {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Describes one processor smoke case backed by a specification stored in this project.
 struct ArchitectureCase {

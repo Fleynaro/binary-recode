@@ -5,7 +5,7 @@ export module recode.service.decompiler;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.workers.pool;
 import decompiler;
 import recode.decompiler;
@@ -13,7 +13,7 @@ import recode.decompiler;
 export namespace recode::services::decompiler {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace runtime = recode::runtime;
 
 /// Supplies the processor mode required by the x86-64 SLA for provider reads.

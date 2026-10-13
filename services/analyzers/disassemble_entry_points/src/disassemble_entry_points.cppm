@@ -1,7 +1,7 @@
 export module analyzer_disassemble_entry_points;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the entry-point disassembly analyzer declaration and implementation.
@@ -17,7 +17,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Returns the EntryPointAnalyzer name and its byte-analysis priority.
 AnalyzerDescriptor DisassembleEntryPointsAnalyzer::descriptor() const {

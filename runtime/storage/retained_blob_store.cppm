@@ -4,12 +4,12 @@ export module recode.runtime.storage.retained_blob_store;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 export namespace recode::runtime::storage {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Names deterministic interruption points in the prepare-and-publish sequence for one retained payload.
 enum class RetainedBlobFaultPoint : std::uint8_t {

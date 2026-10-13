@@ -1,7 +1,7 @@
 export module analyzer_apply_data_archives;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Original source:
@@ -21,7 +21,7 @@ public:
 
 namespace recode::analyzer {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 namespace {
 

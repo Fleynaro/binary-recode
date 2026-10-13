@@ -11,12 +11,12 @@ import recode.core.function_candidates;
 import recode.core.struct_field;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.reference_projection;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 export namespace recode::runtime::storage {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Persists a replaceable projection checkpoint and applied-event identity in SQLite.
 class SqliteProjectionStore final : public core::contracts::IProjectionStore {

@@ -1,4 +1,4 @@
-﻿# Pre-Implementation Plan Review: TTD-Derived Function Snapshots
+# Pre-Implementation Plan Review: TTD-Derived Function Snapshots
 
 ## Scope
 

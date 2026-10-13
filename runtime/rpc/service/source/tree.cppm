@@ -7,13 +7,13 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_source_repository;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Supplies one data-type-file binding and the canonical type records that should appear in that file.
 struct SourceTreeTypeFile final {

@@ -8,7 +8,7 @@ import recode.core;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.config;
 import recode.runtime.project.state;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.projections.software_model;
 import recode.runtime.workers.pool;
 import recode.service.decompiler;
@@ -25,7 +25,7 @@ namespace sleigh_service = recode::services::sleigh;
 namespace decompiler_service = recode::services::decompiler;
 namespace runtime_workers = recode::runtime::workers;
 namespace project_projections = recode::runtime::projections;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Owns the load-to-seed algorithm while borrowing project state, service handles, and commit/decode callbacks.
 /// The caller retains the project mutation lock and owns every referenced object for the complete call.

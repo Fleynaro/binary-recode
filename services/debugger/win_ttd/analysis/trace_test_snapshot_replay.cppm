@@ -22,13 +22,16 @@ module;
 export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extractor:replay;
 
 import std;
+
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_json;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_interpreter;
 import :model;
 import :proof;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::services::debugger::win_ttd::analysis {
 
@@ -4383,22 +4386,22 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
                 target.abi_plan->inferred_opaque_pointer_return) {
                 // This bounded debug record shows inferred ABI locations and p-code-proven address roots/returns
                 // without exporting target identity, source text, or invocation argument values.
-                recode::runtime::telemetry::log(
-                    recode::runtime::telemetry::Severity::debug, "trace_test_snapshot",
+                recode::observability::telemetry::log(
+                    recode::observability::telemetry::Severity::debug, "trace_test_snapshot",
                     "Inferred Windows x64 snapshot ABI facts for a recovered function signature",
                     std::array{
-                        recode::runtime::telemetry::Field{
+                        recode::observability::telemetry::Field{
                             "recode.trace_test_snapshot.inferred_parameter_storage_count",
                             static_cast<std::int64_t>(target.abi_plan->inferred_parameter_storage_count)},
-                        recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_return_storage",
+                        recode::observability::telemetry::Field{"recode.trace_test_snapshot.inferred_return_storage",
                                                           target.abi_plan->inferred_return_storage},
-                        recode::runtime::telemetry::Field{
+                        recode::observability::telemetry::Field{
                             "recode.trace_test_snapshot.inferred_pcode_pointer_root_count",
                             static_cast<std::int64_t>(target.abi_plan->inferred_pcode_pointer_root_count)},
-                        recode::runtime::telemetry::Field{
+                        recode::observability::telemetry::Field{
                             "recode.trace_test_snapshot.inferred_pcode_mock_pointer_argument_count",
                             static_cast<std::int64_t>(target.abi_plan->inferred_pcode_mock_pointer_argument_count)},
-                        recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_opaque_pointer_return",
+                        recode::observability::telemetry::Field{"recode.trace_test_snapshot.inferred_opaque_pointer_return",
                                                           target.abi_plan->inferred_opaque_pointer_return}});
             }
         } else {
@@ -4421,13 +4424,13 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
         }
         if (inferred_callee_parameter_storage_count > 0U || inferred_callee_return_storage_count > 0U) {
             // Summarize recovered mock-callee ABI facts without adding callee identities or values to telemetry.
-            recode::runtime::telemetry::log(
-                recode::runtime::telemetry::Severity::debug, "trace_test_snapshot",
+            recode::observability::telemetry::log(
+                recode::observability::telemetry::Severity::debug, "trace_test_snapshot",
                 "Inferred Windows x64 ABI locations for recovered mock callees",
-                std::array{recode::runtime::telemetry::Field{
+                std::array{recode::observability::telemetry::Field{
                                "recode.trace_test_snapshot.inferred_callee_parameter_count",
                                static_cast<std::int64_t>(inferred_callee_parameter_storage_count)},
-                           recode::runtime::telemetry::Field{
+                           recode::observability::telemetry::Field{
                                "recode.trace_test_snapshot.inferred_callee_return_count",
                                static_cast<std::int64_t>(inferred_callee_return_storage_count)}});
         }

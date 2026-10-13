@@ -30,10 +30,13 @@ import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.retained_blob_store;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.workers.pool;
 import recode.test_report_snapshots;
 import std;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
+
 
 namespace recode::runtime::tests {
 namespace {
@@ -1737,31 +1740,8 @@ TEST(RuntimeInfrastructureTest, WorkerPoolShutdownDrainsAcceptedQueue) {
     EXPECT_EQ(rejected.error().code, core::DiagnosticCode::project_closed);
 }
 
-/// Verifies generated logical operation IDs are distinct from transport correlation identifiers.
-TEST(RuntimeTelemetryTest, OperationIdentityIsStrongAndUniquelyGenerated) {
-    static_assert(!std::is_same_v<core::OperationId, core::CorrelationId>);
-    const auto first = telemetry::make_operation_id();
-    const auto second = telemetry::make_operation_id();
-    EXPECT_TRUE(first.value().starts_with("op_"));
-    EXPECT_NE(first, second);
-}
-
-/// Verifies W3C extraction preserves the parent trace and independent operation identity.
-TEST(RuntimeTelemetryTest, ExtractsW3CParentAndRejectsMalformedTraceContext) {
-    const core::OperationId operation_id{"op_test_operation"};
-    const auto extracted = telemetry::extract_context("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-                                                      "vendor=value", operation_id);
-    ASSERT_TRUE(extracted.valid());
-    EXPECT_EQ(extracted.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
-    EXPECT_EQ(extracted.operation_id(), operation_id);
-
-    const auto invalid = telemetry::extract_context("not-a-traceparent", "", operation_id);
-    EXPECT_FALSE(invalid.valid());
-    EXPECT_EQ(invalid.operation_id(), operation_id);
-}
-
 /// Verifies a queued task restores both its parent trace and logical operation ID on a worker thread.
-TEST(RuntimeTelemetryTest, WorkerPoolRestoresCapturedTraceAndOperationContext) {
+TEST(RuntimeWorkerTelemetryTest, WorkerPoolRestoresCapturedTraceAndOperationContext) {
     telemetry::initialize("runtime-test");
     const core::OperationId operation_id{"op_worker_propagation"};
     telemetry::Span parent{"test.operation", operation_id, telemetry::SpanKind::internal, "test"};
@@ -1781,37 +1761,6 @@ TEST(RuntimeTelemetryTest, WorkerPoolRestoresCapturedTraceAndOperationContext) {
     const auto [worker_operation_id, worker_trace_id] = task->get();
     EXPECT_EQ(worker_operation_id, operation_id.value());
     EXPECT_EQ(worker_trace_id, parent_trace_id);
-}
-
-/// Verifies nested span and captured-context teardown restores the active parent before later sibling spans start.
-TEST(RuntimeTelemetryTest, NestedSpanAndContextScopesRestoreTheirParentContext) {
-    telemetry::initialize("runtime-test");
-    const core::OperationId operation_id{"op_nested_scope_restoration"};
-    telemetry::Span parent{"test.nested_scope.parent", operation_id, telemetry::SpanKind::internal, "test"};
-    ASSERT_TRUE(parent.valid());
-    const auto parent_trace_id = parent.trace_id();
-
-    {
-        telemetry::Span child{"test.nested_scope.child"};
-        ASSERT_TRUE(child.valid());
-        EXPECT_EQ(child.trace_id(), parent_trace_id);
-        EXPECT_EQ(telemetry::current_operation_id(), operation_id);
-    }
-
-    {
-        const auto captured_context = telemetry::capture_context(operation_id);
-        ASSERT_TRUE(captured_context.valid());
-        telemetry::ContextScope restored_context{captured_context};
-        telemetry::Span child{"test.nested_scope.restored_child"};
-        ASSERT_TRUE(child.valid());
-        EXPECT_EQ(child.trace_id(), parent_trace_id);
-        EXPECT_EQ(telemetry::current_operation_id(), operation_id);
-    }
-
-    telemetry::Span sibling{"test.nested_scope.sibling"};
-    ASSERT_TRUE(sibling.valid());
-    EXPECT_EQ(sibling.trace_id(), parent_trace_id);
-    EXPECT_EQ(telemetry::current_operation_id(), operation_id);
 }
 
 /// Verifies later instruction snapshots replace one listing row while exact retries remain idempotent through replay.

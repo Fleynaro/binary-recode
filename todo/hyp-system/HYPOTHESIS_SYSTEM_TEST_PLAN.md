@@ -1,4 +1,4 @@
-﻿# Hypothesis System Backend Test Plan
+# Hypothesis System Backend Test Plan
 
 **Status:** Archived historical test plan. Cases for hypothesis kinds and workflows removed on 2026-10-13 are no longer implementation requirements. The dated plan is retained as history; use the current source and test suite for supported behavior.
 
@@ -975,7 +975,7 @@ Owner: portable declaration contracts/semantic adapters; F27/F28.
 
 ### 6.24 TELE — Structured telemetry and context propagation
 
-Owner: runtime/semantic integration tests using a recording exporter instead of a real Collector. Follow [telemetry API](../../runtime/telemetry.cppm) and [observability contract](../../docs/OBSERVABILITY.md).
+Owner: runtime/semantic integration tests using a recording exporter instead of a real Collector. Follow [telemetry API](../../observability/cpp/telemetry.cppm) and [observability contract](../../docs/OBSERVABILITY.md).
 
 | ID | Input/action | Expected report contract |
 |---|---|---|

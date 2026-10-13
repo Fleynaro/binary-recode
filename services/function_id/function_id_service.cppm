@@ -2,7 +2,7 @@ export module recode.service.function_id;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.workers.pool;
 import function_id;
 
@@ -10,7 +10,7 @@ export namespace recode::services::function_id {
 
 namespace core = recode::core;
 namespace runtime = recode::runtime;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Adapts one immutable packed Function ID database to the core database contract.
 class FunctionIdDatabaseService final : public core::contracts::IFunctionIdDatabase {

@@ -1,4 +1,4 @@
-﻿# Core Contracts
+# Core Contracts
 
 The contract modules define service, provider, operation, command, persistence, projection, and event-bus boundaries.
 

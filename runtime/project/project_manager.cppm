@@ -3,12 +3,15 @@
 export module recode.runtime.project.manager;
 
 import std;
+
 import recode.core;
 import recode.runtime.event_bus;
 import recode.runtime.project.config;
 import recode.runtime.project.session;
 import recode.runtime.workers.pool;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::runtime::project {
 

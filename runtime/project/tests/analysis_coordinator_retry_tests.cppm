@@ -1,4 +1,4 @@
-﻿// Module purpose: This module exercises unlocked native and compatibility analyzer windows, proving native inputs are
+// Module purpose: This module exercises unlocked native and compatibility analyzer windows, proving native inputs are
 // retried when their declared partitions change and stale compatibility work restarts the complete profile.
 module;
 
@@ -14,10 +14,13 @@ import recode.runtime.project.analysis.coordinator;
 import recode.runtime.project.config;
 import recode.runtime.project.state;
 import recode.runtime.projections.software_model;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.workers.pool;
 import analyzer;
 import std;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
+
 
 namespace recode::runtime::project::tests {
 namespace {
@@ -255,8 +258,8 @@ TEST(AnalysisCoordinatorRetry, RefreshesNativeInputsAndRestartsFullProfileAfterU
     };
     const auto relock_commit_lane = [&] { ++relock_count; };
     auto selected_options = recode::analyzer::AnalysisOptions{};
-    recode::runtime::telemetry::Span span{"test.analysis_coordinator_retry", core::OperationId{"retry-fixture-run"},
-                                          recode::runtime::telemetry::SpanKind::internal, "analysis"};
+    recode::observability::telemetry::Span span{"test.analysis_coordinator_retry", core::OperationId{"retry-fixture-run"},
+                                          recode::observability::telemetry::SpanKind::internal, "analysis"};
     const auto summary = recode::runtime::project::analysis::AnalysisCoordinator::run(
         config, state, next_operation, *log, scheduler, {}, projection, {}, {}, selected_options,
         core::OperationId{"retry-fixture-run"}, span, unlock_commit_lane, relock_commit_lane, commit, publish);
@@ -281,9 +284,9 @@ TEST(AnalysisCoordinatorRetry, RefreshesNativeInputsAndRestartsFullProfileAfterU
               1U);
 
     const auto revision_before_legacy_interference = state.revision;
-    recode::runtime::telemetry::Span second_span{
+    recode::observability::telemetry::Span second_span{
         "test.analysis_coordinator_retry", core::OperationId{"retry-fixture-run-2"},
-        recode::runtime::telemetry::SpanKind::internal, "analysis"};
+        recode::observability::telemetry::SpanKind::internal, "analysis"};
     const auto retried_legacy_summary = recode::runtime::project::analysis::AnalysisCoordinator::run(
         config, state, next_operation, *log, scheduler, {}, projection, {}, {}, selected_options,
         core::OperationId{"retry-fixture-run-2"}, second_span, unlock_commit_lane, relock_commit_lane, commit, publish);
@@ -298,9 +301,9 @@ TEST(AnalysisCoordinatorRetry, RefreshesNativeInputsAndRestartsFullProfileAfterU
     EXPECT_EQ(observation->function_counts[3], 2U);
 
     // Repeated legacy-window mutations must stop at the retry budget without publishing any stale attempt.
-    recode::runtime::telemetry::Span churn_span{
+    recode::observability::telemetry::Span churn_span{
         "test.analysis_coordinator_retry", core::OperationId{"retry-fixture-run-churn"},
-        recode::runtime::telemetry::SpanKind::internal, "analysis"};
+        recode::observability::telemetry::SpanKind::internal, "analysis"};
     const auto churn_summary = recode::runtime::project::analysis::AnalysisCoordinator::run(
         config, state, next_operation, *log, scheduler, {}, projection, {}, {}, selected_options,
         core::OperationId{"retry-fixture-run-churn"}, churn_span, unlock_commit_lane, relock_commit_lane, commit,
@@ -391,9 +394,9 @@ TEST(AnalysisCoordinatorRetry, FailedCompletionMarkerClosesStartedRun) {
     };
     // The fixture has no native or legacy callback side effects beyond the injected lifecycle commit.
     const auto no_op = [] {};
-    recode::runtime::telemetry::Span span{
+    recode::observability::telemetry::Span span{
         "test.analysis_coordinator_terminal", core::OperationId{"terminal-marker-test"},
-        recode::runtime::telemetry::SpanKind::internal, "analysis"};
+        recode::observability::telemetry::SpanKind::internal, "analysis"};
     const auto result = recode::runtime::project::analysis::AnalysisCoordinator::run(
         config, state, next_operation, *log, scheduler, {}, projection, {}, {}, std::nullopt,
         core::OperationId{"terminal-marker-test"}, span, no_op, no_op, commit, publish, std::nullopt, false);
@@ -475,9 +478,9 @@ TEST(AnalysisCoordinatorRetry, ClosingProjectClosesStartedRunAsCancelled) {
     };
     /// Returns to the test's serialized lane after the synthetic analyzer window.
     const auto relock = [] {};
-    recode::runtime::telemetry::Span span{
+    recode::observability::telemetry::Span span{
         "test.analysis_coordinator_closing", core::OperationId{"closing-run-test"},
-        recode::runtime::telemetry::SpanKind::internal, "analysis"};
+        recode::observability::telemetry::SpanKind::internal, "analysis"};
 
     const auto result = recode::runtime::project::analysis::AnalysisCoordinator::run(
         config, state, next_operation, *log, scheduler, {}, projection, {}, {}, std::nullopt,
@@ -503,4 +506,3 @@ TEST(AnalysisCoordinatorRetry, ClosingProjectClosesStartedRunAsCancelled) {
 
 } // namespace
 } // namespace recode::runtime::project::tests
-

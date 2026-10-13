@@ -17,7 +17,7 @@ export module recode.service.debugger.win_dbg_eng;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.service.debugger.win_dbg_eng.pdb_symbols;
 
 // Implementation references:
@@ -40,7 +40,7 @@ export namespace recode::services::debugger::win_dbg_eng {
 namespace core = recode::core;
 namespace api = recode::core::contracts;
 namespace model = recode::core::debugger;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 namespace detail {
 

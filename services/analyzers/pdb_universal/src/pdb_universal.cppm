@@ -6,7 +6,7 @@ export module analyzer_pdb_universal;
 
 import analyzer;
 import pe_loader;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // The checked raw-file boundary follows Ghidra's PdbParser, PdbNewDebugInfo, and SymbolRecords, while application
@@ -185,7 +185,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::pdb::universal {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Reads little-endian integers from a bounded byte span.
@@ -1775,7 +1775,7 @@ std::expected<PdbFile, PdbError> PdbReader::parse(const std::filesystem::path& p
 namespace recode::analyzer {
 namespace {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Carries one normalized function basename and the namespace path parsed from its CodeView spelling.
 struct PdbFunctionSymbolPath {

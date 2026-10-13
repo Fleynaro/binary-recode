@@ -3,10 +3,13 @@
 export module recode.runtime.event_bus;
 
 import std;
+
 import recode.core;
 import recode.core.contracts.event_bus;
 import recode.core.events.event;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::runtime::event_bus {
 

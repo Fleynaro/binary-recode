@@ -15,7 +15,7 @@ if(BUILD_TESTING)
             hypothesis_report_contract_tests.cppm
             runtime_tests.cppm
     )
-    target_link_libraries(recode_runtime_tests PRIVATE ReCode::Runtime ReCode::TestReportSnapshots GTest::gtest_main)
+    target_link_libraries(recode_runtime_tests PRIVATE ReCode::Runtime ReCode::Observability ReCode::TestReportSnapshots GTest::gtest_main)
     target_compile_features(recode_runtime_tests PRIVATE cxx_std_23)
     if(MSVC)
         # The shared runtime test module can exceed MSVC's default COFF section count after scheduler contract updates.

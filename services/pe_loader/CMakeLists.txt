@@ -4,7 +4,7 @@ target_sources(pe_loader PUBLIC
 )
 add_library(ReCode::PeLoader ALIAS pe_loader)
 target_compile_features(pe_loader PUBLIC cxx_std_23)
-target_link_libraries(pe_loader PUBLIC ReCode::Std ReCode::RuntimeTelemetry)
+target_link_libraries(pe_loader PUBLIC ReCode::Std ReCode::Observability)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
@@ -16,6 +16,6 @@ target_sources(recode_pe_loader_service PUBLIC
 )
 add_library(ReCode::PeLoaderService ALIAS recode_pe_loader_service)
 target_link_libraries(recode_pe_loader_service PUBLIC
-    ReCode::Core ReCode::TranslationEngine ReCode::RuntimeTelemetry pe_loader
+    ReCode::Core ReCode::TranslationEngine ReCode::Observability pe_loader
 )
 target_compile_features(recode_pe_loader_service PUBLIC cxx_std_23)

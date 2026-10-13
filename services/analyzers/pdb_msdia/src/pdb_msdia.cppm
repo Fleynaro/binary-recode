@@ -10,7 +10,7 @@ export module analyzer_pdb_msdia;
 
 import analyzer;
 import pe_loader;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 // Ported behavior is traced to
@@ -112,7 +112,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::pdb::msdia {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 #ifdef _WIN32
@@ -472,7 +472,7 @@ MsdiaSession& MsdiaSession::operator=(MsdiaSession&& other) noexcept {
 } // namespace recode::pdb::msdia
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Returns the Windows-only DIA analyzer scheduling contract.
 AnalyzerDescriptor PdbMsdiaAnalyzer::descriptor() const {

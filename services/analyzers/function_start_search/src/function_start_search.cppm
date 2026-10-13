@@ -1,7 +1,7 @@
 export module analyzer_function_start_search;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the six delayed Function Start Search phase declarations and implementations.
@@ -53,7 +53,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Captures only aggregate listing state needed to describe Function Start phase effects.

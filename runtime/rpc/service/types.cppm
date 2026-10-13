@@ -8,14 +8,14 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.artifact_change_set;
 import recode.runtime.rpc.service.source.type_rendering;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
 
 namespace core = recode::core;
 namespace api = recode::runtime::api;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;

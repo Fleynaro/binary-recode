@@ -23,7 +23,7 @@ export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extra
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_interpreter;
 
@@ -31,7 +31,7 @@ export namespace recode::services::debugger::win_ttd::analysis {
 
 namespace core = recode::core;
 namespace api = recode::core::contracts;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace snapshot_detail {
 
 /// Orders replay-local provenance facts along the exact unrolled TTD instruction path for one invocation.

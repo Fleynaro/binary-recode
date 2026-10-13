@@ -5,7 +5,7 @@
 export module analyzer_embedded_media;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the Embedded Media analyzer declaration and implementation.
@@ -26,7 +26,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Describes one media datatype match before it is applied to the listing model.

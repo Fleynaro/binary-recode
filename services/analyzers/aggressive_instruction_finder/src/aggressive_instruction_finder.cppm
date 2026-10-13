@@ -4,13 +4,13 @@
 export module analyzer_aggressive_instruction_finder;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the Aggressive Instruction Finder analyzer declaration and implementation.
 export namespace recode::analyzer {
 
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 class AggressiveInstructionFinderAnalyzer final : public Analyzer {
 public:
     /// Returns the late, opt-in aggressive finder contract.

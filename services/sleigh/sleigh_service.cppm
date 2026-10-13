@@ -4,14 +4,14 @@ export module recode.service.sleigh;
 
 import std;
 import recode.core;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.runtime.workers.pool;
 import sleigh_runtime;
 
 export namespace recode::services::sleigh {
 
 namespace core = recode::core;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace runtime = recode::runtime;
 
 /// Adapts the shared stateful Sleigh decoder into the canonical project decoder contract.

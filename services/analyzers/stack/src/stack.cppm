@@ -1,7 +1,7 @@
 export module analyzer_stack;
 
 import analyzer;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
 
 /// Owns the stack variable analyzer declaration and implementation.
@@ -17,7 +17,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Parses a signed stack/frame-pointer displacement from Sleigh operand text.

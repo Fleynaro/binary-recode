@@ -11,8 +11,11 @@ export module recode.runtime.rpc.debugger_worker;
 
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import std;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
+
 
 export namespace recode::runtime::rpc {
 

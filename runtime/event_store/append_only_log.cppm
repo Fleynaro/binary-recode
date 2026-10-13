@@ -9,13 +9,13 @@ import recode.core.events.event;
 import recode.core.diagnostics;
 import recode.runtime.event_store.codec;
 import recode.runtime.storage.retained_blob_store;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 
 export namespace recode::runtime::event_store {
 
 namespace core = recode::core;
 namespace storage = recode::runtime::storage;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 
 /// Names deterministic write boundaries used to exercise event-log rollback and retry behavior.
 enum class EventLogAppendFaultPoint : std::uint8_t {

@@ -3,11 +3,14 @@
 export module recode.runtime.projections.coordinator;
 
 import std;
+
 import recode.core;
 import recode.core.contracts.event_bus;
 import recode.core.contracts.event_store;
 import recode.core.contracts.projection;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
+/// Binds the former runtime telemetry shorthand directly to the shared observability facade.
+namespace telemetry = recode::observability::telemetry;
 
 namespace recode::runtime::projections {
 namespace {
@@ -19,8 +22,8 @@ namespace {
 /// @param span Active coordinator span that owns the structured outcome.
 /// @return Original failure before append, or a machine-readable committed-but-pending diagnostic afterward.
 [[nodiscard]] recode::core::Error record_commit_failure(const recode::core::Error& cause, std::string_view stage,
-                                                        bool append_committed, recode::runtime::telemetry::Span& span) {
-    using recode::runtime::telemetry::Field;
+                                                        bool append_committed, recode::observability::telemetry::Span& span) {
+    using recode::observability::telemetry::Field;
     const auto outcome = append_committed ? "committed_projection_pending" : "rejected";
     span.fail(cause, stage);
     span.attribute("recode.projection.commit.outcome", outcome);
@@ -31,9 +34,9 @@ namespace {
                             Field{"recode.error.message", cause.message},
                             Field{"recode.error.remediation", cause.remediation}};
     const auto severity = cause.code == recode::core::DiagnosticCode::conflict
-                              ? recode::runtime::telemetry::Severity::warning
-                              : recode::runtime::telemetry::Severity::error;
-    recode::runtime::telemetry::log(severity, "projections", "Project event commit did not publish a new read head",
+                              ? recode::observability::telemetry::Severity::warning
+                              : recode::observability::telemetry::Severity::error;
+    recode::observability::telemetry::log(severity, "projections", "Project event commit did not publish a new read head",
                                     fields);
     if (!append_committed)
         return cause;

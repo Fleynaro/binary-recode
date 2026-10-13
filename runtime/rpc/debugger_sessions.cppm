@@ -21,7 +21,7 @@ import recode.runtime.rpc.debugger.trace_sessions;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.protocol.parameters;
 import recode.runtime.rpc.debugger_worker;
-import recode.runtime.telemetry;
+import recode.observability.telemetry;
 import recode.service.debugger.win_dbg_eng;
 import recode.service.debugger.win_ttd;
 import std;
@@ -34,7 +34,7 @@ namespace model = recode::core::debugger;
 namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_services = recode::runtime::rpc::debugger;
 namespace replay = recode::core::replay;
-namespace telemetry = recode::runtime::telemetry;
+namespace telemetry = recode::observability::telemetry;
 namespace live_service = recode::services::debugger::win_dbg_eng;
 namespace trace_service = recode::services::debugger::win_ttd;
 

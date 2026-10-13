@@ -1,0 +1,73 @@
+// Module purpose: This module verifies operation identity, W3C context extraction, and nested span restoration owned
+// by the shared observability facade; worker queue restoration remains covered by runtime integration tests.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.observability.tests.telemetry;
+
+import recode.core.identifiers;
+import recode.observability.telemetry;
+import std;
+
+namespace recode::observability::tests {
+namespace {
+
+namespace telemetry = recode::observability::telemetry;
+
+/// Verifies generated logical operation IDs stay strongly typed and unique for independent operations.
+TEST(ObservabilityTelemetryTest, OperationIdentityIsStrongAndUniquelyGenerated) {
+    static_assert(!std::is_same_v<core::OperationId, core::CorrelationId>);
+    const auto first = telemetry::make_operation_id();
+    const auto second = telemetry::make_operation_id();
+    EXPECT_TRUE(first.value().starts_with("op_"));
+    EXPECT_NE(first, second);
+}
+
+/// Verifies W3C extraction preserves a valid parent and independent operation identity while rejecting malformed input.
+TEST(ObservabilityTelemetryTest, ExtractsW3CParentAndRejectsMalformedTraceContext) {
+    const core::OperationId operation_id{"op_test_operation"};
+    const auto extracted = telemetry::extract_context("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                                                      "vendor=value", operation_id);
+    ASSERT_TRUE(extracted.valid());
+    EXPECT_EQ(extracted.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    EXPECT_EQ(extracted.operation_id(), operation_id);
+
+    const auto invalid = telemetry::extract_context("not-a-traceparent", "", operation_id);
+    EXPECT_FALSE(invalid.valid());
+    EXPECT_EQ(invalid.operation_id(), operation_id);
+}
+
+/// Verifies nested spans and explicit context restoration return to their parent before sibling spans start.
+TEST(ObservabilityTelemetryTest, NestedSpanAndContextScopesRestoreTheirParentContext) {
+    telemetry::initialize("observability-test");
+    const core::OperationId operation_id{"op_nested_scope_restoration"};
+    telemetry::Span parent{"test.nested_scope.parent", operation_id, telemetry::SpanKind::internal, "test"};
+    ASSERT_TRUE(parent.valid());
+    const auto parent_trace_id = parent.trace_id();
+
+    {
+        telemetry::Span child{"test.nested_scope.child"};
+        ASSERT_TRUE(child.valid());
+        EXPECT_EQ(child.trace_id(), parent_trace_id);
+        EXPECT_EQ(telemetry::current_operation_id(), operation_id);
+    }
+
+    {
+        const auto captured_context = telemetry::capture_context(operation_id);
+        ASSERT_TRUE(captured_context.valid());
+        telemetry::ContextScope restored_context{captured_context};
+        telemetry::Span child{"test.nested_scope.restored_child"};
+        ASSERT_TRUE(child.valid());
+        EXPECT_EQ(child.trace_id(), parent_trace_id);
+        EXPECT_EQ(telemetry::current_operation_id(), operation_id);
+    }
+
+    telemetry::Span sibling{"test.nested_scope.sibling"};
+    ASSERT_TRUE(sibling.valid());
+    EXPECT_EQ(sibling.trace_id(), parent_trace_id);
+    EXPECT_EQ(telemetry::current_operation_id(), operation_id);
+}
+
+} // namespace
+} // namespace recode::observability::tests
