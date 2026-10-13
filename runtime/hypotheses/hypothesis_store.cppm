@@ -116,6 +116,25 @@ public:
     /// @return Stable registry handle, or a diagnostic for malformed identity, collision, missing owner, or capacity
     /// exhaustion.
     [[nodiscard]] core::Result<HypothesisHandle> add_hypothesis(core::HypothesisRecord record) {
+        return register_hypothesis(std::move(record), false);
+    }
+
+    /// Restores an immutable proposition from a durable event, including retired kinds kept for old-project replay.
+    /// @param record Persisted proposition whose identity and required owners are checked before publication.
+    /// @return Stable registry handle, or a diagnostic for malformed identity, collision, missing owner, or capacity
+    /// exhaustion.
+    [[nodiscard]] core::Result<HypothesisHandle> replay_hypothesis(core::HypothesisRecord record) {
+        return register_hypothesis(std::move(record), true);
+    }
+
+private:
+    /// Registers a validated proposition while limiting retired kinds to durable history restoration.
+    /// @param record Proposition whose canonical identity and required owners are checked before publication.
+    /// @param is_event_replay Whether this registration is restoring an already-committed event.
+    /// @return Stable registry handle, or a diagnostic for malformed identity, collision, missing owner, or capacity
+    /// exhaustion.
+    [[nodiscard]] core::Result<HypothesisHandle> register_hypothesis(core::HypothesisRecord record,
+                                                                     bool is_event_replay) {
         telemetry::Span span{"hypothesis.registry.add", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
         const auto telemetry_kind = record.identity.kind.substr(0U, 128U);
@@ -131,6 +150,15 @@ public:
                                                  "A hypothesis requires a stable ID, kind, and subject",
                                                  "Provide a versioned kind name and stable subject anchor.");
             span.fail("Hypothesis identity is incomplete");
+            return std::unexpected(error);
+        }
+        if (!is_event_replay && core::is_history_only_hypothesis_kind(record.identity.kind)) {
+            // Current registration is the write boundary; replay alone retains these IDs for later old events.
+            const auto error = core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "A history-only hypothesis kind cannot be added to the current project model",
+                "Use a currently supported producer; history-only rows are accepted only while replaying existing events.");
+            span.fail("History-only hypothesis kind rejected for new registration");
             return std::unexpected(error);
         }
         std::ranges::sort(record.identity.required_references);
@@ -149,6 +177,7 @@ public:
 
         std::optional<core::FunctionBodySubject> body_subject;
         std::optional<core::FunctionBodyHypothesisPayload> body_payload;
+        std::optional<core::CallTargetHypothesisPayload> call_target_payload;
         if (record.identity.kind == "FunctionBodyHypothesis.v1") {
             const auto decoded_subject = core::decode_function_body_subject(record.identity.subject);
             const auto decoded_payload = core::decode_function_body_hypothesis_payload(record.identity.payload_key);
@@ -170,6 +199,20 @@ public:
                 span.fail("Structure-field proposition failed typed validation");
                 return std::unexpected(valid.error());
             }
+        } else if (record.identity.kind == core::call_target_hypothesis_kind) {
+            const auto decoded = core::decode_call_target_hypothesis_payload(record.identity.payload_key);
+            if (!decoded || record.identity.required_references != core::call_target_required_references(*decoded) ||
+                record.identity.subject != core::call_target_subject(
+                                               decoded->caller_body_id, decoded->call_site,
+                                               decoded->raw_call_observation_index, decoded->high_operation_id,
+                                               decoded->high_target_value_id)) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A call-target hypothesis must contain its canonical payload, callsite subject, and exact owners");
+                span.fail("Call-target identity validation failed");
+                return std::unexpected(error);
+            }
+            call_target_payload = *decoded;
         }
 
         for (const auto& owner : record.identity.required_references) {
@@ -179,6 +222,54 @@ public:
                     "A hypothesis requires an owner or reference that is not registered",
                     "Register the exact referenced hypothesis before publishing this record.");
                 span.fail("Required hypothesis reference is missing");
+                return std::unexpected(error);
+            }
+        }
+
+        if (call_target_payload) {
+            // The removed DFG codec cannot be re-run here, so retain its stable owner shape and body/resource checks.
+            // This keeps historical CallTarget rows verifiable without treating a deleted graph as current evidence.
+            const auto& target = *call_target_payload;
+            const auto& caller_record = hypotheses_[slots_by_id_.at(target.caller_body_id)];
+            const auto& graph_record = hypotheses_[slots_by_id_.at(target.caller_data_flow_id)];
+            const auto& target_record = hypotheses_[slots_by_id_.at(target.target_body_id)];
+            const bool graph_owns_caller =
+                std::ranges::contains(graph_record.identity.required_references, target.caller_body_id);
+            const bool graph_has_retired_cfg_owner = std::ranges::any_of(
+                graph_record.identity.required_references, [&](const auto& owner_id) {
+                    const auto owner_slot = slots_by_id_.find(owner_id);
+                    if (owner_slot == slots_by_id_.end())
+                        return false;
+                    const auto& owner = hypotheses_[owner_slot->second];
+                    return owner.identity.kind == core::retired_high_control_flow_graph_kind &&
+                           owner.identity.subject == caller_record.identity.subject &&
+                           owner.identity.scope == record.identity.scope &&
+                           std::ranges::contains(owner.identity.required_references, target.caller_body_id);
+                });
+            const auto caller_subject = core::decode_function_body_subject(caller_record.identity.subject);
+            const auto caller_payload = core::decode_function_body_hypothesis_payload(caller_record.identity.payload_key);
+            const auto target_subject = core::decode_function_body_subject(target_record.identity.subject);
+            const auto target_payload = core::decode_function_body_hypothesis_payload(target_record.identity.payload_key);
+            const bool call_site_in_caller_body =
+                caller_payload && std::ranges::any_of(caller_payload->body_ranges, [&](const auto& range) {
+                    return range.start <= target.call_site.offset && target.call_site.offset < range.end_exclusive;
+                });
+            if (caller_record.identity.kind != "FunctionBodyHypothesis.v1" ||
+                graph_record.identity.kind != core::retired_function_data_flow_graph_kind ||
+                target_record.identity.kind != "FunctionBodyHypothesis.v1" ||
+                graph_record.identity.required_references.size() != 2U || !graph_owns_caller ||
+                !graph_has_retired_cfg_owner || caller_record.identity.subject != graph_record.identity.subject ||
+                caller_record.identity.scope != record.identity.scope || graph_record.identity.scope != record.identity.scope ||
+                target_record.identity.scope != record.identity.scope || !caller_subject || !caller_payload ||
+                !target_subject || !target_payload || !call_site_in_caller_body ||
+                caller_subject->resource_identity != target_subject->resource_identity ||
+                target_subject->entry != target.target_entry || target_payload->entry != target.target_entry ||
+                target_record.identity.subject !=
+                    core::function_body_subject(caller_subject->resource_identity, target.target_entry)) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "A call-target hypothesis must reference matching body candidates and their scoped historical caller graph");
+                span.fail("Call-target body and graph ownership validation failed");
                 return std::unexpected(error);
             }
         }
@@ -305,6 +396,7 @@ public:
         return HypothesisHandle{slot, handle_epoch_};
     }
 
+public:
     /// Registers one immutable sufficient recipe; alternative recipes remain independently queryable.
     /// @param record AND-recipe that supports its conclusion when all references are eligible.
     /// @return Stable recipe identity, or a diagnostic for missing hypotheses, cycles, identity mismatch, or capacity
@@ -819,8 +911,9 @@ public:
     [[nodiscard]] std::optional<core::HypothesisRecord> get(const core::HypothesisId& id) const {
         std::shared_lock lock(mutex_);
         const auto found = slots_by_id_.find(id);
-        return found == slots_by_id_.end() ? std::nullopt
-                                           : std::optional<core::HypothesisRecord>{hypotheses_[found->second]};
+        return found == slots_by_id_.end() || core::is_retired_hypothesis_kind(hypotheses_[found->second].identity.kind)
+                   ? std::nullopt
+                   : std::optional<core::HypothesisRecord>{hypotheses_[found->second]};
     }
 
     /// Copies a bounded payload range and small identity fields without copying the complete record payload.
@@ -834,7 +927,7 @@ public:
             return std::nullopt;
         std::shared_lock lock(mutex_);
         const auto found = slots_by_id_.find(id);
-        if (found == slots_by_id_.end())
+        if (found == slots_by_id_.end() || core::is_retired_hypothesis_kind(hypotheses_[found->second].identity.kind))
             return std::nullopt;
         const auto& record = hypotheses_[found->second];
         const auto& payload = record.identity.payload_key;
@@ -861,6 +954,8 @@ public:
         std::shared_lock lock(mutex_);
         if (handle.epoch != handle_epoch_ || handle.slot >= hypotheses_.size())
             return std::nullopt;
+        if (core::is_retired_hypothesis_kind(hypotheses_[handle.slot].identity.kind))
+            return std::nullopt;
         return hypotheses_[handle.slot];
     }
 
@@ -869,15 +964,18 @@ public:
     [[nodiscard]] std::optional<core::DerivationRecord> get_derivation(const core::DerivationId& id) const {
         std::shared_lock lock(mutex_);
         const auto found = derivation_slots_.find(id);
-        return found == derivation_slots_.end() ? std::nullopt
-                                                : std::optional<core::DerivationRecord>{derivations_[found->second]};
+        return found == derivation_slots_.end() || !is_public_derivation_locked(derivations_[found->second])
+                   ? std::nullopt
+                   : std::optional<core::DerivationRecord>{derivations_[found->second]};
     }
 
     /// Returns every registered alternative for one stable subject in deterministic ID order.
     /// @param subject Stable question anchor whose candidate propositions are requested.
     [[nodiscard]] std::vector<core::HypothesisId> for_subject(const core::SubjectRef& subject) const {
         std::shared_lock lock(mutex_);
-        return indexed_ids_locked(by_subject_, subject);
+        auto result = indexed_ids_locked(by_subject_, subject);
+        std::erase_if(result, [&](const auto& id) { return !is_public_hypothesis_locked(id); });
+        return result;
     }
 
     /// Returns all historical body candidates whose half-open claims contain one exact resource address.
@@ -894,6 +992,8 @@ public:
     /// @param kind Versioned hypothesis kind name whose rows are requested.
     [[nodiscard]] std::vector<core::HypothesisId> of_kind(std::string_view kind) const {
         std::shared_lock lock(mutex_);
+        if (core::is_retired_hypothesis_kind(kind))
+            return {};
         const auto found = by_kind_.find(std::string{kind});
         if (found == by_kind_.end())
             return {};
@@ -906,7 +1006,11 @@ public:
     /// @param owner Stable hypothesis whose owned hypotheses are requested.
     [[nodiscard]] std::vector<core::HypothesisId> required_users_of(const core::HypothesisId& owner) const {
         std::shared_lock lock(mutex_);
-        return indexed_ids_locked(required_users_, owner);
+        if (!is_public_hypothesis_locked(owner))
+            return {};
+        auto result = indexed_ids_locked(required_users_, owner);
+        std::erase_if(result, [&](const auto& id) { return !is_public_hypothesis_locked(id); });
+        return result;
     }
 
     /// Returns immutable recipes that use the supplied hypothesis as evidence, not as an owner reference.
@@ -914,9 +1018,13 @@ public:
     [[nodiscard]] std::vector<core::DerivationId> recipe_dependents_of(const core::HypothesisId& premise) const {
         std::shared_lock lock(mutex_);
         const auto found = recipe_dependents_.find(premise);
-        if (found == recipe_dependents_.end())
+        if (!is_public_hypothesis_locked(premise) || found == recipe_dependents_.end())
             return {};
         auto result = found->second;
+        std::erase_if(result, [&](const auto& id) {
+            const auto slot = derivation_slots_.find(id);
+            return slot == derivation_slots_.end() || !is_public_derivation_locked(derivations_[slot->second]);
+        });
         std::ranges::sort(result);
         return result;
     }
@@ -933,17 +1041,23 @@ public:
                                                      "A support recipe page limit must be from 1 through 64"));
         std::shared_lock lock(mutex_);
         const auto found = derivations_by_conclusion_.find(conclusion);
-        const auto total = found == derivations_by_conclusion_.end() ? 0U : found->second.size();
+        std::vector<std::uint32_t> visible_slots;
+        if (is_public_hypothesis_locked(conclusion) && found != derivations_by_conclusion_.end()) {
+            std::ranges::copy_if(found->second, std::back_inserter(visible_slots), [&](const auto slot) {
+                return is_public_derivation_locked(derivations_[slot]);
+            });
+        }
+        const auto total = visible_slots.size();
         if (offset > total)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "A support recipe page offset is out of range"));
         core::SupportingDerivationPage page{offset, total, {}};
-        if (found == derivations_by_conclusion_.end())
+        if (visible_slots.empty())
             return page;
         const auto count = std::min(limit, total - offset);
         page.derivation_ids.reserve(count);
         for (std::size_t index = offset; index < offset + count; ++index)
-            page.derivation_ids.push_back(derivations_[found->second[index]].id);
+            page.derivation_ids.push_back(derivations_[visible_slots[index]].id);
         return page;
     }
 
@@ -973,6 +1087,9 @@ public:
     [[nodiscard]] std::vector<core::SupportActivationId>
     active_activations_of(const core::DerivationId& derivation_id) const {
         std::shared_lock lock(mutex_);
+        const auto recipe = derivation_slots_.find(derivation_id);
+        if (recipe == derivation_slots_.end() || !is_public_derivation_locked(derivations_[recipe->second]))
+            return {};
         const auto found = active_activations_.find(derivation_id);
         if (found == active_activations_.end())
             return {};
@@ -989,8 +1106,9 @@ public:
         if (activation == activation_derivations_.end())
             return std::nullopt;
         const auto recipe = derivation_slots_.find(activation->second);
-        return recipe == derivation_slots_.end() ? std::nullopt
-                                                 : std::optional<core::DerivationRecord>{derivations_[recipe->second]};
+        return recipe == derivation_slots_.end() || !is_public_derivation_locked(derivations_[recipe->second])
+                   ? std::nullopt
+                   : std::optional<core::DerivationRecord>{derivations_[recipe->second]};
     }
 
     /// Computes the least grounded support closure so unsupported cycles never justify themselves.
@@ -1070,6 +1188,27 @@ public:
 private:
     /// Allows a read view to query several indexes under the single lock it owns.
     friend class HypothesisReadView;
+
+    /// Checks whether a registered row is part of the current public hypothesis model.
+    /// @param id Stable hypothesis identity looked up in the registry index.
+    /// @return True only when the row exists and its kind has not been retired.
+    [[nodiscard]] bool is_public_hypothesis_locked(const core::HypothesisId& id) const {
+        const auto found = slots_by_id_.find(id);
+        return found != slots_by_id_.end() &&
+               !core::is_retired_hypothesis_kind(hypotheses_[found->second].identity.kind);
+    }
+
+    /// Checks whether a recipe can be exposed without revealing a retired conclusion or evidence row.
+    /// @param derivation Immutable recipe whose conclusion and evidence references are checked.
+    /// @return True when every hypothesis referenced by the recipe belongs to the public model.
+    [[nodiscard]] bool is_public_derivation_locked(const core::DerivationRecord& derivation) const {
+        const auto conclusion = slots_by_id_.find(derivation.conclusion);
+        return conclusion != slots_by_id_.end() && is_public_hypothesis_locked(derivation.conclusion) &&
+               std::ranges::all_of(derivation.premises,
+                                   [&](const auto& premise) { return is_public_hypothesis_locked(premise); }) &&
+               std::ranges::all_of(hypotheses_[conclusion->second].identity.required_references,
+                                   [&](const auto& owner) { return is_public_hypothesis_locked(owner); });
+    }
 
     /// Inserts each validated half-open range and repairs prefix maxima after its sorted insertion point.
     /// @param subject Canonical body subject whose resource and address space partition the index.
@@ -1258,6 +1397,9 @@ private:
         collected_summary.scope_filter_applied = requested_scope != nullptr;
 
         const auto make_eligible = [&](const core::HypothesisId& id, auto& queue, auto& values) {
+            // Retired rows remain indexed for replay but cannot ground themselves or any dependent conclusion.
+            if (!is_public_hypothesis_locked(id))
+                return;
             if (values.insert(id).second)
                 queue.push_back(id);
         };
@@ -1271,6 +1413,8 @@ private:
                 continue;
             }
             ++collected_summary.active_recipe_count;
+            if (!is_public_hypothesis_locked(derivation.conclusion))
+                continue;
             if (requested_scope != nullptr) {
                 const auto conclusion_slot = slots_by_id_.find(derivation.conclusion);
                 if (conclusion_slot == slots_by_id_.end()) {
@@ -1410,7 +1554,7 @@ public:
     /// @return A copy when the proposition exists in this epoch.
     [[nodiscard]] std::optional<core::HypothesisRecord> get(const core::HypothesisId& id) const {
         const auto found = store_->slots_by_id_.find(id);
-        return found == store_->slots_by_id_.end()
+        return found == store_->slots_by_id_.end() || !store_->is_public_hypothesis_locked(id)
                    ? std::nullopt
                    : std::optional<core::HypothesisRecord>{store_->hypotheses_[found->second]};
     }
@@ -1420,7 +1564,8 @@ public:
     /// @return A copy when the recipe exists in this epoch.
     [[nodiscard]] std::optional<core::DerivationRecord> get_derivation(const core::DerivationId& id) const {
         const auto found = store_->derivation_slots_.find(id);
-        return found == store_->derivation_slots_.end()
+        return found == store_->derivation_slots_.end() ||
+                       !store_->is_public_derivation_locked(store_->derivations_[found->second])
                    ? std::nullopt
                    : std::optional<core::DerivationRecord>{store_->derivations_[found->second]};
     }
@@ -1436,17 +1581,23 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "A support recipe page limit must be from 1 through 64"));
         const auto found = store_->derivations_by_conclusion_.find(conclusion);
-        const auto total = found == store_->derivations_by_conclusion_.end() ? 0U : found->second.size();
+        std::vector<std::uint32_t> visible_slots;
+        if (store_->is_public_hypothesis_locked(conclusion) && found != store_->derivations_by_conclusion_.end()) {
+            std::ranges::copy_if(found->second, std::back_inserter(visible_slots), [&](const auto slot) {
+                return store_->is_public_derivation_locked(store_->derivations_[slot]);
+            });
+        }
+        const auto total = visible_slots.size();
         if (offset > total)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "A support recipe page offset is out of range"));
         core::SupportingDerivationPage page{offset, total, {}};
-        if (found == store_->derivations_by_conclusion_.end())
+        if (visible_slots.empty())
             return page;
         const auto count = std::min(limit, total - offset);
         page.derivation_ids.reserve(count);
         for (std::size_t index = offset; index < offset + count; ++index)
-            page.derivation_ids.push_back(store_->derivations_[found->second[index]].id);
+            page.derivation_ids.push_back(store_->derivations_[visible_slots[index]].id);
         return page;
     }
 
@@ -1463,58 +1614,54 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "A hypothesis dependency page limit must be from 1 through 64"));
         core::HypothesisDependencyPage page{mode, offset, 0U, {}};
+        std::vector<core::HypothesisDependencyPageItem> visible_items;
+        if (!store_->is_public_hypothesis_locked(id)) {
+            if (offset != 0U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "A hypothesis dependency page offset is out of range"));
+            return page;
+        }
         if (mode == core::HypothesisDependencyMode::ownership) {
             const auto found = store_->required_users_.find(id);
-            page.total_items = found == store_->required_users_.end() ? 0U : found->second.size();
-            if (offset > page.total_items)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "A hypothesis dependency page offset is out of range"));
-            if (found != store_->required_users_.end()) {
-                const auto count = std::min(limit, page.total_items - offset);
-                page.items.reserve(count);
-                for (std::size_t index = offset; index < offset + count; ++index)
-                    page.items.emplace_back(core::OwnedHypothesisDependency{found->second[index]});
-            }
-            return page;
-        }
-        if (mode == core::HypothesisDependencyMode::premises) {
+            if (found != store_->required_users_.end())
+                for (const auto& child_id : found->second)
+                    if (store_->is_public_hypothesis_locked(child_id))
+                        visible_items.emplace_back(core::OwnedHypothesisDependency{child_id});
+        } else if (mode == core::HypothesisDependencyMode::premises) {
             const auto found = store_->derivations_by_conclusion_.find(id);
-            page.total_items = found == store_->derivations_by_conclusion_.end() ? 0U : found->second.size();
-            if (offset > page.total_items)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "A hypothesis dependency page offset is out of range"));
-            if (found != store_->derivations_by_conclusion_.end()) {
-                const auto count = std::min(limit, page.total_items - offset);
-                page.items.reserve(count);
-                for (std::size_t index = offset; index < offset + count; ++index)
-                    page.items.emplace_back(
-                        core::PremiseRecipeDependency{store_->derivations_[found->second[index]].id});
-            }
-            return page;
-        }
-        if (mode == core::HypothesisDependencyMode::dependents) {
+            if (found != store_->derivations_by_conclusion_.end())
+                for (const auto slot : found->second) {
+                    const auto& derivation = store_->derivations_[slot];
+                    if (store_->is_public_derivation_locked(derivation))
+                        visible_items.emplace_back(core::PremiseRecipeDependency{derivation.id});
+                }
+        } else if (mode == core::HypothesisDependencyMode::dependents) {
             const auto found = store_->recipe_dependents_.find(id);
-            page.total_items = found == store_->recipe_dependents_.end() ? 0U : found->second.size();
-            if (offset > page.total_items)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "A hypothesis dependency page offset is out of range"));
             if (found != store_->recipe_dependents_.end()) {
-                const auto count = std::min(limit, page.total_items - offset);
-                page.items.reserve(count);
-                for (std::size_t index = offset; index < offset + count; ++index) {
-                    const auto& derivation_id = found->second[index];
+                for (const auto& derivation_id : found->second) {
                     const auto slot = store_->derivation_slots_.find(derivation_id);
                     if (slot == store_->derivation_slots_.end())
                         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                                  "The premise index refers to a missing recipe"));
-                    page.items.emplace_back(
-                        core::PremiseDependentDependency{derivation_id, store_->derivations_[slot->second].conclusion});
+                    const auto& derivation = store_->derivations_[slot->second];
+                    if (store_->is_public_derivation_locked(derivation))
+                        visible_items.emplace_back(
+                            core::PremiseDependentDependency{derivation_id, derivation.conclusion});
                 }
             }
-            return page;
+        } else {
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument, "The hypothesis dependency mode is invalid"));
         }
-        return std::unexpected(
-            core::Error::make(core::DiagnosticCode::invalid_argument, "The hypothesis dependency mode is invalid"));
+
+        page.total_items = visible_items.size();
+        if (offset > page.total_items)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "A hypothesis dependency page offset is out of range"));
+        const auto count = std::min(limit, page.total_items - offset);
+        page.items.insert(page.items.end(), visible_items.begin() + static_cast<std::ptrdiff_t>(offset),
+                          visible_items.begin() + static_cast<std::ptrdiff_t>(offset + count));
+        return page;
     }
 
     /// Returns one bounded subject-local candidate page while retaining the captured registry read lease.
@@ -1569,6 +1716,8 @@ public:
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "The subject index refers to a missing hypothesis"));
             const auto& identity = store_->hypotheses_[slot->second].identity;
+            if (core::is_retired_hypothesis_kind(identity.kind))
+                return false;
             return (!kind || identity.kind == *kind) && (!scope || identity.scope == *scope);
         };
 
@@ -1631,7 +1780,9 @@ public:
     /// @param subject Stable question anchor whose candidate identities are requested.
     /// @return Sorted candidate IDs visible in this registry epoch.
     [[nodiscard]] std::vector<core::HypothesisId> for_subject(const core::SubjectRef& subject) const {
-        return HypothesisStore::indexed_ids_locked(store_->by_subject_, subject);
+        auto result = HypothesisStore::indexed_ids_locked(store_->by_subject_, subject);
+        std::erase_if(result, [&](const auto& id) { return !store_->is_public_hypothesis_locked(id); });
+        return result;
     }
 
     /// Returns candidates covering a space-aware address using the exact interval index in this epoch.
@@ -1675,6 +1826,10 @@ public:
     /// @return Sorted activation IDs currently attached to the recipe.
     [[nodiscard]] std::vector<core::SupportActivationId>
     active_activations_of(const core::DerivationId& derivation_id) const {
+        const auto recipe = store_->derivation_slots_.find(derivation_id);
+        if (recipe == store_->derivation_slots_.end() ||
+            !store_->is_public_derivation_locked(store_->derivations_[recipe->second]))
+            return {};
         const auto found = store_->active_activations_.find(derivation_id);
         if (found == store_->active_activations_.end())
             return {};
@@ -1694,7 +1849,10 @@ public:
         result.reserve(publication->second.activations.size());
         for (const auto& activation : publication->second.activations) {
             const auto active = store_->active_activations_.find(activation.derivation_id);
-            if (active != store_->active_activations_.end() && active->second.contains(activation.activation_id))
+            const auto recipe = store_->derivation_slots_.find(activation.derivation_id);
+            if (active != store_->active_activations_.end() && active->second.contains(activation.activation_id) &&
+                recipe != store_->derivation_slots_.end() &&
+                store_->is_public_derivation_locked(store_->derivations_[recipe->second]))
                 result.emplace_back(activation.derivation_id, activation.activation_id);
         }
         return result;
@@ -1709,7 +1867,8 @@ public:
         if (activation == store_->activation_derivations_.end())
             return std::nullopt;
         const auto recipe = store_->derivation_slots_.find(activation->second);
-        return recipe == store_->derivation_slots_.end()
+        return recipe == store_->derivation_slots_.end() ||
+                       !store_->is_public_derivation_locked(store_->derivations_[recipe->second])
                    ? std::nullopt
                    : std::optional<core::DerivationRecord>{store_->derivations_[recipe->second]};
     }

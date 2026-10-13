@@ -5,6 +5,11 @@ independently withdrawable support activations separate. [`hypothesis_store.cppm
 canonical identities, ownership closure, recipe cycles, activation lifecycle, and grounded eligibility. Stable IDs are
 used across events and restart boundaries; dense handles are scoped to one registry epoch.
 
+Rows of the eight removed kinds remain decodable only so immutable event logs from older projects can replay. The
+projection stores those rows as compatibility history, while current writers reject new rows. The same replay-only
+rule applies to retained CallTarget records because their stable payload requires the removed caller graph. Public
+hypothesis, payload, dependency, and support queries omit retired rows and recipes that depend on them.
+
 [`../projections/software_model_projection.cppm`](../projections/software_model_projection.cppm) rebuilds registry
 state from durable events and publishes pinned query snapshots. [`hypothesis_resolver.cppm`](hypothesis_resolver.cppm)
 selects compatible supported candidates under explicit search limits. The project commit lane lives in

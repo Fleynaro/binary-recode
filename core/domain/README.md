@@ -8,11 +8,12 @@ UI state.
 ## Hypothesis Values
 
 - [`hypothesis.cppm`](hypothesis.cppm) defines immutable proposition and derivation records, identity hashing,
-  activation identifiers, and bounded payload-page values.
+  activation identifiers, and bounded payload-page values. It also names retired durable kinds so replay can retain old
+  event history without exposing removed workflows through current queries.
 - [`function_candidates.cppm`](function_candidates.cppm) defines body, name, and selection-preference records used by
   candidate lifecycle operations.
 - [`call_target.cppm`](call_target.cppm) defines the retained direct and indirect call-target record codec. A producer
-  needs exact native graph evidence, so automatic publication is disabled while persisted graph owners are absent.
+  needs exact native graph evidence, so current writers reject new rows while old records remain replayable.
 - [`struct_field.cppm`](struct_field.cppm) defines a scalar field proposal with a stable subject, byte offset, storage
   width, and optional type interpretation. Its payload contains no path guard or caller context.
 - [`type_aggregate.cppm`](type_aggregate.cppm) and [`type_aggregate_materializer.cppm`](type_aggregate_materializer.cppm)

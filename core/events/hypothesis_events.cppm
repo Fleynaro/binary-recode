@@ -305,6 +305,11 @@ private:
 [[nodiscard]] Result<EventDraft> hypothesis_recorded(const ProjectId& project, const HypothesisRecord& record,
                                                      const CorrelationId& correlation,
                                                      std::string source = "hypothesis") {
+    if (is_history_only_hypothesis_kind(record.identity.kind))
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This hypothesis kind can be restored from history but cannot be written by the current project model",
+            "Use a currently supported producer; historical events remain readable during project replay."));
     auto verified = hypothesis_event_detail::verify_hypothesis(record);
     if (!verified)
         return std::unexpected(verified.error());

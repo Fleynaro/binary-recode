@@ -1413,7 +1413,9 @@ private:
             [&](const auto& value) -> core::Result<void> {
                 using Value = std::decay_t<decltype(value)>;
                 if constexpr (std::is_same_v<Value, core::HypothesisRecord>) {
-                    const auto registered = store.add_hypothesis(value);
+                    // Durable replay must retain old immutable rows so later history events can resolve their IDs;
+                    // the read contract hides retired kinds and current event preflight rejects new writes.
+                    const auto registered = store.replay_hypothesis(value);
                     if (!registered)
                         return std::unexpected(registered.error());
                 } else if constexpr (std::is_same_v<Value, core::DerivationRecord>) {

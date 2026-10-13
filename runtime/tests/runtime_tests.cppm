@@ -689,6 +689,120 @@ TEST(HypothesisIdentity, DuplicateProposalsKeepIndependentDerivations) {
     EXPECT_EQ(store.of_kind("StructFieldHypothesis"), (std::vector<core::HypothesisId>{proposition.id}));
 }
 
+/// Verifies retired persisted rows remain replayable but are absent from generic reads and support closure.
+TEST(HypothesisStore, RetiredRowsReplayWithoutBecomingPublicOrEligible) {
+    hypotheses::HypothesisStore store;
+    const auto subject = core::SubjectRef{"legacy:shared-subject"};
+    const auto retired = make_hypothesis(std::string{core::retired_high_control_flow_graph_kind}, subject.value(),
+                                         "legacy-graph-bytes", "resource:legacy");
+
+    const auto rejected_new_registration = store.add_hypothesis(retired);
+    ASSERT_FALSE(rejected_new_registration);
+    EXPECT_EQ(rejected_new_registration.error().code, core::DiagnosticCode::unsupported);
+    const auto restored = store.replay_hypothesis(retired);
+    ASSERT_TRUE(restored);
+
+    const auto retired_recipe = store.add_derivation(
+        core::DerivationRecord::create(retired.id, "historical-root", {}, core::ScopeRef{"resource:legacy"}));
+    ASSERT_TRUE(retired_recipe);
+    ASSERT_TRUE(store.activate(*retired_recipe, core::SupportActivationId{"historical-root-activation"}));
+    const auto retained = make_hypothesis("ObservationHypothesis.v1", subject.value(), "still-retained",
+                                          "resource:legacy", {retired.id});
+    ASSERT_TRUE(store.add_hypothesis(retained));
+    const auto retained_recipe = store.add_derivation(
+        core::DerivationRecord::create(retained.id, "retained-root", {}, core::ScopeRef{"resource:legacy"}));
+    ASSERT_TRUE(retained_recipe);
+    ASSERT_TRUE(store.activate(*retained_recipe, core::SupportActivationId{"retained-root-activation"}));
+
+    EXPECT_FALSE(store.get(retired.id));
+    EXPECT_FALSE(store.get(*restored));
+    EXPECT_FALSE(store.payload_slice(retired.id, 0U, 8U));
+    EXPECT_TRUE(store.of_kind(core::retired_high_control_flow_graph_kind).empty());
+    EXPECT_EQ(store.for_subject(subject), (std::vector<core::HypothesisId>{retained.id}));
+    EXPECT_TRUE(store.get_derivation(*retired_recipe) == std::nullopt);
+    EXPECT_TRUE(store.get_derivation(*retained_recipe) == std::nullopt);
+    EXPECT_TRUE(store.active_activations_of(*retired_recipe).empty());
+    EXPECT_TRUE(store.active_activations_of(*retained_recipe).empty());
+    EXPECT_TRUE(store.required_users_of(retired.id).empty());
+    EXPECT_TRUE(store.eligible_hypotheses().empty());
+
+    const auto candidates = store.hypothesis_candidates(subject, std::nullopt, std::nullopt, 0U, 8U);
+    ASSERT_TRUE(candidates);
+    ASSERT_EQ(candidates->total_items, 1U);
+    ASSERT_EQ(candidates->candidates.size(), 1U);
+    EXPECT_EQ(candidates->candidates.front().id, retained.id);
+    EXPECT_FALSE(candidates->candidates.front().eligible);
+    const auto hidden_dependencies = store.hypothesis_dependencies(
+        retired.id, core::HypothesisDependencyMode::ownership, 0U, 8U);
+    ASSERT_TRUE(hidden_dependencies);
+    EXPECT_EQ(hidden_dependencies->total_items, 0U);
+}
+
+/// Verifies retained call-target rows keep canonical identity and owner checks after graph payload codecs are removed.
+TEST(HypothesisStore, CallTargetRecordsRequireCanonicalPayloadAndHistoricalOwners) {
+    hypotheses::HypothesisStore store;
+    const std::string resource{"call-target-validation"};
+    const core::ScopeRef scope{"resource:" + resource};
+    const core::Address caller_entry{core::AddressSpaceId{"ram"}, 0x1000U};
+    const core::Address target_entry{core::AddressSpaceId{"ram"}, 0x2000U};
+    const core::FunctionBodyHypothesisPayload caller_payload{
+        caller_entry, {{0x1000U, 0x1010U}}, {0x1000U}, {{0x1000U, {0x90U}}}};
+    const core::FunctionBodyHypothesisPayload target_payload{
+        target_entry, {{0x2000U, 0x2010U}}, {0x2000U}, {{0x2000U, {0xc3U}}}};
+    const auto encoded_caller = core::encode_function_body_hypothesis_payload(caller_payload);
+    const auto encoded_target = core::encode_function_body_hypothesis_payload(target_payload);
+    ASSERT_TRUE(encoded_caller);
+    ASSERT_TRUE(encoded_target);
+    const auto caller = core::HypothesisRecord::create(core::HypothesisIdentity{
+        "FunctionBodyHypothesis.v1", core::function_body_subject(resource, caller_entry), *encoded_caller, scope, {}});
+    const auto target = core::HypothesisRecord::create(core::HypothesisIdentity{
+        "FunctionBodyHypothesis.v1", core::function_body_subject(resource, target_entry), *encoded_target, scope, {}});
+    ASSERT_TRUE(store.add_hypothesis(caller));
+    ASSERT_TRUE(store.add_hypothesis(target));
+
+    const auto cfg = make_hypothesis(std::string{core::retired_high_control_flow_graph_kind},
+                                     caller.identity.subject.value(), "legacy-cfg", scope.value(), {caller.id});
+    ASSERT_TRUE(store.replay_hypothesis(cfg));
+    const auto caller_graph = make_hypothesis(std::string{core::retired_function_data_flow_graph_kind},
+                                              caller.identity.subject.value(), "legacy-dfg", scope.value(),
+                                              {caller.id, cfg.id});
+    ASSERT_TRUE(store.replay_hypothesis(caller_graph));
+
+    const core::CallTargetHypothesisPayload payload{
+        caller.id, caller_graph.id, core::Address{caller_entry.space, 0x1004U}, 0U, 17U, 3U,
+        core::CallTargetKind::direct, target_entry, target.id,
+        {core::StorageLocation{"const", target_entry.offset, 8U}},
+        std::string{core::direct_call_target_rule_version}};
+    const auto valid = core::create_call_target_hypothesis_record(payload, scope);
+    ASSERT_TRUE(valid);
+    const auto rejected_new_target = store.add_hypothesis(*valid);
+    ASSERT_FALSE(rejected_new_target);
+    EXPECT_EQ(rejected_new_target.error().code, core::DiagnosticCode::unsupported);
+    ASSERT_TRUE(store.replay_hypothesis(*valid));
+    EXPECT_TRUE(store.get(valid->id));
+
+    const auto malformed_payload = make_hypothesis(
+        std::string{core::call_target_hypothesis_kind}, valid->identity.subject.value(), "not-json", scope.value(),
+        valid->identity.required_references);
+    const auto rejected_payload = store.replay_hypothesis(malformed_payload);
+    ASSERT_FALSE(rejected_payload);
+    EXPECT_EQ(rejected_payload.error().code, core::DiagnosticCode::event_corrupt);
+
+    const auto malformed_subject = make_hypothesis(
+        std::string{core::call_target_hypothesis_kind}, "call-target:wrong-subject", valid->identity.payload_key,
+        scope.value(), valid->identity.required_references);
+    const auto rejected_subject = store.replay_hypothesis(malformed_subject);
+    ASSERT_FALSE(rejected_subject);
+    EXPECT_EQ(rejected_subject.error().code, core::DiagnosticCode::event_corrupt);
+
+    const auto missing_owner = make_hypothesis(
+        std::string{core::call_target_hypothesis_kind}, valid->identity.subject.value(), valid->identity.payload_key,
+        scope.value(), {caller.id, caller_graph.id});
+    const auto rejected_owner = store.replay_hypothesis(missing_owner);
+    ASSERT_FALSE(rejected_owner);
+    EXPECT_EQ(rejected_owner.error().code, core::DiagnosticCode::event_corrupt);
+}
+
 /// Verifies direct ownership, OR recipe alternatives, and reverse evidence dependencies use separate stable pages.
 TEST(HypothesisStore, DependencyPagesKeepOwnershipAndProofPremisesSeparate) {
     hypotheses::HypothesisStore store;

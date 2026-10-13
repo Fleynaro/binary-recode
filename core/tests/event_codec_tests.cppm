@@ -12,12 +12,65 @@ import std;
 namespace recode::core::tests {
 namespace {
 
+/// Encodes the persisted binary framing used by older hypothesis events after the current writer rejects retired kinds.
+/// @param record Canonical immutable record captured in an existing project log.
+/// @return The version-1 length-prefixed event payload accepted by historical replay.
+[[nodiscard]] std::string encode_historical_hypothesis_event(const HypothesisRecord& record) {
+    std::vector<std::string> components{std::string{events::hypothesis_recorded_event_type}, record.id.value(),
+                                        record.identity.kind, record.identity.subject.value(),
+                                        record.identity.payload_key, record.identity.scope.value(),
+                                        std::to_string(record.identity.required_references.size())};
+    for (const auto& reference : record.identity.required_references)
+        components.push_back(reference.value());
+
+    std::string payload;
+    /// Mirrors the persisted little-endian frame length without calling the writer that now rejects retired kinds.
+    /// @param value Component count or byte length recorded in this test-only historical event fixture.
+    const auto append_u64 = [&payload](std::uint64_t value) {
+        for (std::uint32_t shift = 0U; shift < 64U; shift += 8U)
+            payload.push_back(static_cast<char>((value >> shift) & 0xffU));
+    };
+    append_u64(components.size());
+    for (const auto& component : components) {
+        append_u64(component.size());
+        payload.append(component);
+    }
+    return payload;
+}
+
 /// Verifies event envelope payload fields remain stable for persistence/replay codecs.
 TEST(CoreEventTest, EnvelopePayloadLengthAndChecksumAreDeterministic) {
     const auto draft = events::project_created(ProjectId{"codec-project"}, CorrelationId{"codec-correlation"});
     EXPECT_EQ(events::checksum(draft.payload), events::checksum(draft.payload));
     EXPECT_FALSE(draft.payload.empty());
     EXPECT_EQ(events::decode_fields(draft.payload).at("project"), "codec-project");
+}
+
+/// Verifies current writers reject removed or graph-backed rows while old version-1 bytes remain replayable.
+TEST(CoreEventTest, RemovedHypothesisWorkflowsAreReadOnlyHistoricalData) {
+    const auto retired = HypothesisRecord::create(HypothesisIdentity{
+        std::string{retired_high_control_flow_graph_kind}, SubjectRef{"legacy:cfg"}, "old-graph-bytes", {}, {}});
+    const auto rejected_write = events::hypothesis_recorded(
+        ProjectId{"codec-project"}, retired, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(rejected_write);
+    EXPECT_EQ(rejected_write.error().code, DiagnosticCode::unsupported);
+
+    const auto replayed = events::decode_hypothesis_event_payload(
+        events::hypothesis_recorded_event_type, events::hypothesis_event_schema_version,
+        encode_historical_hypothesis_event(retired));
+    ASSERT_TRUE(replayed);
+    const auto* restored = std::get_if<HypothesisRecord>(&*replayed);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->id, retired.id);
+    EXPECT_EQ(restored->canonical_key, retired.canonical_key);
+    EXPECT_EQ(restored->identity, retired.identity);
+
+    const auto graph_backed_target = HypothesisRecord::create(
+        HypothesisIdentity{"CallTargetHypothesis.v1", SubjectRef{"legacy:call"}, "legacy-call-target", {}, {}});
+    const auto rejected_target_write = events::hypothesis_recorded(
+        ProjectId{"codec-project"}, graph_backed_target, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(rejected_target_write);
+    EXPECT_EQ(rejected_target_write.error().code, DiagnosticCode::unsupported);
 }
 
 /// Verifies authority cuts use typed semantic-kind keys and cannot name an empty resource or unknown category.

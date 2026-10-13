@@ -13,6 +13,30 @@ import recode.core.identifiers;
 
 export namespace recode::core {
 
+/// Durable kind spellings retained only so event replay can recognize rows written before their workflows were
+/// removed. Their payload implementations and producers are absent; public hypothesis reads treat these rows as
+/// retired compatibility data.
+inline constexpr std::string_view retired_high_control_flow_graph_kind{"HighControlFlowGraphHypothesis.v1"};
+/// Durable DFG kind spelling needed to validate ownership links in retained historical call-target rows.
+inline constexpr std::string_view retired_function_data_flow_graph_kind{"FunctionDataFlowGraphHypothesis.v1"};
+
+/// Identifies serialized hypothesis kinds whose implementation has been removed while old event logs remain readable.
+/// @param kind Versioned kind spelling read from an event or registry row.
+/// @return Whether the row belongs to one of the retired hypothesis workflows.
+[[nodiscard]] inline constexpr bool is_retired_hypothesis_kind(std::string_view kind) noexcept {
+    return kind == retired_high_control_flow_graph_kind || kind == retired_function_data_flow_graph_kind ||
+           kind == "ConditionExpressionHypothesis.v1" || kind == "ConditionEdgeGuardHypothesis.v1" ||
+           kind == "AbiCallEndpointBindingHypothesis.v1" || kind == "AbiCallReturnEndpointBindingHypothesis.v1" ||
+           kind == "SameTypeHypothesis.v1" || kind == "ArrayFieldHypothesis.v1";
+}
+
+/// Identifies rows that can be decoded from history but whose removed graph producers cannot write new records.
+/// @param kind Versioned kind spelling read from a current event draft.
+/// @return Whether only replay, rather than current event creation, may register this kind.
+[[nodiscard]] inline constexpr bool is_history_only_hypothesis_kind(std::string_view kind) noexcept {
+    return is_retired_hypothesis_kind(kind) || kind == "CallTargetHypothesis.v1";
+}
+
 /// Stores the stable semantic identity fields used to distinguish one proposition from alternatives.
 struct HypothesisIdentity {
     /// Stable hypothesis kind name, versioned by the owning feature contract.
