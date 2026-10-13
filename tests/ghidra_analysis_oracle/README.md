@@ -9,9 +9,10 @@ Generated reports are local artifacts: Git ignores the complete
 ## Files and defaults
 
 - [`data/run_ghidra.py`](data/run_ghidra.py) imports the executable, enables the
-  analyzer set used by
-  [`services/analyzers/tests/run_ghidra.py`](../../services/analyzers/tests/run_ghidra.py),
-  waits for Ghidra analysis, and writes the summary and function reports.
+  selected Ghidra analyzers, waits for analysis, and writes the summary and
+  function reports. The default selection matches the explicit analyzer list
+  used by the existing analyzer integration fixture; it does **not** enable
+  every analyzer in Ghidra.
 - The default executable is
   [`services/analyzers/tests/data/test_analyzers_integration.exe`](../../services/analyzers/tests/data/test_analyzers_integration.exe).
 - The default output folder is
@@ -58,6 +59,103 @@ scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --
 The input must exist and have the `.exe` extension. `--report-name` accepts one
 valid Windows folder name, without a path. If neither destination option is
 provided, the script uses `data/report/analyzers_integration`.
+
+## Choose Ghidra analyzers
+
+`--analyzers` selects which top-level analysis analyzers are enabled before
+`project.analyze()` runs. If omitted, it is `default`, the same named set used
+by the repository's analyzer integration fixture. The available choices are:
+
+| Selection | Behavior |
+| --- | --- |
+| `default` | Use the oracle's existing curated analyzer set. This is the default. |
+| `all` | Enable every top-level analyzer toggle Ghidra exposes for the imported executable. |
+| `Name 1,Name 2` | Enable only the exact, comma-separated analyzer names supplied. Names are case-sensitive and may contain spaces. |
+
+Examples:
+
+```bat
+REM The default set; this is also what happens when --analyzers is omitted.
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers default --max-functions 0
+
+REM Enable every analyzer available for this executable and Ghidra build.
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers all --max-functions 0
+
+REM Enable only these exact names; quote the argument because names contain spaces.
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers "ASCII Strings,Function ID,Stack" --max-functions 0
+
+REM Enable everything except the selected analyzers.
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers all --exclude-analyzers "PDB MSDIA,Embedded Media" --max-functions 0
+```
+
+`--exclude-analyzers` accepts a comma-separated list of exact names and can be
+combined with any selection. For example, `--analyzers default
+--exclude-analyzers "PDB MSDIA"` runs the default set without PDB analysis.
+Exclusions that are not available for the current executable have no effect;
+the summary records the requested selection, enabled analyzers, exclusions,
+and default/explicit names that Ghidra did not expose. If an explicitly
+requested name is unavailable, it is listed as unavailable rather than
+silently treated as enabled. A selection that enables no analyzers is rejected.
+
+The script selects analyzer toggles only. Dotted names such as
+`ASCII Strings.Create Strings Containing References` are analyzer parameters,
+not separate analyzers; selecting `all` does not force those parameters on.
+Each analyzer's current parameter values remain visible in `SUMMARY.md`.
+
+### Analyzer catalog
+
+The table lists every top-level Boolean analyzer toggle exposed for the
+repository's default integration executable by the installed Ghidra 12.1.3
+build, plus default-set analyzers that this particular executable/build does
+not expose. Ghidra can expose a different analyzer set for another processor,
+file format, or release. `Default` means the oracle's curated `default` preset,
+not Ghidra's own installation defaults. `Available` describes this catalog
+run against the reference executable.
+
+| Ghidra analyzer | Default | Available for reference executable |
+| --- | :---: | :---: |
+| Aggressive Instruction Finder | Yes | Yes |
+| Apply Data Archives | Yes | Yes |
+| ASCII Strings | Yes | Yes |
+| Call Convention ID | Yes | Yes |
+| Call-Fixup Installer | Yes | Yes |
+| Condense Filler Bytes | Yes | Yes |
+| Constant Propagation | Yes | No |
+| Create Address Tables | Yes | Yes |
+| Data Reference | Yes | Yes |
+| Decompiler Parameter ID | Yes | Yes |
+| Decompiler Switch Analysis | Yes | Yes |
+| Demangler Microsoft | Yes | Yes |
+| Disassemble Entry Points | Yes | Yes |
+| Embedded Media | Yes | Yes |
+| External Entry References | Yes | Yes |
+| Function ID | Yes | Yes |
+| Function Start Search After Code | Yes | No |
+| Function Start Search After Data | Yes | No |
+| Function Start Search In Functions | Yes | No |
+| Function Start Pre Search | Yes | No |
+| Function Start Search | Yes | Yes |
+| Non-Returning Functions - Discovered | Yes | Yes |
+| Non-Returning Functions - Known | Yes | Yes |
+| PDB MSDIA | Yes | Yes |
+| PDB Universal | Yes | Yes |
+| Reference | Yes | Yes |
+| Scalar Operand References | Yes | Yes |
+| Shared Return Calls | Yes | Yes |
+| Stack | Yes | Yes |
+| Subroutine References | Yes | Yes |
+| Variadic Function Signature Override | Yes | Yes |
+| Windows x86 PE Exception Handling | No | Yes |
+| Windows x86 PE RTTI Analyzer | No | Yes |
+| Windows x86 Thread Environment Block (TEB) Analyzer | No | Yes |
+| WindowsPE x86 Propagate External Parameters | Yes | Yes |
+| WindowsResourceReference | Yes | Yes |
+| x86 Constant Reference Analyzer | Yes | Yes |
+
+For a different `.exe`, the actual set is determined by that program's loader,
+processor language, and installed Ghidra extensions. Check the generated
+`SUMMARY.md` to see exactly which analyzers were enabled and which requested
+names were unavailable for that run.
 
 ## Select a function sample
 

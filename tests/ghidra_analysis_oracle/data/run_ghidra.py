@@ -209,37 +209,80 @@ def analyzer_parameters(analysis_options: object, enabled: list[str]) -> dict[st
     return parameters
 
 
-def configure_analysis(project: object, program: object) -> tuple[list[str], list[str], dict[str, list[tuple[str, str, str]]]]:
-    """Enable the shared aggregate analyzer set and snapshot its parameters.
+def analyzer_name_list(value: str, argument_name: str) -> list[str]:
+    """Parse a comma-separated list while preserving exact Ghidra analyzer names.
+
+    @param value User-supplied comma-separated analyzer names.
+    @param argument_name CLI option name used in validation diagnostics.
+    @return Unique analyzer names in their first-occurrence order.
+    @raises argparse.ArgumentTypeError when a list contains an empty item.
+    """
+    if not value.strip():
+        return []
+    names = [name.strip() for name in value.split(",")]
+    if any(not name for name in names):
+        raise argparse.ArgumentTypeError(f"{argument_name} must contain non-empty comma-separated names")
+    return list(dict.fromkeys(names))
+
+
+def configure_analysis(
+    project: object,
+    program: object,
+    analyzer_selection: str,
+    excluded_analyzers: list[str],
+) -> tuple[list[str], list[str], dict[str, list[tuple[str, str, str]]], str, list[str]]:
+    """Apply a named preset or exact analyzer list and snapshot its parameters.
 
     @param project Open Ghidra project that owns the imported program.
     @param program Imported program to configure before auto-analysis starts.
-    @return Enabled analyzer names, requested-but-unavailable names, and each
-        enabled analyzer's current parameter values.
-    @raises RuntimeError when Ghidra provides no analyzer configuration.
+    @param analyzer_selection `default`, `all`, or a comma-separated exact-name list.
+    @param excluded_analyzers Exact names removed from the requested set.
+    @return Enabled names, unavailable requested names, parameter values,
+        normalized selection mode, and the exclusions supplied by the caller.
+    @raises RuntimeError when Ghidra provides no analyzer configuration or the
+        selection enables no analyzer.
     """
     from ghidra.framework.options import OptionType
 
     options = project.getAnalysisOptions(program)
+    # Dotted option names belong to an analyzer's settings, not to additional
+    # analyzers. Restrict selection to root Boolean toggles so `all` does not
+    # accidentally force options such as bookmark creation on.
     available = set()
     for name in options.getOptionNames():
         rendered_name = str(name)
-        if options.getType(name) == OptionType.BOOLEAN_TYPE:
+        if "." not in rendered_name and options.getType(name) == OptionType.BOOLEAN_TYPE:
             available.add(rendered_name)
-            # Match the existing integration oracle: its explicit analyzer
-            # registry is authoritative and unrelated analyzers stay disabled.
-            options.setBoolean(name, rendered_name in WANTED_ANALYZERS)
+    selection_text = analyzer_selection.strip()
+    if selection_text.lower() == "default":
+        selection_mode = "default"
+        requested = set(WANTED_ANALYZERS)
+    elif selection_text.lower() == "all":
+        selection_mode = "all"
+        requested = set(available)
+    else:
+        selection_mode = "explicit list"
+        requested = set(analyzer_name_list(selection_text, "--analyzers"))
+
+    exclusions = set(excluded_analyzers)
+    requested -= exclusions
+    for name in available:
+        # Set only analyzer switches; leave each selected analyzer's own
+        # parameter values at Ghidra's defaults unless configured separately.
+        options.setBoolean(name, name in requested)
 
     enabled = sorted(
         str(name)
         for name in options.getOptionNames()
-        if options.getType(name) == OptionType.BOOLEAN_TYPE and options.getBoolean(name, False)
+        if "." not in str(name)
+        and options.getType(name) == OptionType.BOOLEAN_TYPE
+        and options.getBoolean(name, False)
     )
     if not enabled:
         raise RuntimeError("Ghidra exposed no enabled analyzers after configuration")
-    missing = sorted(set(WANTED_ANALYZERS) - available)
+    missing = sorted(requested - available)
     parameters = analyzer_parameters(options, enabled)
-    return enabled, missing, parameters
+    return enabled, missing, parameters, selection_mode, sorted(excluded_analyzers)
 
 
 def function_signature(function: object) -> str:
@@ -660,21 +703,34 @@ def ghidra_properties() -> dict[str, str]:
     return selected
 
 
-def format_analyzers(enabled: list[str], missing: list[str], parameters: dict[str, list[tuple[str, str, str]]]) -> list[str]:
+def format_analyzers(
+    enabled: list[str],
+    missing: list[str],
+    parameters: dict[str, list[tuple[str, str, str]]],
+    selection_mode: str,
+    excluded: list[str],
+) -> list[str]:
     """Render enabled analyzer names and all options exposed by this Ghidra build.
 
     @param enabled Analyzer names confirmed active before analysis.
     @param missing Requested names absent from the current Ghidra install.
     @param parameters Captured option type and value rows per active analyzer.
+    @param selection_mode Preset or explicit-list mode selected by the caller.
+    @param excluded Exact analyzer names removed from the requested set.
     @return Markdown lines for complete analyzer configuration disclosure.
     """
     lines = [
         "## Analyzer configuration",
         "",
+        f"- **Selection:** `{markdown_cell(selection_mode)}`",
         f"- **Enabled analyzers:** `{len(enabled)}`",
+        f"- **Excluded by request:** `{len(excluded)}`",
         f"- **Requested but unavailable:** `{len(missing)}`",
         "",
     ]
+    lines.extend(["### Excluded by request", ""])
+    lines.extend(f"- `{markdown_cell(name)}`" for name in excluded or ["None"])
+    lines.append("")
     for analyzer_name in enabled:
         lines.extend([f"### `{markdown_cell(analyzer_name)}`", ""])
         rows = parameters.get(analyzer_name, [])
@@ -703,6 +759,8 @@ def render_summary(
     enabled: list[str],
     missing: list[str],
     parameters: dict[str, list[tuple[str, str, str]]],
+    analyzer_selection: str,
+    excluded_analyzers: list[str],
     shuffle: bool,
     functions_json: bool,
     timings: dict[str, float],
@@ -718,6 +776,8 @@ def render_summary(
     @param enabled Analyzer names enabled for the analysis pass.
     @param missing Requested analyzer names unavailable in this installation.
     @param parameters Captured analyzer parameter values by analyzer name.
+    @param analyzer_selection Normalized selection mode used for this run.
+    @param excluded_analyzers Analyzer names explicitly excluded from selection.
     @param shuffle Whether the selected subset was sampled randomly.
     @param functions_json Whether the complete JSON inventory was generated.
     @param timings Measured stage durations in seconds for analysis and export.
@@ -828,7 +888,7 @@ def render_summary(
             "",
         ]
     )
-    lines.extend(format_analyzers(enabled, missing, parameters))
+    lines.extend(format_analyzers(enabled, missing, parameters, analyzer_selection, excluded_analyzers))
     return "\n".join(lines)
 
 
@@ -843,6 +903,18 @@ def parse_arguments() -> argparse.Namespace:
     default_input = repo_root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=default_input, help="Executable to import; defaults to the all-analyzers integration binary.")
+    parser.add_argument(
+        "--analyzers",
+        default="default",
+        help="Analyzer preset: default, all, or comma-separated exact Ghidra analyzer names (default: default).",
+    )
+    parser.add_argument(
+        "--exclude-analyzers",
+        type=lambda value: analyzer_name_list(value, "--exclude-analyzers"),
+        default=[],
+        metavar="NAMES",
+        help="Comma-separated analyzer names to exclude from the selected preset or explicit list.",
+    )
     output_group = parser.add_mutually_exclusive_group()
     output_group.add_argument("--report-name", help="Name under data/report/ for generated artifacts (default: analyzers_integration).")
     output_group.add_argument("--output-dir", type=Path, help="Write artifacts to this explicit directory instead of data/report/{name}.")
@@ -942,7 +1014,13 @@ def main() -> int:
 
         analyzer_configuration_started = time.perf_counter()
         before_count = len(function_rows(program))
-        enabled, missing, parameters = configure_analysis(project, program)
+        try:
+            enabled, missing, parameters, analyzer_selection, excluded_analyzers = configure_analysis(
+                project, program, arguments.analyzers, arguments.exclude_analyzers
+            )
+        except (argparse.ArgumentTypeError, RuntimeError) as error:
+            print(f"Analyzer configuration failed: {error}", file=sys.stderr)
+            return 2
         analyzer_configuration_seconds = time.perf_counter() - analyzer_configuration_started
 
         # Keep the exact Ghidra auto-analysis call separate from import and
@@ -1051,6 +1129,8 @@ def main() -> int:
                 enabled,
                 missing,
                 parameters,
+                analyzer_selection,
+                excluded_analyzers,
                 arguments.shuffle,
                 arguments.functions_json,
                 timings,
