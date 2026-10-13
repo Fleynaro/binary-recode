@@ -44,12 +44,61 @@ namespace rpc_service = recode::runtime::rpc::service;
 namespace runtime_api = recode::runtime::api;
 namespace runtime_project = recode::runtime::project;
 
-/// Verifies that the automatic policy stops above 500 functions and that explicit user choice bypasses the limit.
-TEST(SourceTreeGenerationPolicy, DefersLargeProjectsUnlessGenerationIsExplicit) {
-    EXPECT_EQ(source::automatic_function_generation_limit, 500U);
-    EXPECT_TRUE(source::should_generate_all_functions(500U, false));
-    EXPECT_FALSE(source::should_generate_all_functions(501U, false));
-    EXPECT_TRUE(source::should_generate_all_functions(501U, true));
+/// Verifies that an unset backend override keeps the 500-function default and the boundary remains inclusive.
+TEST(SourceTreeGenerationPolicy, DefaultsTo500FunctionsAndDefersTheNextFunction) {
+    const auto configuration = source::resolve_function_generation_configuration(std::nullopt, std::nullopt,
+                                                                                  std::nullopt);
+    EXPECT_EQ(configuration.automatic_full_generation_limit, 500U);
+    EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::default_value);
+    EXPECT_FALSE(configuration.invalid_override);
+    EXPECT_TRUE(source::should_generate_all_functions(500U, false, configuration.automatic_full_generation_limit));
+    EXPECT_FALSE(source::should_generate_all_functions(501U, false, configuration.automatic_full_generation_limit));
+    EXPECT_TRUE(source::should_generate_all_functions(501U, true, configuration.automatic_full_generation_limit));
+}
+
+/// Verifies an executable-adjacent dotenv setting takes precedence over the working-directory dotenv fallback.
+TEST(SourceTreeGenerationPolicy, ReadsQuotedLimitFromExecutableDotenvBeforeWorkingDirectory) {
+    const auto configuration = source::resolve_function_generation_configuration(
+        std::nullopt, "# backend setting\nexport RECODE_AUTO_FUNCTION_GENERATION_LIMIT = '750'\n",
+        "RECODE_AUTO_FUNCTION_GENERATION_LIMIT=1200\n");
+
+    EXPECT_EQ(configuration.automatic_full_generation_limit, 750U);
+    EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::executable_dotenv);
+    EXPECT_FALSE(configuration.invalid_override);
+    EXPECT_TRUE(source::should_generate_all_functions(750U, false, configuration.automatic_full_generation_limit));
+    EXPECT_FALSE(source::should_generate_all_functions(751U, false, configuration.automatic_full_generation_limit));
+}
+
+/// Verifies the process environment has priority over both backend dotenv locations.
+TEST(SourceTreeGenerationPolicy, ProcessEnvironmentOverridesDotenvValues) {
+    const auto configuration = source::resolve_function_generation_configuration(
+        "125", "RECODE_AUTO_FUNCTION_GENERATION_LIMIT=750\n", "RECODE_AUTO_FUNCTION_GENERATION_LIMIT=1200\n");
+
+    EXPECT_EQ(configuration.automatic_full_generation_limit, 125U);
+    EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::process_environment);
+    EXPECT_FALSE(configuration.invalid_override);
+}
+
+/// Verifies the working-directory dotenv is used when the executable-adjacent file has no setting.
+TEST(SourceTreeGenerationPolicy, UsesWorkingDirectoryDotenvWhenExecutableDotenvOmitsTheSetting) {
+    const auto configuration = source::resolve_function_generation_configuration(
+        std::nullopt, "RECODE_LOG_LEVEL=DEBUG\n", "RECODE_AUTO_FUNCTION_GENERATION_LIMIT=0\n");
+
+    EXPECT_EQ(configuration.automatic_full_generation_limit, 0U);
+    EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::working_directory_dotenv);
+    EXPECT_FALSE(configuration.invalid_override);
+    EXPECT_FALSE(source::should_generate_all_functions(1U, false, configuration.automatic_full_generation_limit));
+    EXPECT_TRUE(source::should_generate_all_functions(1U, true, configuration.automatic_full_generation_limit));
+}
+
+/// Verifies malformed overrides fall back safely instead of accidentally enabling full generation.
+TEST(SourceTreeGenerationPolicy, InvalidOverrideUsesDefaultAndRetainsItsSource) {
+    const auto configuration = source::resolve_function_generation_configuration(
+        std::nullopt, "RECODE_AUTO_FUNCTION_GENERATION_LIMIT=-1\n", std::nullopt);
+
+    EXPECT_EQ(configuration.automatic_full_generation_limit, 500U);
+    EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::executable_dotenv);
+    EXPECT_TRUE(configuration.invalid_override);
 }
 
 /// Builds one generated-function artifact with production declaration rendering and isolated empty project state.

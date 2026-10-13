@@ -15,16 +15,205 @@ export namespace recode::runtime::rpc::service::source {
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 
-/// Maximum project function count for automatic full-source generation after analysis.
+/// Default maximum project function count for automatic full-source generation after analysis.
 inline constexpr std::size_t automatic_function_generation_limit{500U};
+
+/// Environment setting that overrides the default automatic full-generation threshold.
+inline constexpr std::string_view automatic_function_generation_limit_environment_variable{
+    "RECODE_AUTO_FUNCTION_GENERATION_LIMIT"};
+
+/// Identifies where the active automatic function-generation threshold was read.
+enum class FunctionGenerationLimitSource {
+    /// The default threshold applies because no override was configured.
+    default_value,
+    /// The override was supplied directly in the backend process environment.
+    process_environment,
+    /// The override was read from the `.env` file beside the backend executable.
+    executable_dotenv,
+    /// The override was read from the backend's current-working-directory `.env` file.
+    working_directory_dotenv,
+};
+
+/// Carries the validated generation threshold and its startup configuration provenance.
+struct FunctionGenerationConfiguration final {
+    /// Number of analyzed functions permitted for automatic full-source generation; defaults to 500.
+    std::size_t automatic_full_generation_limit{automatic_function_generation_limit};
+    /// Configuration source selected by process-environment and dotenv precedence.
+    FunctionGenerationLimitSource source{FunctionGenerationLimitSource::default_value};
+    /// True when the selected override was malformed and the default threshold was restored.
+    bool invalid_override{};
+};
+
+/// Returns a bounded source label for startup telemetry.
+/// @param source Configuration source selected for the automatic generation limit.
+/// @return One fixed source name without the configured numeric value.
+[[nodiscard]] constexpr std::string_view function_generation_limit_source_name(
+    FunctionGenerationLimitSource source) noexcept {
+    switch (source) {
+        case FunctionGenerationLimitSource::default_value:
+            return "default";
+        case FunctionGenerationLimitSource::process_environment:
+            return "process_environment";
+        case FunctionGenerationLimitSource::executable_dotenv:
+            return "executable_dotenv";
+        case FunctionGenerationLimitSource::working_directory_dotenv:
+            return "working_directory_dotenv";
+    }
+    return "default";
+}
+
+/// Trims the ASCII whitespace accepted around dotenv keys and decimal values.
+/// @param value Text view whose surrounding spaces, tabs, or carriage returns should be removed.
+/// @return A view of the non-whitespace portion of `value`, or an empty view when it contains only whitespace.
+[[nodiscard]] std::string_view trim_generation_setting(std::string_view value) noexcept {
+    constexpr std::string_view whitespace{" \t\r\n"};
+    const auto first = value.find_first_not_of(whitespace);
+    if (first == std::string_view::npos)
+        return {};
+    const auto last = value.find_last_not_of(whitespace);
+    return value.substr(first, last - first + 1U);
+}
+
+/// Finds the last automatic-generation limit assignment in one dotenv file's contents.
+/// @param contents Complete dotenv file contents, which remain owned by the caller.
+/// @return A view of the final configured value, including an empty value when the key is explicitly blank.
+[[nodiscard]] std::optional<std::string_view> dotenv_generation_limit(std::string_view contents) noexcept {
+    std::optional<std::string_view> configured_value;
+    std::size_t line_start{};
+    while (line_start <= contents.size()) {
+        const auto line_end = contents.find('\n', line_start);
+        const auto next_line_start = line_end == std::string_view::npos ? contents.size() + 1U : line_end + 1U;
+        auto entry = trim_generation_setting(contents.substr(
+            line_start, line_end == std::string_view::npos ? contents.size() - line_start : line_end - line_start));
+        // Some Windows dotenv files begin with a UTF-8 signature before the first setting name.
+        if (entry.starts_with("\xEF\xBB\xBF"))
+            entry.remove_prefix(3U);
+        // Match the export syntax already accepted by the backend's logging dotenv reader.
+        if (entry.starts_with("export "))
+            entry = trim_generation_setting(entry.substr(7U));
+        // Comments and unrelated settings must not influence the generation policy.
+        if (!entry.empty() && !entry.starts_with('#')) {
+            const auto separator = entry.find('=');
+            if (separator != std::string_view::npos &&
+                trim_generation_setting(entry.substr(0U, separator)) ==
+                    automatic_function_generation_limit_environment_variable) {
+                auto value = trim_generation_setting(entry.substr(separator + 1U));
+                // Quoted dotenv numbers are accepted for consistency with the existing local configuration reader.
+                if (value.size() >= 2U &&
+                    ((value.front() == '"' && value.back() == '"') ||
+                     (value.front() == '\'' && value.back() == '\'')))
+                    value = value.substr(1U, value.size() - 2U);
+                configured_value = trim_generation_setting(value);
+            }
+        }
+        if (line_end == std::string_view::npos)
+            break;
+        line_start = next_line_start;
+    }
+    return configured_value;
+}
+
+/// Parses a nonnegative base-10 function count threshold without accepting signs or trailing text.
+/// @param value Configured decimal value after dotenv quote removal.
+/// @return The threshold when the complete value fits `std::size_t`, or no value for malformed input.
+[[nodiscard]] std::optional<std::size_t> parse_function_generation_limit(std::string_view value) noexcept {
+    value = trim_generation_setting(value);
+    // Reject signs, separators, and suffixes so a typo cannot silently enable unbounded automatic work.
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string_view::npos)
+        return std::nullopt;
+    std::size_t parsed{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed, 10);
+    if (error != std::errc{} || end != value.data() + value.size())
+        return std::nullopt;
+    return parsed;
+}
+
+/// Reads one dotenv file as owned text for later setting extraction.
+/// @param path File path to open; a missing or unreadable file is treated as no local override.
+/// @return The file contents when the complete read succeeds, or no value when it cannot be read.
+[[nodiscard]] std::optional<std::string> read_generation_dotenv(const std::filesystem::path& path) {
+    std::ifstream input{path, std::ios::binary};
+    if (!input)
+        return std::nullopt;
+    std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    if (input.bad())
+        return std::nullopt;
+    return contents;
+}
+
+/// Applies process-environment, executable-dotenv, working-directory-dotenv, then default precedence.
+/// @param process_override Optional raw process-environment value, which takes precedence when present.
+/// @param executable_dotenv Optional contents of the executable-adjacent `.env` file.
+/// @param working_directory_dotenv Optional contents of the current-working-directory `.env` file.
+/// @return The validated threshold, selected source, and whether a malformed override fell back to 500.
+[[nodiscard]] FunctionGenerationConfiguration resolve_function_generation_configuration(
+    std::optional<std::string_view> process_override, std::optional<std::string_view> executable_dotenv,
+    std::optional<std::string_view> working_directory_dotenv) noexcept {
+    auto configured_value = process_override;
+    auto source = FunctionGenerationLimitSource::process_environment;
+    // A process override is an explicit launch choice and therefore wins over both files.
+    if (!configured_value && executable_dotenv) {
+        configured_value = dotenv_generation_limit(*executable_dotenv);
+        source = FunctionGenerationLimitSource::executable_dotenv;
+    }
+    // The executable-adjacent file has the same precedence used by backend logging configuration.
+    if (!configured_value && working_directory_dotenv) {
+        configured_value = dotenv_generation_limit(*working_directory_dotenv);
+        source = FunctionGenerationLimitSource::working_directory_dotenv;
+    }
+    // No source defined a value, so preserve the public 500-function default without marking it invalid.
+    if (!configured_value)
+        return {};
+
+    const auto parsed = parse_function_generation_limit(*configured_value);
+    // Malformed explicit values fall back safely instead of being interpreted as a huge permissive threshold.
+    if (!parsed)
+        return FunctionGenerationConfiguration{automatic_function_generation_limit, source, true};
+    return FunctionGenerationConfiguration{*parsed, source, false};
+}
+
+/// Loads the function-generation threshold from the backend environment and its two supported dotenv locations.
+/// @param preferred_file Executable-adjacent `.env` path, or an empty path when none is known.
+/// @return The validated configuration; unreadable or absent files are treated as not defining the setting.
+[[nodiscard]] FunctionGenerationConfiguration load_function_generation_configuration(
+    const std::filesystem::path& preferred_file) {
+    // Avoid file reads when the launcher already supplied the value directly.
+    if (const char* process_value = std::getenv(automatic_function_generation_limit_environment_variable.data());
+        process_value != nullptr)
+        return resolve_function_generation_configuration(std::string_view{process_value}, std::nullopt, std::nullopt);
+
+    const auto executable_contents = preferred_file.empty() ? std::nullopt : read_generation_dotenv(preferred_file);
+
+    std::optional<std::string> working_directory_contents;
+    std::error_code current_path_error;
+    const auto working_directory = std::filesystem::current_path(current_path_error);
+    // The working-directory file fills gaps when an installed executable has no local setting.
+    if (!current_path_error) {
+        const auto working_file = working_directory / ".env";
+        // Avoid parsing the same file twice when development runs the backend from its output directory.
+        if (preferred_file.empty() || preferred_file.lexically_normal() != working_file.lexically_normal()) {
+            working_directory_contents = read_generation_dotenv(working_file);
+        }
+    }
+
+    const auto executable_view = executable_contents ? std::optional<std::string_view>{*executable_contents}
+                                                     : std::nullopt;
+    const auto working_directory_view = working_directory_contents
+                                            ? std::optional<std::string_view>{*working_directory_contents}
+                                            : std::nullopt;
+    return resolve_function_generation_configuration(std::nullopt, executable_view, working_directory_view);
+}
 
 /// Decides whether a source-tree request may generate every function in the project.
 /// @param function_count Number of analyzed functions represented by the requested source tree.
 /// @param generate_all True when the user explicitly requested full project generation.
+/// @param automatic_limit Configured maximum function count for automatic full generation.
 /// @return True for automatic generation at or below the limit, or for any explicit full-generation request.
 [[nodiscard]] constexpr bool should_generate_all_functions(std::size_t function_count,
-                                                           bool generate_all) noexcept {
-    return generate_all || function_count <= automatic_function_generation_limit;
+                                                           bool generate_all,
+                                                           std::size_t automatic_limit =
+                                                               automatic_function_generation_limit) noexcept {
+    return generate_all || function_count <= automatic_limit;
 }
 
 /// Supplies one data-type-file binding and the canonical type records that should appear in that file.

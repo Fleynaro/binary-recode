@@ -69,12 +69,15 @@ source worker. Non-function refreshes continue through
 `SourceMutationCoordinator`.
 
 After analysis, automatic full-project function generation is retained for
-projects with at most 500 functions. Larger projects publish the generated
-file inventory but leave missing function artifacts deferred; opening a
-function requests only its own source. The typed `source/tree` `generateAll`
-flag is reserved for the explicit **ReCode: Generate All Function Sources**
-Command Palette action, which reuses the existing low-priority worker and
-generation-status endpoint.
+projects at or below `RECODE_AUTO_FUNCTION_GENERATION_LIMIT` (default `500`).
+The backend reads this nonnegative decimal setting from the process environment,
+then the executable-adjacent `.env`, then the working-directory `.env`; invalid
+values use the default. Restart the backend after changing the setting. Larger
+projects publish the generated file inventory but leave missing function
+artifacts deferred; opening a function requests only its own source. The typed
+`source/tree` `generateAll` flag is reserved for the explicit **ReCode: Generate
+All Function Sources** Command Palette action, which reuses the existing
+low-priority worker and generation-status endpoint.
 
 ## Navigation
 

@@ -566,13 +566,22 @@ export namespace recode::runtime::rpc {
 /// source generation and can be released during a gated lifecycle drain.
 class BackendService final {
 public:
-    /// Starts one process-wide runtime core and selects parent-managed or private-worker debugger ownership.
+    /// Starts one process-wide runtime core and selects debugger ownership and function-generation policy.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
-    explicit BackendService(DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers)
-        : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
+    /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
+    explicit BackendService(
+        DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
+        source::FunctionGenerationConfiguration function_generation_configuration = {})
+        : function_generation_configuration_(std::move(function_generation_configuration)),
+          runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
           hypothesis_snapshot_leases_(std::make_shared<HypothesisSnapshotLeaseRegistry>()),
           trace_test_snapshots_(create_trace_test_snapshot_service()) {}
+
+    /// Starts the standard backend with an explicitly resolved function-generation policy.
+    /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
+    explicit BackendService(source::FunctionGenerationConfiguration function_generation_configuration)
+        : BackendService(DebuggerSessionHosting::managed_workers, std::move(function_generation_configuration)) {}
 
     /// Drains generated-source work and closes the active project before runtime services are destroyed.
     ~BackendService() {
@@ -4524,10 +4533,16 @@ private:
         const auto generated_root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
         // Ordinary reads never launch a whole-project pass above the limit; the command opts in through generateAll.
         const bool full_function_generation_allowed =
-            source::should_generate_all_functions(query_state_.functions.size(), generate_all);
+            source::should_generate_all_functions(
+                query_state_.functions.size(), generate_all,
+                function_generation_configuration_.automatic_full_generation_limit);
         const bool background_generation_allowed = background_generation && full_function_generation_allowed;
         span.attribute("recode.source.tree.generate_all_requested", generate_all);
         span.attribute("recode.source.tree.full_generation_allowed", full_function_generation_allowed);
+        span.attribute("recode.source.tree.generation_limit_source",
+                       source::function_generation_limit_source_name(function_generation_configuration_.source));
+        span.attribute("recode.source.tree.generation_limit_invalid_override",
+                       function_generation_configuration_.invalid_override);
         const bool manifest_current =
             function_generation_allowed && source::GeneratedSourceRepository::has_current_function_manifest(
                                               generated_root, current_source_version, query_state_.functions);
@@ -6221,6 +6236,8 @@ private:
         std::set<std::string> materialized_function_ids;
     };
 
+    /// Immutable startup policy for automatic full-source generation.
+    source::FunctionGenerationConfiguration function_generation_configuration_;
     /// Shared runtime services used by the project session.
     std::shared_ptr<project::RuntimeCore> runtime_;
     /// Debugger session registry owned by this backend service.
