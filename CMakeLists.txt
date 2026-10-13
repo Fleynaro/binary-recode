@@ -71,9 +71,10 @@ endif()
 add_subdirectory(runtime)
 add_subdirectory(services)
 add_subdirectory(runtime/project)
+# The architecture integration target exercises the production RPC facade, so define RuntimeRpc before that target.
+add_subdirectory(runtime/rpc)
 add_subdirectory(tests)
 add_subdirectory(bindings)
-add_subdirectory(runtime/rpc)
 
 add_executable(recode_app src/main.cpp)
 target_link_libraries(recode_app PRIVATE

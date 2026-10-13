@@ -533,10 +533,6 @@ public:
             if (limit && selected.size() > *limit)
                 selected.resize(*limit);
 
-            const auto query = context_.facade->query();
-            if (!query)
-                throw RpcError{-32001, "The active project query is unavailable"};
-            const auto memory_regions = query->memory_regions();
             const auto call_relationships = build_function_call_relationships();
             std::set<std::string> exported_function_ids;
             for (const auto* function : selected)
@@ -554,7 +550,7 @@ public:
                 if (relationships != call_relationships.end())
                     tail_branch_call_site_total += relationships->second.tail_branch_call_site_count;
                 const auto rendered = render_function_report(
-                    *function, memory_regions,
+                    *function,
                     relationships == call_relationships.end() ? no_call_relationships : relationships->second,
                     exported_function_ids);
                 original_instruction_total += rendered.original_instruction_count;
@@ -2921,7 +2917,13 @@ private:
     /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
     void append_call_relationships(std::vector<std::string>& lines, const FunctionCallRelationships& relationships,
                                   const std::set<std::string>& exported_function_ids) const {
-        lines.insert(lines.end(), {"", "## Call relationships", "", "<details>",
+        // Keep graph cardinalities visible in previews so callers can validate graph coverage without expanding links.
+        lines.insert(lines.end(), {"", "## Call relationships", "",
+                                   "- **Called functions:** " +
+                                       report_inline_code(std::to_string(relationships.callees.size())),
+                                   "- **Calling functions:** " +
+                                       report_inline_code(std::to_string(relationships.callers.size())),
+                                   "", "<details>",
                                    "<summary>Show called and calling functions</summary>", "",
                                    "### Functions called", ""});
         const auto append_group = [&](const std::vector<const core::FunctionSnapshot*>& related_functions) {
@@ -2952,13 +2954,11 @@ private:
 
     /// Assembles one per-function report from canonical snapshots, decoded low P-Code, and generated C source.
     /// @param function Local function snapshot selected from the active project.
-    /// @param memory_regions Current image regions used to identify the blocks intersecting the body.
     /// @param call_relationships Unique local callers and callees detected for the selected function.
     /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
     /// @return Markdown and instruction counters used by the batch response and telemetry.
     [[nodiscard]] RenderedFunctionReport render_function_report(
-        const core::FunctionSnapshot& function, const std::vector<core::MemoryRegion>& memory_regions,
-        const FunctionCallRelationships& call_relationships,
+        const core::FunctionSnapshot& function, const FunctionCallRelationships& call_relationships,
         const std::set<std::string>& exported_function_ids) const {
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
@@ -3001,23 +3001,6 @@ private:
         }
         if (body_ranges_text.empty())
             body_ranges_text = "<empty body>";
-
-        std::vector<const core::MemoryRegion*> intersecting_regions;
-        for (const auto& region : memory_regions) {
-            const bool intersects = std::ranges::any_of(function.body.ranges(), [&](const auto& range) {
-                return region.range.start.space == range.start.space &&
-                       region.range.start.offset <= range.end.offset && range.start.offset <= region.range.end.offset;
-            });
-            if (intersects)
-                intersecting_regions.push_back(std::addressof(region));
-        }
-        std::ranges::sort(intersecting_regions, [](const auto* left, const auto* right) {
-            if (left->name != right->name)
-                return left->name < right->name;
-            if (left->range.start != right->range.start)
-                return left->range.start < right->range.start;
-            return left->id < right->id;
-        });
 
         std::vector<const core::Instruction*> owned_instructions;
         std::set<std::uint64_t> instruction_starts(function.instruction_starts.begin(),
@@ -3084,33 +3067,7 @@ private:
                 report_inline_code(function.signature && !function.signature->calling_convention.name.empty()
                                        ? function.signature->calling_convention.name
                                        : "unknown"),
-            "",
-            "### Memory blocks",
-            "",
-            "| Block | Range | Permissions | State |",
-            "| --- | --- | --- | --- |",
         };
-        if (intersecting_regions.empty()) {
-            lines.emplace_back("| `<unmapped>` | | | |");
-        } else {
-            for (const auto* region : intersecting_regions) {
-                std::string permissions;
-                permissions += region->permissions.readable ? 'R' : '-';
-                permissions += region->permissions.writable ? 'W' : '-';
-                permissions += region->permissions.executable ? 'X' : '-';
-                const auto range = context_.address_string(region->range.start) + "-" +
-                                   context_.address_string(region->range.end);
-                // MemoryStateChanged v1 omits the loader's initialized bit; decoded bytes prove this body is mapped.
-                const bool has_decoded_bytes = std::ranges::any_of(owned_instructions, [&](const auto* instruction) {
-                    return region->range.contains(instruction->key.address) && !instruction->bytes.empty();
-                });
-                const auto block_state = region->initialized || has_decoded_bytes ? "initialized" : "uninitialized";
-                lines.push_back("| " + report_inline_code(report_markdown_cell(region->name)) + " | " +
-                                report_inline_code(range) + " | " + report_inline_code(permissions) + " | " +
-                                report_inline_code(block_state) + " |");
-            }
-        }
-
         append_call_relationships(lines, call_relationships, exported_function_ids);
         lines.insert(lines.end(), {"## Low p-code", "",
                                    "- **Original instructions:** " +
