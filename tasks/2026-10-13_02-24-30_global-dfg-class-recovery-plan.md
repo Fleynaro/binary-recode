@@ -27,27 +27,37 @@ Treat these as observed starting failures, not as proof that their current cause
 - [x] Add or refine narrow regression assertions so each repaired behavior remains independently covered.
 - [x] Run the six tests individually, then the complete `global_dfg` target test suite.
 - [x] Review generated reports, test output, telemetry, and the final diff; confirm all six are resolved and no new regressions were introduced.
-- [ ] Commit the Phase 1 changes only after the entire target test suite passes. Record the commit hash in the execution report and continue to Phase 2.
+- [x] Commit the Phase 1 changes only after the entire target test suite passes. Record the commit hash in the execution report and continue to Phase 2.
 
 ### Acceptance gate
 
-`.\build.bat global_dfg --test` passes all registered Global DFG tests, including all six cases above. The successful run has completed with 98/98 cases; record the Phase 1 commit hash before Phase 2 begins.
+`.\build.bat global_dfg --test` passed all registered Global DFG tests, including all six cases above (98/98). Phase 1 was committed as `982c744f` before Phase 2 began.
 
 ## Phase 2 — Add Five Missing Boundary-Case Tests
 
 ### Coverage audit
 
-- [ ] Read the Global DFG design and public query contracts, then inventory existing unit and Low P-code integration scenarios. Include current tests for call outputs, implicit inputs, traversal, memory, guards/discriminators, recursion, stack arguments, array addressing, incomplete targets, and snapshots.
-- [ ] Identify five important boundary cases that are not already covered in substance. Avoid duplicating an existing test under a new name. Record the gap and the failure mode each new case is meant to catch.
-- [ ] Finalize five distinct tests from the audit. Candidate areas to evaluate include: partial-width return-register preservation; ambiguous or residual callee targets mixed with exact targets; stack-argument provenance across nested/transit calls; traversal under recursive call-context widening; and discriminator guards invalidated by a write or call. Select the final set from evidence in the existing suite, not from this candidate list alone.
+- [x] Read the Global DFG design and public query contracts, then inventory existing unit and Low P-code integration scenarios. Include current tests for call outputs, implicit inputs, traversal, memory, guards/discriminators, recursion, stack arguments, array addressing, incomplete targets, and snapshots.
+- [x] Identify five important boundary cases that are not already covered in substance. Avoid duplicating an existing test under a new name. Record the gap and the failure mode each new case is meant to catch.
+- [x] Finalize five distinct tests from the audit. The audit confirmed several candidate categories already have direct coverage and selected the distinct gaps below.
+
+| New integration case | Existing coverage and remaining gap | Failure mode to detect |
+|---|---|---|
+| One callsite with guarded PHI alternatives | Call contexts from distinct caller functions and local PHIs exist; no test joins two mutually exclusive values at one shared call operation. | A call input drops one source or the joined path condition, merges the two SSA sources, or forward traversal treats one definition as a consumer of the other. |
+| Partial EAX result across a call boundary | EAX-to-RAX composition is covered only inside a local graph; no call-output query checks an explicit zero-extension rule versus missing partial-register semantics. | A caller's old high bytes leak through, or an unsupported partial result is reported as exact. |
+| Pointer-chase dereference budget | A two-load pointer chase resolves with depth 4; no test checks the explicit depth-exhaustion result. | Budget exhaustion loops, loses the reason, or returns the final field constant without resolving its pointer chain. |
+| Positive stack-pointer transit A→B→C | Direct fifth/sixth stack arguments and the negative “do not forward automatically” case exist; no test proves B can explicitly LOAD and STORE a fifth pointer into C's outgoing area. | Frame adjustment or return-address accounting maps the wrong slot, or a stored object pointer is dropped on a transit call. |
+| Context search with a residual indirect caller target | DFG call-output resolution retains a known value plus residual Unknown; contextual field search is tested with complete callers but not a known caller plus an unresolved target. | The search discards proven field evidence or incorrectly reports its caller contexts as exhaustive. |
+
+The shared-callsite test confirms the current contract precisely: the resolver returns two distinct SSA definitions, and each source definition keeps its own complete local guard in the graph. The call-input result attaches the complete disjunction of paths reaching the shared CALL to both alternatives; it does not yet expose a one-to-one source-to-branch-guard relation. Forward slices keep the source definitions separate and do not list the sibling definition as a consumer. This is a known precision limit for callers that need value-specific predicates and must not be mistaken for an exact per-alternative guard claim in Phase 3.
 
 ### Work
 
-- [ ] Implement five independently named regression tests using minimal hand-authored Low P-code fixtures where possible.
-- [ ] For interprocedural cases, assert exact function-qualified values, edge kinds, guards/certainty, and completeness reasons instead of only checking node presence.
-- [ ] Add focused telemetry checks when a case covers an instrumented operation or diagnostic boundary.
-- [ ] Run each new case alone and the complete Global DFG target suite; fix any failures before continuing.
-- [ ] Update test documentation and any golden reports deliberately after inspecting generated diffs.
+- [x] Implement five independently named regression tests using minimal hand-authored Low P-code fixtures where possible.
+- [x] For interprocedural cases, assert exact function-qualified values, edge kinds, guards/certainty, and completeness reasons instead of only checking node presence.
+- [x] Add focused telemetry checks when a case covers an instrumented operation or diagnostic boundary.
+- [x] Run each new case alone and the complete Global DFG target suite; fix any failures before continuing.
+- [x] Update test documentation and any golden reports deliberately after inspecting generated diffs. No new report golden was required for these five cases; existing report goldens remained unchanged and passed in the complete target run.
 - [ ] Commit the Phase 2 changes only after the complete Global DFG target passes. Record the commit hash before Phase 3 begins.
 
 ### Acceptance gate
@@ -97,8 +107,9 @@ The separate recovery module reconstructs the fixture's two tagged hierarchies, 
 ## Completion Record
 
 - Goal status: active until all three phase gates pass.
-- Phase 1 test gate: passed, 98/98 tests; commit pending.
-- Phase 1 commit: pending.
+- Phase 1 test gate: passed, 98/98 tests.
+- Phase 1 commit: `982c744f` (`fix(global-dfg): correct transit slice completeness`).
+- Phase 2 test gate: passed; all five new cases pass individually and the complete Global DFG target passes.
 - Phase 2 commit: pending.
 - Phase 3 commit: pending.
 - Final suite result and oracle accuracy: pending.
