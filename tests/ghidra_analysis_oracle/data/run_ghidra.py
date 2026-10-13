@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Export a global Ghidra function snapshot for the analyzer integration executable.
+"""Export Ghidra analysis artifacts for a selected Windows executable.
 
 This script is the aggregate analysis oracle for the backend test suite. It
-mirrors the analyzer selection used by the existing analyzer integration
-fixture, then records stable per-function artifacts that can be compared with
-the native implementation. Function names never affect artifact filenames;
-the entry address is the stable identity used by downstream diff tooling.
+uses the analyzer selection from the existing analyzer integration fixture,
+then records stable per-function artifacts that can be compared with the
+native implementation. Function names never affect artifact filenames; the
+entry address is the stable identity used by downstream diff tooling.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -65,6 +67,7 @@ WANTED_ANALYZERS = (
 DEFAULT_SAMPLE_LIMIT = 10
 DECOMPILER_TIMEOUT_SECONDS = 120
 GENERATED_NAME = re.compile(r"^FUN_[0-9A-F]+\.md$")
+FUNCTIONS_JSON_NAME = "functions.json"
 
 
 def address_value(address: object) -> int:
@@ -239,40 +242,6 @@ def configure_analysis(project: object, program: object) -> tuple[list[str], lis
     return enabled, missing, parameters
 
 
-def memory_block_rows(program: object, function: object) -> list[tuple[str, str, str, str]]:
-    """Describe unique memory blocks intersecting the function body.
-
-    @param program Ghidra program providing its memory map.
-    @param function Local function whose body ranges determine block coverage.
-    @return Sorted rows containing block name, range, permissions, and state.
-    """
-    memory = program.getMemory()
-    rows = {}
-    for start, end in body_ranges(function):
-        start_block = memory.getBlock(start)
-        end_block = memory.getBlock(end)
-        for block in (start_block, end_block):
-            if block is None:
-                continue
-            block_key = (str(block.getName()), address_value(block.getStart()))
-            permissions = "".join(
-                letter if enabled else "-"
-                for letter, enabled in (
-                    ("R", block.isRead()),
-                    ("W", block.isWrite()),
-                    ("X", block.isExecute()),
-                )
-            )
-            state = "initialized" if block.isInitialized() else "uninitialized"
-            rows[block_key] = (
-                str(block.getName()),
-                f"{address_text(block.getStart())}-{address_text(block.getEnd())}",
-                permissions,
-                state,
-            )
-    return [rows[key] for key in sorted(rows)]
-
-
 def function_signature(function: object) -> str:
     """Return Ghidra's display signature with a safe fallback for provider errors.
 
@@ -285,10 +254,9 @@ def function_signature(function: object) -> str:
         return f"<signature unavailable: {error}>"
 
 
-def render_function_information(program: object, function: object) -> list[str]:
-    """Render identity, prototype, body ranges, and memory coverage.
+def render_function_information(function: object) -> list[str]:
+    """Render the identity, prototype, and body metadata for one function.
 
-    @param program Ghidra program containing the function.
     @param function Function whose analyzed properties are recorded.
     @return Markdown lines for the function's metadata section.
     """
@@ -314,21 +282,97 @@ def render_function_information(program: object, function: object) -> list[str]:
         f"- **No return:** `{str(function.hasNoReturn()).lower()}`",
         f"- **Calling convention:** `{markdown_cell(function.getCallingConventionName())}`",
         "",
-        "### Memory blocks",
-        "",
-        "| Block | Range | Permissions | State |",
-        "| --- | --- | --- | --- |",
     ]
-    blocks = memory_block_rows(program, function)
-    if blocks:
-        lines.extend(
-            f"| `{markdown_cell(name)}` | `{span}` | `{permissions}` | `{state}` |"
-            for name, span, permissions, state in blocks
-        )
-    else:
-        lines.append("| `<unmapped>` | | | |")
-    lines.append("")
     return lines
+
+
+def function_instruction_counts(program: object, function: object) -> tuple[int, int, int]:
+    """Count original instructions and readable p-code operations in a function.
+
+    @param program Analyzed program whose listing owns the instruction data.
+    @param function Function whose body is counted.
+    @return Original instruction count, successfully read p-code operation
+        count, and number of instructions whose p-code could not be read.
+    """
+    instructions = program.getListing().getInstructions(function.getBody(), True)
+    instruction_count = 0
+    operation_count = 0
+    pcode_error_count = 0
+    while instructions.hasNext():
+        instruction = instructions.next()
+        instruction_count += 1
+        try:
+            operation_count += sum(1 for _ in instruction.getPcode())
+        except Exception:
+            # Preserve a usable inventory while exposing partial p-code counts
+            # through the error count in the aggregate JSON.
+            pcode_error_count += 1
+    return instruction_count, operation_count, pcode_error_count
+
+
+def function_inventory_entry(program: object, function: object) -> dict[str, object]:
+    """Create compact JSON metadata for one analyzed local function.
+
+    @param program Analyzed program supplying the instruction listing.
+    @param function Non-external function whose report metadata is summarized.
+    @return JSON-serializable identity, prototype, body, and instruction counts.
+    """
+    instruction_count, operation_count, pcode_error_count = function_instruction_counts(
+        program, function
+    )
+    ranges = [
+        {"start": address_text(start), "end": address_text(end)}
+        for start, end in body_ranges(function)
+    ]
+    is_thunk = bool(function.isThunk())
+    return {
+        "entry_address": address_text(function.getEntryPoint()),
+        "name": str(function.getName()),
+        "namespace": str(function.getParentNamespace()),
+        "signature": function_signature(function),
+        "body_ranges": ranges,
+        "body_address_count": int(function.getBody().getNumAddresses()),
+        "function_kind": "thunk" if is_thunk else "ordinary",
+        "is_thunk": is_thunk,
+        "no_return": bool(function.hasNoReturn()),
+        "calling_convention": str(function.getCallingConventionName()),
+        "original_instruction_count": instruction_count,
+        "pcode_operation_count": operation_count,
+        "pcode_extraction_error_count": pcode_error_count,
+    }
+
+
+def render_function_inventory_json(
+    input_path: Path, repo_root: Path, program: object, entries: list[dict[str, object]]
+) -> str:
+    """Serialize the complete local function inventory without code bodies.
+
+    @param input_path Executable analyzed by Ghidra.
+    @param repo_root Repository root used to keep in-repository paths portable.
+    @param program Fully analyzed program providing architecture metadata.
+    @param entries Compact metadata for every discovered local function.
+    @return Indented UTF-8 JSON text ending with a newline.
+    """
+    binary_path = input_path.resolve()
+    try:
+        relative_input = binary_path.relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        # External binaries have no repository-relative identity, so retain
+        # only their filename instead of embedding a machine-specific path.
+        relative_input = binary_path.name
+    payload = {
+        "schema_version": 1,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "input": {
+            "path": relative_input,
+            "sha256": file_sha256(binary_path),
+            "format": str(program.getExecutableFormat()),
+            "language_id": str(program.getLanguageID()),
+        },
+        "function_count": len(entries),
+        "functions": entries,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def function_report_filename(function: object) -> str:
@@ -518,7 +562,7 @@ def render_function_report(
         f"# Function `{markdown_cell(function.getName())}` at `{address_text(function.getEntryPoint())}`",
         "",
     ]
-    lines.extend(render_function_information(program, function))
+    lines.extend(render_function_information(function))
     lines.extend(render_function_call_relationships(function, exported_addresses))
     pcode_lines, _, _ = render_low_pcode(program, function)
     lines.extend(pcode_lines)
@@ -604,6 +648,8 @@ def render_summary(
     enabled: list[str],
     missing: list[str],
     parameters: dict[str, list[tuple[str, str, str]]],
+    shuffle: bool,
+    functions_json: bool,
     run_seconds: float,
 ) -> str:
     """Render the run manifest and index of generated function reports.
@@ -617,6 +663,8 @@ def render_summary(
     @param enabled Analyzer names enabled for the analysis pass.
     @param missing Requested analyzer names unavailable in this installation.
     @param parameters Captured analyzer parameter values by analyzer name.
+    @param shuffle Whether the selected subset was sampled randomly.
+    @param functions_json Whether the complete JSON inventory was generated.
     @param run_seconds Elapsed time from project import through report creation.
     @return Summary Markdown including environment, binary, architecture, and index.
     """
@@ -632,7 +680,7 @@ def render_summary(
     lines = [
         "# Ghidra Analyzer Integration Snapshot",
         "",
-        "> Generated for backend differential analysis. The initial sample is limited by entry address; `--max-functions 0` exports all local functions.",
+        "> Generated for backend differential analysis. `--max-functions 0` exports all local functions; `--shuffle` randomizes a limited sample.",
         "",
         "## Run and input",
         "",
@@ -662,6 +710,8 @@ def render_summary(
         f"- **Local functions after analysis:** `{len(functions)}`",
         f"- **Functions exported in this run:** `{len(selected)}`",
         f"- **Functions omitted by sample limit:** `{len(functions) - len(selected)}`",
+        f"- **Sample selection:** `{'random subset, displayed by entry address' if shuffle and len(selected) < len(functions) else 'ascending entry address'}`",
+        f"- **Complete function JSON:** `{'functions.json' if functions_json else 'disabled'}`",
         "",
         "## Exported functions",
         "",
@@ -708,23 +758,35 @@ def render_summary(
 
 
 def parse_arguments() -> argparse.Namespace:
-    """Parse supported input, output, and sample-size controls.
+    """Parse executable, report destination, and function selection controls.
 
-    @return Parsed input path, output directory, and maximum function count.
-    @raises SystemExit when an option is malformed or the sample limit is negative.
+    @return Parsed input path, report destination controls, and output settings.
+    @raises SystemExit when an option is malformed or conflicts with another.
     """
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parents[2]
     default_input = repo_root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe"
-    default_output = script_dir / "report" / "analyzers_integration"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=default_input, help="Executable to import; defaults to the all-analyzers integration binary.")
-    parser.add_argument("--output-dir", type=Path, default=default_output, help="Directory for SUMMARY.md and FUN_<address>.md reports.")
+    output_group = parser.add_mutually_exclusive_group()
+    output_group.add_argument("--report-name", help="Name under data/report/ for generated artifacts (default: analyzers_integration).")
+    output_group.add_argument("--output-dir", type=Path, help="Write artifacts to this explicit directory instead of data/report/{name}.")
     parser.add_argument(
         "--max-functions",
         type=int,
         default=DEFAULT_SAMPLE_LIMIT,
-        help="Export this many local functions by entry address; use 0 to export all (default: 10).",
+        help="Export this many local functions; use 0 to export all (default: 10).",
+    )
+    parser.add_argument(
+        "--shuffle",
+        action="store_true",
+        help="Randomly choose the limited function sample instead of taking the lowest entry addresses.",
+    )
+    parser.add_argument(
+        "--functions-json",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Generate functions.json with compact metadata for every local function (default: enabled).",
     )
     return parser.parse_args()
 
@@ -737,14 +799,38 @@ def main() -> int:
     """
     arguments = parse_arguments()
     input_path = arguments.input.resolve()
-    output_dir = arguments.output_dir.resolve()
+    script_dir = Path(__file__).resolve().parent
     repo_root = Path(__file__).resolve().parents[3]
+    report_name = arguments.report_name or "analyzers_integration"
     if arguments.max_functions < 0:
         print("--max-functions must be zero (all functions) or a positive count", file=sys.stderr)
+        return 2
+    # The report name contributes exactly one directory component; reject path
+    # syntax and Windows-reserved names before constructing the generated path.
+    invalid_report_chars = '<>:"/\\|?*'
+    reserved_report_names = {"CON", "PRN", "AUX", "NUL"} | {
+        f"{prefix}{index}" for prefix in ("COM", "LPT") for index in range(1, 10)
+    }
+    if arguments.output_dir is None and (
+        not report_name
+        or report_name in {".", ".."}
+        or any(character in invalid_report_chars or ord(character) < 32 for character in report_name)
+        or report_name.endswith((" ", "."))
+        or report_name.split(".", 1)[0].upper() in reserved_report_names
+    ):
+        print("--report-name must be a single valid Windows folder name", file=sys.stderr)
         return 2
     if not input_path.is_file():
         print(f"Input executable does not exist: {input_path}", file=sys.stderr)
         return 2
+    if input_path.suffix.lower() != ".exe":
+        print(f"Input must be a .exe file: {input_path}", file=sys.stderr)
+        return 2
+    output_dir = (
+        arguments.output_dir.resolve()
+        if arguments.output_dir is not None
+        else script_dir / "report" / report_name
+    )
 
     import pyghidra
 
@@ -781,7 +867,20 @@ def main() -> int:
         enabled, missing, parameters = configure_analysis(project, program)
         project.analyze(program)
         functions = function_rows(program)
-        selected = functions if arguments.max_functions == 0 else functions[: arguments.max_functions]
+        # A zero limit requests the full ordered inventory; shuffle applies
+        # only when the limit would otherwise omit functions from the reports.
+        if arguments.max_functions == 0:
+            selected = functions
+        elif arguments.shuffle and arguments.max_functions < len(functions):
+            # Randomize sample membership, then restore address ordering so
+            # generated indexes remain stable and easy to compare.
+            selected = sorted(
+                random.sample(functions, arguments.max_functions),
+                key=lambda function: address_value(function.getEntryPoint()),
+            )
+        else:
+            selected = functions[: arguments.max_functions]
+        function_entries = [function_inventory_entry(program, function) for function in functions]
         exported_addresses = {address_value(function.getEntryPoint()) for function in selected}
 
         decompiler = DecompInterface()
@@ -794,6 +893,11 @@ def main() -> int:
         for existing in output_dir.iterdir():
             if existing.is_file() and GENERATED_NAME.fullmatch(existing.name) and existing.name not in expected_names:
                 existing.unlink()
+        inventory_json_path = output_dir / FUNCTIONS_JSON_NAME
+        if not arguments.functions_json and inventory_json_path.exists():
+            # Do not leave a stale complete inventory after the user disabled
+            # JSON generation for the current output folder.
+            inventory_json_path.unlink()
 
         for function in selected:
             address = address_value(function.getEntryPoint())
@@ -806,6 +910,13 @@ def main() -> int:
             print(f"[+] Wrote {report_path}")
 
         project.save(program)
+        if arguments.functions_json:
+            inventory_json_path.write_text(
+                render_function_inventory_json(input_path, repo_root, program, function_entries),
+                encoding="utf-8",
+                newline="\n",
+            )
+            print(f"[+] Wrote {inventory_json_path}")
         elapsed = time.perf_counter() - started
         summary_path = output_dir / "SUMMARY.md"
         summary_path.write_text(
@@ -819,6 +930,8 @@ def main() -> int:
                 enabled,
                 missing,
                 parameters,
+                arguments.shuffle,
+                arguments.functions_json,
                 elapsed,
             ),
             encoding="utf-8",

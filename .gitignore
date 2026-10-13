@@ -72,6 +72,9 @@ core.*
 !core/core.cppm
 Testing/Temporary/
 
+# Ghidra analysis-oracle reports are regenerated locally for each executable.
+/tests/ghidra_analysis_oracle/data/report/
+
 # Visual Studio and MSBuild
 .vs/
 *.suo
