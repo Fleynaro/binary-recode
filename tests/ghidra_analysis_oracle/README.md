@@ -165,8 +165,14 @@ subset instead of taking functions from the lowest entry addresses. The chosen
 subset is still written in entry-address order. The complete function inventory
 and JSON are independent of this sample limit.
 
+Use `--analysis-only` to run import and automatic analysis without writing the
+summary, Markdown reports, or JSON inventory. In this mode `--max-functions`
+does not control output because no function reports are exported. This is
+useful for timing analyzer configurations without report-generation work:
+
 ```bat
 scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --max-functions 25 --shuffle --report-name random-sample
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers default --exclude-analyzers "Decompiler Parameter ID" --max-functions 0 --analysis-only
 ```
 
 ## Generated artifacts

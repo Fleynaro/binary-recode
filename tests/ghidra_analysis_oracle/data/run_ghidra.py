@@ -935,13 +935,18 @@ def parse_arguments() -> argparse.Namespace:
         default=True,
         help="Generate functions.json with compact metadata for every local function (default: enabled).",
     )
+    parser.add_argument(
+        "--analysis-only",
+        action="store_true",
+        help="Import and analyze the executable, then exit without creating reports or JSON.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
-    """Import the executable, run full analysis, and write function reports.
+    """Import the executable, run analysis, and optionally write function reports.
 
-    @return Zero after writing a complete summary and selected reports; non-zero
+    @return Zero after completing analysis and any requested exports; non-zero
         for invalid input or a failed Ghidra project/decompiler lifecycle.
     """
     arguments = parse_arguments()
@@ -994,7 +999,8 @@ def main() -> int:
     program = None
     decompiler = None
     script_host_acquired = False
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not arguments.analysis_only:
+        output_dir.mkdir(parents=True, exist_ok=True)
     try:
         # The resource analyzer can invoke GhidraScript modules. The bundle host
         # reference keeps those modules available in a standalone PyGhidra run.
@@ -1028,6 +1034,15 @@ def main() -> int:
         analysis_started = time.perf_counter()
         project.analyze(program)
         auto_analysis_seconds = time.perf_counter() - analysis_started
+
+        if arguments.analysis_only:
+            # This mode exercises the same import, analyzer configuration, and
+            # Ghidra analysis path while avoiding every report and JSON writer.
+            function_count = len(function_rows(program))
+            print(f"[+] Ghidra auto-analysis: {auto_analysis_seconds:.2f} seconds")
+            print(f"[+] Analyzed {function_count} local functions")
+            print("[+] Analysis-only mode; no function reports or JSON written")
+            return 0
 
         function_metadata_started = time.perf_counter()
         functions = function_rows(program)
