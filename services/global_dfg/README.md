@@ -7,6 +7,8 @@ source.
 
 ## Module map
 
+- [GLOBAL_DFG_GUIDE.md](GLOBAL_DFG_GUIDE.md) explains local graph isolation, cross-function resolution, traversal,
+  query semantics, service API usage, examples, and precision boundaries.
 - [src/README.md](src/README.md) documents the graph builder and service implementation modules.
 - [tests/README.md](tests/README.md) documents unit, integration, telemetry, and report verification.
 - [CLASS_RECOVERY.md](CLASS_RECOVERY.md) explains the current class-like layout recovery flow, evidence model,
