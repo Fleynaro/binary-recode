@@ -17,6 +17,14 @@ import std;
 export namespace recode::analyzer {
 
 class AutoAnalysisManager;
+class AnalysisContext;
+
+/// Observes one synchronous state event after its context mutation has committed.
+/// @param context Read-only analysis state containing the mutation represented by the event.
+/// @param event Event kind, address, sequence, and removal marker emitted by that mutation.
+/// @remarks Observers run before the manager dispatches queued work. An exception propagates to the active analyzer
+/// callback so diagnostic tools can stop the current run when an invariant fails.
+using AnalysisEventObserver = std::function<void(const AnalysisContext&, const AnalysisEvent&)>;
 
 /// Owns PE memory, Sleigh decoding, and all mutable analysis artifacts.
 ///
@@ -528,9 +536,18 @@ private:
         return std::nullopt;
     }
 
-    /// Appends a state event for the manager to consume after the current task.
+    /// Appends a state event for the manager and any synchronous observer to consume.
+    /// @param kind State family that changed and may schedule dependent analyzers.
+    /// @param address Address associated with the mutation; events may later be coalesced by the manager.
+    /// @param removed True when the event records removal of an existing state item.
+    /// @remarks The optional observer runs synchronously after queue insertion so validators see committed context
+    /// state before newly queued analyzer work begins. Observer exceptions deliberately propagate.
     void emit(EventKind kind, Address address, bool removed = false) {
-        pending_events_.push_back(AnalysisEvent{kind, {address}, next_event_sequence_++, removed});
+        const AnalysisEvent event{kind, {address}, next_event_sequence_++, removed};
+        pending_events_.push_back(event);
+        if (event_observer_) {
+            event_observer_(*this, event);
+        }
     }
 
     /// Seeds provisional functions from PE exception/unwind metadata.
@@ -620,6 +637,8 @@ private:
     std::string decoder_identity_;
     sleigh_runtime::ProcessorContext processor_context_;
     AnalysisOptions options_;
+    /// Optional synchronous observer used by diagnostic tools to verify mutations before later dispatch.
+    AnalysisEventObserver event_observer_;
     std::map<Address, InstructionRecord> instructions_;
     std::vector<Reference> references_;
     std::map<Address, DataObject> data_;
@@ -708,6 +727,15 @@ public:
     /// Returns the current analyzer options.
     [[nodiscard]] const AnalysisOptions& options() const noexcept {
         return options_;
+    }
+
+    /// Installs a synchronous observer for committed analysis-context events.
+    /// @param observer Callback receiving read-only context state and each emitted event; an empty callback disables
+    /// observation.
+    /// @remarks The callback runs on the analysis thread before queued work is dispatched. It should inspect state
+    /// only; throwing aborts the current analyzer invocation and is reported by AutoAnalysisManager.
+    void set_event_observer(AnalysisEventObserver observer) {
+        event_observer_ = std::move(observer);
     }
 
     /// Returns mutable options used before a manager run.

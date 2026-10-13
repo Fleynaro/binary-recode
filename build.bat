@@ -341,15 +341,25 @@ if /I "%MODE%"=="analyzer_global_integration" (
     set "TEST_FILTER=^analyzer_global_integration_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="analyzer_cli" (
+    set "BUILD_TARGET=analyzer_cli"
+    set "RUN_TESTS=0"
+    set "GTEST_FILTER_SUPPORTED=0"
+    set "ANALYZER_CLI_START=0"
+    if /I "%~2"=="--start" set "ANALYZER_CLI_START=1"
+    goto mode_selected
+)
 goto usage
 
 :mode_selected
+if /I "%MODE%"=="analyzer_cli" goto analyzer_cli_arguments_complete
 if not "%~2"=="" call :parse_build_argument "%~2" "%~3"
 if not "%~3"=="" call :parse_build_argument "%~3" "%~4"
 if not "%~4"=="" call :parse_build_argument "%~4" "%~5"
 if not "%~5"=="" call :parse_build_argument "%~5" "%~6"
 if not "%~6"=="" call :parse_build_argument "%~6" "%~7"
 
+:analyzer_cli_arguments_complete
 if defined GTEST_FILTER_PARSE_ERROR (
     echo ERROR: %GTEST_FILTER_PARSE_ERROR%
     exit /b 2
@@ -558,8 +568,26 @@ echo Build completed successfully.
 echo Build mode: %MODE%
 echo Build configuration: %BUILD_CONFIG%
 echo Build directory: "%BUILD_DIR%"
+if /I "%MODE%"=="analyzer_cli" if "%ANALYZER_CLI_START%"=="1" goto launch_analyzer_cli
 endlocal
 exit /b 0
+
+:launch_analyzer_cli
+rem Consume the mode and --start tokens, then rebuild the remaining arguments with their token boundaries intact.
+shift
+shift
+set "ANALYZER_CLI_ARGUMENTS="
+:collect_analyzer_cli_arguments
+if "%~1"=="" goto invoke_analyzer_cli
+set "ANALYZER_CLI_ARGUMENTS=%ANALYZER_CLI_ARGUMENTS% "%~1""
+shift
+goto collect_analyzer_cli_arguments
+
+:invoke_analyzer_cli
+echo Starting analyzer CLI...
+"%BUILD_DIR%\analyzer_cli.exe" %ANALYZER_CLI_ARGUMENTS%
+set "ANALYZER_CLI_EXIT_CODE=%errorlevel%"
+endlocal & exit /b %ANALYZER_CLI_EXIT_CODE%
 
 :clear_published_backend
 rem Force post-build dependency staging to refresh configuration-specific DLLs.
@@ -744,6 +772,7 @@ echo Use --config=Release for maximum MSVC optimization, or --config=Debug for u
 echo Tests are disabled by default; add --test to run the selected registered tests.
 echo Markdown snapshots default to verify mode; use --snapshot-mode=rewrite with --test to update reviewed baselines.
 echo Use a module mode to build only that module.
+echo Use analyzer_cli --start followed by analyzer CLI arguments to build and launch the analyzer benchmark tool.
 echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.

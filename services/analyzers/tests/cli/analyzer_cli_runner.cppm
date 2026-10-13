@@ -1,0 +1,588 @@
+// Module purpose: This module owns the analyzer benchmark lifecycle: loading a fresh PE-backed context for every pass,
+// registering the built-in pipeline, attaching real-time oracle/progress observers, and producing compact timing and
+// artifact summaries. It deliberately discards each full context after counting its artifacts.
+module;
+
+#include <nlohmann/json.hpp>
+
+export module analyzer_cli_runner;
+
+import analyzer_cli_config;
+import analyzer_cli_oracle;
+import analyzer_cli_progress;
+import analyzer_context;
+import analyzer_manager;
+import analyzer_types;
+import pe_loader;
+import recode.observability.telemetry;
+import std;
+
+export namespace recode::analyzer::cli {
+
+namespace telemetry = recode::observability::telemetry;
+
+/// Runs fresh-context analyzer passes and aggregates per-analyzer benchmark measurements.
+class BenchmarkRunner final {
+public:
+    /// Creates a runner from a fully expanded and validated CLI configuration.
+    /// @param configuration Effective settings and paths for the benchmark session.
+    explicit BenchmarkRunner(CliConfiguration configuration)
+        : configuration_(std::move(configuration)),
+          progress_monitor_(std::make_unique<ProgressMonitor>(configuration_)) {}
+
+    /// Executes requested passes, writes the final summary, and prints a readable report.
+    /// @return Zero when every attempted pass completed within its oracle allowance; otherwise a non-zero failure code.
+    [[nodiscard]] int run() {
+        const auto session_started = std::chrono::steady_clock::now();
+        const std::string session_start_utc = timestamp_utc();
+        std::vector<nlohmann::json> runs;
+        runs.reserve(configuration_.repeat_count);
+        bool tolerated_oracle_errors = false;
+
+        for (std::size_t run_index = 1U; run_index <= configuration_.repeat_count; ++run_index) {
+            auto result = run_pass(run_index);
+            tolerated_oracle_errors = tolerated_oracle_errors ||
+                                      result.value("status", std::string{}) == "completed_with_tolerated_errors";
+            const bool failed = result.value("status", std::string{}) == "failed";
+            runs.push_back(std::move(result));
+            if (failed) {
+                // A pass that exceeded the oracle budget is already a decisive failure and should not consume more runs.
+                break;
+            }
+        }
+
+        const auto elapsed = std::chrono::steady_clock::now() - session_started;
+        const std::string final_status = std::ranges::any_of(runs, [](const auto& run) {
+                                               return run.value("status", std::string{}) == "failed";
+                                           })
+                                             ? "failed"
+                                             : tolerated_oracle_errors ? "completed_with_tolerated_errors"
+                                                                       : "completed";
+        const auto summary = build_summary(runs, final_status, session_start_utc, timestamp_utc(), elapsed);
+        write_summary(summary);
+        print_summary(summary);
+        return final_status == "failed" ? 1 : 0;
+    }
+
+private:
+    /// Loads the executable, executes one isolated analysis pass, and returns only aggregate measurements.
+    /// @param run_index One-based pass number used by the progress and summary reports.
+    /// @return Compact run record with timings, entity counts, oracle status, and diagnostics.
+    [[nodiscard]] nlohmann::json run_pass(std::size_t run_index) {
+        const auto run_started = std::chrono::steady_clock::now();
+        const std::string run_started_utc = timestamp_utc();
+        progress_monitor_->begin_run(configuration_, run_index, configuration_.repeat_count);
+        telemetry::Span pass_span{"analysis.analyzer_cli.pass", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "analyzer"};
+        pass_span.attribute("recode.analysis.run_index", static_cast<std::int64_t>(run_index));
+        pass_span.attribute("recode.analysis.repeat_count", static_cast<std::int64_t>(configuration_.repeat_count));
+
+        std::unique_ptr<AnalysisContext> context;
+        std::unique_ptr<OracleIndex> oracle;
+        std::optional<AnalysisProgressSnapshot> latest_progress;
+        std::map<std::string, std::uint64_t, std::less<>> observer_overhead_by_analyzer;
+        AnalysisResult analysis_result;
+        std::string pass_status{"failed"};
+        std::string failure_message;
+
+        try {
+            auto image = pe::PeLoader::load_file(configuration_.executable_path);
+            if (!image) {
+                throw std::runtime_error("PE loader rejected the target: " + image.error().message);
+            }
+            context = std::make_unique<AnalysisContext>(std::move(*image), "x86-64.sla");
+            context->options() = configuration_.analysis_options;
+
+            if (configuration_.oracle_enabled) {
+                oracle = std::make_unique<OracleIndex>(configuration_.oracle_path,
+                                                       configuration_.allowed_oracle_errors,
+                                                       configuration_.require_all_functions);
+            }
+            AutoAnalysisManager manager(*context);
+            manager.register_builtin_analyzers();
+            manager.set_progress_handler([&](const AnalysisProgressSnapshot& progress) {
+                latest_progress = progress;
+                publish_progress(*progress_monitor_, progress, *context, oracle.get());
+            });
+            context->set_event_observer([&](const AnalysisContext& observed_context, const AnalysisEvent& event) {
+                if (oracle == nullptr ||
+                    (event.kind != EventKind::function_added && event.kind != EventKind::function_changed)) {
+                    return;
+                }
+                const auto observer_started = std::chrono::steady_clock::now();
+                bool accepted{};
+                try {
+                    accepted = oracle->observe(observed_context, event);
+                    progress_monitor_->on_oracle_event(observed_context, *oracle, event, accepted);
+                } catch (...) {
+                    record_observer_overhead(observer_started, latest_progress, observer_overhead_by_analyzer);
+                    throw;
+                }
+                record_observer_overhead(observer_started, latest_progress, observer_overhead_by_analyzer);
+                if (!accepted) {
+                    manager.cancel();
+                    const auto& diagnostics = oracle->errors();
+                    throw std::runtime_error(diagnostics.empty()
+                                                 ? "Oracle mismatch allowance exceeded."
+                                                 : diagnostics.back());
+                }
+            });
+
+            analysis_result = manager.analyze();
+            bool oracle_within_budget = true;
+            if (oracle != nullptr) {
+                oracle_within_budget = oracle->finalize(*context);
+                progress_monitor_->refresh_oracle(*context, *oracle);
+            }
+            for (const auto& error : analysis_result.errors) {
+                progress_monitor_->record_error("analyzer", error);
+            }
+            if (analysis_result.completed && !analysis_result.cancelled && oracle_within_budget) {
+                pass_status = oracle != nullptr && oracle->error_count() > 0U
+                                  ? "completed_with_tolerated_errors"
+                                  : "completed";
+            } else {
+                failure_message = !analysis_result.errors.empty()
+                                      ? analysis_result.errors.front()
+                                      : "Analysis did not complete within the configured oracle error budget.";
+            }
+        } catch (const std::exception& error) {
+            failure_message = error.what();
+            progress_monitor_->record_error(context == nullptr ? "setup" : "analysis", failure_message);
+        } catch (...) {
+            failure_message = "Unknown exception while preparing or running the analyzer pipeline.";
+            progress_monitor_->record_error(context == nullptr ? "setup" : "analysis", failure_message);
+        }
+
+        const auto elapsed = std::chrono::steady_clock::now() - run_started;
+        if (context != nullptr) {
+            const std::string message = pass_status == "failed"
+                                            ? failure_message.empty() ? "Analysis pass failed." : failure_message
+                                            : pass_status == "completed_with_tolerated_errors"
+                                                  ? "Analysis completed with oracle mismatches inside the allowed budget."
+                                                  : "Analysis and oracle verification completed.";
+            progress_monitor_->finish_run(pass_status, message, *context, oracle.get(), elapsed);
+        } else {
+            const std::string message = failure_message.empty() ? "Failed before an analysis context was created."
+                                                                 : failure_message;
+            progress_monitor_->fail_without_context(message, elapsed);
+        }
+
+        pass_span.attribute("recode.analysis.duration_ms",
+                            static_cast<std::int64_t>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+        pass_span.attribute("recode.analysis.status", pass_status);
+        pass_span.attribute("recode.analysis.oracle.error_count",
+                            static_cast<std::int64_t>(oracle == nullptr ? 0U : oracle->error_count()));
+        pass_span.result(pass_status == "failed" ? "error" : "ok");
+        telemetry::log(pass_status == "failed" ? telemetry::Severity::error : telemetry::Severity::info,
+                       "analyzer", "Analyzer CLI benchmark pass ended",
+                       std::array{telemetry::Field{"recode.analysis.status", pass_status},
+                                  telemetry::Field{"recode.analysis.run_index", static_cast<std::int64_t>(run_index)},
+                                  telemetry::Field{"recode.analysis.oracle.error_count",
+                                                   static_cast<std::int64_t>(oracle == nullptr ? 0U
+                                                                                              : oracle->error_count())}});
+
+        return make_run_summary(run_index, pass_status, run_started_utc, elapsed, context.get(), oracle.get(),
+                                latest_progress, observer_overhead_by_analyzer, analysis_result, failure_message);
+    }
+
+    /// Attributes synchronous CLI oracle/progress observer time to the active analyzer for fairer timing summaries.
+    /// @param started Observer callback start time measured by steady_clock.
+    /// @param progress Most recent manager snapshot, which identifies the active analyzer during dispatch.
+    /// @param totals Per-analyzer observer-time accumulator updated in place.
+    void record_observer_overhead(
+        std::chrono::steady_clock::time_point started,
+        const std::optional<AnalysisProgressSnapshot>& progress,
+        std::map<std::string, std::uint64_t, std::less<>>& totals) const {
+        if (!progress || !progress->active_analyzer_id) {
+            return;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started);
+        totals[*progress->active_analyzer_id] += static_cast<std::uint64_t>(std::max<std::int64_t>(elapsed.count(), 0));
+    }
+
+    /// Converts an analysis context into collection counts without retaining result payloads.
+    /// @param context Completed or partially completed context for one pass.
+    /// @return Named artifact cardinalities included in summary JSON.
+    [[nodiscard]] static nlohmann::json artifact_counts(const AnalysisContext& context) {
+        std::size_t stack_variables{};
+        for (const auto& [entry, function] : context.functions()) {
+            static_cast<void>(entry);
+            stack_variables += function.stack_variables.size();
+        }
+        return {
+            {"instructions", context.instructions().size()},
+            {"functions", context.functions().size()},
+            {"references", context.references().size()},
+            {"data_items", context.data().size()},
+            {"strings", context.strings().size()},
+            {"symbols", context.symbols().size()},
+            {"stack_variables", stack_variables},
+            {"constants", context.constant_facts().size()},
+            {"bookmarks", context.bookmarks().size()},
+            {"address_tables", context.address_tables().size()},
+            {"embedded_media", context.embedded_media().size()},
+            {"pdb_symbols", context.pdb_symbols().size()},
+            {"pdb_types", context.pdb_types().size()},
+            {"external_entries", context.external_entries().size()},
+            {"function_candidate_proposals", context.function_candidate_proposals().size()},
+        };
+    }
+
+    /// Converts one final scheduler analyzer row into a compact summary record.
+    /// @param analyzer Final manager snapshot entry for one registered analyzer.
+    /// @return Per-analyzer execution state, timing, invocation totals, and net artifact changes.
+    [[nodiscard]] static nlohmann::json analyzer_summary(
+        const AnalyzerProgressEntry& analyzer,
+        const std::map<std::string, std::uint64_t, std::less<>>& observer_overhead_by_analyzer) {
+        const auto& delta = analyzer.entity_delta;
+        const auto overhead = observer_overhead_by_analyzer.find(analyzer.id);
+        const std::uint64_t observer_overhead =
+            overhead == observer_overhead_by_analyzer.end() ? 0U : overhead->second;
+        const std::uint64_t measured_analyzer_time =
+            analyzer.elapsed_microseconds > observer_overhead
+                ? analyzer.elapsed_microseconds - observer_overhead
+                : 0U;
+        return {
+            {"id", analyzer.id},
+            {"name", analyzer.name},
+            {"state", analyzer_state_name(analyzer.state)},
+            {"invocation_count", analyzer.invocation_count},
+            {"elapsed_microseconds", measured_analyzer_time},
+            {"elapsed_milliseconds", static_cast<double>(measured_analyzer_time) / 1000.0},
+            {"manager_callback_microseconds", analyzer.elapsed_microseconds},
+            {"oracle_and_progress_callback_microseconds", observer_overhead},
+            {"input_event_count", analyzer.input_event_count},
+            {"input_address_count", analyzer.input_address_count},
+            {"emitted_event_count", analyzer.emitted_event_count},
+            {"entity_delta", {
+                {"instructions", delta.instructions},
+                {"functions", delta.functions},
+                {"references", delta.references},
+                {"data_items", delta.data_items},
+                {"symbols", delta.symbols},
+                {"stack_variables", delta.stack_variables},
+                {"constants", delta.constants},
+                {"bookmarks", delta.bookmarks},
+                {"address_tables", delta.address_tables},
+                {"embedded_media", delta.embedded_media},
+                {"pdb_symbols", delta.pdb_symbols},
+                {"pdb_types", delta.pdb_types},
+                {"data_archives", delta.data_archives},
+                {"external_entries", delta.external_entries},
+                {"strings", delta.strings},
+                {"function_start_candidates", delta.function_start_candidates},
+                {"function_candidate_proposals", delta.function_candidate_proposals},
+            }},
+            {"detail", analyzer.detail},
+        };
+    }
+
+    /// Converts scheduler state values into stable lowercase strings.
+    /// @param state Analyzer lifecycle value from the native manager.
+    /// @return Stable state string for reports.
+    [[nodiscard]] static std::string_view analyzer_state_name(AnalyzerProgressState state) noexcept {
+        switch (state) {
+            case AnalyzerProgressState::pending: return "pending";
+            case AnalyzerProgressState::running: return "running";
+            case AnalyzerProgressState::completed: return "completed";
+            case AnalyzerProgressState::skipped: return "skipped";
+            case AnalyzerProgressState::disabled: return "disabled";
+            case AnalyzerProgressState::failed: return "failed";
+        }
+        return "unknown";
+    }
+
+    /// Creates a compact pass record after the context's final counts are known.
+    /// @param run_index One-based sequential pass number.
+    /// @param status Pass status shown in both JSON reports.
+    /// @param elapsed Wall-clock time from context preparation through finalization.
+    /// @param context Final context, or null when preparation failed before construction.
+    /// @param oracle Final oracle index, or null when oracle checks were disabled or loading failed.
+    /// @param progress Last manager progress snapshot, when the manager started.
+    /// @param result Aggregate manager result, including completed analyzers and bounded errors.
+    /// @param failure_message First setup or analysis failure explanation.
+    /// @return JSON summary with timings and entity counts but no full analyzer artifact payloads.
+    [[nodiscard]] nlohmann::json make_run_summary(
+        std::size_t run_index, std::string_view status, std::string_view started_at_utc,
+        std::chrono::steady_clock::duration elapsed,
+        const AnalysisContext* context, const OracleIndex* oracle,
+        const std::optional<AnalysisProgressSnapshot>& progress,
+        const std::map<std::string, std::uint64_t, std::less<>>& observer_overhead_by_analyzer,
+        const AnalysisResult& result,
+        std::string_view failure_message) const {
+        nlohmann::json analyzer_rows = nlohmann::json::array();
+        if (progress) {
+            for (const auto& analyzer : progress->analyzers) {
+                analyzer_rows.push_back(analyzer_summary(analyzer, observer_overhead_by_analyzer));
+            }
+        }
+        nlohmann::json diagnostics = nlohmann::json::array();
+        for (const auto& error : result.errors) {
+            diagnostics.push_back({{"category", "analyzer"}, {"message", error}});
+        }
+        if (oracle != nullptr) {
+            for (const auto& error : oracle->errors()) {
+                diagnostics.push_back({{"category", "oracle"}, {"message", error}});
+            }
+        }
+        if (!failure_message.empty() &&
+            std::ranges::none_of(diagnostics, [&](const auto& row) {
+                return row.value("message", std::string{}) == failure_message;
+            })) {
+            diagnostics.push_back({{"category", "run"}, {"message", failure_message}});
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+        nlohmann::json oracle_summary{
+            {"enabled", oracle != nullptr},
+            {"expected_functions", oracle == nullptr ? 0U : oracle->expected_count()},
+            {"allowed_errors", oracle == nullptr ? 0U : oracle->allowed_errors()},
+            {"errors_detected", oracle == nullptr ? 0U : oracle->error_count()},
+            {"require_all_functions", oracle == nullptr ? false : oracle->requires_all_functions()},
+        };
+        if (oracle != nullptr && context != nullptr) {
+            const auto counts = oracle->progress_counts(*context);
+            oracle_summary["exact_functions"] = counts[0];
+            oracle_summary["provisional_functions"] = counts[1];
+            oracle_summary["body_mismatch_functions"] = counts[2];
+            oracle_summary["missing_or_pending_functions"] = counts[3];
+        } else {
+            oracle_summary["exact_functions"] = 0U;
+            oracle_summary["provisional_functions"] = 0U;
+            oracle_summary["body_mismatch_functions"] = 0U;
+            oracle_summary["missing_or_pending_functions"] = 0U;
+        }
+        return {
+            {"run", run_index},
+            {"status", status},
+            {"started_at_utc", started_at_utc},
+            {"elapsed_milliseconds", elapsed_ms},
+            {"analysis_completed", result.completed},
+            {"cancelled", result.cancelled},
+            {"executed_analyzer_count", result.executed_analyzers.size()},
+            {"executed_analyzers", result.executed_analyzers},
+            {"artifacts", context == nullptr ? nlohmann::json::object() : artifact_counts(*context)},
+            {"oracle", std::move(oracle_summary)},
+            {"analyzers", std::move(analyzer_rows)},
+            {"errors", std::move(diagnostics)},
+        };
+    }
+
+    /// Builds session-level averages while preserving each completed pass as an individual record.
+    /// @param runs Per-pass measurement records collected by run_pass.
+    /// @param status Final session status.
+    /// @param started_at_utc Session start timestamp.
+    /// @param finished_at_utc Session completion timestamp.
+    /// @param elapsed Total wall-clock session duration.
+    /// @return Schema-versioned summary document for the requested benchmark.
+    [[nodiscard]] nlohmann::json build_summary(const std::vector<nlohmann::json>& runs, std::string_view status,
+                                               std::string_view started_at_utc, std::string_view finished_at_utc,
+                                               std::chrono::steady_clock::duration elapsed) const {
+        std::map<std::string, std::vector<std::uint64_t>, std::less<>> analyzer_times;
+        std::map<std::string, std::uint64_t, std::less<>> artifact_totals;
+        std::size_t artifact_measurements{};
+        for (const auto& run : runs) {
+            if (run.contains("analyzers") && run["analyzers"].is_array()) {
+                for (const auto& analyzer : run["analyzers"]) {
+                    analyzer_times[analyzer.value("id", std::string{})].push_back(
+                        analyzer.value("elapsed_microseconds", std::uint64_t{}));
+                }
+            }
+            if (run.contains("artifacts") && run["artifacts"].is_object()) {
+                for (const auto& [name, count] : run["artifacts"].items()) {
+                    artifact_totals[name] += count.get<std::uint64_t>();
+                }
+                ++artifact_measurements;
+            }
+        }
+        nlohmann::json averages = nlohmann::json::array();
+        for (const auto& [name, measurements] : analyzer_times) {
+            const auto total_microseconds =
+                std::accumulate(measurements.begin(), measurements.end(), std::uint64_t{});
+            const double average_microseconds =
+                measurements.empty() ? 0.0 : static_cast<double>(total_microseconds) / measurements.size();
+            nlohmann::json per_run = nlohmann::json::array();
+            for (std::size_t index = 0; index < measurements.size(); ++index) {
+                per_run.push_back({
+                    {"run", index + 1U},
+                    {"elapsed_microseconds", measurements[index]},
+                    {"elapsed_milliseconds", static_cast<double>(measurements[index]) / 1000.0},
+                });
+            }
+            averages.push_back({
+                {"id", name},
+                {"average_microseconds", average_microseconds},
+                {"average_milliseconds", average_microseconds / 1000.0},
+                {"measurement_count", measurements.size()},
+                {"per_run", std::move(per_run)},
+            });
+        }
+        nlohmann::json average_artifacts = nlohmann::json::object();
+        for (const auto& [name, total] : artifact_totals) {
+            average_artifacts[name] =
+                artifact_measurements == 0U ? 0.0 : static_cast<double>(total) / artifact_measurements;
+        }
+        return {
+            {"schema_version", 1},
+            {"status", status},
+            {"started_at_utc", started_at_utc},
+            {"finished_at_utc", finished_at_utc},
+            {"elapsed_milliseconds",
+             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()},
+            {"target_executable", configuration_.executable_path.string()},
+            {"configuration", configuration_.configuration_path.string()},
+            {"profile", configuration_.profile_name},
+            {"oracle", {
+                {"enabled", configuration_.oracle_enabled},
+                {"path", configuration_.oracle_enabled ? configuration_.oracle_path.string() : std::string{}},
+                {"allowed_errors_per_run", configuration_.allowed_oracle_errors},
+                {"require_all_functions", configuration_.require_all_functions},
+            }},
+            {"repeat_count_requested", configuration_.repeat_count},
+            {"completed_run_count", runs.size()},
+            {"analysis_limits", {
+                {"maximum_disassembly_instructions", configuration_.analysis_options.maximum_disassembly_instructions},
+                {"maximum_events", configuration_.analysis_options.maximum_events},
+                {"decompiler_timeout_ms", configuration_.analysis_options.decompiler_timeout.count()},
+            }},
+            {"runs", runs},
+            {"analyzer_averages", std::move(averages)},
+            {"average_artifact_counts", std::move(average_artifacts)},
+        };
+    }
+
+    /// Writes the final JSON summary and reports filesystem failures clearly.
+    /// @param summary Complete schema-versioned benchmark report.
+    /// @throws std::runtime_error When the output directory or file cannot be written.
+    void write_summary(const nlohmann::json& summary) const {
+        const auto parent = configuration_.summary_json_path.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        std::ofstream output(configuration_.summary_json_path, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("Could not write summary JSON to '" +
+                                     configuration_.summary_json_path.string() + "'.");
+        }
+        output << summary.dump(2) << '\n';
+        if (!output) {
+            throw std::runtime_error("Summary JSON write failed for '" +
+                                     configuration_.summary_json_path.string() + "'.");
+        }
+    }
+
+    /// Prints a compact session summary and analyzer timing table to stdout.
+    /// @param summary Complete schema-versioned benchmark report.
+    void print_summary(const nlohmann::json& summary) const {
+        std::cout << "\n╭─ ANALYZER BENCHMARK SUMMARY ─────────────────────────────────────────────────╮\n";
+        std::cout << "│ Status: " << summary.value("status", std::string{"unknown"}) << '\n';
+        std::cout << "│ Target: " << configuration_.executable_path.string() << '\n';
+        std::cout << "│ Profile: " << configuration_.profile_name << "   passes "
+                  << summary.value("completed_run_count", 0U) << '/'
+                  << configuration_.repeat_count << "   elapsed "
+                  << format_duration(summary.value("elapsed_milliseconds", std::int64_t{})) << '\n';
+        std::cout << "├─ AVERAGE ANALYZER TIME ───────────────────────────────────────────────────────┤\n";
+        std::cout << "│ " << std::left << std::setw(43) << "Analyzer" << std::right << std::setw(12) << "Avg ms"
+                  << std::setw(12) << "Passes" << '\n';
+        if (summary.contains("analyzer_averages") && summary["analyzer_averages"].is_array()) {
+            for (const auto& row : summary["analyzer_averages"]) {
+                std::cout << "│ " << std::left << std::setw(43) << row.value("id", std::string{}).substr(0, 43)
+                          << std::right << std::setw(12) << std::fixed << std::setprecision(3)
+                          << row.value("average_milliseconds", 0.0)
+                          << std::setw(12) << row.value("measurement_count", 0U) << '\n';
+            }
+        }
+        std::cout << "├─ ENTITY AVERAGES ────────────────────────────────────────────────────────────┤\n";
+        if (summary.contains("average_artifact_counts") && summary["average_artifact_counts"].is_object()) {
+            for (const auto& [name, count] : summary["average_artifact_counts"].items()) {
+                std::cout << "│ " << std::left << std::setw(34) << name << std::right << std::fixed
+                          << std::setprecision(2) << count.get<double>() << '\n';
+            }
+        }
+        std::cout << "│ Progress JSON: " << configuration_.progress_json_path.string() << '\n';
+        std::cout << "│ Summary JSON:  " << configuration_.summary_json_path.string() << '\n';
+        std::cout << "╰──────────────────────────────────────────────────────────────────────────────╯\n";
+    }
+
+    /// Formats a non-negative millisecond duration as HH:MM:SS.mmm.
+    /// @param milliseconds Duration from the run or session steady clock.
+    /// @return Fixed-width human-readable time string.
+    [[nodiscard]] static std::string format_duration(std::int64_t milliseconds) {
+        const auto non_negative = static_cast<std::uint64_t>(std::max<std::int64_t>(milliseconds, 0));
+        const auto hours = non_negative / 3600000U;
+        const auto minutes = (non_negative / 60000U) % 60U;
+        const auto seconds = (non_negative / 1000U) % 60U;
+        const auto remainder = non_negative % 1000U;
+        std::ostringstream output;
+        output << std::setfill('0') << std::setw(2) << hours << ':' << std::setw(2) << minutes << ':'
+               << std::setw(2) << seconds << '.' << std::setw(3) << remainder;
+        return output.str();
+    }
+
+    /// Produces an ISO-8601 UTC timestamp for report boundaries.
+    /// @return Current UTC time with millisecond precision.
+    [[nodiscard]] static std::string timestamp_utc() {
+        const auto now = std::chrono::system_clock::now();
+        const auto seconds = std::chrono::time_point_cast<std::chrono::seconds>(now);
+        const auto fraction = std::chrono::duration_cast<std::chrono::milliseconds>(now - seconds).count();
+        const auto calendar = std::chrono::floor<std::chrono::days>(seconds);
+        const std::chrono::year_month_day date{calendar};
+        const std::chrono::hh_mm_ss time{seconds - calendar};
+        std::ostringstream output;
+        output << std::setfill('0') << std::setw(4) << static_cast<int>(date.year()) << '-'
+               << std::setw(2) << static_cast<unsigned>(date.month()) << '-'
+               << std::setw(2) << static_cast<unsigned>(date.day()) << 'T' << std::setw(2) << time.hours().count()
+               << ':' << std::setw(2) << time.minutes().count() << ':' << std::setw(2) << time.seconds().count()
+               << '.' << std::setw(3) << fraction << 'Z';
+        return output.str();
+    }
+
+    /// Fully resolved configuration retained for all repeated passes and output paths.
+    CliConfiguration configuration_;
+    /// Progress surface shared by the manager callback and live oracle callback.
+    std::unique_ptr<ProgressMonitor> progress_monitor_;
+};
+
+/// Parses CLI arguments, opens the benchmark telemetry span, and runs the session.
+/// @param argc Number of process command-line tokens.
+/// @param argv Process command-line token array, including the executable name.
+/// @return Zero on completed analysis; one on configuration, runtime, oracle, or output failure.
+export int run_cli(int argc, char* const argv[]) {
+    telemetry::Span benchmark_span{"analysis.analyzer_cli.benchmark", telemetry::make_operation_id(),
+                                   telemetry::SpanKind::internal, "analyzer"};
+    try {
+        auto configuration = parse_command_line(argc, argv);
+        if (configuration.help_requested) {
+            std::cout << usage_text();
+            benchmark_span.result("ok");
+            return 0;
+        }
+        load_profile_configuration(configuration);
+        benchmark_span.attribute("recode.analysis.target_extension", configuration.executable_path.extension().string());
+        benchmark_span.attribute("recode.analysis.profile", configuration.profile_name);
+        benchmark_span.attribute("recode.analysis.repeat_count", static_cast<std::int64_t>(configuration.repeat_count));
+        benchmark_span.attribute("recode.analysis.oracle.enabled", configuration.oracle_enabled);
+        BenchmarkRunner runner{std::move(configuration)};
+        const int result = runner.run();
+        benchmark_span.result(result == 0 ? "ok" : "error");
+        return result;
+    } catch (const std::exception& error) {
+        std::cerr << "ERROR: " << error.what() << '\n';
+        telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer CLI session failed",
+                       std::array{telemetry::Field{"recode.analysis.cli.failure_category",
+                                                   std::string{"configuration_or_runtime"}}});
+        benchmark_span.fail("Analyzer CLI session failed");
+        return 1;
+    } catch (...) {
+        std::cerr << "ERROR: Unknown analyzer CLI failure.\n";
+        telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer CLI session failed",
+                       std::array{telemetry::Field{"recode.analysis.cli.failure_category",
+                                                   std::string{"unknown"}}});
+        benchmark_span.fail("Analyzer CLI session failed with an unknown exception");
+        return 1;
+    }
+}
+
+} // namespace recode::analyzer::cli

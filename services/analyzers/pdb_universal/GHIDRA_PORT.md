@@ -16,8 +16,11 @@ Resolve these paths relative to `GHIDRA_SOURCE_DIR`:
 
 Ghidra's applicator first establishes data types and then applies main symbols. This port follows the same dependency order: retain the TPI graph in the analyzer context, promote canonical type descriptors, then resolve procedure signatures and names against that graph.
 
+`Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb/ApplyFunctions.java` also disassembles a PDB procedure entry before creating or locating its function and applying scoped metadata.
+
 ## Ported Behavior
 
+- The native PE loader seeds unwind-table entries as one-byte provider placeholders before analyzer dispatch. After a PDB procedure makes code available at an existing provider entry, the native pass rebuilds that bounded body; `PdbUniversal.RebuildsProviderSeededFunctionBodies` covers this adapter step.
 - The raw PDB parser validates MSF/PDB identity against the loaded PE's RSDS GUID/age or NB10 signature/age before applying records.
 - CodeView aggregate, union, class, enumeration, typedef, modifier, pointer, array, bit-field, and procedure records retain TPI indices and graph edges. Field-list continuation records, base-class offsets, enumerators, and namespace-qualified names are represented explicitly.
 - Project promotion converts named aggregate declarations and reachable anonymous wrappers into canonical type descriptors. Structures and unions receive fields and byte offsets; enums receive their underlying type and values; typedefs retain their target; function types retain result, parameters, variadic state, and calling convention.

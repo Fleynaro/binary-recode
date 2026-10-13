@@ -7,7 +7,10 @@ module;
 export module analyzer_pdb_universal_tests;
 
 import analyzer_pdb_universal;
+import analyzer_context;
+import analyzer_manager;
 import analyzer_test_support;
+import analyzer_types;
 import pe_loader;
 import std;
 
@@ -502,6 +505,58 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_NE(global->type_index, 0U);
     ASSERT_FALSE(context.bookmarks().empty());
     EXPECT_NE(context.bookmarks().back().comment.find("PDB Loaded: 4d1a0d5b"), std::string::npos);
+}
+
+/// Verifies that PDB application expands PE unwind placeholders after the entry code is available to the decoder.
+TEST(PdbUniversal, RebuildsProviderSeededFunctionBodies) {
+    std::filesystem::path pdb_path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH};
+    auto executable_path = pdb_path;
+    executable_path.replace_extension(".exe");
+    auto image = pe::PeLoader::load_file(executable_path);
+    ASSERT_TRUE(image) << (image ? "" : image.error().message);
+    const auto parsed_pdb = recode::pdb::universal::PdbReader::parse(pdb_path);
+    ASSERT_TRUE(parsed_pdb) << (parsed_pdb ? "" : parsed_pdb.error().message);
+    std::optional<std::uint64_t> seeded_entry;
+    for (const auto& procedure : parsed_pdb->symbols) {
+        if (!procedure.function) {
+            continue;
+        }
+        const auto address = procedure_va(*image, procedure);
+        const auto runtime = std::ranges::find_if(image->exception_functions(), [&](const auto& candidate) {
+            return !candidate.chained_function && candidate.begin_va == address && candidate.end_va > address;
+        });
+        if (runtime != image->exception_functions().end()) {
+            seeded_entry = address;
+            break;
+        }
+    }
+    ASSERT_TRUE(seeded_entry.has_value());
+
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().pdb_universal = true;
+    context.options().pdb_path = pdb_path;
+    bool provider_placeholder_seen = false;
+    context.set_event_observer([&](const recode::analyzer::AnalysisContext& observed_context,
+                                   const recode::analyzer::AnalysisEvent& event) {
+        if (event.kind != recode::analyzer::EventKind::function_added ||
+            std::ranges::find(event.addresses, *seeded_entry) == event.addresses.end()) {
+            return;
+        }
+        const auto* seeded = observed_context.function_at(*seeded_entry);
+        // The manager emits this event while seeding PE unwind metadata, before the PDB analyzer decodes the body.
+        provider_placeholder_seen = seeded != nullptr && seeded->provider_end.has_value() && seeded->body.size() == 1U;
+    });
+
+    recode::analyzer::AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<recode::analyzer::PdbUniversalAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
+    ASSERT_TRUE(provider_placeholder_seen);
+
+    const auto* function = context.function_at(*seeded_entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_TRUE(function->provider_end.has_value());
+    EXPECT_GT(function->body.size(), 1U);
 }
 
 /// Verifies a valid but unrelated PDB is rejected before it can contribute symbols or an identity bookmark.

@@ -31,6 +31,13 @@ records, so the analyzer names the receiver `this`, supplies stable `param_N`
 names for explicit arguments, and leaves storage to ABI recovery. Unsupported,
 incomplete, or receiver-adjusted member signatures are skipped instead of
 replacing existing facts.
+
+PE exception metadata is seeded before analyzer scheduling as a one-byte
+function boundary with a provider end address. When a matching PDB procedure
+later makes code available at that entry, this analyzer rebuilds the existing
+provider function body so the placeholder does not survive in the final
+analysis. The `provider_function_body_rebuilt_count` metric records those
+expansions; the provider end continues to bound the body.
 The `functionRvas` analysis
 setting can restrict procedure creation to exact PE-relative entry addresses;
 an empty setting retains the complete import behavior, and data symbols remain
@@ -74,7 +81,7 @@ should be closed before claiming universal PDB type coverage.
 ## Navigation
 
 - [`src/pdb_universal.cppm`](src/pdb_universal.cppm) contains the declaration and implementation.
-- [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm) contains hardcoded parser and applicator tests.
+- [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm) contains parser, applicator, and provider-body lifecycle tests.
 - [`../../../runtime/project/analysis/legacy_analysis_adapter.cppm`](../../../runtime/project/analysis/legacy_analysis_adapter.cppm) converts imported PDB prototypes into canonical project signatures.
 - [`../../../runtime/rpc/service/source/type_rendering.cppm`](../../../runtime/rpc/service/source/type_rendering.cppm) and [`../../../runtime/rpc/service/source/text_builder.cppm`](../../../runtime/rpc/service/source/text_builder.cppm) render qualified declarations into generated C++ headers.
 - [`GHIDRA_PORT.md`](GHIDRA_PORT.md) records the ported Ghidra behavior, deliberate differences, and current compatibility limits.

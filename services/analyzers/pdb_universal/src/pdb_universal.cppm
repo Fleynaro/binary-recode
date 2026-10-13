@@ -1872,6 +1872,8 @@ struct PdbApplySummary {
     std::size_t imported_symbols_added{};
     /// Number of function objects created from PDB procedure records.
     std::size_t functions_created{};
+    /// Number of existing PE-provider function bodies expanded after their PDB entry code was disassembled.
+    std::size_t provider_function_bodies_rebuilt{};
     /// Number of function names promoted from PDB procedure records.
     std::size_t function_names_promoted{};
     /// Number of ordinary procedure ABI signatures newly committed from supported LF_PROCEDURE records.
@@ -1960,8 +1962,15 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         }
         if (!context.instructions().contains(*address))
             static_cast<void>(context.disassemble_flow(*address));
-        if (!context.functions().contains(*address))
+        const auto* existing_function = context.function_at(*address);
+        if (existing_function == nullptr) {
             summary.functions_created += context.create_function(*address, function_symbol_path.name);
+        } else if (existing_function->provider_end && context.instructions().contains(*address)) {
+            // PE unwind loading creates a one-address provider placeholder before PDB symbols arrive. Once the PDB
+            // pass has materialized its code, rebuild that bounded body so the placeholder cannot survive as a fake
+            // one-byte function at pass completion.
+            summary.provider_function_bodies_rebuilt += context.rebuild_function_body(*address) ? 1U : 0U;
+        }
         // Ghidra applies the PDB label with imported source priority; analysis priority would leave a same-priority
         // decorated/imported primary label in place and hide this readable, unqualified spelling from reports.
         summary.function_names_promoted +=
@@ -2034,6 +2043,8 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
 } // namespace
 
 /// Returns the platform-independent PDB Universal analyzer contract.
+/// @remarks PDB application follows function discovery so it does not preempt higher-priority code-boundary analysis.
+/// @return Scheduler descriptor for the identity-checked PDB import pass.
 AnalyzerDescriptor PdbUniversalAnalyzer::descriptor() const {
     return {"PDB Universal", 898, {EventKind::memory_added}, {}};
 }
@@ -2132,6 +2143,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                          static_cast<std::int64_t>(summary.imported_symbols_added));
     apply_span.attribute("recode.analysis.pdb.function_created_count",
                          static_cast<std::int64_t>(summary.functions_created));
+    apply_span.attribute("recode.analysis.pdb.provider_function_body_rebuilt_count",
+                         static_cast<std::int64_t>(summary.provider_function_bodies_rebuilt));
     apply_span.attribute("recode.analysis.pdb.function_name_promoted_count",
                          static_cast<std::int64_t>(summary.function_names_promoted));
     apply_span.attribute("recode.analysis.pdb.function_signature_applied_count",
@@ -2146,6 +2159,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                    static_cast<std::int64_t>(summary.type_records_added));
     span.attribute("recode.analysis.pdb.function_name_promoted_count",
                    static_cast<std::int64_t>(summary.function_names_promoted));
+    span.attribute("recode.analysis.pdb.provider_function_body_rebuilt_count",
+                   static_cast<std::int64_t>(summary.provider_function_bodies_rebuilt));
     span.attribute("recode.analysis.pdb.function_signature_applied_count",
                    static_cast<std::int64_t>(summary.function_signatures_applied));
     span.attribute("recode.analysis.pdb.no_return_flag_count",
@@ -2157,6 +2172,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
     telemetry::log(telemetry::Severity::info, "analyzer", "Applied identity-matched PDB types and procedure metadata",
                    std::array{telemetry::Field{"recode.analysis.pdb.function_candidate_count",
                                                static_cast<std::int64_t>(summary.function_candidates)},
+                              telemetry::Field{"recode.analysis.pdb.provider_function_body_rebuilt_count",
+                                               static_cast<std::int64_t>(summary.provider_function_bodies_rebuilt)},
                               telemetry::Field{"recode.analysis.pdb.type_record_added_count",
                                                static_cast<std::int64_t>(summary.type_records_added)},
                               telemetry::Field{"recode.analysis.pdb.function_signature_applied_count",

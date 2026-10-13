@@ -1,0 +1,902 @@
+// Module purpose: This module parses analyzer benchmark command-line arguments and JSON profiles into one validated
+// AnalysisOptions snapshot. It keeps profile selection, analyzer enablement, parameter validation, and path resolution
+// outside the analysis runner so every benchmark pass starts with the same explicit configuration.
+module;
+
+#include <nlohmann/json.hpp>
+
+export module analyzer_cli_config;
+
+import analyzer_types;
+import std;
+
+export namespace recode::analyzer::cli {
+
+/// Holds command-line inputs and the fully resolved settings for one benchmark session.
+struct CliConfiguration final {
+    /// True when the user requested help instead of starting an analysis.
+    bool help_requested{};
+    /// Target executable whose mapped image will be analyzed on every repetition.
+    std::filesystem::path executable_path;
+    /// Directory containing the running CLI binary, used to find shipped profiles.
+    std::filesystem::path executable_directory;
+    /// User-selected profile alias or JSON path, before profile expansion.
+    std::string configuration_identifier{"default"};
+    /// Resolved JSON profile path used for the session.
+    std::filesystem::path configuration_path;
+    /// Name of the effective built-in profile after JSON parsing.
+    std::string profile_name{"default"};
+    /// Native analyzer toggles and analyzer-specific parameters for each pass.
+    AnalysisOptions analysis_options;
+    /// Optional oracle file with expected function entries and inclusive body ranges.
+    std::filesystem::path oracle_path;
+    /// Whether oracle verification is active for this session.
+    bool oracle_enabled{true};
+    /// Whether every oracle function must be present after each pass.
+    bool require_all_functions{true};
+    /// Number of fresh-context benchmark passes executed sequentially.
+    std::size_t repeat_count{1};
+    /// Number of distinct oracle mismatches tolerated per pass before aborting.
+    std::size_t allowed_oracle_errors{};
+    /// File replaced with the most recent detailed progress snapshot.
+    std::filesystem::path progress_json_path{"analyzer_progress.json"};
+    /// File containing per-pass measurements and aggregate averages at completion.
+    std::filesystem::path summary_json_path{"summary.json"};
+    /// Enables the refreshed terminal dashboard when stdout is an interactive console.
+    bool dashboard_enabled{true};
+    /// True when the command line explicitly selected or disabled the oracle.
+    bool oracle_override{};
+    /// Command-line oracle path, retained until JSON settings have been loaded.
+    std::optional<std::filesystem::path> oracle_path_override;
+    /// True when the command line explicitly disabled oracle verification.
+    bool oracle_disabled_override{};
+    /// Explicit command-line repetition count overrides the JSON profile.
+    std::optional<std::size_t> repeat_override;
+    /// Explicit command-line error limit overrides the JSON profile.
+    std::optional<std::size_t> oracle_error_override;
+    /// Explicit command-line progress file overrides the JSON profile.
+    std::optional<std::filesystem::path> progress_override;
+    /// Explicit command-line summary file overrides the JSON profile.
+    std::optional<std::filesystem::path> summary_override;
+};
+
+namespace detail {
+
+using Json = nlohmann::json;
+
+/// Returns one required option value and advances the argument cursor.
+/// @param argc Number of command-line tokens supplied by the process.
+/// @param argv Command-line token array, including the executable name at index zero.
+/// @param index Current token index; the function advances it to the consumed value.
+/// @param option Name of the option used in diagnostics.
+/// @return The next token as a non-owning view whose lifetime is bounded by argv.
+/// @throws std::runtime_error When the option has no following token.
+[[nodiscard]] std::string_view required_value(int argc, char* const argv[], int& index, std::string_view option) {
+    if (index + 1 >= argc) {
+        throw std::runtime_error(std::string{option} + " requires a value.");
+    }
+    ++index;
+    return argv[index];
+}
+
+/// Parses a non-negative integer option without accepting fractions or negative values.
+/// @param value Text supplied after an integer-valued command-line switch.
+/// @param option Name used to explain malformed or overflowing input.
+/// @return Parsed unsigned value.
+/// @throws std::runtime_error When the token is not a complete non-negative integer.
+[[nodiscard]] std::size_t parse_size(std::string_view value, std::string_view option) {
+    std::size_t parsed{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (error != std::errc{} || end != value.data() + value.size()) {
+        throw std::runtime_error(std::string{option} + " must be a non-negative integer.");
+    }
+    return parsed;
+}
+
+/// Returns whether a string selects one of the three shipped analyzer profiles.
+/// @param value Candidate profile identifier from the command line or JSON document.
+/// @return True for all, default, or minimal.
+[[nodiscard]] bool is_profile_name(std::string_view value) noexcept {
+    return value == "all" || value == "default" || value == "minimal";
+}
+
+/// Sets every feature-backed analyzer option to one common enablement value.
+/// @param options Analyzer settings mutated in place.
+/// @param enabled True to enable all built-in analyzer families, false to disable them.
+/// @remarks This helper intentionally leaves thresholds, file paths, and global safety limits unchanged.
+void set_all_analyzers(AnalysisOptions& options, bool enabled) {
+    options.aggressive_instruction_finder = enabled;
+    options.apply_data_archives = enabled;
+    options.ascii_strings = enabled;
+    options.call_convention_id = enabled;
+    options.call_fixup_installer = enabled;
+    options.condense_filler_bytes = enabled;
+    options.constant_propagation = enabled;
+    options.create_address_tables = enabled;
+    options.data_reference = enabled;
+    options.decompiler_parameter_id = enabled;
+    options.decompiler_switch_analysis = enabled;
+    options.demangler_microsoft = enabled;
+    options.disassemble_entry_points = enabled;
+    options.embedded_media = enabled;
+    options.external_entry_references = enabled;
+    options.function_id = enabled;
+    options.function_start_search = enabled;
+    options.function_start_after_code = enabled;
+    options.function_start_after_data = enabled;
+    options.non_returning_functions = enabled;
+    options.known_non_returning_functions = enabled;
+    options.discovered_non_returning_functions = enabled;
+    options.pdb_msdia = enabled;
+    options.pdb_universal = enabled;
+    options.reference = enabled;
+    options.scalar_operand_references = enabled;
+    options.shared_return_calls = enabled;
+    options.stack = enabled;
+    options.subroutine_references = enabled;
+    options.variadic_function_signature_override = enabled;
+    options.windows_pe_x86_propagate_external_parameters = enabled;
+    options.windows_resource_reference = enabled;
+    options.x86_constant_reference = enabled;
+}
+
+/// Applies the starting option values associated with a named analysis profile.
+/// @param options Analyzer settings mutated in place before JSON overrides are applied.
+/// @param profile Profile name; supported values are all, default, and minimal.
+/// @throws std::runtime_error When the profile name is unsupported.
+void apply_profile(AnalysisOptions& options, std::string_view profile) {
+    if (profile == "default") {
+        options = AnalysisOptions{};
+        return;
+    }
+    if (profile == "all") {
+        options = AnalysisOptions{};
+        set_all_analyzers(options, true);
+        options.maximum_disassembly_instructions = 200000U;
+        options.maximum_events = 300000U;
+        return;
+    }
+    if (profile == "minimal") {
+        options = AnalysisOptions{};
+        set_all_analyzers(options, false);
+        // These low-cost phases expose entry points, direct references, and boundaries without running deep analysis.
+        options.disassemble_entry_points = true;
+        options.function_start_search = true;
+        options.reference = true;
+        options.subroutine_references = true;
+        options.seed_provider_functions = true;
+        options.create_analysis_bookmarks = false;
+        return;
+    }
+    throw std::runtime_error("Unsupported analyzer profile '" + std::string{profile} +
+                             "'. Choose all, default, or minimal.");
+}
+
+/// Assigns a JSON boolean field after validating its type.
+/// @param object JSON object containing optional analysis setting fields.
+/// @param name Exact AnalysisOptions member name accepted by the configuration schema.
+/// @param target Destination boolean option to update when the field is present.
+/// @throws std::runtime_error When a present field is not a JSON boolean.
+void assign_boolean(const Json& object, std::string_view name, bool& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_boolean()) {
+        throw std::runtime_error("options." + std::string{name} + " must be true or false.");
+    }
+    target = iterator->get<bool>();
+}
+
+/// Assigns a JSON unsigned integer after validating sign and destination width.
+/// @tparam Integer Unsigned integral destination type used by AnalysisOptions.
+/// @param object JSON object containing optional analysis setting fields.
+/// @param name Exact AnalysisOptions member name accepted by the configuration schema.
+/// @param target Destination numeric option to update when the field is present.
+/// @throws std::runtime_error When the value is negative, non-integral, or outside the destination range.
+template <typename Integer>
+void assign_unsigned(const Json& object, std::string_view name, Integer& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_number_integer()) {
+        throw std::runtime_error("options." + std::string{name} + " must be a non-negative integer.");
+    }
+    std::uint64_t parsed{};
+    if (iterator->is_number_unsigned()) {
+        parsed = iterator->get<std::uint64_t>();
+    } else {
+        const auto signed_value = iterator->get<std::int64_t>();
+        if (signed_value < 0) {
+            throw std::runtime_error("options." + std::string{name} + " cannot be negative.");
+        }
+        parsed = static_cast<std::uint64_t>(signed_value);
+    }
+    if (parsed > static_cast<std::uint64_t>(std::numeric_limits<Integer>::max())) {
+        throw std::runtime_error("options." + std::string{name} + " exceeds its supported numeric range.");
+    }
+    target = static_cast<Integer>(parsed);
+}
+
+/// Assigns an optional filesystem path from a JSON string.
+/// @param object JSON object containing optional analysis setting fields.
+/// @param name Exact AnalysisOptions member name accepted by the configuration schema.
+/// @param target Destination path option to update when the field is present.
+/// @throws std::runtime_error When a present field is not a string.
+void assign_path(const Json& object, std::string_view name, std::filesystem::path& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_string()) {
+        throw std::runtime_error("options." + std::string{name} + " must be a path string.");
+    }
+    target = iterator->get<std::string>();
+}
+
+/// Assigns an optional text setting from a JSON string.
+/// @param object JSON object containing optional analysis setting fields.
+/// @param name Exact AnalysisOptions member name accepted by the configuration schema.
+/// @param target Destination string option to update when the field is present.
+/// @throws std::runtime_error When a present field is not a string.
+void assign_string(const Json& object, std::string_view name, std::string& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_string()) {
+        throw std::runtime_error("options." + std::string{name} + " must be a string.");
+    }
+    target = iterator->get<std::string>();
+}
+
+/// Assigns an array of filesystem paths from a JSON string array.
+/// @param object JSON object containing optional analysis setting fields.
+/// @param name Exact AnalysisOptions member name accepted by the configuration schema.
+/// @param target Destination path list to replace when the field is present.
+/// @throws std::runtime_error When the value is not an array of strings.
+void assign_path_array(const Json& object, std::string_view name, std::vector<std::filesystem::path>& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_array()) {
+        throw std::runtime_error("options." + std::string{name} + " must be an array of path strings.");
+    }
+    target.clear();
+    for (const auto& value : *iterator) {
+        if (!value.is_string()) {
+            throw std::runtime_error("Every options." + std::string{name} + " entry must be a path string.");
+        }
+        target.emplace_back(value.get<std::string>());
+    }
+}
+
+/// Assigns an array of non-negative 64-bit values from a JSON integer array.
+/// @param object JSON object containing optional analysis setting fields.
+/// @param name Exact AnalysisOptions member name accepted by the configuration schema.
+/// @param target Destination integer list to replace when the field is present.
+/// @throws std::runtime_error When the value is not an array of non-negative integers.
+void assign_uint64_array(const Json& object, std::string_view name, std::vector<std::uint64_t>& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_array()) {
+        throw std::runtime_error("options." + std::string{name} + " must be an array of non-negative integers.");
+    }
+    target.clear();
+    for (const auto& value : *iterator) {
+        if (!value.is_number_integer()) {
+            throw std::runtime_error("Every options." + std::string{name} + " entry must be an integer.");
+        }
+        if (value.is_number_unsigned()) {
+            target.push_back(value.get<std::uint64_t>());
+        } else {
+            const auto signed_value = value.get<std::int64_t>();
+            if (signed_value < 0) {
+                throw std::runtime_error("Every options." + std::string{name} + " entry must be non-negative.");
+            }
+            target.push_back(static_cast<std::uint64_t>(signed_value));
+        }
+    }
+}
+
+#define RECODE_BOOLEAN_OPTION_FIELDS(X) \
+    X(respect_execute_flag) \
+    X(disassemble_entry_points) \
+    X(function_start_search) \
+    X(function_start_after_code) \
+    X(function_start_after_data) \
+    X(subroutine_references) \
+    X(reference) \
+    X(data_reference) \
+    X(scalar_operand_references) \
+    X(stack) \
+    X(constant_propagation) \
+    X(non_returning_functions) \
+    X(known_non_returning_functions) \
+    X(discovered_non_returning_functions) \
+    X(create_analysis_bookmarks) \
+    X(seed_provider_functions) \
+    X(allow_shared_function_body) \
+    X(create_only_thunks) \
+    X(create_stack_parameters) \
+    X(aggressive_instruction_finder) \
+    X(apply_data_archives) \
+    X(ascii_strings) \
+    X(call_convention_id) \
+    X(call_fixup_installer) \
+    X(condense_filler_bytes) \
+    X(create_address_tables) \
+    X(decompiler_parameter_id) \
+    X(decompiler_switch_analysis) \
+    X(demangler_microsoft) \
+    X(embedded_media) \
+    X(external_entry_references) \
+    X(function_id) \
+    X(pdb_msdia) \
+    X(pdb_universal) \
+    X(shared_return_calls) \
+    X(shared_return_assume_contiguous_functions_only) \
+    X(shared_return_allow_conditional_jumps) \
+    X(variadic_function_signature_override) \
+    X(windows_pe_x86_propagate_external_parameters) \
+    X(windows_resource_reference) \
+    X(x86_constant_reference) \
+    X(ascii_require_null_termination) \
+    X(ascii_allow_middle_references) \
+    X(ascii_allow_existing_substrings) \
+    X(ascii_search_accessible_memory) \
+    X(ascii_force_model_reload) \
+    X(ascii_create_one_time) \
+    X(filler_auto_detect) \
+    X(address_table_create_bookmarks) \
+    X(address_table_auto_label) \
+    X(address_table_relocation_guide) \
+    X(address_table_allow_offcuts) \
+    X(apply_source_language_archives) \
+    X(demangler_apply_function_signatures) \
+    X(demangler_apply_namespaces) \
+    X(demangler_error_on_remaining_chars) \
+    X(demangler_use_encoded_anonymous_namespace) \
+    X(demangler_apply_udt_argument_type_tag)
+
+#define RECODE_INTEGER_OPTION_FIELDS(X) \
+    X(non_return_threshold) \
+    X(maximum_disassembly_instructions) \
+    X(maximum_events) \
+    X(aggressive_minimum_functions) \
+    X(ascii_minimum_length) \
+    X(ascii_alignment) \
+    X(ascii_end_alignment) \
+    X(filler_minimum_length) \
+    X(filler_byte) \
+    X(address_table_minimum_entries) \
+    X(address_table_alignment) \
+    X(address_table_pointer_alignment) \
+    X(address_table_pointer_shift) \
+    X(address_table_minimum_pointer_address) \
+    X(address_table_maximum_distance) \
+    X(function_id_minimum_instructions) \
+    X(function_id_maximum_matches)
+
+/// Applies every supported AnalysisOptions field from an options JSON object.
+/// @param object JSON object containing exact AnalysisOptions field names.
+/// @param options Destination option snapshot mutated in place.
+/// @throws std::runtime_error When a field has the wrong JSON type or numeric range.
+void apply_analysis_options(const Json& object, AnalysisOptions& options) {
+    if (!object.is_object()) {
+        throw std::runtime_error("'options' must be a JSON object.");
+    }
+#define APPLY_BOOLEAN_OPTION(name) assign_boolean(object, #name, options.name);
+    RECODE_BOOLEAN_OPTION_FIELDS(APPLY_BOOLEAN_OPTION)
+#undef APPLY_BOOLEAN_OPTION
+#define APPLY_INTEGER_OPTION(name) assign_unsigned(object, #name, options.name);
+    RECODE_INTEGER_OPTION_FIELDS(APPLY_INTEGER_OPTION)
+#undef APPLY_INTEGER_OPTION
+    assign_path(object, "pattern_root", options.pattern_root);
+    assign_path(object, "no_return_names_file", options.no_return_names_file);
+    assign_path(object, "ascii_model_file", options.ascii_model_file);
+    assign_path(object, "pdb_path", options.pdb_path);
+    assign_string(object, "source_language", options.source_language);
+    assign_path_array(object, "data_archive_paths", options.data_archive_paths);
+    assign_path_array(object, "fid_database_paths", options.fid_database_paths);
+    assign_uint64_array(object, "pdb_function_rvas", options.pdb_function_rvas);
+
+    std::size_t timeout_ms = static_cast<std::size_t>(options.decompiler_timeout.count());
+    assign_unsigned(object, "decompiler_timeout_ms", timeout_ms);
+    options.decompiler_timeout = std::chrono::milliseconds{timeout_ms};
+
+    static const std::set<std::string, std::less<>> known{
+        "respect_execute_flag", "disassemble_entry_points", "function_start_search", "function_start_after_code",
+        "function_start_after_data", "subroutine_references", "reference", "data_reference",
+        "scalar_operand_references", "stack", "constant_propagation", "non_returning_functions",
+        "known_non_returning_functions", "discovered_non_returning_functions", "create_analysis_bookmarks",
+        "seed_provider_functions", "allow_shared_function_body", "create_only_thunks", "create_stack_parameters",
+        "non_return_threshold", "maximum_disassembly_instructions", "maximum_events", "pattern_root",
+        "no_return_names_file", "aggressive_instruction_finder", "apply_data_archives", "ascii_strings",
+        "call_convention_id", "call_fixup_installer", "condense_filler_bytes", "create_address_tables",
+        "decompiler_parameter_id", "decompiler_switch_analysis", "demangler_microsoft", "embedded_media",
+        "external_entry_references", "function_id", "pdb_msdia", "pdb_universal", "shared_return_calls",
+        "shared_return_assume_contiguous_functions_only", "shared_return_allow_conditional_jumps",
+        "variadic_function_signature_override", "windows_pe_x86_propagate_external_parameters",
+        "windows_resource_reference", "x86_constant_reference", "aggressive_minimum_functions",
+        "ascii_minimum_length", "ascii_alignment", "ascii_end_alignment", "ascii_require_null_termination",
+        "ascii_allow_middle_references", "ascii_allow_existing_substrings", "ascii_search_accessible_memory",
+        "ascii_force_model_reload", "ascii_model_file", "ascii_create_one_time", "filler_minimum_length",
+        "filler_byte", "filler_auto_detect", "address_table_minimum_entries", "address_table_alignment",
+        "address_table_pointer_alignment", "address_table_pointer_shift", "address_table_minimum_pointer_address",
+        "address_table_maximum_distance", "address_table_create_bookmarks", "address_table_auto_label",
+        "address_table_relocation_guide", "address_table_allow_offcuts", "function_id_minimum_instructions",
+        "function_id_maximum_matches", "decompiler_timeout_ms", "data_archive_paths", "fid_database_paths",
+        "pdb_path", "pdb_function_rvas", "source_language", "apply_source_language_archives",
+        "demangler_apply_function_signatures", "demangler_apply_namespaces", "demangler_error_on_remaining_chars",
+        "demangler_use_encoded_anonymous_namespace", "demangler_apply_udt_argument_type_tag"};
+    for (const auto& [name, value] : object.items()) {
+        static_cast<void>(value);
+        if (!known.contains(name)) {
+            throw std::runtime_error("Unknown analyzer option 'options." + name + "'.");
+        }
+    }
+}
+
+/// Enables or disables one built-in analyzer through its AnalysisOptions gate.
+/// @param options Analyzer option snapshot to mutate.
+/// @param name Stable configuration key for the requested analyzer.
+/// @param enabled Whether the analyzer is selected for this profile.
+/// @return True when the key maps to a known analyzer or analyzer phase.
+[[nodiscard]] bool set_analyzer_enabled(AnalysisOptions& options, std::string_view name, bool enabled) {
+    if (name == "aggressive_instruction_finder") options.aggressive_instruction_finder = enabled;
+    else if (name == "apply_data_archives") options.apply_data_archives = enabled;
+    else if (name == "ascii_strings") options.ascii_strings = enabled;
+    else if (name == "call_convention_id") options.call_convention_id = enabled;
+    else if (name == "call_fixup_installer") options.call_fixup_installer = enabled;
+    else if (name == "condense_filler_bytes") options.condense_filler_bytes = enabled;
+    else if (name == "constant_propagation") options.constant_propagation = enabled;
+    else if (name == "create_address_tables") options.create_address_tables = enabled;
+    else if (name == "data_reference") options.data_reference = enabled;
+    else if (name == "decompiler_parameter_id") options.decompiler_parameter_id = enabled;
+    else if (name == "decompiler_switch_analysis") options.decompiler_switch_analysis = enabled;
+    else if (name == "demangler_microsoft") options.demangler_microsoft = enabled;
+    else if (name == "disassemble_entry_points") options.disassemble_entry_points = enabled;
+    else if (name == "embedded_media") options.embedded_media = enabled;
+    else if (name == "external_entry_references") options.external_entry_references = enabled;
+    else if (name == "function_id") options.function_id = enabled;
+    else if (name == "function_start_search") options.function_start_search = enabled;
+    else if (name == "function_start_after_code") options.function_start_after_code = enabled;
+    else if (name == "function_start_after_data") options.function_start_after_data = enabled;
+    else if (name == "non_returning_functions") options.non_returning_functions = enabled;
+    else if (name == "non_returning_functions_known") options.known_non_returning_functions = enabled;
+    else if (name == "non_returning_functions_discovered") options.discovered_non_returning_functions = enabled;
+    else if (name == "pdb_msdia") options.pdb_msdia = enabled;
+    else if (name == "pdb_universal") options.pdb_universal = enabled;
+    else if (name == "reference") options.reference = enabled;
+    else if (name == "scalar_operand_references") options.scalar_operand_references = enabled;
+    else if (name == "shared_return_calls") options.shared_return_calls = enabled;
+    else if (name == "stack") options.stack = enabled;
+    else if (name == "subroutine_references") options.subroutine_references = enabled;
+    else if (name == "variadic_function_signature_override") options.variadic_function_signature_override = enabled;
+    else if (name == "windows_pe_x86_propagate_external_parameters")
+        options.windows_pe_x86_propagate_external_parameters = enabled;
+    else if (name == "windows_resource_reference") options.windows_resource_reference = enabled;
+    else if (name == "x86_constant_reference") options.x86_constant_reference = enabled;
+    else return false;
+    return true;
+}
+
+/// Applies analyzer selections expressed as an array or a key-to-boolean object.
+/// @param value JSON array of selected names or an object mapping names to booleans.
+/// @param options Analyzer option snapshot to mutate.
+/// @throws std::runtime_error When a key is unknown or a selection value has the wrong type.
+void apply_analyzer_selection(const Json& value, AnalysisOptions& options) {
+    if (value.is_array()) {
+        set_all_analyzers(options, false);
+        for (const auto& entry : value) {
+            if (!entry.is_string()) {
+                throw std::runtime_error("Every 'analyzers' array entry must be a string.");
+            }
+            const auto name = entry.get<std::string>();
+            if (!set_analyzer_enabled(options, name, true)) {
+                throw std::runtime_error("Unknown analyzer key '" + name + "'.");
+            }
+        }
+        return;
+    }
+    if (!value.is_object()) {
+        throw std::runtime_error("'analyzers' must be an array or an object of boolean selections.");
+    }
+    for (const auto& [name, enabled_value] : value.items()) {
+        if (!enabled_value.is_boolean()) {
+            throw std::runtime_error("'analyzers." + name + "' must be true or false.");
+        }
+        const bool enabled = enabled_value.get<bool>();
+        if (name == "all") {
+            set_all_analyzers(options, enabled);
+        } else if (!set_analyzer_enabled(options, name, enabled)) {
+            throw std::runtime_error("Unknown analyzer key 'analyzers." + name + "'.");
+        }
+    }
+}
+
+/// Reads a JSON object from disk with a path-specific error message.
+/// @param path File to read and parse as JSON.
+/// @return Parsed JSON value.
+/// @throws std::runtime_error When the file cannot be read or contains malformed JSON.
+[[nodiscard]] Json read_json_file(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("Could not open analyzer configuration '" + path.string() + "'.");
+    }
+    try {
+        return Json::parse(input);
+    } catch (const Json::exception& error) {
+        throw std::runtime_error("Could not parse analyzer configuration '" + path.string() + "': " + error.what());
+    }
+}
+
+/// Resolves a user path against the current directory and then the CLI executable directory.
+/// @param requested User-provided absolute or relative path.
+/// @param executable_directory Directory containing the CLI executable.
+/// @return The first existing candidate, or the current-directory candidate when none exist.
+[[nodiscard]] std::filesystem::path resolve_user_path(const std::filesystem::path& requested,
+                                                      const std::filesystem::path& executable_directory) {
+    if (requested.is_absolute()) {
+        return requested;
+    }
+    const auto current_candidate = std::filesystem::current_path() / requested;
+    if (std::filesystem::exists(current_candidate)) {
+        return current_candidate;
+    }
+    const auto executable_candidate = executable_directory / requested;
+    if (std::filesystem::exists(executable_candidate)) {
+        return executable_candidate;
+    }
+    return current_candidate;
+}
+
+/// Resolves the repository-default oracle by checking the working directory and executable ancestors.
+/// @param executable_directory Directory containing the running CLI executable.
+/// @return Existing default oracle file, or an absolute candidate path for a useful validation error.
+[[nodiscard]] std::filesystem::path resolve_default_oracle(const std::filesystem::path& executable_directory) {
+    const std::filesystem::path relative =
+        "tests/ghidra_analysis_oracle/data/report/ghidra_mcp/functions.json";
+    auto current = std::filesystem::current_path();
+    for (std::size_t depth = 0; depth < 8U; ++depth) {
+        const auto candidate = current / relative;
+        if (std::filesystem::is_regular_file(candidate)) {
+            return candidate;
+        }
+        if (!current.has_parent_path() || current.parent_path() == current) {
+            break;
+        }
+        current = current.parent_path();
+    }
+    current = executable_directory;
+    for (std::size_t depth = 0; depth < 8U; ++depth) {
+        const auto candidate = current / relative;
+        if (std::filesystem::is_regular_file(candidate)) {
+            return candidate;
+        }
+        if (!current.has_parent_path() || current.parent_path() == current) {
+            break;
+        }
+        current = current.parent_path();
+    }
+    return std::filesystem::absolute(executable_directory / relative);
+}
+
+/// Reads and validates a non-negative integer member in a profile document.
+/// @param object JSON object containing the optional member.
+/// @param name Member name used in the profile schema and diagnostics.
+/// @param target Destination value to update when the member exists.
+/// @throws std::runtime_error When a present value is negative or not an integer.
+void assign_profile_size(const Json& object, std::string_view name, std::size_t& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_number_integer()) {
+        throw std::runtime_error("'" + std::string{name} + "' must be a non-negative integer.");
+    }
+    if (iterator->is_number_unsigned()) {
+        const auto parsed = iterator->get<std::uint64_t>();
+        if (parsed > std::numeric_limits<std::size_t>::max()) {
+            throw std::runtime_error("'" + std::string{name} + "' is outside the supported range.");
+        }
+        target = static_cast<std::size_t>(parsed);
+        return;
+    }
+    const auto parsed = iterator->get<std::int64_t>();
+    if (parsed < 0) {
+        throw std::runtime_error("'" + std::string{name} + "' cannot be negative.");
+    }
+    target = static_cast<std::size_t>(parsed);
+}
+
+/// Reads and validates an optional boolean member in a profile document.
+/// @param object JSON object containing the optional member.
+/// @param name Member name used in the profile schema and diagnostics.
+/// @param target Destination value to update when the member exists.
+/// @throws std::runtime_error When a present value is not a JSON boolean.
+void assign_profile_bool(const Json& object, std::string_view name, bool& target) {
+    const auto iterator = object.find(std::string{name});
+    if (iterator == object.end()) {
+        return;
+    }
+    if (!iterator->is_boolean()) {
+        throw std::runtime_error("'" + std::string{name} + "' must be true or false.");
+    }
+    target = iterator->get<bool>();
+}
+
+/// Parses command-line tokens into a session seed and explicit overrides.
+/// @param argc Number of process arguments.
+/// @param argv Process argument array, including the executable path at index zero.
+/// @return Parsed benchmark settings and command-line override values.
+/// @throws std::runtime_error When required values are absent or an option is malformed.
+[[nodiscard]] CliConfiguration parse_command_line_impl(int argc, char* const argv[]) {
+    CliConfiguration configuration;
+    if (argc > 0 && argv[0] != nullptr) {
+        configuration.executable_directory = std::filesystem::absolute(argv[0]).parent_path();
+    } else {
+        configuration.executable_directory = std::filesystem::current_path();
+    }
+    bool executable_was_set = false;
+    bool configuration_was_set = false;
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view argument{argv[index]};
+        if (argument == "--help" || argument == "-h" || argument == "/?") {
+            configuration.help_requested = true;
+            continue;
+        }
+        if (argument == "--exe" || argument == "-e") {
+            configuration.executable_path = required_value(argc, argv, index, argument);
+            executable_was_set = true;
+            continue;
+        }
+        if (argument == "--config" || argument == "--profile" || argument == "-c") {
+            configuration.configuration_identifier = required_value(argc, argv, index, argument);
+            configuration_was_set = true;
+            continue;
+        }
+        if (argument == "--oracle") {
+            const auto value = required_value(argc, argv, index, argument);
+            configuration.oracle_override = true;
+            if (value == "none" || value == "off") {
+                configuration.oracle_disabled_override = true;
+                configuration.oracle_path_override.reset();
+            } else {
+                configuration.oracle_disabled_override = false;
+                configuration.oracle_path_override = std::filesystem::path{value};
+            }
+            continue;
+        }
+        if (argument == "--no-oracle") {
+            configuration.oracle_override = true;
+            configuration.oracle_disabled_override = true;
+            configuration.oracle_path_override.reset();
+            continue;
+        }
+        if (argument == "--repeat" || argument == "--repeat-count") {
+            configuration.repeat_override = parse_size(required_value(argc, argv, index, argument), argument);
+            continue;
+        }
+        if (argument == "--allowed-errors" || argument == "--max-errors") {
+            configuration.oracle_error_override = parse_size(required_value(argc, argv, index, argument), argument);
+            continue;
+        }
+        if (argument == "--progress-json") {
+            configuration.progress_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
+        if (argument == "--summary-json") {
+            configuration.summary_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
+        if (argument == "--no-dashboard") {
+            configuration.dashboard_enabled = false;
+            continue;
+        }
+        if (!argument.empty() && argument.front() == '-') {
+            throw std::runtime_error("Unknown CLI option '" + std::string{argument} + "'. Use --help for usage.");
+        }
+        if (!executable_was_set) {
+            configuration.executable_path = argument;
+            executable_was_set = true;
+        } else if (!configuration_was_set) {
+            configuration.configuration_identifier = argument;
+            configuration_was_set = true;
+        } else {
+            throw std::runtime_error("Unexpected positional argument '" + std::string{argument} +
+                                     "'. Use --help for usage.");
+        }
+    }
+    if (!configuration.help_requested && !executable_was_set) {
+        throw std::runtime_error("A target .exe is required. Use --exe <target.exe>.");
+    }
+    if (!configuration.executable_path.empty()) {
+        configuration.executable_path = resolve_user_path(configuration.executable_path,
+                                                           configuration.executable_directory);
+        if (configuration.executable_path.extension() != ".exe" &&
+            configuration.executable_path.extension() != ".EXE") {
+            throw std::runtime_error("Target input must be a Windows .exe file: '" +
+                                     configuration.executable_path.string() + "'.");
+        }
+        if (!std::filesystem::is_regular_file(configuration.executable_path)) {
+            throw std::runtime_error("Target executable does not exist: '" +
+                                     configuration.executable_path.string() + "'.");
+        }
+    }
+    return configuration;
+}
+
+/// Resolves a profile alias or user path to an existing JSON configuration.
+/// @param identifier Profile alias or file path supplied by the user.
+/// @param executable_directory Directory containing the CLI binary and its copied profile files.
+/// @return Existing JSON file path.
+/// @throws std::runtime_error When no matching file can be found.
+[[nodiscard]] std::filesystem::path resolve_profile_path(std::string_view identifier,
+                                                          const std::filesystem::path& executable_directory) {
+    std::filesystem::path requested{identifier};
+    if (is_profile_name(identifier)) {
+        requested = executable_directory / (std::string{identifier} + ".json");
+    } else if (requested.extension().empty() && !std::filesystem::exists(requested)) {
+        requested += ".json";
+    }
+    auto resolved = resolve_user_path(requested, executable_directory);
+    if (std::filesystem::is_regular_file(resolved)) {
+        return resolved;
+    }
+    if (is_profile_name(identifier)) {
+        const auto beside_executable = executable_directory / (std::string{identifier} + ".json");
+        if (std::filesystem::is_regular_file(beside_executable)) {
+            return beside_executable;
+        }
+    }
+    throw std::runtime_error("Analyzer configuration does not exist: '" + resolved.string() + "'.");
+}
+
+/// Reads and validates the profile JSON, applies command-line overrides, and resolves default paths.
+/// @param configuration Parsed command-line settings updated in place with effective settings.
+/// @throws std::runtime_error When configuration content or resolved paths are invalid.
+void load_profile_configuration_impl(CliConfiguration& configuration) {
+    configuration.configuration_path =
+        resolve_profile_path(configuration.configuration_identifier, configuration.executable_directory);
+    const Json document = read_json_file(configuration.configuration_path);
+    if (!document.is_object()) {
+        throw std::runtime_error("Analyzer configuration root must be a JSON object.");
+    }
+    const auto profile_iterator = document.find("profile");
+    if (profile_iterator == document.end() || !profile_iterator->is_string()) {
+        throw std::runtime_error("Analyzer configuration must contain a string 'profile' field.");
+    }
+    configuration.profile_name = profile_iterator->get<std::string>();
+    apply_profile(configuration.analysis_options, configuration.profile_name);
+
+    assign_profile_size(document, "repeat_count", configuration.repeat_count);
+    assign_profile_size(document, "allowed_oracle_errors", configuration.allowed_oracle_errors);
+    assign_profile_bool(document, "require_all_functions", configuration.require_all_functions);
+    if (const auto oracle = document.find("oracle_path"); oracle != document.end()) {
+        if (!oracle->is_string()) {
+            throw std::runtime_error("'oracle_path' must be a path string or 'none'.");
+        }
+        const std::string value = oracle->get<std::string>();
+        configuration.oracle_enabled = value != "none" && value != "off";
+        configuration.oracle_path = configuration.oracle_enabled
+                                        ? resolve_user_path(value, configuration.executable_directory)
+                                        : std::filesystem::path{};
+    }
+    if (const auto progress = document.find("progress_json"); progress != document.end()) {
+        if (!progress->is_string()) {
+            throw std::runtime_error("'progress_json' must be a path string.");
+        }
+        configuration.progress_json_path = progress->get<std::string>();
+    }
+    if (const auto summary = document.find("summary_json"); summary != document.end()) {
+        if (!summary->is_string()) {
+            throw std::runtime_error("'summary_json' must be a path string.");
+        }
+        configuration.summary_json_path = summary->get<std::string>();
+    }
+    if (const auto analyzers = document.find("analyzers"); analyzers != document.end()) {
+        apply_analyzer_selection(*analyzers, configuration.analysis_options);
+    }
+    if (const auto options = document.find("options"); options != document.end()) {
+        apply_analysis_options(*options, configuration.analysis_options);
+    }
+
+    if (configuration.oracle_override) {
+        if (configuration.oracle_disabled_override) {
+            configuration.oracle_enabled = false;
+            configuration.oracle_path.clear();
+        } else if (configuration.oracle_path_override) {
+            configuration.oracle_enabled = true;
+            configuration.oracle_path =
+                resolve_user_path(*configuration.oracle_path_override, configuration.executable_directory);
+        }
+    } else if (configuration.oracle_enabled && configuration.oracle_path.empty()) {
+        configuration.oracle_path = resolve_default_oracle(configuration.executable_directory);
+    }
+    if (!configuration.oracle_enabled) {
+        configuration.oracle_path.clear();
+    } else if (!std::filesystem::is_regular_file(configuration.oracle_path)) {
+        throw std::runtime_error("Function oracle file does not exist: '" + configuration.oracle_path.string() +
+                                 "'. Pass --oracle <functions.json> or --no-oracle.");
+    }
+    if (configuration.repeat_override) {
+        configuration.repeat_count = *configuration.repeat_override;
+    }
+    if (configuration.oracle_error_override) {
+        configuration.allowed_oracle_errors = *configuration.oracle_error_override;
+    }
+    if (configuration.progress_override) {
+        configuration.progress_json_path = *configuration.progress_override;
+    }
+    if (configuration.summary_override) {
+        configuration.summary_json_path = *configuration.summary_override;
+    }
+    if (configuration.repeat_count == 0U || configuration.repeat_count > 1000U) {
+        throw std::runtime_error("'repeat_count' must be between 1 and 1000.");
+    }
+    if (configuration.progress_json_path.is_relative()) {
+        configuration.progress_json_path =
+            std::filesystem::absolute(std::filesystem::current_path() / configuration.progress_json_path);
+    }
+    if (configuration.summary_json_path.is_relative()) {
+        configuration.summary_json_path =
+            std::filesystem::absolute(std::filesystem::current_path() / configuration.summary_json_path);
+    }
+}
+
+/// Returns concise command-line usage text for both the console and the README.
+/// @return Stable usage text describing target, profile, oracle, benchmark, and output arguments.
+[[nodiscard]] std::string_view usage_text_impl() noexcept {
+    return R"(Analyzer benchmark CLI
+
+Usage:
+  analyzer_cli <target.exe> [all|default|minimal|config.json] [options]
+  analyzer_cli --exe <target.exe> --config <profile|config.json> [options]
+
+Options:
+  -e, --exe <path>              Target Windows executable to analyze.
+  -c, --config <name|path>      Profile name or JSON configuration; default: default.
+      --oracle <path|none>      functions.json oracle; default: repository oracle.
+      --no-oracle               Disable oracle verification.
+      --repeat <count>          Run fresh analysis passes sequentially; default: 1.
+      --allowed-errors <count>  Oracle mismatches tolerated per pass; default: 0.
+      --progress-json <path>    Detailed live progress file; default: analyzer_progress.json.
+      --summary-json <path>     Final per-run and averaged report; default: summary.json.
+      --no-dashboard            Disable the refreshed terminal dashboard.
+  -h, --help                    Show this help.
+)";
+}
+
+} // namespace detail
+
+/// Parses command-line arguments into a validated session seed.
+/// @param argc Number of process arguments.
+/// @param argv Process argument array, including the executable path at index zero.
+/// @return Parsed benchmark settings and command-line override values.
+/// @throws std::runtime_error When the command line contains malformed or missing values.
+export CliConfiguration parse_command_line(int argc, char* const argv[]) {
+    return detail::parse_command_line_impl(argc, argv);
+}
+
+/// Expands the selected JSON profile and applies command-line overrides.
+/// @param configuration Parsed command-line settings updated in place with effective settings.
+/// @throws std::runtime_error When configuration content or resolved paths are invalid.
+export void load_profile_configuration(CliConfiguration& configuration) {
+    detail::load_profile_configuration_impl(configuration);
+}
+
+/// Returns CLI usage text.
+/// @return Help text printed by the executable.
+export [[nodiscard]] std::string_view usage_text() noexcept {
+    return detail::usage_text_impl();
+}
+
+} // namespace recode::analyzer::cli
