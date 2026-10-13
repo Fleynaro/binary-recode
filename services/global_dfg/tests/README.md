@@ -16,8 +16,9 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   `build/test-reports/global_dfg/MillionNodeIndexedQueries.performance.md`.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
-  edge-indexed PHI diamond, a three-function transitive RAX return-value chain, and a six-argument Microsoft x64
-  `__fastcall` call with a floating-point second argument,
+  edge-indexed PHI diamond, a three-function transitive RAX return-value chain, an A -> B -> C -> A recursive call
+  cycle with one RCX parameter, a zero-value termination branch, a returned RAX value, and bounded two-way traversal,
+  and a six-argument Microsoft x64 `__fastcall` call with a floating-point second argument,
   SP-relative caller STOREs, callee LOADs for its two outgoing stack arguments, and an observed XMM0 return through
   the call-effect boundary. The XMM memory round-trip case loads one 16-byte vector, updates only its four-byte
   `XMM0_Db` lane at byte offset `0x4`, composes the original remaining bytes through an explicit register-effect
@@ -33,7 +34,9 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   B's virtual register entry; the RAX return case starts at A's real call-effect value, traversing backward to C's
   definition and forward to A's post-call use. B contains only CALL and RETURN, so its return-register state is
   resolved from the child callee exit and its CALL operation appears as the visible transit relay instead of an
-  artificial self-copy; the fastcall
+  artificial self-copy. The recursive case verifies that the exact base-case RAX producer survives alongside an
+  Unknown alternative at the recursive cycle boundary, and that mid-cycle RCX and RAX values traverse the parameter
+  cycle and returned value in both directions with explicit bounded frontiers; the fastcall
   case includes both callee entry binding and returned call-effect flow; the diamond and
   loop cases assert that every selected PHI input reaches the backward graph.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which

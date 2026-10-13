@@ -1,7 +1,7 @@
 // Module purpose: This module exercises the Global DFG service on demanding hand-authored Low P-code bodies,
-// including edge-indexed joins, partial-register writes, interprocedural register/stack argument flow, and local
-// object-discriminator branches. The fixtures adapt selected shapes from the decompiler integration suite while
-// keeping graph construction independent of decompiler state and recovered types.
+// including edge-indexed joins, partial-register writes, interprocedural register/stack argument flow, recursive
+// call cycles, and local object-discriminator branches. The fixtures adapt selected shapes from the decompiler
+// integration suite while keeping graph construction independent of decompiler state and recovered types.
 module;
 
 #include <gtest/gtest.h>
@@ -803,6 +803,287 @@ uint64_t return_B(void) {
          "The backward slice from A's observation reaches C's producer through the transit-only B call boundary.",
          "B has no local entry-read row for RAX because its Low P-code has no RAX operand; query-time return resolution is a separate fact that reaches C's definition.",
          "A's post-call read consumes the caller-side effect; B's return value comes from query-time callee-exit resolution, not a parameter binding."},
+        false, {}, {}, std::move(traversal_origins));
+}
+
+/// Verifies one RCX parameter recurses through A -> B -> C -> A and the base case returns through RAX.
+/// The test checks exact argument relays, an exact terminating return, bounded recursive uncertainty, and both
+/// directions of a traversal rooted at A's decremented recursive argument.
+TEST(GlobalDfgLowPcodeReports, ImplicitRecursionAcrossThreeFunctionsWithParameterAndReturn) {
+    constexpr std::uint64_t a_entry = 0x13000U;
+    constexpr std::uint64_t b_entry = 0x13100U;
+    constexpr std::uint64_t c_entry = 0x13200U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto condition = storage("unique", 0x30U, 1U);
+    const auto decremented = storage("unique", 0x38U, 8U);
+    const auto returned_observation = storage("unique", 0x40U, 8U);
+
+    // A owns the sole parameter test and decrement; the zero case returns a concrete base value in RAX.
+    LowPcodeFixture a{"recursive_A", a_entry};
+    a.emit(operation(PcodeOpcode::int_equal, condition, {rcx, storage("const", 0U, 8U)}));
+    a.cbranch("base_case", condition);
+    a.emit(operation(PcodeOpcode::int_sub, decremented, {rcx, storage("const", 1U, 8U)}));
+    a.emit(operation(PcodeOpcode::copy, rcx, {decremented}));
+    a.call(b_entry);
+    a.emit(operation(PcodeOpcode::copy, returned_observation, {rax}));
+    a.branch("exit");
+    a.label("base_case");
+    a.emit(operation(PcodeOpcode::copy, rax, {storage("const", 0x42U, 8U)}));
+    a.label("exit");
+    a.return_from_function();
+    auto function_a = a.finish();
+
+    // B forwards the sole ABI parameter and the child RAX return without materializing either locally.
+    LowPcodeFixture b{"recursive_B", b_entry};
+    b.call(c_entry);
+    b.return_from_function();
+    auto function_b = b.finish();
+
+    // C closes the interprocedural cycle by forwarding RCX into A and returning A's RAX state.
+    LowPcodeFixture c{"recursive_C", c_entry};
+    c.call(a_entry);
+    c.return_from_function();
+    auto function_c = c.finish();
+
+    GlobalDataFlowService service;
+    // Installing the complete cycle before querying lets each direct target resolve against a concrete graph.
+    const auto graph_c = service.build_function(function_c);
+    ASSERT_TRUE(graph_c);
+    const auto graph_b = service.build_function(function_b);
+    ASSERT_TRUE(graph_b);
+    const auto graph_a = service.build_function(function_a);
+    ASSERT_TRUE(graph_a);
+
+    // Match by the decoded direct target so assertions do not depend on instruction ordering or operation IDs.
+    const auto find_direct_call = [](const GlobalDfgLocalGraph& graph, std::uint64_t target) {
+        return std::ranges::find_if(graph.call_boundaries, [&](const auto& call) {
+            return call.direct_target == target;
+        });
+    };
+    const auto call_a_b = find_direct_call(**graph_a, b_entry);
+    const auto call_b_c = find_direct_call(**graph_b, c_entry);
+    const auto call_c_a = find_direct_call(**graph_c, a_entry);
+    ASSERT_NE(call_a_b, (*graph_a)->call_boundaries.end());
+    ASSERT_NE(call_b_c, (*graph_b)->call_boundaries.end());
+    ASSERT_NE(call_c_a, (*graph_c)->call_boundaries.end());
+
+    // Pin the data identities used below so the checks distinguish the recursive argument from nearby SSA values.
+    const auto a_parameter = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
+    });
+    const auto a_recursive_parameter = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        // Only an operation-defined full-width RCX copy is the decremented value passed into B.
+        if (value.kind != GlobalDfgValueKind::operation_output || value.storage != rcx || !value.defining_operation)
+            return false;
+        const auto definition = std::ranges::find((*graph_a)->operations, *value.defining_operation,
+                                                  &GlobalDfgOperation::id);
+        return definition != (*graph_a)->operations.end() &&
+               definition->low_pcode.opcode == PcodeOpcode::copy;
+    });
+    const auto a_base_return = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        // Identify the explicit zero-case constant so another RAX definition cannot satisfy the return assertion.
+        if (value.kind != GlobalDfgValueKind::operation_output || value.storage != rax || !value.defining_operation)
+            return false;
+        const auto definition = std::ranges::find((*graph_a)->operations, *value.defining_operation,
+                                                  &GlobalDfgOperation::id);
+        return definition != (*graph_a)->operations.end() &&
+               definition->low_pcode.opcode == PcodeOpcode::copy &&
+               !definition->low_pcode.inputs.empty() &&
+               definition->low_pcode.inputs.front().space.name() == "const" &&
+               definition->low_pcode.inputs.front().offset == 0x42U;
+    });
+    const auto a_recursive_return_effect = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == rax &&
+               value.call_site == call_a_b->id;
+    });
+    const auto a_return_observed_value = std::ranges::find_if((*graph_a)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == returned_observation;
+    });
+    ASSERT_NE(a_parameter, (*graph_a)->values.end());
+    ASSERT_NE(a_recursive_parameter, (*graph_a)->values.end());
+    ASSERT_NE(a_base_return, (*graph_a)->values.end());
+    ASSERT_NE(a_recursive_return_effect, (*graph_a)->values.end());
+    ASSERT_NE(a_return_observed_value, (*graph_a)->values.end());
+    ASSERT_TRUE(a_return_observed_value->defining_operation);
+    const auto a_return_observer = std::ranges::find((*graph_a)->operations,
+                                                     *a_return_observed_value->defining_operation,
+                                                     &GlobalDfgOperation::id);
+    ASSERT_NE(a_return_observer, (*graph_a)->operations.end());
+    ASSERT_EQ(a_return_observer->inputs.size(), 1U);
+    EXPECT_EQ(a_return_observer->inputs.front(), a_recursive_return_effect->id)
+        << "A's local observation must consume the RAX call effect returned through the recursive call chain.";
+    ASSERT_TRUE(a_recursive_parameter->defining_operation);
+    const auto a_rcx_copy = std::ranges::find((*graph_a)->operations,
+                                              *a_recursive_parameter->defining_operation,
+                                              &GlobalDfgOperation::id);
+    ASSERT_NE(a_rcx_copy, (*graph_a)->operations.end());
+    ASSERT_EQ(a_rcx_copy->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(a_rcx_copy->low_pcode.inputs.front(), decremented)
+        << "The sole RCX value entering B must be the result of A's one-step decrement.";
+
+    // A changes only the one eight-byte RCX parameter before the recursive edge; B and C remain transit-only.
+    const auto a_input = service.resolve_call_input(call_a_b->id, GlobalDfgLocation{rcx, false, {}});
+    const auto b_input = service.resolve_call_input(call_b_c->id, GlobalDfgLocation{rcx, false, {}});
+    const auto c_input = service.resolve_call_input(call_c_a->id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(a_input);
+    ASSERT_TRUE(b_input);
+    ASSERT_TRUE(c_input);
+    ASSERT_EQ(a_input->alternatives.size(), 1U);
+    EXPECT_FALSE(a_input->has_unresolved_remainder) << a_input->incomplete_reason;
+    EXPECT_EQ(a_input->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(a_input->alternatives.front().value.value_id, a_recursive_parameter->id);
+    for (const auto* relayed_input : {&*b_input, &*c_input}) {
+        ASSERT_EQ(relayed_input->alternatives.size(), 1U);
+        EXPECT_FALSE(relayed_input->has_unresolved_remainder) << relayed_input->incomplete_reason;
+        EXPECT_EQ(relayed_input->alternatives.front().value.kind, GlobalDfgValueKind::local_entry);
+        EXPECT_FALSE(relayed_input->alternatives.front().value.value_id);
+    }
+    EXPECT_EQ(b_input->alternatives.front().value.function,
+              std::optional<FunctionKey>{function_b.function.key});
+    EXPECT_EQ(c_input->alternatives.front().value.function,
+              std::optional<FunctionKey>{function_c.function.key});
+    EXPECT_EQ((*graph_b)->operations.size(), 2U)
+        << "B must remain a transit-only CALL/RETURN body without a synthetic RAX or RCX copy.";
+    EXPECT_EQ((*graph_c)->operations.size(), 2U)
+        << "C must remain a transit-only CALL/RETURN body to close the recursive boundary.";
+    for (const auto* graph : {graph_b->get(), graph_c->get()}) {
+        EXPECT_FALSE(std::ranges::any_of(graph->values, [&](const auto& value) {
+            return value.storage == rax &&
+                   (value.kind == GlobalDfgValueKind::operation_output ||
+                    value.kind == GlobalDfgValueKind::call_effect);
+        })) << "Transit functions return their child's RAX state without a local register definition.";
+    }
+
+    // A's recursive RAX query must retain the exact zero-case result while widening only the re-entered cycle.
+    const auto recursive_return = service.resolve_call_output(call_a_b->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(recursive_return);
+    EXPECT_TRUE(recursive_return->has_unresolved_remainder)
+        << "The resolver must report a bounded cycle instead of claiming to compute arbitrary recursion depths.";
+    EXPECT_FALSE(recursive_return->incomplete_reason.empty());
+    EXPECT_TRUE(std::ranges::any_of(recursive_return->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::operation_output &&
+               alternative.value.function == std::optional<FunctionKey>{function_a.function.key} &&
+               alternative.value.graph_version == (*graph_a)->graph_version &&
+               alternative.value.value_id == a_base_return->id;
+    })) << "The terminating RCX == 0 path must remain an exact RAX alternative beside recursive Unknown.";
+    EXPECT_TRUE(std::ranges::any_of(recursive_return->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The recursive arm must not be mistaken for the terminating base case.";
+
+    const auto b_call_operation = std::ranges::find((*graph_b)->operations, call_b_c->operation,
+                                                    &GlobalDfgOperation::id);
+    const auto c_call_operation = std::ranges::find((*graph_c)->operations, call_c_a->operation,
+                                                    &GlobalDfgOperation::id);
+    ASSERT_NE(b_call_operation, (*graph_b)->operations.end());
+    ASSERT_NE(c_call_operation, (*graph_c)->operations.end());
+    const GlobalDfgNodeRef recursive_parameter_ref{function_a.function.key, (*graph_a)->graph_version,
+                                                   a_recursive_parameter->id, false};
+    const GlobalDfgNodeRef b_call_ref{function_b.function.key, (*graph_b)->graph_version,
+                                      b_call_operation->id, true};
+    const GlobalDfgNodeRef c_call_ref{function_c.function.key, (*graph_c)->graph_version,
+                                      c_call_operation->id, true};
+    const GlobalDfgNodeRef base_return_ref{function_a.function.key, (*graph_a)->graph_version,
+                                           a_base_return->id, false};
+    const GlobalDfgNodeRef recursive_return_ref{function_a.function.key, (*graph_a)->graph_version,
+                                                a_recursive_return_effect->id, false};
+    const GlobalDfgNodeRef return_observer_ref{function_a.function.key, (*graph_a)->graph_version,
+                                               a_return_observer->id, true};
+    // Transit-only parameters are rendered through typed input edges and concrete B/C relay calls; recursion is bounded.
+    const GlobalDfgSliceOrigin recursive_parameter_origin{
+        function_a.function.key, a_recursive_parameter->id, false, (*graph_a)->graph_version};
+    const auto forward = service.forward_slice(recursive_parameter_origin);
+    const auto backward = service.backward_slice(recursive_parameter_origin);
+    const GlobalDfgNodeRef a_parameter_ref{function_a.function.key, (*graph_a)->graph_version,
+                                           a_parameter->id, false};
+    for (const auto* slice : {&forward, &backward}) {
+        EXPECT_TRUE(std::ranges::find(slice->nodes, b_call_ref) != slice->nodes.end());
+        EXPECT_TRUE(std::ranges::find(slice->nodes, c_call_ref) != slice->nodes.end());
+        EXPECT_TRUE(std::ranges::find(slice->nodes, a_parameter_ref) != slice->nodes.end());
+        EXPECT_TRUE(slice->incomplete) << "A traversal over the recursive SCC must expose its bounded frontier.";
+        EXPECT_FALSE(slice->incomplete_reason.empty());
+    }
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == recursive_parameter_ref && edge.dependent == b_call_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "A's updated RCX must enter B's transit path through the A -> B input binding.";
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == b_call_ref && edge.dependent == c_call_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "B's transit-only call must relay the same argument toward C.";
+    EXPECT_TRUE(std::ranges::any_of(forward.edges, [&](const auto& edge) {
+        return edge.dependency == c_call_ref && edge.dependent == a_parameter_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "C's transit-only call must bind the argument back to A's local entry.";
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == recursive_parameter_ref && edge.dependent == b_call_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == b_call_ref && edge.dependent == c_call_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.edges, [&](const auto& edge) {
+        return edge.dependency == c_call_ref && edge.dependent == a_parameter_ref &&
+               edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    }));
+
+    // A second origin visualizes the return side: its reverse path reaches the base result and its users retain RAX.
+    const GlobalDfgSliceOrigin return_effect_origin{
+        function_a.function.key, a_recursive_return_effect->id, false, (*graph_a)->graph_version};
+    const auto return_backward = service.backward_slice(return_effect_origin);
+    const auto return_forward = service.forward_slice(return_effect_origin);
+    EXPECT_TRUE(return_backward.incomplete) << return_backward.incomplete_reason;
+    EXPECT_TRUE(return_forward.incomplete) << return_forward.incomplete_reason;
+    EXPECT_FALSE(return_backward.incomplete_reason.empty());
+    EXPECT_FALSE(return_forward.incomplete_reason.empty());
+    EXPECT_TRUE(std::ranges::find(return_backward.nodes, base_return_ref) != return_backward.nodes.end())
+        << "The return traversal must reach the exact RAX base-case producer through B and C.";
+    EXPECT_TRUE(std::ranges::find(return_backward.nodes, b_call_ref) != return_backward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(return_backward.nodes, c_call_ref) != return_backward.nodes.end());
+    EXPECT_TRUE(std::ranges::find(return_forward.nodes, return_observer_ref) != return_forward.nodes.end())
+        << "The returned RAX call effect must continue to A's explicit local consumer.";
+    EXPECT_TRUE(std::ranges::any_of(return_forward.edges, [&](const auto& edge) {
+        return edge.dependency == recursive_return_ref && edge.dependent == return_observer_ref &&
+               edge.kind == GlobalDfgEdgeKind::value_def_use;
+    }));
+
+    // The report starts at mid-cycle RCX and RAX values to visualize both sides of the bounded recursive flow.
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{recursive_parameter_origin, return_effect_origin};
+    report::verify_function_report(
+        service,
+        "ImplicitRecursionAcrossThreeFunctionsWithParameterAndReturn",
+        "recursive_A stops when its sole RCX parameter is zero, otherwise decrements RCX and calls recursive_B; recursive_B forwards to recursive_C, which calls recursive_A and returns its RAX result.",
+        {{function_a, *graph_a, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t recursive_B(uint64_t value);
+
+uint64_t recursive_A(uint64_t value) {
+    if (value == 0U) {
+        return UINT64_C(0x42);
+    }
+    --value;
+    // The sole parameter re-enters recursive_A after passing through B and C.
+    uint64_t result = recursive_B(value);
+    return result;
+})c"},
+         {function_b, *graph_b, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t recursive_C(uint64_t value);
+
+uint64_t recursive_B(uint64_t value) {
+    // B has no local parameter copy; its call boundary forwards RCX and relays the child's RAX return.
+    return recursive_C(value);
+})c"},
+         {function_c, *graph_c, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          R"c(uint64_t recursive_A(uint64_t value);
+
+uint64_t recursive_C(uint64_t value) {
+    // C closes the cycle with one forwarded argument and returns the recursive call's RAX state.
+    return recursive_A(value);
+})c"}},
+        {"The fixture has one eight-byte argument in RCX; recursive_A compares it with zero and decrements it only on the recursive arm.",
+         "A -> B receives recursive_A's updated RCX definition, while B -> C and C -> A resolve to each transit function's implicit RCX entry.",
+         "The RAX exit query retains recursive_A's exact 0x42 base-case definition and an Unknown alternative for the re-entered call cycle.",
+         "RCX traversal starts at recursive_A's post-decrement value and renders the A -> B -> C -> A parameter cycle as typed call-input edges through B and C; both directions stop at a reported recursion frontier. RAX traversal starts at the recursive call effect, traces backward to the exact base result and forward to its local consumer; each direction retains its resolver-reported incomplete reason."},
         false, {}, {}, std::move(traversal_origins));
 }
 
