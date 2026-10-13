@@ -4,6 +4,9 @@ This directory contains contract tests for sparse local graphs, CFG edge identit
 late target links, profile-driven partial-register composition, stack-boundary conservatism, byte-addressed memory
 fragments, contextual tag filtering, persistence, scale, telemetry, and report output.
 
+- [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
+  scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.
+  It distinguishes confirmed test coverage from source-level risk hypotheses and documented precision limits.
 - [CMakeLists.txt](CMakeLists.txt) creates global_dfg_tests, links the service and GoogleTest, and supplies generated
   and checked-in report roots.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
