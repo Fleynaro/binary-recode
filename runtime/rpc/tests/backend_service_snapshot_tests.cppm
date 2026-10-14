@@ -22,6 +22,7 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.service.debugger.win_ttd.analysis;
 import analyzer_pdb_universal;
 import std;
 
@@ -32,6 +33,52 @@ namespace {
 [[nodiscard]] std::filesystem::path snapshot_ttd_fixture_trace_path() {
     return std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} /
            "services/analyzers/tests/data/test_analyzers_integration.run";
+}
+
+/// Describes one function row from the checked-in native report inventory.
+struct NativeReportTraceTarget {
+    /// Demangled name displayed by the report.
+    std::string name;
+    /// Stable preferred-image entry address converted to a module-relative RVA.
+    std::uint64_t relative_entry{};
+};
+
+/// Reads function identities from the checked-in report inventory without relying on compiler-specific symbol order.
+/// @param report_directory Directory containing one Markdown report per function and a summary file.
+/// @param preferred_image_base Preferred image base used by both the reports and the matching TTD module.
+/// @return Report targets in ascending module-relative address order.
+/// @throws std::runtime_error If a report header is malformed or names an address below the image base.
+[[nodiscard]] std::vector<NativeReportTraceTarget>
+native_report_trace_targets(const std::filesystem::path& report_directory, std::uint64_t preferred_image_base) {
+    std::vector<NativeReportTraceTarget> targets;
+    for (const auto& entry : std::filesystem::directory_iterator{report_directory}) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".md" || entry.path().filename() == "SUMMARY.md")
+            continue;
+        std::ifstream report_stream{entry.path(), std::ios::binary};
+        std::string header;
+        if (!report_stream || !std::getline(report_stream, header))
+            throw std::runtime_error("Unable to read native function report header: " + entry.path().string());
+        constexpr std::string_view function_prefix{"# Function `"};
+        const auto name_start = header.find(function_prefix);
+        const auto name_end = name_start == std::string::npos ? std::string::npos
+                                                              : header.find('`', name_start + function_prefix.size());
+        const auto address_marker = name_end == std::string::npos ? std::string::npos : header.find(" at `", name_end);
+        const auto address_end = address_marker == std::string::npos ? std::string::npos : header.find('`', address_marker + 5U);
+        if (name_start == std::string::npos || name_end == std::string::npos || address_marker == std::string::npos ||
+            address_end == std::string::npos)
+            throw std::runtime_error("Malformed native function report header: " + entry.path().string());
+        const auto preferred_entry = std::stoull(header.substr(address_marker + 5U, address_end - address_marker - 5U),
+                                                 nullptr, 0);
+        if (preferred_entry < preferred_image_base)
+            throw std::runtime_error("Native function report entry precedes its preferred image base: " +
+                                     entry.path().string());
+        targets.push_back(NativeReportTraceTarget{
+            .name = header.substr(name_start + function_prefix.size(), name_end - name_start - function_prefix.size()),
+            .relative_entry = preferred_entry - preferred_image_base,
+        });
+    }
+    std::ranges::sort(targets, {}, &NativeReportTraceTarget::relative_entry);
+    return targets;
 }
 
 /// Finds a stable type summary so snapshot tests can edit and restore the exact analyzed prototype.
@@ -777,6 +824,208 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
                      std::runtime_error)
             << snapshot.stringify();
     }
+#endif
+}
+
+/// Mines the report inventory against the checked-in TTD trace so later batch snapshot coverage uses only executed entries.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContainsFiftyTraceExecutedFunctions) {
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    const auto report_directory = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} /
+                                  "tests/integration/reports/native-function-report-generation";
+    const auto targets = native_report_trace_targets(report_directory, preferred_image_base());
+    ASSERT_EQ(targets.size(), 356U) << report_directory.string();
+    std::vector<recode::core::TraceFunction> catalog;
+    catalog.reserve(targets.size());
+    const auto module = fixture_path_.filename().string();
+    for (const auto& target : targets)
+        catalog.push_back({module, target.relative_entry, target.name});
+
+    // Reuse the production bulk TTD entry miner so the test proves execution from trace data, not report presence.
+    const auto analyzer = recode::services::debugger::win_ttd::analysis::create_win_ttd_function_call_analyzer();
+    ASSERT_TRUE(analyzer) << analyzer.error().message;
+    const auto analysis = (*analyzer)->analyze(
+        recode::core::TraceAnalysisRequest{snapshot_ttd_fixture_trace_path(), std::move(catalog)}, {})
+                              .get();
+    ASSERT_TRUE(analysis) << analysis.error().message;
+    ASSERT_GE(analysis->functions.size(), 50U) << "The checked-in TTD trace must execute at least 50 report targets";
+
+    // These checked-in report RVAs are known to have complete, hermetic trace invocations; qsort adds two ABI cases.
+    constexpr std::array<std::uint64_t, 50> selected_report_entries{
+        0x1000U, 0x1020U, 0x1040U, 0x1060U, 0x1070U, 0x1090U, 0x10B0U, 0x10E0U, 0x10F0U, 0x1100U,
+        0x1120U, 0x1130U, 0x1180U, 0x11B0U, 0x1260U, 0x12B0U, 0x1320U, 0x1360U, 0x1390U, 0x13C0U,
+        0x14B0U, 0x14D0U, 0x1500U, 0x1550U, 0x15C0U, 0x15D0U, 0x15F0U, 0x1610U, 0x1630U, 0x16D0U,
+        0x1720U, 0x1840U, 0x1BD0U, 0x1BF0U, 0x1E90U, 0x1EB0U, 0x1FD0U, 0x1FE0U, 0x2070U, 0x2080U,
+        0x20D0U, 0x20E0U, 0x20F0U, 0x2100U, 0x2120U, 0x2140U, 0x2160U, 0x2190U, 0x5040U, 0xB440U,
+    };
+    std::vector<NativeReportTraceTarget> selected_targets;
+    selected_targets.reserve(50U);
+    for (const auto relative_entry : selected_report_entries) {
+        const auto target = std::ranges::find(targets, relative_entry, &NativeReportTraceTarget::relative_entry);
+        ASSERT_NE(target, targets.end()) << "Missing native report RVA 0x" << std::hex << relative_entry;
+        const auto call = std::ranges::find_if(analysis->functions, [&](const auto& value) {
+            return value.function.relative_entry == relative_entry;
+        });
+        ASSERT_NE(call, analysis->functions.end()) << target->name << " has no entry in the TTD trace";
+        selected_targets.push_back(*target);
+    }
+    ASSERT_EQ(selected_targets.size(), 50U);
+
+    std::string function_rvas;
+    for (const auto& target : selected_targets) {
+        if (!function_rvas.empty())
+            function_rvas.push_back(';');
+        function_rvas += std::format("0x{:X}", target.relative_entry);
+        const auto call = std::ranges::find_if(analysis->functions, [&](const auto& value) {
+            return value.function.relative_entry == target.relative_entry;
+        });
+        ASSERT_NE(call, analysis->functions.end());
+        std::cout << "snapshot_target=" << target.name << " rva=0x" << std::hex << target.relative_entry << std::dec
+                  << " trace_calls=" << call->call_count << '\n';
+    }
+
+    // Analyze only the selected roots so nested CRT helpers retain opaque mock boundaries unless directly tested.
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    const auto project_analysis = start_analysis_when_idle(
+        object({{"analyzerIds", JsonValue{JsonValue::Array{JsonValue{"pdb-universal"}}}},
+                {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()},
+                                                                 {"functionRvas", function_rvas}})}})}}));
+    ASSERT_EQ(project_analysis.at("status").string(), "completed") << project_analysis.stringify();
+
+    std::vector<std::pair<std::string, JsonValue>> original_prototypes;
+    SnapshotMutationRestore restore_prototypes{[&original_prototypes] {
+        for (const auto& [function_id, prototype] : original_prototypes)
+            static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                "function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));
+    }};
+    // The report preserves PDB-derived storage, but these compiled functions need source widths to prove pointer roots.
+    const auto remember_prototype = [&](std::string_view source_name, JsonValue prototype) {
+        const auto function_id = function_id_for_pdb_name(source_name);
+        const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+        auto restorable = function.at("prototype");
+        auto parameters = restorable.at("parameters").array();
+        for (std::size_t ordinal = 0U; ordinal < parameters.size(); ++ordinal)
+            parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
+        restorable.object()["parameters"] = JsonValue{std::move(parameters)};
+        original_prototypes.emplace_back(function_id, std::move(restorable));
+        static_cast<void>(service().handle(
+            "function/prototype/set", object({{"functionId", function_id}, {"prototype", std::move(prototype)}})));
+    };
+    const JsonValue::Array qsort_parameters{
+        object({{"id", "snapshot.qsort.values"}, {"name", "values"},
+                {"typeId", "type.integration.int_pointer"}, {"ordinal", std::int64_t{0}}}),
+        object({{"id", "snapshot.qsort.count"}, {"name", "count"}, {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{1}}}),
+        object({{"id", "snapshot.qsort.selected_index"}, {"name", "selected_index"},
+                {"typeId", "type.uint4"}, {"ordinal", std::int64_t{2}}}),
+    };
+    remember_prototype("snapshot_static_qsort",
+                       object({{"returnTypeId", "type.int4"}, {"callingConvention", "unknown"},
+                               {"compilerSpecId", "windows"}, {"varargs", false}, {"noReturn", false},
+                               {"inline", false}, {"thisCall", false}, {"parameters", JsonValue{qsort_parameters}}}));
+    const JsonValue::Array comparator_parameters{
+        object({{"id", "snapshot.compare.left"}, {"name", "left"},
+                {"typeId", "type.integration.int_pointer"}, {"ordinal", std::int64_t{0}}}),
+        object({{"id", "snapshot.compare.right"}, {"name", "right"},
+                {"typeId", "type.integration.int_pointer"}, {"ordinal", std::int64_t{1}}}),
+    };
+    remember_prototype("snapshot_compare_ints",
+                       object({{"returnTypeId", "type.int4"}, {"callingConvention", "unknown"},
+                               {"compilerSpecId", "windows"}, {"varargs", false}, {"noReturn", false},
+                               {"inline", false}, {"thisCall", false},
+                               {"parameters", JsonValue{comparator_parameters}}}));
+
+    std::vector<std::filesystem::path> snapshot_directories_to_remove;
+    SnapshotMutationRestore remove_snapshot_outputs{[&snapshot_directories_to_remove] {
+        std::error_code cleanup_error;
+        for (const auto& directory : snapshot_directories_to_remove) {
+            std::filesystem::remove_all(directory, cleanup_error);
+            if (cleanup_error)
+                throw std::runtime_error("Unable to remove temporary snapshot outputs: " + cleanup_error.message());
+        }
+    }};
+
+    const auto recorded_trace = snapshot_ttd_fixture_trace_path();
+    ASSERT_TRUE(std::filesystem::is_regular_file(recorded_trace)) << recorded_trace.string();
+    const auto trace_directory = project_root_ / "recode" / "traces";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(trace_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    const auto project_trace = trace_directory / recorded_trace.filename();
+    std::filesystem::copy_file(recorded_trace, project_trace, std::filesystem::copy_options::overwrite_existing,
+                               filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    JsonValue::Array function_ids;
+    std::map<std::string, NativeReportTraceTarget, std::less<>> targets_by_id;
+    const auto image_base = preferred_image_base();
+    for (const auto& target : selected_targets) {
+        const auto function_id = function_id_at_entry(std::format("0x{:X}", image_base + target.relative_entry));
+        const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+        ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0), image_base + target.relative_entry)
+            << function.stringify();
+        const auto test_directory = test_directory_for_function(function_id);
+        std::filesystem::create_directories(test_directory, filesystem_error);
+        ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+        const auto snapshot_directory = test_directory / "snapshots";
+        snapshot_directories_to_remove.push_back(snapshot_directory);
+        std::filesystem::remove_all(snapshot_directory, filesystem_error);
+        ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+        function_ids.emplace_back(function_id);
+        targets_by_id.emplace(function_id, target);
+    }
+
+    // The per-target limit bounds output size while checking every trace-executed report candidate in one replay.
+    const auto result = service().handle(
+        "traceTestSnapshot/create",
+        object({{"tracePath", project_trace.string()}, {"functionIds", JsonValue{std::move(function_ids)}},
+                {"limit", std::int64_t{1}}}));
+    ASSERT_EQ(result.at("targets").array().size(), selected_targets.size()) << result.stringify();
+    std::size_t validated_snapshot_count{};
+    for (const auto& [function_id, target_identity] : targets_by_id) {
+        const auto target_result = std::ranges::find_if(result.at("targets").array(), [&](const JsonValue& value) {
+            return value.at("functionId").string() == function_id;
+        });
+        ASSERT_NE(target_result, result.at("targets").array().end()) << function_id << result.stringify();
+        if (target_result->at("status").string() != "created") {
+            // TTD may show an entry while proof still rejects that invocation; retain its bounded reason for review.
+            std::cout << "snapshot_candidate_skipped=" << target_identity.name
+                      << " status=" << target_result->at("status").string()
+                      << " diagnostics=" << target_result->at("diagnostics").stringify() << '\n';
+            continue;
+        }
+        ASSERT_EQ(target_result->at("invocationsScanned").integer(), 1) << target_result->stringify();
+        ASSERT_EQ(target_result->at("snapshotsCreated").integer(), 1) << target_result->stringify();
+        ASSERT_EQ(target_result->at("snapshotFiles").array().size(), 1U) << target_result->stringify();
+
+        auto snapshot_path = std::filesystem::path{target_result->at("snapshotFiles").array().front().string()};
+        if (!snapshot_path.is_absolute())
+            snapshot_path = test_directory_for_function(function_id) / "snapshots" / snapshot_path;
+        std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+        ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+        const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream},
+                                        std::istreambuf_iterator<char>{}};
+        const auto snapshot = JsonValue::parse(snapshot_text);
+        ASSERT_EQ(snapshot.at("schemaVersion").at("major").integer(), 1) << snapshot_path.string();
+        ASSERT_EQ(snapshot.at("targetFunction").at("module").string(), module) << snapshot.stringify();
+        ASSERT_EQ(static_cast<std::uint64_t>(snapshot.at("targetFunction").at("relativeEntry").integer()),
+                  target_identity.relative_entry)
+            << snapshot.stringify();
+        ASSERT_EQ(snapshot.at("invocation").at("completion").string(), "normal_return") << snapshot.stringify();
+        ASSERT_TRUE(snapshot.at("invocation").at("hermetic").boolean()) << snapshot.stringify();
+        ASSERT_TRUE(snapshot.at("diagnostics").array().empty()) << snapshot.stringify();
+        ASSERT_TRUE(snapshot.at("arguments").is_array()) << snapshot.stringify();
+        ASSERT_TRUE(snapshot.at("inputs").is_array()) << snapshot.stringify();
+        ASSERT_TRUE(snapshot.at("mockCalls").is_array()) << snapshot.stringify();
+        ASSERT_TRUE(snapshot.at("expectedOutputs").is_array()) << snapshot.stringify();
+        ++validated_snapshot_count;
+        std::cout << "snapshot_validated=" << target_identity.name << " rva=0x" << std::hex
+                  << target_identity.relative_entry << std::dec << " file_bytes=" << snapshot_text.size() << '\n';
+    }
+    EXPECT_GE(validated_snapshot_count, 50U)
+        << "Fewer than 50 distinct native report targets produced complete snapshots; inspect skipped-candidate reasons above";
 #endif
 }
 
@@ -1871,8 +2120,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
 #endif
 }
 
-/// Verifies a caller-owned pointer remains rooted through a direct call so only its visible output and callee result
-/// are captured, without importing the callee's unrelated memory writes.
+/// Verifies a caller-owned pointer retains its entry bytes through a direct call while only its visible output and
+/// callee result are captured, without importing the callee's unrelated memory writes.
 TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeResultWithRegisterSavePair) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
@@ -1927,7 +2176,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
         const auto& arguments = snapshot.at("arguments").array();
         const auto& mock_calls = snapshot.at("mockCalls").array();
         if (arguments.size() != 1U || arguments.front().at("kind").string() != "object_pointer" ||
-            !snapshot.at("inputs").array().empty() || mock_calls.size() != 1U)
+            mock_calls.size() != 1U)
             continue;
         // Retain one candidate so a future ABI mismatch reports concrete arguments and mock effects.
         if (object_call_snapshot_details.empty())
@@ -1939,6 +2188,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeRes
                 static_cast<std::int64_t>(fixture_symbols.function_rva("engine::Asset::size")) ||
             mock_arguments.size() != 1U ||
             mock_arguments.front().at("kind").string() != "object_pointer" || effects.size() != 1U ||
+            !snapshot_has_memory_record(snapshot, "inputs", "function_argument", 0, "", 0, 16,
+                                        {0, 16, 0, 0}) ||
             effects.front().at("path").at("root").at("kind").string() != "mock_argument" ||
             effects.front().at("path").at("root").at("argumentIndex").integer() != 0 ||
             effects.front().at("path").at("root").at("callOrdinal").integer() != 0 ||
@@ -2562,13 +2813,15 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleAbortPathTwo) 
         << snapshot_debug_details("abort_path_two");
 }
 
-/// The ScriptAsset::size scenario checks a second method receiver and return contract independently.
+/// The ScriptAsset::size scenario checks entry bytes, a second method receiver, and its return contract independently.
 TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleScriptAssetSize) {
     EXPECT_TRUE(has_matching_snapshot("engine::ScriptAsset::size", [&](const JsonValue& snapshot) {
         const auto& arguments = snapshot.at("arguments").array();
         const auto& mock_calls = snapshot.at("mockCalls").array();
         if (arguments.size() != 1U || arguments.front().at("kind").string() != "object_pointer" ||
-            !snapshot.at("inputs").array().empty() || mock_calls.size() != 1U)
+            mock_calls.size() != 1U ||
+            !snapshot_has_memory_record(snapshot, "inputs", "function_argument", 0, "", 0, 16,
+                                        {0, 16, 0, 0}))
             return false;
         const auto& mock = mock_calls.front();
         const auto& effects = mock.at("effects").array();
@@ -3019,14 +3272,18 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleStaticQsort) {
                                                              {7, 0, 0, 0, 9, 0, 0, 0, 18, 0, 0, 0, 23, 0, 0, 0,
                                                               41, 0, 0, 0});
         });
+        // Preserve both sides of the in-place CRT operation so a snapshot cannot pass with only its sorted result.
+        const bool has_unsorted_input = snapshot_has_memory_record(
+            snapshot, "inputs", "function_argument", 0, "", 0, 0,
+            {41, 0, 0, 0, 7, 0, 0, 0, 23, 0, 0, 0, 9, 0, 0, 0, 18, 0, 0, 0});
         const auto* expected_return = snapshot.find("expectedReturn");
         const auto* result_type = expected_return != nullptr ? expected_return->find("typeFingerprint") : nullptr;
         const auto* result_bytes = expected_return != nullptr ? expected_return->find("bytes") : nullptr;
         const bool has_selected_result = result_type != nullptr && result_type->is_string() &&
                                          result_type->string() == "type.int4" && result_bytes != nullptr &&
                                          snapshot_bytes_equal(*result_bytes, {18, 0, 0, 0});
-        return has_array_effect && has_sorted_output && has_selected_result;
-    })) << "No snapshot preserved the static qsort call's caller-array effect and final sorted bytes"
+        return has_array_effect && has_sorted_output && has_unsorted_input && has_selected_result;
+    })) << "No snapshot preserved qsort's unsorted entry array, sorted caller-array effect, and selected result"
         << snapshot_debug_details("snapshot_static_qsort");
 
     // This recorded seed reaches both add and rotate from one nested path; the other table entry is covered by the

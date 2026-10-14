@@ -1525,6 +1525,10 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                         // Previously written caller bytes remain output oracles; final output and return checks
                         // detect a callee mutation that a zero-argument source mock cannot replay.
                         if (mock_origin) {
+                            // A mock may be the first observer of caller-owned bytes because it rewrites them before
+                            // the target reads again; retain their target-entry state for a portable in-place test.
+                            if (!state.written)
+                                state.input = true;
                             const auto effect_offset = origin->offset - mock_origin->origin.offset;
                             const SnapshotPointerRoute effect_route{.dynamic_offset = origin->dynamic_offset};
                             mock_effect_bytes[mock_origin->call_plan_index][mock_origin->argument_index][effect_route]
@@ -1532,6 +1536,10 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                  ByteState{.input = false, .output = true};
                         } else if (latest_call_plan_index && !target_redefined_after_latest_call &&
                                    origin->module_global) {
+                            // Global buffers obey the same in-place boundary contract as pointer arguments: preserve
+                            // their entry bytes even when the first target read follows the external call.
+                            if (!state.written)
+                                state.input = true;
                             const SnapshotPointerRoute effect_route{.pointer_path = origin->pointer_path,
                                                                     .dynamic_offset = origin->dynamic_offset};
                             mock_global_effect_bytes[*latest_call_plan_index][origin->global_relative_address]

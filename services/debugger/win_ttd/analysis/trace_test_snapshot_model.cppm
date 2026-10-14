@@ -226,7 +226,7 @@ struct ScalarAbiPlan {
     std::vector<std::string> pointer_pointee_fingerprints;
     /// Minimum allocation alignments for pointee objects, bounded by analyzed type metadata.
     std::vector<std::uint32_t> pointer_pointee_alignments;
-    /// Entry bytes read through each argument pointer before the target writes those bytes.
+    /// Entry bytes read before target writes or proven mock effects mutate caller-owned memory.
     std::vector<std::vector<SnapshotMemoryRangePlan>> input_memory_ranges;
     /// Final bytes written through each argument pointer by the target's supported straight-line body.
     std::vector<std::vector<SnapshotMemoryRangePlan>> output_memory_ranges;

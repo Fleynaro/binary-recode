@@ -4512,7 +4512,12 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
         "Review existing generated snapshots, then regenerate into an empty snapshot directory."));
 }
 
-/// Replays one trace in TTD scheduler order and writes only invocations accepted by the static scalar proof.
+/// Replays one trace in TTD scheduler order and writes invocations accepted by the bounded proof.
+/// @param request Finalized trace and analyzed targets whose generated test directories receive the snapshots.
+/// @param task_cancellation Cancellation source owned by the returned asynchronous extraction task.
+/// @param operation_cancellation Cancellation source shared with the parent RPC operation.
+/// @param operation_control Lifecycle state updated while TTD replay performs the extraction.
+/// @return Per-target snapshot outcomes, or an operation-level diagnostic when replay cannot complete safely.
 [[nodiscard]] core::Result<core::contracts::TraceTestSnapshotBatchResult>
 run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request,
                         const api::CancellationToken& task_cancellation,
@@ -4554,6 +4559,9 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "The TTD trace could not be opened: " + error_reporting.message(),
                                                  "Verify the selected .run/.idx pair and TTD Replay runtime."));
+    // The replay engine's global thread catalog covers threads created anywhere in the trace, including threads that
+    // have not started at the minimum position. A one-thread trace cannot contain an out-of-target concurrent writer.
+    const auto trace_thread_count = engine->GetThreadCount();
     TTD::Replay::UniqueCursor cursor{engine->NewCursor()};
     if (!cursor)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -4823,6 +4831,9 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
                                      bounded_count(run.external_api_boundary_count));
         dynamic_path_span->attribute("snapshot.external_api.rejected_count",
                                      bounded_count(run.external_api_rejected_count));
+        dynamic_path_span->attribute("snapshot.trace_thread_count", bounded_count(trace_thread_count));
+        dynamic_path_span->attribute("snapshot.concurrent_mutation_audit_skipped_single_thread_trace",
+                                     trace_thread_count == 1U);
         if (replay_result.StopReason == TTD::Replay::EventType::Error ||
             replay_result.StopReason == TTD::Replay::EventType::Interrupted || !error_reporting.message().empty()) {
             dynamic_path_span->result("replay_failed");
@@ -4869,7 +4880,7 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
         }
     }
 
-    if (!run.observed_invocations.empty()) {
+    if (!run.observed_invocations.empty() && trace_thread_count != 1U) {
         std::vector<TraceMemoryRange> watch_ranges;
         for (const auto& observation : run.observed_invocations)
             watch_ranges.insert(watch_ranges.end(), observation.ranges.begin(), observation.ranges.end());
@@ -4948,6 +4959,8 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
             std::erase_if(target.snapshots,
                           [](const core::FunctionTestSnapshot& snapshot) { return !snapshot.hermetic; });
     } else {
+        // With one recorded thread, the first pass already observed every possible writer; replaying the whole trace
+        // again cannot find a concurrent mutation and would only repeat the dominant TTD cost.
         run.cursor = nullptr;
     }
 

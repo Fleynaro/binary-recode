@@ -4308,8 +4308,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_TRUE(saw_mask_target);
     EXPECT_TRUE(saw_bias_target);
 
-    // One real C++ virtual callsite resolves to both exported overrides, while its original vtable load stays out of
-    // portable input and the method's state mutation is attached only to the ordered mock effect.
+    // One real C++ virtual callsite resolves to both exported overrides; the vtable stays trace-only while the
+    // caller-owned state retains its entry bytes and the method's mutation remains an ordered mock effect.
     const auto& virtual_dispatch_result = result->targets[24];
     ASSERT_EQ(virtual_dispatch_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
         << (virtual_dispatch_result.diagnostics.empty() ? "No target diagnostics were provided."
@@ -4327,7 +4327,11 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
         ASSERT_TRUE(virtual_stream.good());
         const auto virtual_snapshot = nlohmann::json::parse(
             std::string{std::istreambuf_iterator<char>{virtual_stream}, std::istreambuf_iterator<char>{}});
-        EXPECT_TRUE(virtual_snapshot.at("inputs").empty()) << virtual_snapshot.dump(2);
+        ASSERT_EQ(virtual_snapshot.at("inputs").size(), 1U) << virtual_snapshot.dump(2);
+        const auto& state_input = virtual_snapshot.at("inputs")[0];
+        EXPECT_EQ(state_input.at("path").at("root").at("kind"), "function_argument");
+        EXPECT_EQ(state_input.at("path").at("root").at("argumentIndex"), 0U);
+        EXPECT_EQ(state_input.at("path").at("byteOffset"), 8U);
         ASSERT_EQ(virtual_snapshot.at("arguments").size(), 2U);
         EXPECT_EQ(virtual_snapshot.at("arguments")[0].at("kind"), "object_pointer");
         ASSERT_EQ(virtual_snapshot.at("mockCalls").size(), 1U);
@@ -4344,11 +4348,13 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
         const auto method_rva = mock_call.at("callee").at("relativeEntry").get<std::uint64_t>();
         if (method_rva == virtual_player_rva) {
             saw_player_override = true;
+            EXPECT_EQ(read_u32_bytes(state_input.at("bytes")), 7U);
             EXPECT_EQ(read_u32_bytes(mock_call.at("result").at("bytes")), 25U);
             EXPECT_EQ(read_u32_bytes(effect.at("bytes")), 12U);
             EXPECT_EQ(read_u32_bytes(virtual_snapshot.at("expectedReturn").at("bytes")), 37U);
         } else if (method_rva == virtual_npc_rva) {
             saw_npc_override = true;
+            EXPECT_EQ(read_u32_bytes(state_input.at("bytes")), 29U);
             EXPECT_EQ(read_u32_bytes(mock_call.at("result").at("bytes")), 35U);
             EXPECT_EQ(read_u32_bytes(effect.at("bytes")), 24U);
             EXPECT_EQ(read_u32_bytes(virtual_snapshot.at("expectedReturn").at("bytes")), 59U);
