@@ -1,0 +1,800 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_qsort",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "ed32f406a7828722",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.base",
+      "typeId": "void*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "array",
+        "offset": 0
+      }
+    },
+    {
+      "id": "arg.count",
+      "typeId": "size_t",
+      "value": {
+        "kind": "bytes",
+        "hex": "0500000000000000"
+      }
+    },
+    {
+      "id": "arg.width",
+      "typeId": "size_t",
+      "value": {
+        "kind": "bytes",
+        "hex": "0400000000000000"
+      }
+    },
+    {
+      "id": "arg.compare",
+      "typeId": "compare_fn",
+      "value": {
+        "kind": "function_reference",
+        "functionKey": "fixture.exe!0x9000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "array",
+        "byteSize": 20,
+        "alignment": 4,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "qsort.compare.enter.left",
+        "objectId": "array",
+        "offset": 0
+      },
+      {
+        "id": "qsort.compare.enter.right",
+        "objectId": "array",
+        "offset": 4
+      },
+      {
+        "id": "target.enter.array",
+        "objectId": "array",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.array",
+        "objectId": "array",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "array.items",
+        "objectId": "array",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 5,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "array.items"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "array.items",
+      "hex": "2900000007000000170000000900000012000000"
+    }
+  ],
+  "calls": [
+    {
+      "ordinal": 0,
+      "siteKey": "qsort.compare.0",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 0
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 4
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "29000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "07000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 1,
+      "siteKey": "qsort.compare.1",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "array.items",
+            "offset": 0,
+            "hex": "07000000"
+          },
+          {
+            "cellId": "array.items",
+            "offset": 4,
+            "hex": "29000000"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 4
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 8
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "29000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "17000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 2,
+      "siteKey": "qsort.compare.2",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "array.items",
+            "offset": 4,
+            "hex": "17000000"
+          },
+          {
+            "cellId": "array.items",
+            "offset": 8,
+            "hex": "29000000"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 8
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 12
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "29000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "09000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 3,
+      "siteKey": "qsort.compare.3",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "array.items",
+            "offset": 8,
+            "hex": "09000000"
+          },
+          {
+            "cellId": "array.items",
+            "offset": 12,
+            "hex": "29000000"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 12
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 16
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "29000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "12000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 4,
+      "siteKey": "qsort.compare.4",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "array.items",
+            "offset": 12,
+            "hex": "12000000"
+          },
+          {
+            "cellId": "array.items",
+            "offset": 16,
+            "hex": "29000000"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 0
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 4
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "07000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "17000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 5,
+      "siteKey": "qsort.compare.5",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 4
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 8
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "17000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "09000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 6,
+      "siteKey": "qsort.compare.6",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "array.items",
+            "offset": 4,
+            "hex": "09000000"
+          },
+          {
+            "cellId": "array.items",
+            "offset": 8,
+            "hex": "17000000"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 8
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 12
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "17000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "12000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 7,
+      "siteKey": "qsort.compare.7",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "array.items",
+            "offset": 8,
+            "hex": "12000000"
+          },
+          {
+            "cellId": "array.items",
+            "offset": 12,
+            "hex": "17000000"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 0
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 4
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "07000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "09000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 8,
+      "siteKey": "qsort.compare.8",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 4
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 8
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "09000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "12000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 9,
+      "siteKey": "qsort.compare.9",
+      "calleeKey": "qsort.compare",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.left",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 0
+            }
+          },
+          {
+            "id": "arg.right",
+            "typeId": "const void*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "array",
+              "offset": 4
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "left.value",
+            "hex": "07000000"
+          },
+          {
+            "cellId": "right.value",
+            "hex": "09000000"
+          }
+        ],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    }
+  ],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "size_t",
+        "value": {
+          "kind": "bytes",
+          "hex": "0a00000000000000"
+        }
+      }
+    ],
+    "values": [
+      {
+        "cellId": "array.items",
+        "hex": "0700000009000000120000001700000029000000"
+      }
+    ],
+    "writeCells": [
+      "array.items"
+    ]
+  },
+  "completion": "normal_return"
+}

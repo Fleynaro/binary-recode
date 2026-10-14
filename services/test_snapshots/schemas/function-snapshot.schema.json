@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:recode:schema-function-snapshot:1",
+  "title": "ReCode schema-driven function test snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format", "version", "targetKey", "schemaId", "schemaFingerprint", "abi", "assurance",
+    "arguments", "layout", "base", "calls", "finalDelta", "leave", "completion"
+  ],
+  "properties": {
+    "format": { "const": "recode.schema_function_snapshot" },
+    "version": { "const": 1 },
+    "targetKey": { "$ref": "#/$defs/id" },
+    "schemaId": { "$ref": "#/$defs/id" },
+    "schemaFingerprint": { "$ref": "#/$defs/id" },
+    "abi": { "$ref": "#/$defs/abi" },
+    "assurance": { "$ref": "#/$defs/assurance" },
+    "arguments": { "type": "array", "items": { "$ref": "#/$defs/namedValue" } },
+    "layout": { "$ref": "#/$defs/layout" },
+    "base": { "type": "array", "items": { "$ref": "#/$defs/cellValue" } },
+    "calls": { "type": "array", "items": { "$ref": "#/$defs/call" } },
+    "finalDelta": { "$ref": "#/$defs/delta" },
+    "leave": { "$ref": "#/$defs/boundaryState" },
+    "completion": { "const": "normal_return" }
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "uint": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "hex": { "type": "string", "pattern": "^(?:[0-9a-f]{2})*$" },
+    "nonemptyHex": { "type": "string", "pattern": "^(?:[0-9a-f]{2})+$" },
+    "abi": {
+      "type": "object", "additionalProperties": false,
+      "required": ["architecture", "pointerBytes", "byteOrder", "callingConvention"],
+      "properties": {
+        "architecture": { "$ref": "#/$defs/id" },
+        "pointerBytes": { "enum": [4, 8] },
+        "byteOrder": { "enum": ["little", "big"] },
+        "callingConvention": { "$ref": "#/$defs/id" }
+      }
+    },
+    "assurance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaCoverage", "concurrency"],
+      "properties": {
+        "schemaCoverage": { "enum": ["declared_complete", "bounded_window"] },
+        "concurrency": { "enum": ["isolated", "unchecked_shared"] }
+      }
+    },
+    "reference": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "null_reference" } }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "objectId", "offset"],
+          "properties": {
+            "kind": { "const": "object_reference" },
+            "objectId": { "$ref": "#/$defs/id" },
+            "offset": { "$ref": "#/$defs/uint" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "functionKey"],
+          "properties": {
+            "kind": { "const": "function_reference" },
+            "functionKey": { "$ref": "#/$defs/id" }
+          }
+        }
+      ]
+    },
+    "value": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "hex"],
+          "properties": {
+            "kind": { "const": "bytes" },
+            "hex": { "$ref": "#/$defs/nonemptyHex" }
+          }
+        },
+        { "$ref": "#/$defs/reference" }
+      ]
+    },
+    "namedValue": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "typeId", "value"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "typeId": { "$ref": "#/$defs/id" },
+        "value": { "$ref": "#/$defs/value" }
+      }
+    },
+    "object": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "byteSize", "alignment", "ownership"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "byteSize": { "$ref": "#/$defs/uint" },
+        "alignment": { "type": "integer", "minimum": 1 },
+        "ownership": { "enum": ["arena", "call_argument"] },
+        "callOrdinal": { "$ref": "#/$defs/uint" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "ownership": { "const": "call_argument" } } },
+          "then": { "required": ["callOrdinal"] },
+          "else": { "not": { "required": ["callOrdinal"] } }
+        }
+      ]
+    },
+    "alias": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "objectId", "offset"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "objectId": { "$ref": "#/$defs/id" },
+        "offset": { "$ref": "#/$defs/uint" }
+      }
+    },
+    "cell": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "objectId", "offset", "elementWidth", "count", "stride", "encoding", "read", "write"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "objectId": { "$ref": "#/$defs/id" },
+        "offset": { "$ref": "#/$defs/uint" },
+        "elementWidth": { "type": "integer", "minimum": 1 },
+        "count": { "$ref": "#/$defs/uint" },
+        "stride": { "type": "integer", "minimum": 1 },
+        "encoding": { "enum": ["bytes", "data_pointer", "code_pointer"] },
+        "read": { "type": "boolean" },
+        "write": { "type": "boolean" }
+      },
+      "anyOf": [
+        { "properties": { "read": { "const": true } } },
+        { "properties": { "write": { "const": true } } }
+      ]
+    },
+    "layout": {
+      "type": "object", "additionalProperties": false,
+      "required": ["objects", "aliases", "cells", "targetCells"],
+      "properties": {
+        "objects": { "type": "array", "items": { "$ref": "#/$defs/object" } },
+        "aliases": { "type": "array", "items": { "$ref": "#/$defs/alias" } },
+        "cells": { "type": "array", "items": { "$ref": "#/$defs/cell" } },
+        "targetCells": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/id" } }
+      }
+    },
+    "cellValue": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["cellId", "hex"],
+          "properties": {
+            "cellId": { "$ref": "#/$defs/id" },
+            "hex": { "$ref": "#/$defs/hex" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["cellId", "references"],
+          "properties": {
+            "cellId": { "$ref": "#/$defs/id" },
+            "references": { "type": "array", "items": { "$ref": "#/$defs/reference" } }
+          }
+        }
+      ]
+    },
+    "boundaryState": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bindings", "values", "writeCells"],
+      "properties": {
+        "bindings": { "type": "array", "items": { "$ref": "#/$defs/namedValue" } },
+        "values": { "type": "array", "items": { "$ref": "#/$defs/cellValue" } },
+        "writeCells": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/id" } }
+      }
+    },
+    "byteChange": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cellId", "offset", "hex"],
+      "properties": {
+        "cellId": { "$ref": "#/$defs/id" },
+        "offset": { "$ref": "#/$defs/uint" },
+        "hex": { "$ref": "#/$defs/nonemptyHex" }
+      }
+    },
+    "referenceChange": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cellId", "index", "value"],
+      "properties": {
+        "cellId": { "$ref": "#/$defs/id" },
+        "index": { "$ref": "#/$defs/uint" },
+        "value": { "$ref": "#/$defs/reference" }
+      }
+    },
+    "delta": {
+      "type": "object", "additionalProperties": false,
+      "required": ["byteChanges", "referenceChanges"],
+      "properties": {
+        "byteChanges": { "type": "array", "items": { "$ref": "#/$defs/byteChange" } },
+        "referenceChanges": { "type": "array", "items": { "$ref": "#/$defs/referenceChange" } }
+      }
+    },
+    "call": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ordinal", "siteKey", "calleeKey", "callerDelta", "calleeEnter", "calleeLeave", "effect"],
+      "properties": {
+        "ordinal": { "$ref": "#/$defs/uint" },
+        "siteKey": { "$ref": "#/$defs/id" },
+        "calleeKey": { "$ref": "#/$defs/id" },
+        "callerDelta": { "$ref": "#/$defs/delta" },
+        "calleeEnter": { "$ref": "#/$defs/boundaryState" },
+        "calleeLeave": { "$ref": "#/$defs/boundaryState" },
+        "effect": { "$ref": "#/$defs/delta" }
+      }
+    }
+  }
+}

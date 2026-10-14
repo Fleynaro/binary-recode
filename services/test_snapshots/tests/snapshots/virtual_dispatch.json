@@ -1,0 +1,189 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_virtual_counter_update",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "89f3058c34053d05",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.receiver",
+      "typeId": "FixtureCounter*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "receiver",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "receiver",
+        "byteSize": 16,
+        "alignment": 8,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.receiver",
+        "objectId": "receiver",
+        "offset": 0
+      },
+      {
+        "id": "virtual.add.enter.receiver",
+        "objectId": "receiver",
+        "offset": 0
+      },
+      {
+        "id": "virtual.add.leave.receiver",
+        "objectId": "receiver",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "receiver.value",
+        "objectId": "receiver",
+        "offset": 8,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "receiver.vptr",
+        "objectId": "receiver",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "code_pointer",
+        "read": true,
+        "write": false
+      }
+    ],
+    "targetCells": [
+      "receiver.value",
+      "receiver.vptr"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "receiver.value",
+      "hex": "05000000"
+    },
+    {
+      "cellId": "receiver.vptr",
+      "references": [
+        {
+          "kind": "function_reference",
+          "functionKey": "fixture.exe!0x8000"
+        }
+      ]
+    }
+  ],
+  "calls": [
+    {
+      "ordinal": 0,
+      "siteKey": "virtual.add",
+      "calleeKey": "virtual.add",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.amount",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "02000000"
+            }
+          },
+          {
+            "id": "arg.receiver",
+            "typeId": "FixtureCounter*",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "receiver",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "receiver.value",
+            "hex": "05000000"
+          }
+        ],
+        "writeCells": [
+          "receiver.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "07000000"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "receiver.value",
+            "hex": "07000000"
+          }
+        ],
+        "writeCells": [
+          "receiver.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [
+          {
+            "cellId": "receiver.value",
+            "offset": 0,
+            "hex": "07000000"
+          }
+        ],
+        "referenceChanges": []
+      }
+    }
+  ],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "08000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

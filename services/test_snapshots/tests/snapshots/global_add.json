@@ -1,0 +1,92 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_global_add",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "6a367ece1f2d5dce",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.amount",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "02000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "counter",
+        "byteSize": 4,
+        "alignment": 4,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.counter",
+        "objectId": "counter",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "counter.value",
+        "objectId": "counter",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "counter.value"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "counter.value",
+      "hex": "28000000"
+    }
+  ],
+  "calls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "counter.value",
+        "offset": 0,
+        "hex": "2a000000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "2a000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

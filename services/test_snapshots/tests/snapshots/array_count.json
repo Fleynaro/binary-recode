@@ -1,0 +1,111 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_transform_u32",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "e14f71dd96dbc3e6",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.values",
+      "typeId": "u32*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "values",
+        "offset": 0
+      }
+    },
+    {
+      "id": "arg.count",
+      "typeId": "size_t",
+      "value": {
+        "kind": "bytes",
+        "hex": "0300000000000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "values",
+        "byteSize": 12,
+        "alignment": 4,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.values",
+        "objectId": "values",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "values.items",
+        "objectId": "values",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 3,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "values.items"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "values.items",
+      "hex": "020000000500000008000000"
+    }
+  ],
+  "calls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "values.items",
+        "offset": 0,
+        "hex": "03000000"
+      },
+      {
+        "cellId": "values.items",
+        "offset": 4,
+        "hex": "06000000"
+      },
+      {
+        "cellId": "values.items",
+        "offset": 8,
+        "hex": "09000000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "12000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

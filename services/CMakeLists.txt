@@ -7,6 +7,7 @@ add_subdirectory(decompiler)
 add_subdirectory(bsim)
 add_subdirectory(analyzers)
 add_subdirectory(debugger)
+add_subdirectory(test_snapshots)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
@@ -28,4 +29,5 @@ add_dependencies(recode_services
     recode_win_ttd_replay
     recode_ttd_recorder
     recode_win_ttd_analysis
+    recode_test_snapshots
 )

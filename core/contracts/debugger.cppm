@@ -10,6 +10,7 @@ import recode.core.address;
 import recode.core.bytes;
 import recode.core.contracts.operation;
 import recode.core.contracts.runtime_library_loader;
+import recode.core.contracts.debugger_execution;
 import recode.core.diagnostics;
 
 // The contracts contain only portable values. Native DbgEng and TTD interfaces
@@ -26,6 +27,11 @@ using DebugEventSink = std::function<void(const debugger::DebugEvent&)>;
 /// Defines inspection operations meaningful for both live and recorded targets.
 class IBaseDebugSession {
 public:
+    /// Returns the optional activation-aware execution facet used by provider-independent snapshot capture.
+    /// @return A borrowed capability valid for the lifetime of this session, or null when unsupported.
+    [[nodiscard]] virtual IDebugSnapshotExecutionControl* snapshot_execution_control() noexcept {
+        return nullptr;
+    }
     /// Releases the session and backend resources.
     virtual ~IBaseDebugSession() = default;
     /// Returns the stable session identity.

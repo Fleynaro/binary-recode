@@ -1,0 +1,189 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_nested_before_call",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "413e78aceb6f8898",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.outer",
+      "typeId": "NestedOuter*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "outer",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "child",
+        "byteSize": 4,
+        "alignment": 4,
+        "ownership": "arena"
+      },
+      {
+        "id": "outer",
+        "byteSize": 16,
+        "alignment": 8,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "nested.helper.enter.state",
+        "objectId": "child",
+        "offset": 0
+      },
+      {
+        "id": "nested.helper.leave.state",
+        "objectId": "child",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.child",
+        "objectId": "child",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.outer",
+        "objectId": "outer",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "child.value",
+        "objectId": "child",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "outer.child",
+        "objectId": "outer",
+        "offset": 8,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "data_pointer",
+        "read": true,
+        "write": false
+      }
+    ],
+    "targetCells": [
+      "child.value",
+      "outer.child"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "child.value",
+      "hex": "0a000000"
+    },
+    {
+      "cellId": "outer.child",
+      "references": [
+        {
+          "kind": "object_reference",
+          "objectId": "child",
+          "offset": 0
+        }
+      ]
+    }
+  ],
+  "calls": [
+    {
+      "ordinal": 0,
+      "siteKey": "nested.helper",
+      "calleeKey": "nested.helper",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "child.value",
+            "offset": 0,
+            "hex": "0b000000"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [],
+        "values": [
+          {
+            "cellId": "state.value",
+            "hex": "0b000000"
+          }
+        ],
+        "writeCells": [
+          "state.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "20000000"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "state.value",
+            "hex": "10000000"
+          }
+        ],
+        "writeCells": [
+          "state.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [
+          {
+            "cellId": "child.value",
+            "offset": 0,
+            "hex": "10000000"
+          }
+        ],
+        "referenceChanges": []
+      }
+    }
+  ],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "21000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

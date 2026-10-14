@@ -1,0 +1,208 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_recursive8",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "b99c792e8a47bf15",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.depth",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    },
+    {
+      "id": "arg.a",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "01000000"
+      }
+    },
+    {
+      "id": "arg.b",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "02000000"
+      }
+    },
+    {
+      "id": "arg.c",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    },
+    {
+      "id": "arg.d",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "04000000"
+      }
+    },
+    {
+      "id": "arg.e",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "05000000"
+      }
+    },
+    {
+      "id": "arg.f",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "06000000"
+      }
+    },
+    {
+      "id": "arg.g",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "07000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [
+    {
+      "ordinal": 0,
+      "siteKey": "recursive",
+      "calleeKey": "recursive",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.a",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          },
+          {
+            "id": "arg.b",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "02000000"
+            }
+          },
+          {
+            "id": "arg.c",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "03000000"
+            }
+          },
+          {
+            "id": "arg.d",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "04000000"
+            }
+          },
+          {
+            "id": "arg.depth",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "02000000"
+            }
+          },
+          {
+            "id": "arg.e",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "04000000"
+            }
+          },
+          {
+            "id": "arg.f",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "05000000"
+            }
+          },
+          {
+            "id": "arg.g",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "06000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "1f000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    }
+  ],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "22000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

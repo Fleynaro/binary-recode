@@ -1,0 +1,37 @@
+# Provider-Independent Test Snapshots
+
+This service captures caller-prepared function state at debugger execution boundaries. It has no dependency on TTD,
+Sleigh, Low P-code, DFG, proof construction, or a particular debugger provider. The caller supplies complete ENTER and
+LEAVE schemas, imported or local callee identities, and the exact CALL/RET selectors. The service binds object routes at
+entry, checks exact reads, records BASE and ordered caller/effect deltas, and serializes the versioned portable JSON
+record.
+
+## Module Map
+
+- [schema_binder.cppm](schema_binder.cppm) validates schema references and resolves module/symbol/RVA selectors.
+- [state_capture.cppm](state_capture.cppm) binds register, global, and saved-object roots; it enforces extents,
+  pointer normalization, exact reads, array bounds, and invocation-local absolute-address lifetime.
+- [state_delta.cppm](state_delta.cppm) compares successive cells and rejects changes outside declared write access.
+- [snapshot_json.cppm](snapshot_json.cppm) validates cross-field record invariants and writes canonical JSON.
+- [snapshot_recorder.cppm](snapshot_recorder.cppm) implements ITestSnapshotRecorder and the entry/CALL/RET state
+  machine over the optional portable debugger execution facet.
+- [schemas/README.md](schemas/README.md) describes the public capture and recorded-record JSON Schemas.
+- [tests/README.md](tests/README.md) documents the fixture executable, fake provider, full-text goldens, and focused
+  test command.
+- [../../core/contracts/test_snapshot_recorder.cppm](../../core/contracts/test_snapshot_recorder.cppm) defines the
+  public recorder contract; [../../core/domain/test_snapshot_schema.cppm](../../core/domain/test_snapshot_schema.cppm)
+  and [../../core/domain/schema_function_snapshot.cppm](../../core/domain/schema_function_snapshot.cppm) define
+  prepared recipes and portable records.
+- [../../core/contracts/debugger.cppm](../../core/contracts/debugger.cppm) exposes an optional execution facet;
+  [../../core/contracts/debugger_execution.cppm](../../core/contracts/debugger_execution.cppm) defines its lease and
+  activation-aware boundary operations.
+- [CMakeLists.txt](CMakeLists.txt) registers the module library and tests; [build.bat](build.bat) delegates to the root
+  build wrapper. The project uses C++23 modules, MSVC, CMake, Ninja, and vcpkg-managed dependencies.
+
+The recorder returns an immutable in-memory record. Artifact persistence and SDK/runtime replay remain the responsibility
+of later layers.
+
+## Build and Tests
+
+Run build.bat --test from this directory, or build.bat test_snapshots --test from the repository root. The focused mode
+builds the service, compiled fixture executable, and its registered test suite.
