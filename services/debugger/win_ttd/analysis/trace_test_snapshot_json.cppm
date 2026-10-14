@@ -79,6 +79,8 @@ using Json = nlohmann::ordered_json;
             return "object_pointer";
         case core::SnapshotValueKind::opaque_bytes:
             return "opaque_bytes";
+        case core::SnapshotValueKind::function_pointer:
+            return "function_pointer";
     }
     return "unknown";
 }
@@ -159,17 +161,21 @@ using Json = nlohmann::ordered_json;
     return Json{{"objectId", reference.object_id}, {"offset", reference.offset}};
 }
 
-/// Encodes one value using canonical bytes and a normalized optional object reference.
-/// @param value Portable value kind, type fingerprint, canonical bytes, and optional object identity.
-/// @return JSON object preserving the value representation and pointer alias identity.
+/// Encodes one value using canonical bytes or a normalized object or executable identity.
+/// @param value Portable value kind, type fingerprint, canonical bytes, and optional stable identity.
+/// @return JSON object preserving value representation without a source-process address.
 [[nodiscard]] inline Json value_json(const core::SnapshotValue& value) {
     Json object = nullptr;
     if (value.object)
         object = object_reference_json(*value.object);
+    Json function_target = nullptr;
+    if (value.function_target)
+        function_target = function_identity_json(*value.function_target);
     return Json{{"kind", value_kind_name(value.kind)},
                 {"typeFingerprint", value.type_fingerprint},
                 {"bytes", value.bytes},
-                {"object", std::move(object)}};
+                {"object", std::move(object)},
+                {"functionTarget", std::move(function_target)}};
 }
 
 /// Encodes a memory range attached to an input, output, or mock boundary.

@@ -63,13 +63,13 @@ using SnapshotPcodeExecutionIndex = std::uint64_t;
     return std::format("ttd-{:016x}", hash);
 }
 
-/// Describes one entry argument index scaled into an array-like byte displacement.
+/// Describes one bounded entry-argument expression used as an array-like byte displacement.
 struct SnapshotDynamicOffsetPlan {
     /// Zero-based integer function parameter whose captured value selects the observed element.
     std::size_t parameter_index{};
-    /// Positive byte scale applied to the nonnegative parameter value.
+    /// Positive constant scale applied to the nonnegative parameter value.
     std::uint64_t scale{1U};
-    /// Constant byte adjustment applied after scaling, constrained to a representable signed displacement.
+    /// Constant adjustment applied before an optional parameter scale, or after constant scaling otherwise.
     std::int64_t displacement{};
     /// Original parameter width used to reject sign-bit and truncation ambiguity.
     std::uint32_t parameter_size{};
@@ -81,6 +81,10 @@ struct SnapshotDynamicOffsetPlan {
     std::optional<std::size_t> modulo_parameter_index;
     /// Width of the divisor argument that makes the indexed expression invocation-specific.
     std::uint32_t modulo_parameter_size{};
+    /// Optional unsigned scalar parameter multiplying the adjusted index, used for count-times-element-size bounds.
+    std::optional<std::size_t> scale_parameter_index;
+    /// Width of the scalar parameter that multiplies the adjusted index.
+    std::uint32_t scale_parameter_size{};
     /// Orders equivalent indexed routes consistently while keeping unrelated scalar arguments separate.
     /// @param other Candidate offset plan to compare with this decoded expression.
     /// @return Strong ordering over both scalar arguments and the exact supported index transformations.
@@ -212,6 +216,8 @@ struct ScalarAbiPlan {
     bool inferred_return_storage{};
     /// Marks positional XMM-register values whose canonical bytes encode IEEE floating-point data.
     std::vector<bool> parameter_floating_point;
+    /// Marks callback arguments that must be normalized to a stable same-image executable target.
+    std::vector<bool> function_pointer_arguments;
     /// Nonzero entries identify immediate scalar pointee widths for supported pointer arguments.
     std::vector<std::uint32_t> pointer_pointee_sizes;
     /// Marks scalar parameters promoted to object roots only after fixed-offset p-code proves address use.
@@ -593,11 +599,11 @@ struct ReplayRun {
     return bytes;
 }
 
-/// Evaluates one bounded nonnegative indexed byte offset using captured scalar argument values.
+/// Evaluates one bounded affine or count-times-element-size byte offset using captured scalar arguments.
 /// @param range Memory range whose fixed offset is relative to the selected indexed element.
-/// @param arguments Typed function-entry values already captured for this invocation, including any exact divisor.
+/// @param arguments Typed function-entry values already captured for this invocation, including exact divisors/scales.
 /// @return Stable object-relative byte offset, or no value for invalid, negative, zero-divisor, overflowing, or
-/// oversized indexes.
+/// oversized indexes and products.
 [[nodiscard]] inline std::optional<std::uint64_t>
 resolve_snapshot_range_offset(const SnapshotMemoryRangePlan& range, std::span<const core::SnapshotValue> arguments) {
     if (!range.dynamic_offset)
@@ -638,7 +644,35 @@ resolve_snapshot_range_offset(const SnapshotMemoryRangePlan& range, std::span<co
     if (index > std::numeric_limits<std::uint64_t>::max() / expression.scale)
         return std::nullopt;
     auto offset = index * expression.scale;
-    if (expression.displacement >= 0) {
+    // A dynamic scale represents `(parameter * constant_scale + displacement) * scalar_scale`; keep each checked
+    // stage separate so count/size products cannot wrap into a smaller, apparently valid object offset.
+    if (expression.scale_parameter_index) {
+        if (expression.scale_parameter_size == 0U ||
+            expression.scale_parameter_size > sizeof(std::uint64_t) ||
+            *expression.scale_parameter_index >= arguments.size())
+            return std::nullopt;
+        if (expression.displacement >= 0) {
+            const auto displacement = static_cast<std::uint64_t>(expression.displacement);
+            if (displacement > std::numeric_limits<std::uint64_t>::max() - offset)
+                return std::nullopt;
+            offset += displacement;
+        } else {
+            const auto displacement = static_cast<std::uint64_t>(-(expression.displacement + 1)) + 1U;
+            if (displacement > offset)
+                return std::nullopt;
+            offset -= displacement;
+        }
+        const auto& scale_argument = arguments[*expression.scale_parameter_index];
+        if (scale_argument.kind != core::SnapshotValueKind::scalar ||
+            scale_argument.bytes.size() != expression.scale_parameter_size)
+            return std::nullopt;
+        std::uint64_t scalar_scale{};
+        for (std::size_t byte = 0U; byte < scale_argument.bytes.size(); ++byte)
+            scalar_scale |= static_cast<std::uint64_t>(scale_argument.bytes[byte]) << (byte * 8U);
+        if (scalar_scale != 0U && offset > std::numeric_limits<std::uint64_t>::max() / scalar_scale)
+            return std::nullopt;
+        offset *= scalar_scale;
+    } else if (expression.displacement >= 0) {
         const auto displacement = static_cast<std::uint64_t>(expression.displacement);
         if (displacement > std::numeric_limits<std::uint64_t>::max() - offset)
             return std::nullopt;
@@ -791,7 +825,7 @@ resolve_trace_memory_address(const SnapshotCallbackMemoryView& memory_view, std:
 /// @param memory_view Independent cursor used for complete process-wide memory reads at the same boundary.
 /// @param invocation_index Stable ordinal assigned to this target entry.
 /// @param trace_identity Path-free trace provenance identifier.
-/// @param module_base Loaded image base used to resolve global roots during replay.
+/// @param module_base Loaded image base used to normalize callback addresses and resolve global roots during replay.
 /// @param pointer_root_addresses Receives original argument pointer values for later memory-boundary validation.
 /// @param trace_object_addresses Receives stable-object-to-trace-address mappings for later pointer-path resolution.
 /// @return Portable entry snapshot with captured scalar arguments and proven input memory.
@@ -886,6 +920,13 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
     const auto argument_object_size = [&](std::size_t argument, std::span<const std::uint64_t> path) {
         if (path.empty()) {
             auto size = argument < plan.pointer_object_sizes.size() ? plan.pointer_object_sizes[argument] : 1U;
+            if (size == 0U && plan.requires_dynamic_memory_plan &&
+                argument < plan.opaque_pointer_root_arguments.size() &&
+                plan.opaque_pointer_root_arguments[argument]) {
+                // Callback arguments can point into an array before the observed-path proof has accumulated its
+                // exact extent. Reserve only the extractor's bounded ceiling so those interior pointers normalize.
+                size = 64U * 1024U;
+            }
             const auto include_ranges = [&](const auto& ranges) {
                 for (const auto& range : ranges) {
                     if (!std::ranges::equal(range.pointer_path, path))
@@ -1062,6 +1103,45 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
                 std::format("TTD could not read positional argument {} at its Windows x64 ABI boundary.", ordinal));
         }
         const auto value = observed_value.value_or(0U);
+        if (ordinal < plan.function_pointer_arguments.size() && plan.function_pointer_arguments[ordinal]) {
+            if (value == 0U) {
+                snapshot.arguments[ordinal] = core::SnapshotValue{
+                    .kind = core::SnapshotValueKind::null_pointer,
+                    .type_fingerprint = plan.parameter_fingerprints[ordinal],
+                };
+                continue;
+            }
+            if (value < module_base) {
+                unsupported("A callback argument does not resolve inside the analyzed target image.");
+                continue;
+            }
+            const auto callback_rva = value - module_base;
+            const auto callback = std::ranges::find_if(target.call_targets, [&](const auto& candidate) {
+                return candidate.identity.module == target.identity.module &&
+                       candidate.identity.relative_entry == callback_rva;
+            });
+            const auto identity_only_callback = std::ranges::find_if(
+                target.function_pointer_targets, [&](const auto& candidate) {
+                    return candidate.module == target.identity.module && candidate.relative_entry == callback_rva;
+                });
+            if (callback == target.call_targets.end() &&
+                identity_only_callback == target.function_pointer_targets.end()) {
+                unsupported(std::format(
+                    "Callback target {}+RVA 0x{:X} has no stable identity among {} ABI and {} code candidates.",
+                    target.identity.module, callback_rva, target.call_targets.size(),
+                    target.function_pointer_targets.size()));
+                continue;
+            }
+            // A PDB can prove a code identity even when it cannot recover that function's callable ABI.
+            const auto callback_identity = callback != target.call_targets.end() ? callback->identity
+                                                                                   : *identity_only_callback;
+            snapshot.arguments[ordinal] = core::SnapshotValue{
+                .kind = core::SnapshotValueKind::function_pointer,
+                .type_fingerprint = plan.parameter_fingerprints[ordinal],
+                .function_target = callback_identity,
+            };
+            continue;
+        }
         if (ordinal >= plan.pointer_pointee_sizes.size() ||
             (plan.pointer_pointee_sizes[ordinal] == 0U &&
              (ordinal >= plan.opaque_pointer_root_arguments.size() || !plan.opaque_pointer_root_arguments[ordinal]))) {

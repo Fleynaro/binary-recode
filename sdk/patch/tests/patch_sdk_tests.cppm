@@ -40,6 +40,20 @@ struct SnapshotOutput {
     std::int32_t value{};
 };
 
+/// Describes the comparator callback shape used by the direct-function-pointer snapshot fixture.
+using SnapshotCompareFunction = std::int32_t (*)(const std::int32_t*, const std::int32_t*);
+
+/// Sorts a two-element array by dispatching its recorded comparator callback through the runtime trampoline.
+/// @param values Arena-backed pair whose unsorted entry bytes and sorted final bytes are checked independently.
+/// @param compare Callback pointer materialized from a stable module-relative identity in the snapshot.
+/// @return Decimal encoding of the sorted pair, providing a second check beyond the output memory range.
+std::int32_t snapshot_direct_callback_sort_sdk_function(std::int32_t* values, SnapshotCompareFunction compare) {
+    // Swap only when the callback reports descending order so the fixture observes both callback dispatch and sorting.
+    if (compare(values, values + 1) > 0)
+        std::swap(values[0], values[1]);
+    return values[0] * 100 + values[1];
+}
+
 /// Describes one root object whose scalar is reached through a pointer field.
 /// The snapshot fixture uses it to verify nested pointer fixups before entry bytes are materialized.
 struct SnapshotNestedState {
@@ -96,6 +110,15 @@ inline constexpr std::uint64_t snapshot_target_rva = 0x12345U;
 inline constexpr std::uint64_t snapshot_mock_rva = 0xabcU;
 /// Identifies the mocked global used by the fixture function.
 inline constexpr std::uint64_t snapshot_global_rva = 0xdefU;
+
+/// Forwards a materialized callback through a mocked direct callee so stable callback identity can be verified.
+/// @param compare Callback pointer supplied by the snapshot and compared at the direct mock boundary.
+/// @return No value; the test observes only the callback identity accepted by the recorded call contract.
+void snapshot_forward_callback_sdk_function(SnapshotCompareFunction compare) {
+    const auto mock = function_reference<void (*)(SnapshotCompareFunction)>(
+        TargetAddress::main_executable(snapshot_mock_rva));
+    mock(compare);
+}
 
 /// Adds six captured positional inputs so the SDK materializes values from both register and stack ABI positions.
 /// @param first First positional integer input, supplied in RCX.
@@ -1558,6 +1581,111 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysPcodeProvenIntegerAddressThroughArena)
     auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "opaque-integer-pointer-v1");
 
     EXPECT_NO_THROW(runtime->run(&snapshot_opaque_integer_pointer_sdk_function));
+}
+
+/// Replays an analyzed callback argument through an identity-checked trampoline while preserving array boundaries.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysDirectFunctionPointerArgumentAndSortedArray) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        using Json = nlohmann::ordered_json;
+        const auto module = test_executable_module_name();
+        const Json argument_root{{"kind", "function_argument"}, {"argumentIndex", 0U},  {"module", ""},
+                                 {"relativeAddress", 0U},       {"threadLocalKey", ""}, {"callOrdinal", 0U},
+                                 {"callArgumentIndex", 0U}};
+        const Json array_pointer{{"kind", "object_pointer"},
+                                 {"typeFingerprint", "type.int4*"},
+                                 {"bytes", Json::array()},
+                                 {"object", Json{{"objectId", 1U}, {"offset", 0U}}},
+                                 {"functionTarget", nullptr}};
+        const Json callback_pointer{{"kind", "function_pointer"},
+                                   {"typeFingerprint", "snapshot.compare*"},
+                                   {"bytes", Json::array()},
+                                   {"object", nullptr},
+                                   {"functionTarget", Json{{"module", module}, {"relativeEntry", snapshot_mock_rva}}}};
+        const auto object_pointer = [](std::uint64_t offset) {
+            return Json{{"kind", "object_pointer"},
+                        {"typeFingerprint", "type.int4*"},
+                        {"bytes", Json::array()},
+                        {"object", Json{{"objectId", 1U}, {"offset", offset}}},
+                        {"functionTarget", nullptr}};
+        };
+        const Json path{{"root", argument_root}, {"steps", Json::array()}, {"byteOffset", 0U}};
+        const Json comparator{{"module", module}, {"relativeEntry", snapshot_mock_rva}};
+
+        document["arguments"] = Json::array({array_pointer, callback_pointer});
+        document["objects"] = Json::array({Json{{"objectId", 1U},
+                                               {"byteSize", 8U},
+                                               {"alignment", 4U},
+                                               {"aliases", Json::array({Json{{"root", argument_root},
+                                                                              {"steps", Json::array()},
+                                                                              {"byteOffset", 0U}}})}}});
+        document["pointerEdges"] = Json::array();
+        document["expectedPointerEdges"] = Json::array();
+        document["functionPointers"] = Json::array();
+        document["inputs"] = Json::array({Json{{"path", path}, {"bytes", {9U, 0U, 0U, 0U, 3U, 0U, 0U, 0U}}}});
+        document["mockCalls"] = Json::array({Json{{"callee", comparator},
+                                                  {"callOrdinal", 0U},
+                                                  {"calleeOccurrence", 0U},
+                                                  {"diagnosticCallsiteAddress", nullptr},
+                                                  {"arguments", Json::array({object_pointer(0U), object_pointer(4U)})},
+                                                  {"argumentVerification", {true, true}},
+                                                  {"verifyArguments", true},
+                                                  {"result", Json{{"kind", "scalar"},
+                                                                   {"typeFingerprint", "type.int4"},
+                                                                   {"bytes", {1U, 0U, 0U, 0U}},
+                                                                   {"object", nullptr}}},
+                                                  {"completion", "normal_return"},
+                                                  {"exceptionType", ""},
+                                                  {"effects", Json::array()}}});
+        document["expectedOutputs"] = Json::array({Json{{"path", path},
+                                                        {"bytes", {3U, 0U, 0U, 0U, 9U, 0U, 0U, 0U}}}});
+        document["expectedReturn"] = Json{{"kind", "scalar"},
+                                          {"typeFingerprint", "type.int4"},
+                                          {"bytes", {53U, 1U, 0U, 0U}},
+                                          {"object", nullptr}};
+    });
+
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_EQ(runtime->run(&snapshot_direct_callback_sort_sdk_function), 309);
+}
+
+/// Verifies a callback passed through a direct mock boundary by its stable module-relative identity.
+TEST(PatchSdkSnapshotRuntimeTests, VerifiesFunctionPointerArgumentAtDirectMockBoundary) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        using Json = nlohmann::ordered_json;
+        const auto module = test_executable_module_name();
+        const Json callback_target{{"module", module}, {"relativeEntry", snapshot_mock_rva + 1U}};
+        const Json callback_value{{"kind", "function_pointer"},
+                                  {"typeFingerprint", "snapshot.compare*"},
+                                  {"bytes", Json::array()},
+                                  {"object", nullptr},
+                                  {"functionTarget", callback_target}};
+        const Json mock_call{{"callee", Json{{"module", module}, {"relativeEntry", snapshot_mock_rva}}},
+                             {"callOrdinal", 0U},
+                             {"calleeOccurrence", 0U},
+                             {"diagnosticCallsiteAddress", nullptr},
+                             {"arguments", Json::array({callback_value})},
+                             {"argumentVerification", {true}},
+                             {"verifyArguments", true},
+                             {"result", nullptr},
+                             {"completion", "normal_return"},
+                             {"exceptionType", ""},
+                             {"effects", Json::array()}};
+
+        document["arguments"] = Json::array({callback_value});
+        document["objects"] = Json::array();
+        document["pointerEdges"] = Json::array();
+        document["expectedPointerEdges"] = Json::array();
+        document["functionPointers"] = Json::array();
+        document["inputs"] = Json::array();
+        document["mockCalls"] = Json::array({mock_call});
+        document["expectedOutputs"] = Json::array();
+        document["expectedReturn"] = nullptr;
+    });
+
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_NO_THROW(runtime->run(&snapshot_forward_callback_sdk_function));
 }
 
 /// Verifies exact floating-point argument reconstruction and return comparison in the generated SDK runner.

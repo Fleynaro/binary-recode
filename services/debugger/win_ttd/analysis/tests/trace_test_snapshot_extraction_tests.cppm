@@ -64,14 +64,45 @@ void add_fixture_instruction_coverage(
                    {stack_pointer, StorageLocation{"const", byte_count, 8U}}};
 }
 
-/// Verifies the x86 0x90 no-op remains covered even when a decoder gives it an alias mnemonic.
+/// Verifies one-byte and MSVC-alignment NOPs remain harmless when a decoder omits their p-code body.
 TEST(TraceTestSnapshotCoverage, RecognizesArchitecturalNopByEncoding) {
     const std::array<std::uint8_t, 1U> nop{0x90U};
     const std::array<std::uint8_t, 1U> other{0x91U};
     const std::array<std::uint8_t, 2U> multi_byte{0x90U, 0x90U};
+    const std::array<std::uint8_t, 3U> memory_shaped_multi_byte_nop{0x0FU, 0x1FU, 0x00U};
     EXPECT_TRUE(snapshot_interpreter_detail::is_architectural_nop(nop));
     EXPECT_FALSE(snapshot_interpreter_detail::is_architectural_nop(other));
     EXPECT_FALSE(snapshot_interpreter_detail::is_architectural_nop(multi_byte));
+    EXPECT_TRUE(snapshot_interpreter_detail::is_architectural_nop(memory_shaped_multi_byte_nop));
+}
+
+/// Verifies count-minus-one times element-size offsets resolve exactly and reject 64-bit overflow before capture.
+TEST(TraceTestSnapshotCoverage, ResolvesCheckedCountTimesElementSizeOffset) {
+    using namespace recode::services::debugger::win_ttd::analysis::snapshot_detail;
+    // Encode ABI scalar arguments as little-endian portable snapshot values, matching the model resolver's input.
+    const auto scalar = [](std::uint64_t value) {
+        return recode::core::SnapshotValue{
+            .kind = recode::core::SnapshotValueKind::scalar,
+            .type_fingerprint = "type.uint8",
+            .bytes = integer_bytes(value, static_cast<std::uint32_t>(sizeof(value))),
+        };
+    };
+    const std::array arguments{scalar(5U), scalar(4U)};
+    const SnapshotMemoryRangePlan range{
+        .dynamic_offset = SnapshotDynamicOffsetPlan{
+            .parameter_index = 0U,
+            .scale = 1U,
+            .displacement = -1,
+            .parameter_size = static_cast<std::uint32_t>(sizeof(std::uint64_t)),
+            .signed_parameter = false,
+            .scale_parameter_index = 1U,
+            .scale_parameter_size = static_cast<std::uint32_t>(sizeof(std::uint64_t)),
+        },
+    };
+    EXPECT_EQ(resolve_snapshot_range_offset(range, arguments), 16U);
+
+    const std::array overflowing_arguments{scalar((std::numeric_limits<std::uint64_t>::max)()), scalar(4U)};
+    EXPECT_FALSE(resolve_snapshot_range_offset(range, overflowing_arguments));
 }
 
 /// Verifies an untyped target is treated as indirect only when the caller provides CALLIND return evidence.

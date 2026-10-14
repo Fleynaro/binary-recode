@@ -372,9 +372,11 @@ private:
             const auto& value = values.at(index);
             const auto kind = value.at("kind").get<std::string>();
             const bool pointer = kind == "object_pointer" || kind == "null_pointer";
-            const auto expected_bytes =
-                pointer ? std::vector<std::uint8_t>{} : snapshot_runtime_detail::byte_array(value.at("bytes"));
-            const auto width = pointer ? sizeof(std::uintptr_t) : expected_bytes.size();
+            const bool function_pointer = kind == "function_pointer";
+            const bool address_value = pointer || function_pointer;
+            const auto expected_bytes = address_value ? std::vector<std::uint8_t>{}
+                                                      : snapshot_runtime_detail::byte_array(value.at("bytes"));
+            const auto width = address_value ? sizeof(std::uintptr_t) : expected_bytes.size();
             if (width == 0U || width > sizeof(std::uint64_t))
                 throw std::runtime_error{"Snapshot trampoline argument has an unsupported scalar width."};
             const auto type = value.at("typeFingerprint").get<std::string>();
@@ -461,6 +463,36 @@ private:
         return trampoline;
     }
 
+    /// Reuses one executable bridge for a stable module-relative callback identity.
+    /// @param module Stable callback module basename from the snapshot.
+    /// @param relative_entry Image-relative callback entry, never a loaded process address.
+    /// @return Private executable trampoline whose dispatch identity matches the callback.
+    /// @throws std::runtime_error When Windows cannot allocate or protect the trampoline page.
+    [[nodiscard]] void* runtime_trampoline_for(std::string module, std::uint64_t relative_entry) {
+        const auto key = std::pair{snapshot_runtime_detail::normalize_snapshot_module_name(module), relative_entry};
+        auto target_index = trampoline_target_indexes_.find(key);
+        if (target_index == trampoline_target_indexes_.end()) {
+            const auto index = static_cast<std::uint64_t>(trampoline_targets_.size());
+            auto trampoline = create_runtime_trampoline(index);
+            trampoline_targets_.push_back(
+                SnapshotFunctionIdentity{.module = std::move(module), .relative_entry = relative_entry});
+            runtime_trampolines_.push_back(std::move(trampoline));
+            target_index = trampoline_target_indexes_.emplace(key, index).first;
+        }
+        return runtime_trampolines_.at(static_cast<std::size_t>(target_index->second)).memory.get();
+    }
+
+    /// Resolves one runtime trampoline address back to the stable callback identity stored in the snapshot.
+    /// @param address Executable pointer value observed at a mock-call boundary inside this runtime.
+    /// @return Stable identity when the value is one of this invocation's registered trampolines.
+    [[nodiscard]] std::optional<SnapshotFunctionIdentity>
+    function_identity_for_trampoline(std::uintptr_t address) const {
+        for (std::size_t index = 0U; index < runtime_trampolines_.size(); ++index)
+            if (reinterpret_cast<std::uintptr_t>(runtime_trampolines_[index].memory.get()) == address)
+                return trampoline_targets_.at(index);
+        return std::nullopt;
+    }
+
     /// Replaces each trace executable pointer with a cached trampoline while leaving all other arena bytes untouched.
     /// @throws std::runtime_error When slot metadata is invalid or an executable bridge cannot be created.
     void apply_function_pointer_relocations() {
@@ -477,18 +509,7 @@ private:
             const auto& target = reference.at("target");
             const auto module = target.at("module").get<std::string>();
             const auto relative_entry = snapshot_runtime_detail::unsigned_field(target, "relativeEntry");
-            const auto key = std::pair{snapshot_runtime_detail::normalize_snapshot_module_name(module), relative_entry};
-            auto target_index = trampoline_target_indexes_.find(key);
-            if (target_index == trampoline_target_indexes_.end()) {
-                const auto index = static_cast<std::uint64_t>(trampoline_targets_.size());
-                auto trampoline = create_runtime_trampoline(index);
-                trampoline_targets_.push_back(
-                    SnapshotFunctionIdentity{.module = module, .relative_entry = relative_entry});
-                runtime_trampolines_.push_back(std::move(trampoline));
-                target_index = trampoline_target_indexes_.emplace(key, index).first;
-            }
-            void* trampoline_address =
-                runtime_trampolines_.at(static_cast<std::size_t>(target_index->second)).memory.get();
+            void* trampoline_address = runtime_trampoline_for(module, relative_entry);
             std::memcpy(source.bytes.get() + static_cast<std::size_t>(offset), std::addressof(trampoline_address),
                         sizeof(trampoline_address));
         }
@@ -695,9 +716,20 @@ private:
             if (pointer == nullptr)
                 throw std::runtime_error{"Snapshot cannot bind a reference argument to null."};
             return static_cast<Argument>(*pointer);
+        } else if constexpr (std::is_pointer_v<Value> && std::is_function_v<std::remove_pointer_t<Value>>) {
+            const auto& value = values.at(index);
+            const auto kind = value.at("kind").get<std::string>();
+            if (kind == "null_pointer")
+                return static_cast<Value>(nullptr);
+            if (kind != "function_pointer" || !value.contains("functionTarget") ||
+                !value.at("functionTarget").is_object())
+                throw std::runtime_error{
+                    "Snapshot function-pointer argument has no stable analyzed callback identity."};
+            const auto& target = value.at("functionTarget");
+            const auto module = target.at("module").get<std::string>();
+            const auto relative_entry = snapshot_runtime_detail::unsigned_field(target, "relativeEntry");
+            return reinterpret_cast<Value>(runtime_trampoline_for(module, relative_entry));
         } else if constexpr (std::is_pointer_v<Value>) {
-            static_assert(!std::is_function_v<std::remove_pointer_t<Value>>,
-                          "Function-pointer arguments require an explicit generated adapter.");
             return static_cast<Value>(value_pointer(values.at(index)));
         } else if constexpr (std::is_integral_v<Value> && sizeof(Value) == sizeof(std::uintptr_t)) {
             const auto& value = values.at(index);
@@ -964,7 +996,18 @@ private:
             throw std::runtime_error{"Mock call argument count differs from the recorded caller boundary."};
         for (std::size_t index = 0U; index < values.size(); ++index) {
             const auto kind = values.at(index).at("kind").get<std::string>();
-            if (kind == "object_pointer" || kind == "null_pointer") {
+            if (kind == "function_pointer") {
+                if (actual[index].representation.size() != sizeof(std::uintptr_t))
+                    throw std::runtime_error{"Mock callback argument has an unsupported executable pointer width."};
+                std::uintptr_t address{};
+                std::memcpy(std::addressof(address), actual[index].representation.data(), sizeof(address));
+                const auto identity = function_identity_for_trampoline(address);
+                const auto& expected_target = values.at(index).at("functionTarget");
+                if (!identity || !module_matches(expected_target.at("module"), identity->module) ||
+                    snapshot_runtime_detail::unsigned_field(expected_target, "relativeEntry") !=
+                        identity->relative_entry)
+                    throw std::runtime_error{"Mock callback argument differs in stable function identity."};
+            } else if (kind == "object_pointer" || kind == "null_pointer") {
                 if (!actual[index].is_pointer_value)
                     throw std::runtime_error{"Mock expected a pointer at an edited non-pointer call site."};
                 if (kind == "null_pointer") {

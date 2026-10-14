@@ -265,6 +265,7 @@ struct SnapshotPdbType {
 /// @param selected_entry Optional exact RVA to recover when only one root signature is needed.
 /// @param selected_code_extent Optional output for the selected root's bounded code extent from PDB or PE metadata.
 /// @param include_member_receiver Whether to materialize a PDB-sized receiver for a root or resolved direct call.
+/// @param function_pointer_targets Optional output for executable same-image identities independent of ABI support.
 /// @return Bounded scalar/pointer direct and member call targets; malformed, missing, mismatched, or unsupported
 /// records are omitted without changing the project model.
 [[nodiscard]] std::vector<core::contracts::TraceTestSnapshotCallTarget>
@@ -272,7 +273,8 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
                           std::uint64_t expected_image_base,
                           std::optional<std::uint64_t> selected_entry = std::nullopt,
                           std::uint32_t* selected_code_extent = nullptr,
-                          bool include_member_receiver = false) {
+                          bool include_member_receiver = false,
+                          std::vector<core::SnapshotFunctionIdentity>* function_pointer_targets = nullptr) {
     auto image = pe::PeLoader::load_file(binary);
     if (!image || image->optional_header().image_base != expected_image_base)
         return {};
@@ -304,6 +306,26 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
     if (!parsed || parsed->identity.age != code_view_entry->code_view->age ||
         !std::ranges::equal(code_view_entry->code_view->identifier, parsed->identity.guid))
         return {};
+
+    if (function_pointer_targets != nullptr) {
+        std::set<std::uint64_t> identity_rvas;
+        for (const auto& symbol : parsed->symbols) {
+            if ((!symbol.function && symbol.kind != "public") || symbol.section == 0U ||
+                symbol.section > image->sections().size())
+                continue;
+            const auto& section = image->sections()[symbol.section - 1U];
+            if ((section.characteristics & pe::section_characteristics::memory_execute) == 0U ||
+                symbol.offset >= section.loaded_size ||
+                (symbol.size != 0U && symbol.size > section.loaded_size - symbol.offset))
+                continue;
+            const auto rva = static_cast<std::uint64_t>(section.virtual_address) + symbol.offset;
+            if (rva >= image->optional_header().size_of_image || !identity_rvas.insert(rva).second)
+                continue;
+            function_pointer_targets->push_back(core::SnapshotFunctionIdentity{module, rva});
+            if (function_pointer_targets->size() == 16384U)
+                break;
+        }
+    }
 
     if (selected_entry && selected_code_extent != nullptr && *selected_code_extent == 0U) {
         // A leaf export may have only an S_PUB32 record and no unwind row. Bound its decode window by the next
@@ -1270,8 +1292,10 @@ private:
         const auto snapshot_calling_convention = ttd_analysis::normalize_windows_x64_calling_convention(
             pointer_width, signature.calling_convention.name, signature.this_call);
         std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
+        std::vector<core::SnapshotFunctionIdentity> function_pointer_targets;
         std::set<std::uint64_t> included_callees;
         std::optional<std::vector<core::contracts::TraceTestSnapshotCallTarget>> pdb_snapshot_call_targets;
+        bool function_pointer_targets_resolved{};
         // Direct and indirect call candidates need the same bounded receiver type as root functions. Parse the full
         // PDB lazily once because many snapshots have no imported member callees to normalize.
         const auto pdb_snapshot_target_for = [&](std::uint64_t relative_entry)
@@ -1401,6 +1425,66 @@ private:
                 .parameter_types = std::move(callee_parameter_types),
                 .return_type = callee_return_type,
             });
+        }
+        const auto accepts_function_pointer = [](const auto& parameter) {
+            return parameter.kind == core::DataTypeKind::pointer &&
+                   parameter.pointee_kind == core::DataTypeKind::function_definition;
+        };
+        const bool root_accepts_callback = std::ranges::any_of(parameter_types, accepts_function_pointer);
+        const bool direct_callee_accepts_callback = std::ranges::any_of(call_targets, [](const auto& candidate) {
+            return std::ranges::any_of(candidate.parameter_types, [](const auto& parameter) {
+                return parameter.kind == core::DataTypeKind::pointer &&
+                       parameter.pointee_kind == core::DataTypeKind::function_definition;
+            });
+        });
+        if (root_accepts_callback || direct_callee_accepts_callback) {
+            telemetry::Span callback_identity_span{"rpc.trace_test_snapshot.pdb_callback_targets",
+                                                  telemetry::current_operation_id(),
+                                                  telemetry::SpanKind::internal, "rpc"};
+            // A callback may be passed through a direct call or enter as a root parameter without appearing among
+            // that function's own call destinations; PDB entry identity remains useful when ABI recovery is partial.
+            if (!function_pointer_targets_resolved) {
+                auto callback_targets = snapshot_pdb_call_targets(
+                    binary, module, query_state_.preferred_image_base, std::nullopt, nullptr, true,
+                    &function_pointer_targets);
+                if (!pdb_snapshot_call_targets) {
+                    pdb_snapshot_call_targets = std::move(callback_targets);
+                }
+                const auto known_pdb_identity_count = function_pointer_targets.size();
+                std::set<std::uint64_t> function_pointer_identity_entries;
+                for (const auto& candidate : function_pointer_targets)
+                    function_pointer_identity_entries.insert(candidate.relative_entry);
+                // Analysis already owns these same-image entries; keep their code identities available even when
+                // a PDB procedure type is too incomplete to qualify as an ABI call target.
+                for (const auto& analyzed_function : query_state_.functions) {
+                    if (analyzed_function.key.entry.space != function.key.entry.space ||
+                        analyzed_function.key.entry.offset < query_state_.preferred_image_base)
+                        continue;
+                    const auto relative_entry = analyzed_function.key.entry.offset - query_state_.preferred_image_base;
+                    if (function_pointer_identity_entries.insert(relative_entry).second)
+                        function_pointer_targets.push_back(core::SnapshotFunctionIdentity{module, relative_entry});
+                    if (function_pointer_targets.size() == 16384U)
+                        break;
+                }
+                callback_identity_span.attribute("recode.trace_test_snapshot.analyzed_function_identity_count",
+                                                 static_cast<std::int64_t>(function_pointer_targets.size() -
+                                                                           known_pdb_identity_count));
+                function_pointer_targets_resolved = true;
+            }
+            std::size_t appended_callback_target_count{};
+            for (const auto& candidate : *pdb_snapshot_call_targets) {
+                if (included_callees.insert(candidate.identity.relative_entry).second) {
+                    call_targets.push_back(candidate);
+                    ++appended_callback_target_count;
+                }
+            }
+            callback_identity_span.attribute("recode.trace_test_snapshot.pdb_candidate_count",
+                                             static_cast<std::int64_t>(pdb_snapshot_call_targets->size()));
+            callback_identity_span.attribute("recode.trace_test_snapshot.callback_target_count",
+                                             static_cast<std::int64_t>(appended_callback_target_count));
+            callback_identity_span.attribute("recode.trace_test_snapshot.function_pointer_identity_count",
+                                             static_cast<std::int64_t>(function_pointer_targets.size()));
+            callback_identity_span.result(pdb_snapshot_call_targets->empty() ? "no_candidates" : "loaded");
         }
         // PE imports have no analyzed function entry; include only APIs with an exact replay-side ABI adapter.
         for (auto imported_target : snapshot_kernel_api_import_call_targets(binary, query_state_.preferred_image_base)) {
@@ -1628,6 +1712,7 @@ private:
             .parameter_types = std::move(parameter_types),
             .return_type = return_type,
             .call_targets = std::move(call_targets),
+            .function_pointer_targets = std::move(function_pointer_targets),
             .instructions = std::move(instructions),
             .snapshot_directory = std::move(snapshot_directory)};
     }
@@ -2078,6 +2163,12 @@ private:
             const auto header_relative = GeneratedSourceRepository::function_source_relative_path(function, ".h");
             const auto source_path =
                 std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / canonical_relative;
+            const auto header_path =
+                std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / header_relative;
+            // Large projects intentionally defer whole-tree generation, but this RPC needs the selected function's
+            // canonical source immediately; materialize only that function through the existing interactive path.
+            if (!std::filesystem::is_regular_file(source_path) || !std::filesystem::is_regular_file(header_path))
+                static_cast<void>(refresh_source_entity(object({{"entityId", function_id}})));
             failure_stage = "canonical_source_open";
             std::ifstream source_file{source_path, std::ios::binary};
             if (!source_file)
@@ -2357,6 +2448,8 @@ private:
                        static_cast<std::int64_t>(extracted->snapshots_created));
         span.attribute("recode.trace_test_snapshot.function_pointer_slots_captured",
                        static_cast<std::int64_t>(extracted->function_pointer_slots_captured));
+        span.attribute("recode.trace_test_snapshot.function_pointer_arguments_captured",
+                       static_cast<std::int64_t>(extracted->function_pointer_arguments_captured));
         span.attribute("recode.trace_test_snapshot.unsupported_count",
                        static_cast<std::int64_t>(extracted->invocations_unsupported));
         span.attribute("recode.trace_test_snapshot.unsupported_target_count",
@@ -2399,6 +2492,8 @@ private:
                                         static_cast<std::int64_t>(extracted->snapshots_created)},
                        telemetry::Field{"recode.trace_test_snapshot.function_pointer_slots_captured",
                                         static_cast<std::int64_t>(extracted->function_pointer_slots_captured)},
+                       telemetry::Field{"recode.trace_test_snapshot.function_pointer_arguments_captured",
+                                        static_cast<std::int64_t>(extracted->function_pointer_arguments_captured)},
                        telemetry::Field{"recode.trace_test_snapshot.unsupported_count",
                                         static_cast<std::int64_t>(extracted->invocations_unsupported)},
                        telemetry::Field{"recode.trace_test_snapshot.unsupported_target_count",

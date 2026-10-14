@@ -1408,7 +1408,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                 // path.
                 const auto memory_proof = analyze_pointer_memory_accesses(
                     dynamic_target, *dynamic_abi_plan, target.module_size, true, active.snapshot.mock_calls,
-                    active.dynamic_instruction_observations, target.module_base);
+                    active.dynamic_instruction_observations, target.module_base, active.pointer_root_addresses);
                 if (active.dynamic_pcode_failure) {
                     const auto& failure = *active.dynamic_pcode_failure;
                     const auto preferred_image_base = run.preferred_image_bases_by_target[target.request_index];
@@ -1567,6 +1567,26 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                                             proven_mock_effect_bytes += range.size;
                                     }
                                 }
+                                std::string stack_range_paths;
+                                for (const auto& range : dynamic_abi_plan->stack_memory_ranges)
+                                    stack_range_paths += std::format("[entry-rsp{}:{}B]",
+                                                                     range.entry_stack_displacement, range.size);
+                                const auto entry_stack = active.entry_boundary.stack_pointer;
+                                std::string access_stack_delta = "outside-signed-range";
+                                if (access.address >= entry_stack) {
+                                    const auto displacement = access.address - entry_stack;
+                                    if (displacement <= static_cast<std::uint64_t>(
+                                                            std::numeric_limits<std::int64_t>::max()))
+                                        access_stack_delta = std::format("+{}", displacement);
+                                } else {
+                                    const auto displacement = entry_stack - access.address;
+                                    if (displacement <= static_cast<std::uint64_t>(
+                                                            std::numeric_limits<std::int64_t>::max()))
+                                        access_stack_delta = std::format("-{}", displacement);
+                                    else if (displacement == static_cast<std::uint64_t>(
+                                                                 std::numeric_limits<std::int64_t>::max()) + 1U)
+                                        access_stack_delta = std::to_string(std::numeric_limits<std::int64_t>::min());
+                                }
                                 mark_invocation_unsupported(
                                     active,
                                     diagnostic(
@@ -1576,13 +1596,14 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                                                     "argument, global, or caller-observed mock-effect range "
                                                     "(access bytes {}, observed mock calls {}, captured effects {} "
                                                     "covering {} bytes {}, proven mock effect ranges {} covering {} "
-                                                    "bytes).",
+                                                    "bytes, entry-RSP-relative access {}, stack ranges {}).",
                                                     access.kind == SnapshotPcodeAccessKind::read ? "read" : "write",
                                                     instruction_rva, access.operation_index,
                                                     access.bytes.size(), active.snapshot.mock_calls.size(),
                                                     captured_mock_effect_count, captured_mock_effect_bytes,
                                                     captured_mock_effect_paths, proven_mock_effect_range_count,
-                                                    proven_mock_effect_bytes),
+                                                    proven_mock_effect_bytes, access_stack_delta,
+                                                    stack_range_paths.empty() ? "none" : stack_range_paths),
                                         "Add a supported pointer/global provenance path or remove the "
                                         "unmodeled memory access before generating an isolated snapshot."));
                                 break;
@@ -2266,7 +2287,6 @@ void capture_mock_pointer_entry_state(ActiveInvocation& owner, ActiveMockCall& f
         const auto object_address = owner.trace_object_addresses.find(argument.object->object_id);
         if (object == owner.snapshot.objects.end() || object_address == owner.trace_object_addresses.end() ||
             argument.object->offset > object->byte_size ||
-            object->byte_size - argument.object->offset > 64U * 1024U ||
             argument.object->offset > std::numeric_limits<std::uint64_t>::max() - object_address->second) {
             mark_invocation_unsupported(
                 owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -2275,7 +2295,55 @@ void capture_mock_pointer_entry_state(ActiveInvocation& owner, ActiveMockCall& f
             frame.supported = false;
             continue;
         }
-        const auto extent = object->byte_size - argument.object->offset;
+        // A call pointer may name one element inside a much larger modeled root. Read only its ABI pointee and
+        // caller-observed ranges; reading the root's whole extent at every callback made qsort traces needlessly slow
+        // and crossed unmapped pages when the root used the conservative dynamic-address ceiling.
+        std::uint64_t extent = ordinal < frame.abi.pointer_pointee_sizes.size()
+                                   ? frame.abi.pointer_pointee_sizes[ordinal]
+                                   : 0U;
+        extent = std::max<std::uint64_t>(extent, 1U);
+        if (const auto planned_ranges = frame.effect_ranges_by_argument.find(static_cast<std::uint32_t>(ordinal));
+            planned_ranges != frame.effect_ranges_by_argument.end()) {
+            for (const auto& range : planned_ranges->second) {
+                if (!range.pointer_path.empty()) {
+                    extent = object->byte_size - argument.object->offset;
+                    break;
+                }
+                const auto offset = resolve_snapshot_range_offset(range, owner.snapshot.arguments);
+                if (!offset || *offset > 64U * 1024U || range.size > 64U * 1024U - *offset) {
+                    mark_invocation_unsupported(
+                        owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                          "A mock pointer effect has no bounded call-entry extent.",
+                                          "Use a nonnegative, bounded pointer effect range and regenerate the snapshot."));
+                    frame.supported = false;
+                    extent = 0U;
+                    break;
+                }
+                extent = std::max(extent, *offset + range.size);
+            }
+        }
+        if (extent != 0U) {
+            const auto known_extent_end = argument.object->offset + extent;
+            for (const auto& edge : owner.snapshot.pointer_edges) {
+                if (edge.source_object_id != argument.object->object_id ||
+                    edge.source_offset < argument.object->offset ||
+                    edge.source_offset >= known_extent_end ||
+                    edge.source_offset - argument.object->offset > 64U * 1024U - sizeof(std::uint64_t))
+                    continue;
+                extent = std::max(extent, edge.source_offset - argument.object->offset + sizeof(std::uint64_t));
+            }
+        }
+        if (extent == 0U || extent > object->byte_size - argument.object->offset ||
+            extent > 64U * 1024U || extent > std::numeric_limits<std::uint64_t>::max() -
+                                                  frame.pointer_argument_addresses[ordinal]) {
+            if (frame.supported)
+                mark_invocation_unsupported(
+                    owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                      "A mock pointer argument has no readable bounded call-entry extent.",
+                                      "Capture the complete modeled pointee and its observed output range."));
+            frame.supported = false;
+            continue;
+        }
         if (extent == 0U)
             continue;
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(extent));
@@ -3153,6 +3221,7 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         return;
     auto& owner = active_thread->second.back();
     const auto& owner_target = run.targets[owner.target_runtime_index];
+    const auto& request_target = run.request->targets[owner_target.request_index];
     ActiveMockCall frame{.owner_invocation_id = owner.invocation_id,
                          .owner_target_runtime_index = owner.target_runtime_index,
                          .return_address = return_address,
@@ -3273,6 +3342,67 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
                 frame.supported = false;
             }
             const auto value = observed_value.value_or(0U);
+            if (ordinal < callee->second.abi.function_pointer_arguments.size() &&
+                callee->second.abi.function_pointer_arguments[ordinal]) {
+                if (value == 0U) {
+                    frame.call.arguments.push_back(core::SnapshotValue{
+                        .kind = core::SnapshotValueKind::null_pointer,
+                        .type_fingerprint = callee->second.abi.parameter_fingerprints[ordinal],
+                    });
+                    continue;
+                }
+                if (value < owner_target.module_base) {
+                    mark_invocation_unsupported(
+                        owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                          "A mock callback argument does not resolve inside its analyzed target image.",
+                                          "Use a callback with a stable analyzed same-image function identity."));
+                    frame.supported = false;
+                    continue;
+                }
+                const auto callback_rva = value - owner_target.module_base;
+                const auto callback = std::ranges::find_if(request_target.call_targets, [&](const auto& candidate) {
+                    return candidate.identity.module == owner.snapshot.target.module &&
+                           candidate.identity.relative_entry == callback_rva;
+                });
+                const auto identity_only_callback = std::ranges::find_if(
+                    request_target.function_pointer_targets, [&](const auto& candidate) {
+                        return candidate.module == owner.snapshot.target.module &&
+                               candidate.relative_entry == callback_rva;
+                    });
+                if (callback == request_target.call_targets.end() &&
+                    identity_only_callback == request_target.function_pointer_targets.end()) {
+                    const auto same_image_abi_candidate_count = std::ranges::count_if(
+                        request_target.call_targets, [&](const auto& candidate) {
+                            return candidate.identity.module == owner.snapshot.target.module;
+                        });
+                    const auto same_image_identity_count = std::ranges::count_if(
+                        request_target.function_pointer_targets, [&](const auto& candidate) {
+                            return candidate.module == owner.snapshot.target.module;
+                        });
+                    mark_invocation_unsupported(
+                        owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                          std::format("Mock callback resolves to {}+RVA 0x{:X}, but no analyzed "
+                                                      "same-image function identity matched among {} ABI and "
+                                                      "identity candidates ({} from the target image).",
+                                                      owner.snapshot.target.module, callback_rva,
+                                                      request_target.call_targets.size() +
+                                                          request_target.function_pointer_targets.size(),
+                                                      same_image_abi_candidate_count + same_image_identity_count),
+                                          "Analyze the callback target before generating this function snapshot."));
+                    frame.supported = false;
+                    continue;
+                }
+                // The callee owns this callback parameter, so preserve its code identity rather than trace-local bits.
+                const auto callback_identity = callback != request_target.call_targets.end()
+                                                   ? callback->identity
+                                                   : *identity_only_callback;
+                frame.call.arguments.push_back(core::SnapshotValue{
+                    .kind = core::SnapshotValueKind::function_pointer,
+                    .type_fingerprint = callee->second.abi.parameter_fingerprints[ordinal],
+                    .function_target = callback_identity,
+                });
+                continue;
+            }
             auto pointee_size = ordinal < callee->second.abi.pointer_pointee_sizes.size()
                                     ? callee->second.abi.pointer_pointee_sizes[ordinal]
                                     : 0U;
@@ -5013,6 +5143,17 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
             ++target.result.snapshots_created;
             // Count only slot relocations that made it into an atomically published runnable snapshot.
             result.function_pointer_slots_captured += snapshot.function_pointers.size();
+            // Callback arguments are portable identities too, but they do not occupy relocatable object slots.
+            for (const auto& argument : snapshot.arguments) {
+                if (argument.kind == core::SnapshotValueKind::function_pointer)
+                    ++result.function_pointer_arguments_captured;
+            }
+            for (const auto& mock_call : snapshot.mock_calls) {
+                for (const auto& argument : mock_call.arguments) {
+                    if (argument.kind == core::SnapshotValueKind::function_pointer)
+                        ++result.function_pointer_arguments_captured;
+                }
+            }
         }
         if (target.result.status != core::contracts::TraceTestSnapshotTargetStatus::failed) {
             if (target.result.snapshots_created != 0U)

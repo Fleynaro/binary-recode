@@ -146,6 +146,22 @@ native_report_trace_targets(const std::filesystem::path& report_directory, std::
     return decoded;
 }
 
+/// Decodes an eight-byte little-endian scalar from a snapshot value.
+/// @param value JSON value expected to hold exactly eight byte-sized integers.
+/// @return The decoded scalar when every byte is valid; otherwise an empty optional.
+[[nodiscard]] std::optional<std::uint64_t> snapshot_u64(const JsonValue& value) {
+    if (!value.is_array() || value.array().size() != 8U)
+        return std::nullopt;
+    std::uint64_t decoded{};
+    for (std::size_t index = 0U; index < value.array().size(); ++index) {
+        const auto& byte = value.array()[index];
+        if (!byte.is_number() || byte.integer() < 0 || byte.integer() > 0xff)
+            return std::nullopt;
+        decoded |= static_cast<std::uint64_t>(byte.integer()) << (index * 8U);
+    }
+    return decoded;
+}
+
 /// Finds one recorded input or output by its provenance root, offset, and exact bytes.
 /// @param snapshot Snapshot JSON object containing the memory record collection.
 /// @param collection Snapshot collection name, such as `inputs` or `expectedOutputs`.
@@ -525,10 +541,10 @@ private:
 /// Verifies the reusable fixture resolver classifies procedure, global-data, and internal static-data names separately.
 TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
     const PdbSymbolResolver fixture_symbols{std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH}};
-    const std::array<std::string_view, 20> function_names{
+    const std::array<std::string_view, 21> function_names{
         "demangle_fixture::Calculator::add", "engine::Entity::~Entity", "engine::Asset::size",
         "engine::ScriptAsset::size", "engine::Entity::update", "callback_mask", "abort_path_two",
-        "mutual_alpha", "update_entity", "snapshot_kernel_api", "snapshot_compare_ints", "snapshot_static_qsort",
+        "mutual_alpha", "update_entity", "snapshot_kernel_api", "qsort", "snapshot_compare_ints", "snapshot_static_qsort",
         "snapshot_nested_leaf", "snapshot_nested_control_flow", "snapshot_pointer_retarget",
         "snapshot_kernel_filetime", "snapshot_kernel_api_tail", "snapshot_kernel_heap_graph_publish",
         "snapshot_global_write_helper",
@@ -2401,6 +2417,8 @@ protected:
             const PdbSymbolResolver fixture_symbols{fixture_path_};
             fixture_module = fixture_path_.filename().string();
             update_entity_rva = fixture_symbols.function_rva("update_entity");
+            qsort_function_rva = fixture_symbols.function_rva("qsort");
+            qsort_callback_rva = fixture_symbols.function_rva("snapshot_compare_ints");
             engine_asset_size_rva = fixture_symbols.function_rva("engine::Asset::size");
             mutual_beta_rva = fixture_symbols.function_rva("mutual_beta");
             nested_leaf_rva = fixture_symbols.function_rva("snapshot_nested_leaf");
@@ -2414,13 +2432,13 @@ protected:
             heap_graph_global_rva = fixture_symbols.global_rva("snapshot_heap_graph_published");
             engine_selector_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_selector"));
             engine_state_rva = static_cast<std::int64_t>(fixture_symbols.global_rva("engine_state"));
-            const std::array<std::string_view, 18> requested_targets{
+            const std::array<std::string_view, 20> requested_targets{
                 "snapshot_nested_control_flow", "snapshot_static_qsort", "snapshot_kernel_api",
                 "engine::Entity::update", "engine::Asset::size", "callback_mask", "abort_path_two",
                 "engine::ScriptAsset::size", "mutual_alpha", "update_entity", "snapshot_nested_leaf",
-                "snapshot_pointer_retarget", "snapshot_kernel_filetime", "snapshot_kernel_heap_publish",
+                "qsort", "snapshot_pointer_retarget", "snapshot_kernel_filetime", "snapshot_kernel_heap_publish",
                 "snapshot_kernel_heap_graph_publish", "snapshot_kernel_api_tail", "snapshot_global_write_caller",
-                "snapshot_global_write_helper",
+                "snapshot_global_write_helper", "snapshot_compare_ints",
             };
             ASSERT_TRUE(ensure_snapshot_functions_analyzed(requested_targets)) << analysis_error_;
 
@@ -2706,6 +2724,10 @@ protected:
     inline static std::string fixture_module;
     /// Stores update_entity's entry offset in the expanded fixture.
     inline static std::uint64_t update_entity_rva{};
+    /// Stores the static CRT qsort entry covered by the direct snapshot assertion.
+    inline static std::uint64_t qsort_function_rva{};
+    /// Stores the analyzed comparator entry preserved as qsort's callback argument identity.
+    inline static std::uint64_t qsort_callback_rva{};
     /// Stores Asset::size's entry offset in the expanded fixture.
     inline static std::uint64_t engine_asset_size_rva{};
     /// Stores mutual_beta's entry offset for recursion checks.
@@ -3288,6 +3310,47 @@ TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleStaticQsort) {
 
     // This recorded seed reaches both add and rotate from one nested path; the other table entry is covered by the
     // per-invocation callback test, whose trace selects all four table positions.
+}
+
+/// The real static CRT qsort target preserves its callback identity and both array boundary states.
+TEST_F(AdditionalAnalyzerSnapshotExamples, SnapshotCreationExampleQsortFunction) {
+    EXPECT_TRUE(has_matching_snapshot("qsort", [&](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        if (arguments.size() != 4U || arguments[0].at("kind").string() != "object_pointer" ||
+            arguments[1].at("bytes").array().size() != 8U || arguments[2].at("bytes").array().size() != 8U ||
+            arguments[3].at("kind").string() != "function_pointer")
+            return false;
+
+        const auto& callback_identity = arguments[3].at("functionTarget");
+        if (callback_identity.at("module").string() != fixture_module ||
+            callback_identity.at("relativeEntry").integer() != static_cast<std::int64_t>(qsort_callback_rva) ||
+            snapshot_u64(arguments[1].at("bytes")) != 5U || snapshot_u64(arguments[2].at("bytes")) != 4U)
+            return false;
+
+        const auto root_object_id = arguments[0].at("object").at("objectId").integer();
+        const auto has_comparator_call = std::ranges::any_of(snapshot.at("mockCalls").array(), [&](const auto& call) {
+            const auto& callee = call.at("callee");
+            const auto& callback_arguments = call.at("arguments").array();
+            if (callee.at("module").string() != fixture_module ||
+                callee.at("relativeEntry").integer() != static_cast<std::int64_t>(qsort_callback_rva) ||
+                callback_arguments.size() != 2U)
+                return false;
+            return std::ranges::all_of(callback_arguments, [&](const auto& callback_argument) {
+                return callback_argument.at("kind").string() == "object_pointer" &&
+                       callback_argument.at("object").at("objectId").integer() == root_object_id &&
+                       callback_argument.at("object").at("offset").integer() >= 0 &&
+                       callback_argument.at("object").at("offset").integer() < 20;
+            });
+        });
+
+        // The function-level boundary must show the exact in-place transformation around the callback sequence.
+        return has_comparator_call && snapshot.at("expectedReturn").is_null() &&
+               snapshot_has_memory_record(snapshot, "inputs", "function_argument", 0, "", 0, 0,
+                                          {41, 0, 0, 0, 7, 0, 0, 0, 23, 0, 0, 0, 9, 0, 0, 0, 18, 0, 0, 0}) &&
+               snapshot_has_memory_record(snapshot, "expectedOutputs", "function_argument", 0, "", 0, 0,
+                                          {7, 0, 0, 0, 9, 0, 0, 0, 18, 0, 0, 0, 23, 0, 0, 0, 41, 0, 0, 0});
+    })) << "No qsort-function snapshot preserved callback identity and the unsorted-to-sorted array transition"
+        << snapshot_debug_details("qsort");
 }
 
 /// The nested control-flow scenario checks deep branches, loops, direct calls, and indirect callbacks.

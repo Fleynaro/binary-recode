@@ -53,6 +53,8 @@ enum class SnapshotValueKind : std::uint8_t {
     object_pointer = 3,
     /// Contains opaque bytes that may only be compared, not interpreted.
     opaque_bytes = 4,
+    /// Identifies one executable callback by a stable module-relative code address.
+    function_pointer = 5,
 };
 
 /// Records whether the observed invocation returned, threw a modeled exception, or could not be replayed safely.
@@ -187,7 +189,7 @@ struct SnapshotObjectReference {
     friend bool operator==(const SnapshotObjectReference&, const SnapshotObjectReference&) = default;
 };
 
-/// Stores a normalized scalar, pointer, or opaque value without original process addresses.
+/// Stores a normalized scalar, object pointer, callback identity, or opaque value without original process addresses.
 struct SnapshotValue {
     /// Selects how the value's payload is interpreted.
     SnapshotValueKind kind{SnapshotValueKind::opaque_bytes};
@@ -197,11 +199,13 @@ struct SnapshotValue {
     std::vector<std::uint8_t> bytes;
     /// Normalized target for a non-null object pointer; absent for null/scalar values.
     std::optional<SnapshotObjectReference> object;
+    /// Stable callback identity for a function-pointer argument; absent for every other value kind.
+    std::optional<SnapshotFunctionIdentity> function_target;
 
-    /// Compares values by semantic kind, type, byte encoding, and object identity.
+    /// Compares values by semantic kind, type, byte encoding, and stable object or callback identity.
     /// @param left First portable snapshot value being compared.
     /// @param right Second portable snapshot value being compared.
-    /// @return True when value kind, fingerprint, bytes, and object reference match.
+    /// @return True when value kind, fingerprint, bytes, and any normalized identity match.
     friend bool operator==(const SnapshotValue&, const SnapshotValue&) = default;
 };
 
@@ -295,7 +299,7 @@ struct FunctionTestSnapshot {
     /// Major schema version; incompatible required fields use a new major number.
     std::uint16_t schema_major{1U};
     /// Minor schema version for backward-compatible optional additions.
-    std::uint16_t schema_minor{3U};
+    std::uint16_t schema_minor{4U};
     /// Sanitized trace identity used only for provenance, never for replay addressing.
     std::string trace_identity;
     /// Stable identity of the tested function.
@@ -570,7 +574,8 @@ struct FunctionTestSnapshot {
             return Error::make(DiagnosticCode::invalid_argument, "Snapshot value is missing its type fingerprint",
                                "Regenerate the snapshot after refreshing the analyzed function signature.");
         if (value.kind == SnapshotValueKind::object_pointer) {
-            if (!value.object || !object_ids.contains(value.object->object_id) || !value.bytes.empty())
+            if (!value.object || value.function_target || !object_ids.contains(value.object->object_id) ||
+                !value.bytes.empty())
                 return Error::make(DiagnosticCode::invalid_argument,
                                    "Snapshot object pointer is not normalized to a known object identity",
                                    "Regenerate the snapshot with pointer paths instead of absolute addresses.");
@@ -580,10 +585,16 @@ struct FunctionTestSnapshot {
                 return Error::make(DiagnosticCode::invalid_argument,
                                    "Snapshot object pointer offset exceeds its allocation",
                                    "Regenerate the snapshot with a bounded pointer target.");
-        } else if (value.object) {
+        } else if (value.kind == SnapshotValueKind::function_pointer) {
+            if (value.object || !value.bytes.empty() || !value.function_target ||
+                value.function_target->module.empty())
+                return Error::make(DiagnosticCode::invalid_argument,
+                                   "Snapshot function pointer is missing its stable executable identity",
+                                   "Regenerate the snapshot with an analyzed callback target instead of a raw address.");
+        } else if (value.object || value.function_target) {
             return Error::make(DiagnosticCode::invalid_argument,
-                               "Non-object snapshot value contains an object reference",
-                               "Regenerate the snapshot with a consistent scalar or pointer encoding.");
+                               "Snapshot value contains an identity that does not match its value kind",
+                               "Regenerate the snapshot with a consistent scalar, object, or function-pointer encoding.");
         } else if ((value.kind == SnapshotValueKind::scalar || value.kind == SnapshotValueKind::opaque_bytes) &&
                    value.bytes.empty()) {
             return Error::make(DiagnosticCode::invalid_argument, "Snapshot scalar payload is empty",
@@ -600,6 +611,11 @@ struct FunctionTestSnapshot {
     if (snapshot.expected_return)
         if (const auto error = validate_snapshot_value(*snapshot.expected_return))
             return std::unexpected(*error);
+    if (snapshot.expected_return && snapshot.expected_return->kind == SnapshotValueKind::function_pointer)
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Snapshot function-pointer return values are not supported by the test runtime",
+            "Regenerate the snapshot with a scalar or normalized object-pointer return value."));
     for (const auto& call : snapshot.mock_calls) {
         for (const auto& argument : call.arguments)
             if (const auto error = validate_snapshot_value(argument))
@@ -607,6 +623,11 @@ struct FunctionTestSnapshot {
         if (call.result)
             if (const auto error = validate_snapshot_value(*call.result))
                 return std::unexpected(*error);
+        if (call.result && call.result->kind == SnapshotValueKind::function_pointer)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Snapshot function-pointer mock returns are not supported by the test runtime",
+                "Regenerate the snapshot with a scalar or normalized object-pointer call result."));
     }
     if (const auto error = validate_values(snapshot.inputs))
         return std::unexpected(*error);

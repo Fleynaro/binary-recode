@@ -217,119 +217,183 @@ merge_memory_ranges(const std::map<std::uint64_t, ByteState>& bytes, Predicate s
 
 /// Records p-code values that feed a memory address and the subset rooted in fixed-offset address flow.
 struct SnapshotPcodeAddressFacts {
-    /// Varnodes that reach a LOAD or STORE effective address, including all propagated source values.
+    /// Non-unique varnodes that reach a LOAD or STORE effective address, including propagated source values.
     std::set<PcodeStorageKey> address_values;
     /// Varnodes that reach an effective address using only constant pointer displacement.
     std::set<PcodeStorageKey> fixed_offset_address_values;
     /// Varnodes used as the base operand of variable-offset effective-address arithmetic.
     std::set<PcodeStorageKey> variable_offset_base_values;
+    /// Unique-space address dependencies retained under their owning machine instruction to prevent slot collisions.
+    std::map<std::uint64_t, std::set<PcodeStorageKey>> instruction_local_address_values;
+    /// Unique-space fixed-offset candidates, likewise isolated by instruction address.
+    std::map<std::uint64_t, std::set<PcodeStorageKey>> instruction_local_fixed_offset_address_values;
+    /// Unique-space variable-base candidates, likewise isolated by instruction address.
+    std::map<std::uint64_t, std::set<PcodeStorageKey>> instruction_local_variable_offset_base_values;
 };
 
-/// Finds memory-address dependencies and conservative constant-offset candidates in the decoded target body.
+/// Checks address-flow membership while preserving Sleigh unique-temporary scope.
+/// @param facts Address dependencies calculated for the target function body.
+/// @param instruction_address Address of the machine instruction owning a unique varnode.
+/// @param storage P-code value being classified as a memory address or pointer base.
+/// @return True when the exact register/global value or instruction-local unique reaches a proven address.
+[[nodiscard]] inline bool snapshot_pcode_address_contains(const SnapshotPcodeAddressFacts& facts,
+                                                          std::uint64_t instruction_address,
+                                                          const core::StorageLocation& storage) {
+    const PcodeStorageKey key{storage.space.name(), storage.offset, storage.size};
+    if (storage.space.name() != "unique")
+        return facts.address_values.contains(key);
+    const auto local = facts.instruction_local_address_values.find(instruction_address);
+    return local != facts.instruction_local_address_values.end() && local->second.contains(key);
+}
+
+/// Finds memory-address dependencies without merging instruction-local Sleigh unique temporaries across the body.
 /// @param instructions Complete normalized instruction body, including unexecuted conditional alternatives.
 /// @return Address dependencies used to classify pointer edges and opaque pointer-sized roots.
 [[nodiscard]] inline SnapshotPcodeAddressFacts
 snapshot_pcode_address_facts(const std::vector<core::Instruction>& instructions) {
     SnapshotPcodeAddressFacts facts;
-    for (const auto& instruction : instructions) {
-        for (const auto& operation : instruction.pcode.operations) {
-            if ((operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store) &&
-                !operation.inputs.empty()) {
-                const auto& address = operation.inputs.front();
-                facts.address_values.emplace(address.space.name(), address.offset, address.size);
-                facts.fixed_offset_address_values.emplace(address.space.name(), address.offset, address.size);
-            }
-        }
-    }
-
-    bool address_flow_changed = true;
-    while (address_flow_changed) {
-        address_flow_changed = false;
+    bool global_address_flow_changed = true;
+    while (global_address_flow_changed) {
+        global_address_flow_changed = false;
         for (const auto& instruction : instructions) {
+            std::set<PcodeStorageKey> local_address_values;
+            std::set<PcodeStorageKey> local_fixed_offset_address_values;
+            std::set<PcodeStorageKey> local_variable_offset_base_values;
+            const auto add_fact = [&](std::set<PcodeStorageKey>& global, std::set<PcodeStorageKey>& local,
+                                      const PcodeStorageKey& key) {
+                // Sleigh unique varnodes are instruction-local temporaries; equal offsets in another instruction
+                // describe unrelated values and must never share address provenance.
+                if (std::get<0>(key) == "unique") {
+                    const bool inserted = local.insert(key).second;
+                    if (inserted) {
+                        auto* instruction_facts = &facts.instruction_local_address_values;
+                        if (std::addressof(global) == std::addressof(facts.fixed_offset_address_values))
+                            instruction_facts = &facts.instruction_local_fixed_offset_address_values;
+                        else if (std::addressof(global) == std::addressof(facts.variable_offset_base_values))
+                            instruction_facts = &facts.instruction_local_variable_offset_base_values;
+                        (*instruction_facts)[instruction.key.address.offset].insert(key);
+                    }
+                    return inserted;
+                }
+                const bool inserted = global.insert(key).second;
+                global_address_flow_changed |= inserted;
+                return inserted;
+            };
+            const auto has_fact = [](const std::set<PcodeStorageKey>& global,
+                                     const std::set<PcodeStorageKey>& local, const PcodeStorageKey& key) {
+                return global.contains(key) || local.contains(key);
+            };
             for (const auto& operation : instruction.pcode.operations) {
-                if (!operation.output || operation.inputs.empty())
-                    continue;
-                const PcodeStorageKey output_key{operation.output->space.name(), operation.output->offset,
-                                                 operation.output->size};
-                const bool output_is_address = facts.address_values.contains(output_key);
-                const bool output_is_fixed_offset_address = facts.fixed_offset_address_values.contains(output_key);
-                const bool output_is_variable_base = facts.variable_offset_base_values.contains(output_key);
-                if (!output_is_address && !output_is_fixed_offset_address && !output_is_variable_base)
-                    continue;
+                if ((operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store) &&
+                    !operation.inputs.empty()) {
+                    const auto& address = operation.inputs.front();
+                    const PcodeStorageKey key{address.space.name(), address.offset, address.size};
+                    static_cast<void>(add_fact(facts.address_values, local_address_values, key));
+                    static_cast<void>(add_fact(facts.fixed_offset_address_values,
+                                               local_fixed_offset_address_values, key));
+                }
+            }
 
-                const bool unary_address_copy =
-                    operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::cast ||
-                    operation.opcode == core::PcodeOpcode::int_zext || operation.opcode == core::PcodeOpcode::int_sext;
-                if (unary_address_copy) {
-                    const auto& input = operation.inputs.front();
-                    const PcodeStorageKey input_key{input.space.name(), input.offset, input.size};
-                    if (output_is_address)
-                        address_flow_changed |= facts.address_values.emplace(input_key).second;
-                    if (output_is_fixed_offset_address)
-                        address_flow_changed |= facts.fixed_offset_address_values.emplace(input_key).second;
-                    if (output_is_variable_base)
-                        address_flow_changed |= facts.variable_offset_base_values.emplace(input_key).second;
-                    continue;
-                }
+            bool local_address_flow_changed = true;
+            while (local_address_flow_changed) {
+                local_address_flow_changed = false;
+                for (const auto& operation : instruction.pcode.operations) {
+                    if (!operation.output || operation.inputs.empty())
+                        continue;
+                    const PcodeStorageKey output_key{operation.output->space.name(), operation.output->offset,
+                                                     operation.output->size};
+                    const bool output_is_address =
+                        has_fact(facts.address_values, local_address_values, output_key);
+                    const bool output_is_fixed_offset_address =
+                        has_fact(facts.fixed_offset_address_values, local_fixed_offset_address_values, output_key);
+                    const bool output_is_variable_base =
+                        has_fact(facts.variable_offset_base_values, local_variable_offset_base_values, output_key);
+                    if (!output_is_address && !output_is_fixed_offset_address && !output_is_variable_base)
+                        continue;
 
-                const bool pointer_constant_displacement =
-                    (operation.opcode == core::PcodeOpcode::ptrsub && operation.inputs.size() == 2U &&
-                     operation.inputs[1U].space.name() == "const") ||
-                    (operation.opcode == core::PcodeOpcode::ptradd && operation.inputs.size() == 3U &&
-                     operation.inputs[1U].space.name() == "const" && operation.inputs[2U].space.name() == "const");
-                const bool scaled_pointer_add = operation.opcode == core::PcodeOpcode::ptradd &&
-                                                operation.inputs.size() == 3U;
-                if ((operation.opcode != core::PcodeOpcode::int_add && operation.opcode != core::PcodeOpcode::int_sub &&
-                     !pointer_constant_displacement && !scaled_pointer_add) ||
-                    operation.inputs.size() < 2U)
-                    continue;
-                if (output_is_address) {
-                    for (const auto& input : operation.inputs)
-                        if (input.space.name() != "const")
-                            address_flow_changed |=
-                                facts.address_values.emplace(input.space.name(), input.offset, input.size).second;
-                }
-                const bool supports_variable_address_base = operation.opcode == core::PcodeOpcode::int_add ||
-                                                            operation.opcode == core::PcodeOpcode::int_sub ||
-                                                            operation.opcode == core::PcodeOpcode::ptrsub ||
-                                                            scaled_pointer_add;
-                if (output_is_address && supports_variable_address_base) {
-                    // x86 effective addresses use base + index; only the base operand may promote an opaque
-                    // pointer-sized input, while the independently bounded index remains an integer value.
-                    const auto base_index = operation.opcode == core::PcodeOpcode::int_add &&
-                                                    operation.inputs[0U].space.name() == "const"
-                                                ? 1U
-                                                : 0U;
-                    const auto& base = operation.inputs[base_index];
-                    if (base.space.name() != "const")
-                        address_flow_changed |=
-                            facts.variable_offset_base_values.emplace(base.space.name(), base.offset, base.size).second;
-                }
-                if (output_is_variable_base && supports_variable_address_base) {
-                    const auto base_index = operation.opcode == core::PcodeOpcode::int_add &&
-                                                    operation.inputs[0U].space.name() == "const"
-                                                ? 1U
-                                                : 0U;
-                    const auto& base = operation.inputs[base_index];
-                    if (base.space.name() != "const")
-                        address_flow_changed |=
-                            facts.variable_offset_base_values.emplace(base.space.name(), base.offset, base.size).second;
-                }
-                if (!output_is_fixed_offset_address)
-                    continue;
+                    const auto propagate = [&](std::set<PcodeStorageKey>& global, std::set<PcodeStorageKey>& local,
+                                                const core::StorageLocation& input) {
+                        return add_fact(global, local, PcodeStorageKey{input.space.name(), input.offset, input.size});
+                    };
+                    const bool unary_address_copy =
+                        operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::cast ||
+                        operation.opcode == core::PcodeOpcode::int_zext ||
+                        operation.opcode == core::PcodeOpcode::int_sext;
+                    if (unary_address_copy) {
+                        const auto& input = operation.inputs.front();
+                        if (output_is_address)
+                            local_address_flow_changed |=
+                                propagate(facts.address_values, local_address_values, input);
+                        if (output_is_fixed_offset_address)
+                            local_address_flow_changed |= propagate(facts.fixed_offset_address_values,
+                                                                    local_fixed_offset_address_values, input);
+                        if (output_is_variable_base)
+                            local_address_flow_changed |= propagate(facts.variable_offset_base_values,
+                                                                    local_variable_offset_base_values, input);
+                        continue;
+                    }
 
-                const auto& left = operation.inputs[0U];
-                const auto& right = operation.inputs[1U];
-                // Variable arithmetic remains an address dependency, but it cannot promote an opaque scalar to root.
-                if ((right.space.name() == "const" || operation.opcode == core::PcodeOpcode::ptrsub) &&
-                    left.space.name() != "const" &&
-                    (operation.opcode != core::PcodeOpcode::ptradd || pointer_constant_displacement)) {
-                    address_flow_changed |=
-                        facts.fixed_offset_address_values.emplace(left.space.name(), left.offset, left.size).second;
-                } else if (operation.opcode == core::PcodeOpcode::int_add && left.space.name() == "const" &&
-                           right.space.name() != "const") {
-                    address_flow_changed |=
-                        facts.fixed_offset_address_values.emplace(right.space.name(), right.offset, right.size).second;
+                    const bool pointer_constant_displacement =
+                        (operation.opcode == core::PcodeOpcode::ptrsub && operation.inputs.size() == 2U &&
+                         operation.inputs[1U].space.name() == "const") ||
+                        (operation.opcode == core::PcodeOpcode::ptradd && operation.inputs.size() == 3U &&
+                         operation.inputs[1U].space.name() == "const" &&
+                         operation.inputs[2U].space.name() == "const");
+                    const bool scaled_pointer_add = operation.opcode == core::PcodeOpcode::ptradd &&
+                                                    operation.inputs.size() == 3U;
+                    if ((operation.opcode != core::PcodeOpcode::int_add &&
+                         operation.opcode != core::PcodeOpcode::int_sub && !pointer_constant_displacement &&
+                         !scaled_pointer_add) ||
+                        operation.inputs.size() < 2U)
+                        continue;
+                    if (output_is_address) {
+                        for (const auto& input : operation.inputs)
+                            if (input.space.name() != "const")
+                                local_address_flow_changed |=
+                                    propagate(facts.address_values, local_address_values, input);
+                    }
+                    const bool supports_variable_address_base = operation.opcode == core::PcodeOpcode::int_add ||
+                                                                operation.opcode == core::PcodeOpcode::int_sub ||
+                                                                operation.opcode == core::PcodeOpcode::ptrsub ||
+                                                                scaled_pointer_add;
+                    if (output_is_address && supports_variable_address_base) {
+                        // x86 effective addresses use base + index; only the base operand may promote an opaque
+                        // pointer-sized input, while the independently bounded index remains an integer value.
+                        const auto base_index = operation.opcode == core::PcodeOpcode::int_add &&
+                                                        operation.inputs[0U].space.name() == "const"
+                                                    ? 1U
+                                                    : 0U;
+                        const auto& base = operation.inputs[base_index];
+                        if (base.space.name() != "const")
+                            local_address_flow_changed |= propagate(facts.variable_offset_base_values,
+                                                                    local_variable_offset_base_values, base);
+                    }
+                    if (output_is_variable_base && supports_variable_address_base) {
+                        const auto base_index = operation.opcode == core::PcodeOpcode::int_add &&
+                                                        operation.inputs[0U].space.name() == "const"
+                                                    ? 1U
+                                                    : 0U;
+                        const auto& base = operation.inputs[base_index];
+                        if (base.space.name() != "const")
+                            local_address_flow_changed |= propagate(facts.variable_offset_base_values,
+                                                                    local_variable_offset_base_values, base);
+                    }
+                    if (!output_is_fixed_offset_address)
+                        continue;
+
+                    const auto& left = operation.inputs[0U];
+                    const auto& right = operation.inputs[1U];
+                    // Variable arithmetic remains an address dependency, but it cannot promote an opaque scalar to root.
+                    if ((right.space.name() == "const" || operation.opcode == core::PcodeOpcode::ptrsub) &&
+                        left.space.name() != "const" &&
+                        (operation.opcode != core::PcodeOpcode::ptradd || pointer_constant_displacement)) {
+                        local_address_flow_changed |= propagate(facts.fixed_offset_address_values,
+                                                                local_fixed_offset_address_values, left);
+                    } else if (operation.opcode == core::PcodeOpcode::int_add && left.space.name() == "const" &&
+                               right.space.name() != "const") {
+                        local_address_flow_changed |= propagate(facts.fixed_offset_address_values,
+                                                                local_fixed_offset_address_values, right);
+                    }
                 }
             }
         }
@@ -337,22 +401,36 @@ snapshot_pcode_address_facts(const std::vector<core::Instruction>& instructions)
     return facts;
 }
 
-/// Identifies unknown eight-byte parameters used as a fixed-offset or variable-offset object base in p-code.
+/// Identifies opaque pointer values or isolated integer roots used as bounded object bases in p-code.
 /// @param target Function prototype and complete normalized p-code body being validated.
 /// @param plan ABI widths and storage locations already checked for this target.
 /// @param facts Address-flow facts derived from the full instruction body.
-/// @return Argument ordinals that may be promoted from opaque bits to bounded object roots.
+/// @return Argument ordinals that may be promoted to bounded roots; scalar promotion is disabled when the ABI already
+/// declares a pointer so register reuse cannot reinterpret a count/index value as another object.
 [[nodiscard]] inline std::vector<std::size_t>
 pcode_proven_opaque_pointer_arguments(const core::contracts::TraceTestSnapshotTarget& target, const ScalarAbiPlan& plan,
                                       const SnapshotPcodeAddressFacts& facts) {
     std::vector<std::size_t> arguments;
     if (!target.function.signature)
         return arguments;
+    const bool has_declared_pointer_parameter =
+        std::ranges::any_of(target.parameter_types, [](const auto& type) {
+            return type.kind == core::DataTypeKind::pointer;
+        });
     for (std::size_t argument = 0U; argument < target.parameter_types.size(); ++argument) {
         const auto& type = target.parameter_types[argument];
+        const bool opaque_data_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            (type.pointee_kind == core::DataTypeKind::void_type || type.pointee_kind == core::DataTypeKind::unknown);
+        const bool scalar_address_candidate = type.kind == core::DataTypeKind::signed_integer ||
+                                             type.kind == core::DataTypeKind::unsigned_integer ||
+                                             type.kind == core::DataTypeKind::unknown;
+        // A declared pointer already supplies the object's root. Register reuse can otherwise make an unrelated
+        // scalar count/index look pointer-shaped in a whole-function address slice (for example qsort's RDX count).
+        if (has_declared_pointer_parameter && scalar_address_candidate)
+            continue;
         if (type.size != sizeof(std::uint64_t) ||
-            (type.kind != core::DataTypeKind::signed_integer && type.kind != core::DataTypeKind::unsigned_integer &&
-             type.kind != core::DataTypeKind::unknown) ||
+            (!scalar_address_candidate && !opaque_data_pointer) ||
             argument >= target.function.signature->parameters.size() || argument >= plan.parameter_sizes.size())
             continue;
         const auto& parameter = target.function.signature->parameters[argument];
@@ -381,7 +459,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                 std::uint64_t module_size, bool dynamic_execution_ordered = false,
                                 std::span<const core::SnapshotMockCall> observed_mock_calls = {},
                                 std::span<const SnapshotDynamicInstructionObservation> dynamic_instruction_observations = {},
-                                std::uint64_t loaded_module_base = 0U) {
+                                std::uint64_t loaded_module_base = 0U,
+                                std::span<const std::uint64_t> pointer_root_addresses = {}) {
     struct ByteState {
         /// Whether the trace-entry byte is required because a target read occurred before any target store.
         bool input{};
@@ -514,6 +593,31 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             matching_origin = expression;
         }
         return matching_origin;
+    };
+    /// Adds two dynamic pointer displacements only when they are the same bounded scalar expression.
+    /// @param left First proven offset expression carried by the current pointer root.
+    /// @param right Second proven scalar expression added at the current p-code operation.
+    /// @return A checked combined expression, or no value when the terms cannot share one safe representation.
+    const auto combine_dynamic_offsets = [](const SnapshotDynamicOffsetPlan& left,
+                                             const SnapshotDynamicOffsetPlan& right)
+        -> std::optional<SnapshotDynamicOffsetPlan> {
+        if (left.parameter_index != right.parameter_index || left.parameter_size != right.parameter_size ||
+            left.signed_parameter != right.signed_parameter || left.bitwise_and_mask != right.bitwise_and_mask ||
+            left.modulo_parameter_index != right.modulo_parameter_index ||
+            left.modulo_parameter_size != right.modulo_parameter_size ||
+            left.scale_parameter_index != right.scale_parameter_index ||
+            left.scale_parameter_size != right.scale_parameter_size ||
+            left.scale > std::numeric_limits<std::uint64_t>::max() - right.scale)
+            return std::nullopt;
+        if ((right.displacement > 0 && left.displacement >
+                                             std::numeric_limits<std::int64_t>::max() - right.displacement) ||
+            (right.displacement < 0 && left.displacement <
+                                             std::numeric_limits<std::int64_t>::min() - right.displacement))
+            return std::nullopt;
+        auto combined = left;
+        combined.scale += right.scale;
+        combined.displacement += right.displacement;
+        return combined;
     };
     /// Recognizes constants and zero facts that safely cover the requested p-code storage view.
     /// @param storage P-code input whose zero value may participate in a widened x64 arithmetic expression.
@@ -683,7 +787,6 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
 
     // Address facts are also used before branch validation so dynamic targets can retain p-code-proven opaque roots.
     const auto address_facts = snapshot_pcode_address_facts(target.instructions);
-    const auto& address_values = address_facts.address_values;
     for (std::size_t argument = 0U; argument < plan.opaque_pointer_root_arguments.size(); ++argument) {
         if (!plan.opaque_pointer_root_arguments[argument])
             continue;
@@ -767,6 +870,13 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
 
     std::size_t dynamic_instruction_index{};
     for (const auto* instruction : ordered_instructions) {
+        const PcodeStorageKey stack_pointer_key{"register", 0x20U,
+                                                static_cast<std::uint32_t>(sizeof(std::uint64_t))};
+        const auto stack_pointer_at_instruction_entry = stack_frame_displacements.find(stack_pointer_key);
+        const std::optional<std::int64_t> entry_stack_displacement =
+            stack_pointer_at_instruction_entry == stack_frame_displacements.end()
+                ? std::nullopt
+                : std::optional<std::int64_t>{stack_pointer_at_instruction_entry->second};
         const SnapshotDynamicInstructionObservation* dynamic_observation{};
         if (dynamic_execution_ordered) {
             if (dynamic_instruction_index >= dynamic_instruction_observations.size() ||
@@ -797,11 +907,18 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             const auto same_storage = [](const core::StorageLocation& left, const core::StorageLocation& right) {
                 return left.space == right.space && left.offset == right.offset && left.size == right.size;
             };
+            const core::PcodeOp* sole_memory_consumer{};
+            bool multiple_memory_consumers{};
             for (const auto& consumer : instruction->pcode.operations) {
                 const bool is_load = consumer.opcode == core::PcodeOpcode::load;
                 const bool is_store = consumer.opcode == core::PcodeOpcode::store;
-                if ((!is_load && !is_store) || consumer.inputs.empty() ||
-                    !same_storage(consumer.inputs.front(), *address_operation.output))
+                if (!is_load && !is_store)
+                    continue;
+                if (sole_memory_consumer == nullptr)
+                    sole_memory_consumer = std::addressof(consumer);
+                else
+                    multiple_memory_consumers = true;
+                if (consumer.inputs.empty() || !same_storage(consumer.inputs.front(), *address_operation.output))
                     continue;
                 const auto access = std::ranges::find_if(
                     dynamic_observation->memory_accesses, [&](const SnapshotPcodeMemoryAccess& candidate) {
@@ -811,6 +928,16 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     });
                 if (access != dynamic_observation->memory_accesses.end())
                     return std::addressof(*access);
+            }
+            // Path normalization may retain a p-code sequence number that differs from the trace adapter's
+            // operation index. A sole memory operation still gives an unambiguous access-to-address binding.
+            if (sole_memory_consumer != nullptr && !multiple_memory_consumers &&
+                dynamic_observation->memory_accesses.size() == 1U) {
+                const auto expected_kind = sole_memory_consumer->opcode == core::PcodeOpcode::load
+                                               ? SnapshotPcodeAccessKind::read
+                                               : SnapshotPcodeAccessKind::write;
+                if (dynamic_observation->memory_accesses.front().kind == expected_kind)
+                    return std::addressof(dynamic_observation->memory_accesses.front());
             }
             return nullptr;
         };
@@ -841,6 +968,26 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 return std::nullopt;
             auto observed_root = root;
             observed_root.offset = observed_offset;
+            observed_root.dynamic_offset.reset();
+            return observed_root;
+        };
+        // A recorded memory access can resolve a parameter-rooted dynamic index exactly for this invocation.
+        // Restrict it to a direct argument root so nested pointer loads and mock returns still need symbolic proof.
+        const auto observed_argument_origin = [&](const core::PcodeOp& address_operation,
+                                                  const PointerOrigin& root) -> std::optional<PointerOrigin> {
+            if (!dynamic_execution_ordered || root.module_global || !root.pointer_path.empty() ||
+                root.mock_return_call_ordinal || root.argument_index >= pointer_root_addresses.size())
+                return std::nullopt;
+            const auto* access = observed_access_for_address_output(address_operation);
+            const auto root_address = pointer_root_addresses[root.argument_index];
+            if (access == nullptr || access->bytes.empty() || access->bytes.size() > maximum_object_extent ||
+                root_address == 0U || access->address < root_address)
+                return std::nullopt;
+            const auto displacement = access->address - root_address;
+            if (displacement > maximum_object_extent - access->bytes.size())
+                return std::nullopt;
+            auto observed_root = root;
+            observed_root.offset = displacement;
             observed_root.dynamic_offset.reset();
             return observed_root;
         };
@@ -1164,7 +1311,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 }
                 for (std::size_t argument = 0U; argument < normalized_callee.parameter_types.size(); ++argument) {
                     const auto& type = normalized_callee.parameter_types[argument];
-                    const bool typed_pointer = type.kind == core::DataTypeKind::pointer;
+                    const bool typed_pointer = type.kind == core::DataTypeKind::pointer &&
+                                               type.pointee_kind != core::DataTypeKind::function_definition;
                     const bool address_candidate =
                         type.size == sizeof(std::uint64_t) &&
                         (type.kind == core::DataTypeKind::unknown || type.kind == core::DataTypeKind::signed_integer ||
@@ -1177,30 +1325,48 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     std::optional<PointerOrigin> origin;
                     if (parameter_storage.size() == 1U && parameter_storage.front().space.name() == "register") {
                         origin = origin_for(parameter_storage.front());
-                    } else if (argument >= 4U &&
-                               (parameter_storage.empty() || (parameter_storage.size() == 1U &&
-                                                              parameter_storage.front().space.name() == "stack"))) {
-                        const auto current_stack = stack_displacement_for(core::StorageLocation{
-                            "register", 0x20U, static_cast<std::uint32_t>(sizeof(std::uint64_t))});
+                    }
+                    // PDB records often carry the exact pointer type while omitting its register storage. The
+                    // validated positional callee ABI still identifies that Windows x64 slot, so prove provenance
+                    // from the call-boundary location before rejecting the pointer.
+                    if (!origin) {
                         const auto location = locate_windows_x64_argument(
-                            argument,
-                            normalized_callee.parameter_types[argument].kind == core::DataTypeKind::floating_point,
-                            normalized_callee.parameter_types[argument].size, WindowsX64ArgumentBoundary::pre_call);
-                        if (current_stack && location &&
-                            location->stack_pointer_displacement <=
-                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                            const auto displacement = static_cast<std::int64_t>(location->stack_pointer_displacement);
-                            if (*current_stack <= std::numeric_limits<std::int64_t>::max() - displacement) {
-                                const auto slot = stack_slot_pointer_origins.find(*current_stack + displacement);
-                                if (slot != stack_slot_pointer_origins.end())
-                                    origin = slot->second;
+                            argument, normalized_callee.parameter_types[argument].kind ==
+                                          core::DataTypeKind::floating_point,
+                            normalized_callee.parameter_types[argument].size,
+                            WindowsX64ArgumentBoundary::pre_call);
+                        if (location && location->kind == WindowsX64ArgumentLocationKind::integer_register) {
+                            origin = origin_for(core::StorageLocation{
+                                "register", location->register_space_offset, location->value_size});
+                        } else if (location && location->kind == WindowsX64ArgumentLocationKind::stack_slot) {
+                            const auto current_stack = stack_displacement_for(core::StorageLocation{
+                                "register", 0x20U, static_cast<std::uint32_t>(sizeof(std::uint64_t))});
+                            if (current_stack && location->stack_pointer_displacement <=
+                                                     static_cast<std::uint64_t>(
+                                                         std::numeric_limits<std::int64_t>::max())) {
+                                const auto displacement =
+                                    static_cast<std::int64_t>(location->stack_pointer_displacement);
+                                if (*current_stack <= std::numeric_limits<std::int64_t>::max() - displacement) {
+                                    const auto slot = stack_slot_pointer_origins.find(*current_stack + displacement);
+                                    if (slot != stack_slot_pointer_origins.end())
+                                        origin = slot->second;
+                                }
                             }
                         }
                     }
                     if (!origin && typed_pointer)
-                        return unsupported(
-                            "A pointer mock argument has no p-code-proven register or outgoing stack-slot "
-                            "origin at this CALL boundary.");
+                        return unsupported(std::format(
+                            "Direct mock call at RVA 0x{:X} to '{}'+RVA 0x{:X} has pointer argument #{} "
+                            "(type={}, width={}B, storage={}) without a p-code-proven caller-root origin; "
+                            "tracked register roots={}, outgoing stack pointer origins={}.",
+                            instruction_rva, normalized_callee.identity.module,
+                            normalized_callee.identity.relative_entry, argument,
+                            snapshot_type_kind_name(type.kind), type.size,
+                            parameter_storage.size() == 1U
+                                ? std::format("{}:{}+{}B", parameter_storage.front().space.name(),
+                                              parameter_storage.front().offset, parameter_storage.front().size)
+                                : std::string{"unresolved"},
+                            origins.size(), stack_slot_pointer_origins.size()));
                     if (!origin)
                         continue;
                     if (address_candidate) {
@@ -1242,9 +1408,31 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                     operation.memory_space->name() != "ram")
                     return unsupported("A memory operation has an unresolved address, width, or non-process memory "
                                        "space.");
-                const auto origin = origin_for(operation.inputs.front());
+                auto origin = origin_for(operation.inputs.front());
                 const auto width =
                     is_load ? (operation.output ? operation.output->size : 0U) : operation.inputs.back().size;
+                if (dynamic_observation != nullptr && origin && !origin->module_global &&
+                    origin->pointer_path.empty() && !origin->mock_return_call_ordinal &&
+                    origin->argument_index < pointer_root_addresses.size()) {
+                    const auto observed_access = std::ranges::find_if(
+                        dynamic_observation->memory_accesses, [&](const SnapshotPcodeMemoryAccess& candidate) {
+                            return candidate.operation_index == operation.sequence_index &&
+                                   candidate.kind == (is_load ? SnapshotPcodeAccessKind::read
+                                                              : SnapshotPcodeAccessKind::write);
+                        });
+                    const auto root_address = pointer_root_addresses[origin->argument_index];
+                    if (observed_access != dynamic_observation->memory_accesses.end() && width != 0U &&
+                        observed_access->bytes.size() == width && root_address != 0U &&
+                        observed_access->address >= root_address) {
+                        const auto observed_offset = observed_access->address - root_address;
+                        if (observed_offset <= maximum_object_extent - width) {
+                            // Each executed access is independently bounded, so an unparameterized loop register
+                            // still selects only the portable bytes touched in this recorded invocation.
+                            origin->offset = observed_offset;
+                            origin->dynamic_offset.reset();
+                        }
+                    }
+                }
                 if (incoming_stack_parameter) {
                     const auto ordinal = *incoming_stack_parameter;
                     if (!is_load || operation.output == std::nullopt || width != plan.parameter_sizes[ordinal])
@@ -1402,6 +1590,71 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                         describe_index(displacement), parameter_proof_context.empty() ? "none" : parameter_proof_context,
                         live_register_origins.empty() ? "none" : live_register_origins);
                 }
+                    // Direct-register accesses bypass the INT_ADD-only context above, so expose the same bounded
+                    // ABI evidence when a root was lost before a plain LOAD/STORE operand.
+                    if (address_proof_context.empty()) {
+                        const auto root = origin_for(effective_address);
+                        std::string parameter_context;
+                        std::string register_roots;
+                        if (target.function.signature) {
+                            const auto parameter_count = std::min(target.parameter_types.size(),
+                                                                  target.function.signature->parameters.size());
+                            for (std::size_t ordinal = 0U; ordinal < parameter_count && ordinal < 8U; ++ordinal) {
+                                const auto& parameter = target.function.signature->parameters[ordinal];
+                                if (parameter.storage.size() != 1U)
+                                    continue;
+                                const auto& storage = parameter.storage.front();
+                                if (!parameter_context.empty())
+                                    parameter_context += "; ";
+                                parameter_context += std::format(
+                                    "arg#{} kind={} width={} storage={}[0x{:x}]/{}B pointee-width={} opaque-root={}",
+                                    ordinal, static_cast<unsigned int>(target.parameter_types[ordinal].kind),
+                                    target.parameter_types[ordinal].size, storage.space.name(), storage.offset,
+                                    storage.size,
+                                    ordinal < plan.pointer_pointee_sizes.size() ? plan.pointer_pointee_sizes[ordinal]
+                                                                                : 0U,
+                                    ordinal < plan.opaque_pointer_root_arguments.size() &&
+                                        plan.opaque_pointer_root_arguments[ordinal]);
+                            }
+                        }
+                        for (const auto& [key, register_root] : origins) {
+                            const auto& [space, offset, size] = key;
+                            if (space != "register" || size != sizeof(std::uint64_t))
+                                continue;
+                            if (!register_roots.empty())
+                                register_roots += ", ";
+                            register_roots += std::format("[0x{:x}]=argument#{}+0x{:x}", offset,
+                                                          register_root.argument_index, register_root.offset);
+                        }
+                        std::string pcode_summary;
+                        for (const auto& candidate : instruction->pcode.operations) {
+                            if (!pcode_summary.empty())
+                                pcode_summary += "; ";
+                            pcode_summary += core::pcode_opcode_name(candidate.opcode);
+                            pcode_summary += "(";
+                            for (std::size_t index = 0U; index < candidate.inputs.size(); ++index) {
+                                if (index != 0U)
+                                    pcode_summary += ",";
+                                const auto& input = candidate.inputs[index];
+                                pcode_summary += std::format("{}[0x{:x}]/{}B", input.space.name(), input.offset,
+                                                             input.size);
+                            }
+                            if (candidate.output)
+                                pcode_summary += std::format("->{}[0x{:x}]/{}B", candidate.output->space.name(),
+                                                             candidate.output->offset, candidate.output->size);
+                            pcode_summary += ")";
+                        }
+                        address_proof_context = std::format(
+                            " Direct effective-address root-now={} pcode-address={} ABI parameter proof: {}; "
+                            "live register roots: {}; instruction p-code: {}.",
+                            root ? std::format("argument #{} +0x{:x}", root->argument_index, root->offset)
+                                 : std::string{"unproven"},
+                            snapshot_pcode_address_contains(address_facts, instruction->key.address.offset,
+                                                            effective_address),
+                            parameter_context.empty() ? "none" : parameter_context,
+                            register_roots.empty() ? "none" : register_roots,
+                            pcode_summary.empty() ? "none" : pcode_summary);
+                    }
                     std::string return_context;
                     if (dynamic_execution_ordered && dynamic_mock_call_ordinal != 0U &&
                         dynamic_mock_call_ordinal <= observed_mock_calls.size()) {
@@ -1445,7 +1698,9 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 const bool pointer_edge =
                     width == target.pointer_width / 8U &&
                     ((is_load && operation.output &&
-                      (address_values.contains(loaded_value_key) || indirect_dispatch_targets.contains(loaded_value_key))) ||
+                      (snapshot_pcode_address_contains(address_facts, instruction->key.address.offset,
+                                                       *operation.output) ||
+                       indirect_dispatch_targets.contains(loaded_value_key))) ||
                      (is_store && stored_pointer_origin.has_value()));
                 if (is_store && pointer_edge && stored_pointer_origin) {
                     // Only a pointer value with proven object provenance may extend this graph; raw address-shaped
@@ -1672,6 +1927,30 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 if (remainder && remainder->modulo_parameter_index &&
                     remainder->modulo_parameter_size <= operation.output->size)
                     scalar_index_propagated = *remainder;
+            } else if (operation.opcode == core::PcodeOpcode::int_mult && operation.inputs.size() == 2U &&
+                       scalar_index_for(operation.inputs[0]) && scalar_index_for(operation.inputs[1])) {
+                const auto left = scalar_index_for(operation.inputs[0]);
+                const auto right = scalar_index_for(operation.inputs[1]);
+                const auto is_plain_unsigned_scale = [](const SnapshotDynamicOffsetPlan& expression) {
+                    return !expression.signed_parameter && expression.scale == 1U &&
+                           expression.displacement == 0 && !expression.bitwise_and_mask &&
+                           !expression.modulo_parameter_index && !expression.scale_parameter_index;
+                };
+                // Preserve count-times-element-size products only when one side is an untransformed unsigned scalar;
+                // arbitrary products would need a richer expression language and could not bound an object safely.
+                if (left && right && left->parameter_index != right->parameter_index &&
+                    !left->scale_parameter_index && is_plain_unsigned_scale(*right)) {
+                    auto product = *left;
+                    product.scale_parameter_index = right->parameter_index;
+                    product.scale_parameter_size = right->parameter_size;
+                    scalar_index_propagated = std::move(product);
+                } else if (left && right && left->parameter_index != right->parameter_index &&
+                           !right->scale_parameter_index && is_plain_unsigned_scale(*left)) {
+                    auto product = *right;
+                    product.scale_parameter_index = left->parameter_index;
+                    product.scale_parameter_size = left->parameter_size;
+                    scalar_index_propagated = std::move(product);
+                }
             } else if ((operation.opcode == core::PcodeOpcode::int_add ||
                         operation.opcode == core::PcodeOpcode::int_sub ||
                         operation.opcode == core::PcodeOpcode::int_mult ||
@@ -1729,14 +2008,27 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             }
 
             std::optional<PointerOrigin> propagated;
+            bool same_root_pointer_difference{};
             if ((operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::cast ||
                  operation.opcode == core::PcodeOpcode::int_zext || operation.opcode == core::PcodeOpcode::int_sext) &&
                 operation.inputs.size() == 1U) {
                 propagated = origin_for(operation.inputs.front());
+            } else if (operation.opcode == core::PcodeOpcode::int_mult && operation.inputs.size() == 2U &&
+                       operation.output && operation.output->size == target.pointer_width / 8U) {
+                // Some LEA decoders emit `pointer * 1` before adding an element width; preserve only that identity.
+                for (std::size_t pointer_operand = 0U; pointer_operand < 2U; ++pointer_operand) {
+                    const auto& pointer = operation.inputs[pointer_operand];
+                    const auto& multiplier = operation.inputs[1U - pointer_operand];
+                    if (multiplier.space.name() != "const" || multiplier.offset != 1U)
+                        continue;
+                    propagated = origin_for(pointer);
+                    if (propagated)
+                        break;
+                }
             } else if (operation.opcode == core::PcodeOpcode::load && operation.inputs.size() == 1U &&
                        operation.output && operation.output->size == target.pointer_width / 8U &&
-                       address_values.contains(
-                           {operation.output->space.name(), operation.output->offset, operation.output->size})) {
+                       snapshot_pcode_address_contains(address_facts, instruction->key.address.offset,
+                                                       *operation.output)) {
                 const auto base = origin_for(operation.inputs.front());
                 if (base && base->offset <= maximum_object_extent && base->pointer_path.size() < 16U) {
                     propagated = *base;
@@ -1755,9 +2047,21 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                         input_origins[index] = origin_for(operation.inputs[index]);
                 const auto rooted_operand_count = static_cast<std::size_t>(
                     std::ranges::count_if(input_origins, [](const auto& candidate) { return candidate.has_value(); }));
+                const auto& left_root = input_origins[0U];
+                const auto& right_root = input_origins[1U];
+                same_root_pointer_difference =
+                    operation.opcode == core::PcodeOpcode::int_sub && rooted_operand_count == 2U && left_root &&
+                    right_root && left_root->argument_index == right_root->argument_index &&
+                    left_root->module_global == right_root->module_global &&
+                    left_root->global_relative_address == right_root->global_relative_address &&
+                    left_root->pointer_path == right_root->pointer_path &&
+                    left_root->mock_return_call_ordinal == right_root->mock_return_call_ordinal;
+                // Subtracting two interior pointers from the same root produces a scalar distance, as in qsort's
+                // end-minus-begin count calculation; it must not inherit either pointer origin.
                 if (rooted_operand_count > 1U && operation.output->size == target.pointer_width / 8U &&
-                    address_values.contains(
-                        {operation.output->space.name(), operation.output->offset, operation.output->size}))
+                    snapshot_pcode_address_contains(address_facts, instruction->key.address.offset,
+                                                    *operation.output) &&
+                    !same_root_pointer_difference)
                     return unsupported(std::format(
                         "P-code {} combines multiple proven pointer roots at instruction 0x{:X}; the dynamic join is "
                         "ambiguous.",
@@ -1824,16 +2128,34 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                 adjusted.offset = *adjusted_offset;
                                 propagated = std::move(adjusted);
                             }
-                        } else if (operation.opcode == core::PcodeOpcode::int_add && !root->dynamic_offset) {
+                        } else if (operation.opcode == core::PcodeOpcode::int_sub && root_operand == 0U &&
+                                   dynamic_execution_ordered && scalar_index_for(constant)) {
+                            // Preserve the argument root through a path-specific negative index; the later concrete
+                            // LOAD or STORE observation resolves its exact nonnegative object-relative offset.
+                            propagated = *root;
+                        } else if (operation.opcode == core::PcodeOpcode::int_add) {
                             const auto dynamic = scalar_index_for(operation.inputs[1U - root_operand]);
                             if (dynamic) {
                                 auto adjusted = *root;
-                                adjusted.dynamic_offset = dynamic;
-                                propagated = std::move(adjusted);
-                            } else if (const auto observed = observed_global_origin(operation, *root)) {
-                                // A local loop index need not originate at a function parameter; the executed LOAD or
-                                // STORE still gives an exact, relocatable byte offset within this captured global.
-                                propagated = *observed;
+                                if (!root->dynamic_offset) {
+                                    adjusted.dynamic_offset = dynamic;
+                                    propagated = std::move(adjusted);
+                                } else if (const auto combined =
+                                               combine_dynamic_offsets(*root->dynamic_offset, *dynamic)) {
+                                    adjusted.dynamic_offset = *combined;
+                                    propagated = std::move(adjusted);
+                                }
+                            }
+                            if (!propagated) {
+                                if (const auto observed = observed_global_origin(operation, *root)) {
+                                    // A local loop index need not originate at a function parameter; the executed
+                                    // LOAD or STORE still gives an exact, relocatable byte offset within this global.
+                                    propagated = *observed;
+                                } else if (const auto observed = observed_argument_origin(operation, *root)) {
+                                    // For a direct argument root, this instruction's own TTD access supplies the
+                                    // exact index value even when the loop counter has no parameter provenance.
+                                    propagated = *observed;
+                                }
                             }
                         }
                         break;
@@ -1849,8 +2171,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             // body; only a full-width x64 value can carry an address or indirect dispatch target in this adapter.
             const bool pointer_width_output = operation.output && operation.output->size == target.pointer_width / 8U;
             const auto output_is_address =
-                pointer_width_output && address_values.contains({operation.output->space.name(),
-                                                                 operation.output->offset, operation.output->size});
+                pointer_width_output && snapshot_pcode_address_contains(
+                                            address_facts, instruction->key.address.offset, *operation.output);
             const auto output_is_dispatch_target =
                 pointer_width_output && indirect_dispatch_targets.contains({operation.output->space.name(),
                                                                             operation.output->offset,
@@ -1865,8 +2187,23 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                          const auto origin = origin_for(input);
                                                          return origin && origin->mock_return_call_ordinal.has_value();
                                                      });
+            const bool combines_cookie_and_stack = operation.opcode == core::PcodeOpcode::int_xor &&
+                                                   operation.inputs.size() == 2U &&
+                                                   operation.output &&
+                                                   operation.output->size == sizeof(std::uint64_t) &&
+                                                   std::ranges::any_of(operation.inputs, [&](const auto& input) {
+                                                       const auto origin = origin_for(input);
+                                                       return origin && origin->module_global;
+                                                   }) &&
+                                                   std::ranges::any_of(operation.inputs, [&](const auto& input) {
+                                                       return stack_displacement_for(input).has_value();
+                                                   });
             // TTD resolves this backward-sliced table value to a stable callee identity; it is not object memory.
-            if (!propagated && output_is_address && !output_is_dispatch_target && !reads_mock_return_bytes &&
+            // MSVC's security-cookie prologue XORs a global cookie with RSP, then stores the scalar checksum locally.
+            // Register reuse can make the whole-function address slice classify RAX as pointer-shaped elsewhere.
+            if (!propagated && output_is_address && !output_is_dispatch_target &&
+                !same_root_pointer_difference && !reads_mock_return_bytes &&
+                !combines_cookie_and_stack &&
                 std::ranges::any_of(operation.inputs, [&](const core::StorageLocation& input) {
                     return input.space.name() != "const" && origin_for(input).has_value();
                 })) {
@@ -2035,6 +2372,15 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             if (propagated_stack_displacement && !output_is_dispatch_target)
                 stack_frame_displacements.insert_or_assign(
                     PcodeStorageKey{output.space.name(), output.offset, output.size}, *propagated_stack_displacement);
+        }
+        if (entry_stack_displacement && std::ranges::any_of(
+                                            instruction->pcode.operations, [](const core::PcodeOp& operation) {
+                                                return operation.opcode == core::PcodeOpcode::call ||
+                                                       operation.opcode == core::PcodeOpcode::call_ind;
+                                            })) {
+            // Sleigh models CALL's temporary return-address push as RSP subtraction and STORE. At the next
+            // instruction the callee has returned, so restore only the stack-pointer fact to its boundary value.
+            stack_frame_displacements.insert_or_assign(stack_pointer_key, *entry_stack_displacement);
         }
     }
 
@@ -2754,11 +3100,19 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
             type.pointee_kind != core::DataTypeKind::void_type && type.pointee_kind != core::DataTypeKind::unknown &&
             type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
             type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
-        const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
+        const bool opaque_data_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            (type.pointee_kind == core::DataTypeKind::void_type || type.pointee_kind == core::DataTypeKind::unknown);
+        const bool function_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            type.pointee_kind == core::DataTypeKind::function_definition;
+        const bool address_sized_pointer = scalar_pointer || opaque_data_pointer || function_pointer;
+        const auto register_size =
+            address_sized_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
         const auto location =
             locate_windows_x64_argument(ordinal, floating_scalar, register_size, WindowsX64ArgumentBoundary::pre_call);
         if (!parameter.storage.empty() || parameter.indirect || parameter.type.empty() ||
-            (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U || register_size > 8U ||
+            (!scalar && !floating_scalar && !address_sized_pointer) || register_size == 0U || register_size > 8U ||
             !location || location->kind == WindowsX64ArgumentLocationKind::stack_slot)
             continue;
 
@@ -2843,7 +3197,15 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
             type.pointee_kind != core::DataTypeKind::void_type && type.pointee_kind != core::DataTypeKind::unknown &&
             type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
             type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
-        const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
+        const bool opaque_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            (type.pointee_kind == core::DataTypeKind::void_type || type.pointee_kind == core::DataTypeKind::unknown);
+        const bool function_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            type.pointee_kind == core::DataTypeKind::function_definition && !type.pointee_fingerprint.empty();
+        const auto register_size =
+            (scalar_pointer || opaque_pointer || function_pointer) ? static_cast<std::uint32_t>(sizeof(std::uint64_t))
+                                                                   : type.size;
         const auto location =
             locate_windows_x64_argument(ordinal, floating_scalar, register_size, WindowsX64ArgumentBoundary::pre_call);
         const bool storage_matches_location =
@@ -2855,14 +3217,17 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
                  : (parameter.storage.size() == 1U && parameter.storage.front().space.name() == "register" &&
                     parameter.storage.front().offset == location->register_space_offset &&
                     parameter.storage.front().size == register_size));
-        if (parameter.type.empty() || parameter.indirect || (!scalar && !floating_scalar && !scalar_pointer) ||
+        if (parameter.type.empty() || parameter.indirect ||
+            (!scalar && !floating_scalar && !scalar_pointer && !opaque_pointer && !function_pointer) ||
             register_size == 0U || register_size > 8U || !storage_matches_location)
             return unsupported("A callee argument is not a positional integer/XMM scalar or a resolved "
                                "pointer value in its Windows x64 ABI location.");
         plan.parameter_fingerprints.push_back(parameter.type.value());
         plan.parameter_sizes.push_back(register_size);
         plan.parameter_floating_point.push_back(floating_scalar);
-        plan.pointer_pointee_sizes.push_back(scalar_pointer ? type.pointee_size : 0U);
+        plan.function_pointer_arguments.push_back(function_pointer);
+        // Void-pointer mock arguments are normalized only when caller p-code proves they alias a captured object.
+        plan.pointer_pointee_sizes.push_back(scalar_pointer ? type.pointee_size : (opaque_pointer ? 1U : 0U));
         plan.pointer_pointee_fingerprints.push_back(scalar_pointer ? type.pointee_fingerprint : std::string{});
         plan.pointer_pointee_alignments.push_back(scalar_pointer && type.pointee_alignment != 0U &&
                                                           std::has_single_bit(type.pointee_alignment)
@@ -3217,9 +3582,18 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             type.pointee_kind != core::DataTypeKind::void_type && type.pointee_kind != core::DataTypeKind::unknown &&
             type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
             type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
+        const bool opaque_data_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            (type.pointee_kind == core::DataTypeKind::void_type || type.pointee_kind == core::DataTypeKind::unknown);
+        const bool function_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            type.pointee_kind == core::DataTypeKind::function_definition && !type.pointee_fingerprint.empty();
         const bool opaque_address_candidate =
-            type.kind == core::DataTypeKind::unknown && type.size == sizeof(std::uint64_t);
-        const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
+            (type.kind == core::DataTypeKind::unknown || opaque_data_pointer) &&
+            type.size == sizeof(std::uint64_t);
+        const bool address_sized_pointer = scalar_pointer || opaque_data_pointer || function_pointer;
+        const auto register_size =
+            address_sized_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
         const auto location =
             locate_windows_x64_argument(ordinal, floating_scalar, register_size, WindowsX64ArgumentBoundary::pre_call);
         // Decompiler-recovered C declarations carry type and width but no explicit storage. A recognized x64
@@ -3227,7 +3601,8 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         // because a formal stack-space offset may be relative to a decompiler frame rather than callback RSP.
         if (parameter.storage.empty() && default_windows_x64_convention && location &&
             location->kind != WindowsX64ArgumentLocationKind::stack_slot &&
-            (!parameter.indirect || opaque_address_candidate) && (scalar || floating_scalar || scalar_pointer) &&
+            (!parameter.indirect || opaque_address_candidate) &&
+            (scalar || floating_scalar || address_sized_pointer) &&
             register_size > 0U && register_size <= 8U) {
             parameter.storage.emplace_back("register", location->register_space_offset, register_size);
             ++plan.inferred_parameter_storage_count;
@@ -3241,7 +3616,7 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
                  : (parameter.storage.size() == 1U && parameter.storage.front().space.name() == "register" &&
                     parameter.storage.front().offset == location->register_space_offset &&
                     parameter.storage.front().size == register_size));
-        if (parameter.type.empty() || (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U ||
+        if (parameter.type.empty() || (!scalar && !floating_scalar && !address_sized_pointer) || register_size == 0U ||
             register_size > 8U || (parameter.indirect && !opaque_address_candidate) || !storage_matches_location) {
             auto rejected_parameter = diagnostic(
                 core::SnapshotDiagnosticCode::unsupported_abi,
@@ -3258,6 +3633,7 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         plan.parameter_fingerprints.push_back(parameter.type.value());
         plan.parameter_sizes.push_back(register_size);
         plan.parameter_floating_point.push_back(floating_scalar);
+        plan.function_pointer_arguments.push_back(function_pointer);
         plan.pointer_pointee_sizes.push_back(scalar_pointer ? type.pointee_size : 0U);
         plan.pointer_pointee_fingerprints.push_back(scalar_pointer ? type.pointee_fingerprint : std::string{});
         plan.pointer_pointee_alignments.push_back(scalar_pointer && type.pointee_alignment != 0U &&
@@ -3601,8 +3977,12 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     // Indirect markers cannot seed roots on their own; defer acceptance until the memory proof has classified each
     // unknown eight-byte positional value from the target body's actual fixed-offset address flow.
     for (std::size_t ordinal = 0U; ordinal < signature.parameters.size(); ++ordinal) {
-        if (!signature.parameters[ordinal].indirect || plan.opaque_pointer_root_arguments[ordinal] ||
-            plan.requires_dynamic_memory_plan)
+        const auto& type = target.parameter_types[ordinal];
+        const bool requires_proven_opaque_root =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            (type.pointee_kind == core::DataTypeKind::void_type || type.pointee_kind == core::DataTypeKind::unknown);
+        if ((!signature.parameters[ordinal].indirect && !requires_proven_opaque_root) ||
+            plan.opaque_pointer_root_arguments[ordinal] || plan.requires_dynamic_memory_plan)
             continue;
         auto rejected_parameter = diagnostic(
             core::SnapshotDiagnosticCode::unsupported_abi,

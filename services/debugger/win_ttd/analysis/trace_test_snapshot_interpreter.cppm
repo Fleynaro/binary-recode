@@ -69,11 +69,16 @@ struct SnapshotPcodeInterpreterFailure final {
 
 namespace snapshot_interpreter_detail {
 
-/// Recognizes the architectural one-byte x86 NOP even when the disassembler spells opcode 0x90 as `xchg eax, eax`.
+/// Recognizes architectural one- and multi-byte x86 NOPs even when the decoder omits their semantically empty p-code.
 /// @param instruction_bytes Exact decoded bytes for one instruction.
-/// @return True only for the single-byte instruction whose execution has no data or control effect.
+/// @return True only for an encoding in the x86 NOP family, whose execution has no data or control effect.
 [[nodiscard]] inline bool is_architectural_nop(std::span<const std::uint8_t> instruction_bytes) noexcept {
-    return instruction_bytes.size() == 1U && instruction_bytes.front() == 0x90U;
+    if (instruction_bytes.size() == 1U && instruction_bytes.front() == 0x90U)
+        return true;
+    // MSVC aligns hot function bodies with the defined 0F 1F /0 multi-byte NOP family, often with a memory-shaped
+    // ModRM operand such as `0F 1F 00`; execution does not read or write that apparent memory operand.
+    return instruction_bytes.size() >= 3U && instruction_bytes[0U] == 0x0FU && instruction_bytes[1U] == 0x1FU &&
+           (instruction_bytes[2U] & 0x38U) == 0U;
 }
 
 /// Decides whether a missing decoded instruction belongs to the selected path or an intentionally opaque callee.

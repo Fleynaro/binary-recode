@@ -72,6 +72,8 @@ struct TraceTestSnapshotTarget {
     TraceTestSnapshotAbiType return_type;
     /// Same-image ABI candidates; static direct calls select by decoded entry and indirect calls select by TTD entry.
     std::vector<TraceTestSnapshotCallTarget> call_targets;
+    /// Same-image code identities that may be passed as callbacks even when their ABI cannot be used as a mock call.
+    std::vector<SnapshotFunctionIdentity> function_pointer_targets;
     /// Decoded instructions and p-code for this function, in deterministic address order.
     std::vector<Instruction> instructions;
     /// Backend-resolved directory for per-invocation JSON files under build/tests/snapshots.
@@ -130,6 +132,8 @@ struct TraceTestSnapshotBatchResult {
     std::uint64_t snapshots_created{};
     /// Number of executable function-pointer slots preserved for runtime trampoline relocation.
     std::uint64_t function_pointer_slots_captured{};
+    /// Number of direct function-pointer arguments preserved at function and mock-call boundaries.
+    std::uint64_t function_pointer_arguments_captured{};
     /// Number of invocations skipped because their behavior is unsupported.
     std::uint64_t invocations_unsupported{};
     /// Number of target-level failures, including path and serialization errors.
