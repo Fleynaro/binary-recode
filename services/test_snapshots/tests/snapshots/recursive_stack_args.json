@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "fixture_recursive8",
   "schemaId": "target.enter",
-  "schemaFingerprint": "b99c792e8a47bf15",
+  "schemaFingerprint": "254ef1fe6781203d",
   "abi": {
     "architecture": "x86_64",
     "pointerBytes": 8,
@@ -186,6 +186,7 @@
       }
     }
   ],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [],
     "referenceChanges": []

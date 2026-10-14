@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "fixture_before_after",
   "schemaId": "target.enter",
-  "schemaFingerprint": "3a351d4a9e74a696",
+  "schemaFingerprint": "ec44f8824350c874",
   "abi": {
     "architecture": "x86_64",
     "pointerBytes": 8,
@@ -65,6 +65,7 @@
     }
   ],
   "calls": [],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [
       {

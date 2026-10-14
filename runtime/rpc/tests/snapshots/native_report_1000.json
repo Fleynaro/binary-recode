@@ -1,0 +1,88 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "function-5368713216",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "f00b94f5b3bf9aa0",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [],
+  "layout": {
+    "objects": [
+      {
+        "id": "target.memory.0",
+        "byteSize": 4,
+        "alignment": 1,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "target.memory.0.cell.0",
+        "objectId": "target.memory.0",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "target.memory.0.cell.0"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "target.memory.0.cell.0",
+      "hex": "00000000"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "target.memory.0.cell.0",
+        "offset": 0,
+        "hex": "11000000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [],
+    "values": [
+      {
+        "cellId": "target.memory.0.cell.0",
+        "hex": "11000000"
+      }
+    ],
+    "writeCells": [
+      "target.memory.0.cell.0"
+    ]
+  },
+  "completion": "normal_return",
+  "schemaPath": "recording-schema-b15c4c1e6d38eedc.schema.json"
+}

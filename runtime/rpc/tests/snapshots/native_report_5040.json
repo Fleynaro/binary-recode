@@ -1,0 +1,47 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "function-5368729664",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "126eb2ec787d2f9c",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [
+    {
+      "id": "target.arg.0",
+      "typeId": "type.uint8",
+      "value": {
+        "kind": "bytes",
+        "hex": "10162dd0f77f0000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return",
+  "schemaPath": "recording-schema-a925242a8fef4f4b.schema.json"
+}

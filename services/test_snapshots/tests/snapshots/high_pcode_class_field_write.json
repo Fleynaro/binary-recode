@@ -31,7 +31,7 @@
         {
           "argumentIndex": 0,
           "bindingId": "target.arg.0",
-          "encoding": 1,
+          "encoding": 3,
           "register": "rcx",
           "registerByteOffset": 0,
           "role": "argument",

@@ -1,0 +1,112 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "function-5368716240",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "e87a17b1fcdef01d",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [
+    {
+      "id": "target.arg.0",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "01000000"
+      }
+    },
+    {
+      "id": "target.arg.1",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "02000000"
+      }
+    },
+    {
+      "id": "target.arg.2",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    },
+    {
+      "id": "target.arg.3",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "04000000"
+      }
+    },
+    {
+      "id": "target.arg.4",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "05000000"
+      }
+    },
+    {
+      "id": "target.arg.5",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "06000000"
+      }
+    },
+    {
+      "id": "target.arg.6",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "07000000"
+      }
+    },
+    {
+      "id": "target.arg.7",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "08000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "target.result",
+        "typeId": "type.uint4",
+        "value": {
+          "kind": "bytes",
+          "hex": "24000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return",
+  "schemaPath": "recording-schema-241d4ed6ec11bba1.schema.json"
+}

@@ -49,7 +49,9 @@ diff_snapshot_cells(std::span<const core::SchemaSnapshotCell> before,
                 continue;
             if (!current.write)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                                                         "A tracked read-only memory cell changed during execution."));
+                                                         std::format(
+                                                             "Tracked read-only memory cell '{}' changed during execution.",
+                                                             current.cell_id)));
             if (index > std::numeric_limits<std::uint32_t>::max())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Snapshot cell element index exceeds the portable format."));

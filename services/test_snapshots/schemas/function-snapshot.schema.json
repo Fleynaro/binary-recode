@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": [
     "format", "version", "targetKey", "schemaId", "schemaFingerprint", "abi", "assurance",
-    "arguments", "layout", "base", "calls", "finalDelta", "leave", "completion"
+    "arguments", "layout", "base", "calls", "postCalls", "finalDelta", "leave", "completion"
   ],
   "properties": {
     "format": { "const": "recode.schema_function_snapshot" },
@@ -14,12 +14,18 @@
     "targetKey": { "$ref": "#/$defs/id" },
     "schemaId": { "$ref": "#/$defs/id" },
     "schemaFingerprint": { "$ref": "#/$defs/id" },
+    "schemaPath": {
+      "description": "Optional for in-memory service output; persisted RPC snapshots reference their adjacent prepared recording schema using a relative sibling path.",
+      "type": "string",
+      "pattern": "^recording-schema-[0-9a-f]{16}\\.schema\\.json$"
+    },
     "abi": { "$ref": "#/$defs/abi" },
     "assurance": { "$ref": "#/$defs/assurance" },
     "arguments": { "type": "array", "items": { "$ref": "#/$defs/namedValue" } },
     "layout": { "$ref": "#/$defs/layout" },
     "base": { "type": "array", "items": { "$ref": "#/$defs/cellValue" } },
     "calls": { "type": "array", "items": { "$ref": "#/$defs/call" } },
+    "postCalls": { "type": "array", "items": { "$ref": "#/$defs/postCall" } },
     "finalDelta": { "$ref": "#/$defs/delta" },
     "leave": { "$ref": "#/$defs/boundaryState" },
     "completion": { "const": "normal_return" }
@@ -217,6 +223,17 @@
         "calleeEnter": { "$ref": "#/$defs/boundaryState" },
         "calleeLeave": { "$ref": "#/$defs/boundaryState" },
         "effect": { "$ref": "#/$defs/delta" }
+      }
+    },
+    "postCall": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ordinal", "siteKey", "schemaId", "instanceId", "state"],
+      "properties": {
+        "ordinal": { "$ref": "#/$defs/uint" },
+        "siteKey": { "$ref": "#/$defs/id" },
+        "schemaId": { "$ref": "#/$defs/id" },
+        "instanceId": { "$ref": "#/$defs/id" },
+        "state": { "$ref": "#/$defs/boundaryState" }
       }
     }
   }

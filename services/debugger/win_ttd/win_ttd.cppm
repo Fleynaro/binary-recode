@@ -369,7 +369,8 @@ public:
     /// @param current Most recently issued pre-CALL stop token.
     /// @param call_site Declared CALL instruction that must match the current instruction pointer.
     /// @param continuation Exact caller instruction address immediately after this CALL.
-    /// @return A call-return stop at the continuation before caller code executes.
+    /// @return A call-return stop at the continuation, or a frame-complete stop when a tail call returned through the
+    /// selected target activation to its original caller.
     /// @errors Returns conflict for stale tokens, resource_mismatch for wrong site/continuation, or provider errors for
     /// a trace gap, exception, or incomplete call.
     [[nodiscard]] core::Result<core::SnapshotExecutionStop>
@@ -400,9 +401,18 @@ public:
         instruction = instruction_pointer(snapshot_thread_);
         if (!instruction)
             return std::unexpected(instruction.error());
-        if (*instruction != continuation)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                     "TTD CALL returned somewhere other than its declared continuation."));
+        if (*instruction != continuation) {
+            // A tail JMP is represented as CALL in some decompiler graphs, but TTD's Step Over treats the JMP as one
+            // instruction and lands at the callee entry. Follow that reused-stack activation until the original
+            // target frame returns instead of mistaking the callee entry for a completed ordinary call.
+            auto tail_return = follow_snapshot_tail_return();
+            if (tail_return)
+                return tail_return;
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "TTD CALL did not return to its supplied continuation or complete the selected frame through a tail call.",
+                tail_return.error().message));
+        }
         return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::call_return, continuation);
 #endif
     }
@@ -446,9 +456,17 @@ public:
         if (!restored_stack_pointer)
             return std::unexpected(restored_stack_pointer.error());
         if (instruction->offset != snapshot_activation_->return_address ||
-            *restored_stack_pointer != snapshot_activation_->entry_stack_pointer + sizeof(std::uint64_t))
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                     "TTD target RET did not restore its recorded caller continuation."));
+            *restored_stack_pointer != snapshot_activation_->entry_stack_pointer + sizeof(std::uint64_t)) {
+            // High-Pcode can classify a tail JMP as a return boundary. In that case one-step replay reaches the
+            // tail callee, and the saved target stack/return pair remains authoritative until that callee exits.
+            auto tail_return = follow_snapshot_tail_return();
+            if (tail_return)
+                return tail_return;
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "TTD target RET did not restore its recorded caller continuation or complete through a tail call.",
+                tail_return.error().message));
+        }
         return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::frame_complete, *instruction);
 #endif
     }
@@ -1442,6 +1460,48 @@ private:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
                                                      "TTD snapshot execution requires a complete little-endian scalar register."));
         return *scalar;
+    }
+
+    /// Follows a reused target stack through a tail callee until the pinned caller PC is restored.
+    /// @return Frame-complete stop at the target's original caller continuation.
+    /// @errors Returns resource_unavailable at a trace boundary or after the bounded search, and propagates underlying
+    /// register/replay diagnostics. Completion is accepted only at the original caller PC with its exact post-return
+    /// stack pointer, even if a tail callee temporarily changes RSP.
+    [[nodiscard]] core::Result<core::SnapshotExecutionStop> follow_snapshot_tail_return() {
+#if defined(RECODE_HAS_TTD_REPLAY)
+        if (!snapshot_activation_ || !cursor_ ||
+            snapshot_activation_->entry_stack_pointer >
+                std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Tail-call completion lacks a valid target activation."));
+        const auto target_stack_after_return = snapshot_activation_->entry_stack_pointer + sizeof(std::uint64_t);
+        constexpr std::uint64_t maximum_search_steps = 1'000'000U;
+        for (std::uint64_t attempt = 0U; attempt < maximum_search_steps; ++attempt) {
+            auto instruction = instruction_pointer(snapshot_thread_);
+            if (!instruction)
+                return std::unexpected(instruction.error());
+            auto stack_pointer = snapshot_register_value("rsp");
+            if (!stack_pointer)
+                return std::unexpected(stack_pointer.error());
+            if (instruction->offset == snapshot_activation_->return_address &&
+                *stack_pointer == target_stack_after_return)
+                return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::frame_complete, *instruction);
+            // A tail callee may allocate its own frame before returning, so intermediate RSP values need not equal
+            // the target entry value. Only the exact saved caller PC plus post-return RSP ends this bounded search.
+            const auto native = cursor_->ReplayForward(TTD::Replay::StepCount{1});
+            const auto step = make_step_result(native, *cursor_);
+            if (step.reason == replay::StopReason::boundary || step.reason == replay::StopReason::error ||
+                step.reason == replay::StopReason::exception)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "TTD reached a trace stop before the tail callee returned the selected target frame."));
+        }
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::resource_unavailable,
+            "TTD exceeded the bounded search for the tail callee to return the selected target frame."));
+#else
+        return std::unexpected(detail::unsupported());
+#endif
     }
 
     /// Validates that a supplied stop token is the latest stop owned by this execution lease.

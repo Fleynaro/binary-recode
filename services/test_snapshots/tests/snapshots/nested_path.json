@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "fixture_nested_before_call",
   "schemaId": "target.enter",
-  "schemaFingerprint": "413e78aceb6f8898",
+  "schemaFingerprint": "1a20257650d95550",
   "abi": {
     "architecture": "x86_64",
     "pointerBytes": 8,
@@ -167,6 +167,7 @@
       }
     }
   ],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [],
     "referenceChanges": []

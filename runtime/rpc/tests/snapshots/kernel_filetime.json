@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "function-5368714448",
   "schemaId": "target.enter",
-  "schemaFingerprint": "1128ef03644e3a75",
+  "schemaFingerprint": "ed9f82e8194c746b",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -187,6 +187,7 @@
       }
     }
   ],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [],
     "referenceChanges": []
@@ -222,5 +223,6 @@
       "target.memory.1.cell.0"
     ]
   },
-  "completion": "normal_return"
+  "completion": "normal_return",
+  "schemaPath": "recording-schema-b0908beddcc091eb.schema.json"
 }

@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "fixture_call_twice",
   "schemaId": "target.enter",
-  "schemaFingerprint": "167feeba50f6ee3f",
+  "schemaFingerprint": "e638de4d0650c2bf",
   "abi": {
     "architecture": "x86_64",
     "pointerBytes": 8,
@@ -115,6 +115,7 @@
       }
     }
   ],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [],
     "referenceChanges": []

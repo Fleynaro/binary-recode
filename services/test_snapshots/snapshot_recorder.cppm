@@ -80,7 +80,8 @@ find_callee(const core::SnapshotRecordingRequest& request, std::string_view call
     for (const auto& site : request.call_sites)
         site_facts.push_back(site.site_key + ":" + site.callee_key + ":" +
                              std::to_string(static_cast<unsigned>(site.mode)) + ":" +
-                             selector_key(site.instruction) + ":" + selector_key(site.continuation));
+                             selector_key(site.instruction) + ":" + selector_key(site.continuation) + ":" +
+                             site.post_call_schema_id);
     std::ranges::sort(site_facts);
     components.insert(components.end(), site_facts.begin(), site_facts.end());
     std::vector<std::string> callee_facts;
@@ -135,7 +136,225 @@ validate_owner_stop(const core::SnapshotExecutionStop& stop, const core::Snapsho
 capture_target_memory(core::contracts::IBaseDebugSession& session, const core::SnapshotCaptureSchema& schema,
                       const BoundSnapshotSchema& bound, const core::SnapshotRecordingRequest& request,
                       SnapshotCaptureEnvironment& environment) {
-    return capture_bound_schema(session, schema, bound, request.abi, request.thread, request.limits, environment, false);
+    auto state = capture_bound_schema(session, schema, bound, request.abi, request.thread, request.limits,
+                                      environment, false);
+    if (!state)
+        return std::unexpected(state.error());
+    for (const auto& supplemental : environment.active_target_schemas) {
+        auto additional = capture_bound_schema(session, supplemental.schema, supplemental.bound, request.abi,
+                                               request.thread, request.limits, environment, false);
+        if (!additional)
+            return std::unexpected(additional.error());
+        state->cells.insert(state->cells.end(), additional->cells.begin(), additional->cells.end());
+        state->write_cells.insert(state->write_cells.end(), additional->write_cells.begin(),
+                                  additional->write_cells.end());
+    }
+    std::ranges::sort(state->cells, {}, &core::SchemaSnapshotCell::cell_id);
+    std::ranges::sort(state->write_cells);
+    return state;
+}
+
+/// Clones a post-call capture template so repeated execution of one static CALL gets unique object and cell IDs.
+/// @param source Prepared schema referenced by one call-site descriptor.
+/// @param ordinal Zero-based observed CALL ordinal used to make the schema instance stable within the record.
+/// @return Owned schema instance whose address roots are unchanged but whose local identities cannot collide.
+[[nodiscard]] core::SnapshotCaptureSchema
+instantiate_post_call_schema(const core::SnapshotCaptureSchema& source, std::uint32_t ordinal) {
+    auto result = source;
+    const std::string suffix = ".instance." + std::to_string(ordinal);
+    const auto template_id = source.schema_id;
+    result.schema_id += suffix;
+    std::unordered_map<std::string, std::string> object_ids;
+    for (auto& object : result.objects) {
+        const auto original_id = object.object_id;
+        object.object_id += suffix;
+        object_ids.emplace(original_id, object.object_id);
+        if (object.base.root.kind == core::SnapshotAddressRootKind::bound_object &&
+            object.base.root.schema_id == template_id)
+            object.base.root.schema_id = result.schema_id;
+    }
+    std::unordered_map<std::string, std::string> binding_ids;
+    for (auto& binding : result.bindings) {
+        const auto original_id = binding.binding_id;
+        binding.binding_id += suffix;
+        binding_ids.emplace(original_id, binding.binding_id);
+    }
+    for (auto& object : result.objects)
+        if (const auto count = binding_ids.find(object.count_binding_id); count != binding_ids.end())
+            object.count_binding_id = count->second;
+    for (auto& cell : result.cells) {
+        cell.cell_id += suffix;
+        if (const auto object = object_ids.find(cell.object_id); object != object_ids.end())
+            cell.object_id = object->second;
+        if (const auto count = binding_ids.find(cell.count_binding_id); count != binding_ids.end())
+            cell.count_binding_id = count->second;
+    }
+    result.fingerprint += suffix;
+    return result;
+}
+
+/// Adds memory first observed after a call to the prior state as its activation baseline before diffing the effect.
+/// @param before Caller state captured before the CALL instruction.
+/// @param after Caller state captured after return, including any newly activated post-call objects.
+/// @return A full state with new cells initialized to their first observable values.
+[[nodiscard]] core::SchemaSnapshotBoundaryState
+extend_effect_baseline(const core::SchemaSnapshotBoundaryState& before,
+                       const core::SchemaSnapshotBoundaryState& after) {
+    auto result = before;
+    for (const auto& cell : after.cells) {
+        if (std::ranges::find(result.cells, cell.cell_id, &core::SchemaSnapshotCell::cell_id) != result.cells.end())
+            continue;
+        result.cells.push_back(cell);
+        if (cell.write)
+            result.write_cells.push_back(cell.cell_id);
+    }
+    std::ranges::sort(result.cells, {}, &core::SchemaSnapshotCell::cell_id);
+    std::ranges::sort(result.write_cells);
+    return result;
+}
+
+/// Shifts one normalized pointer when a newly discovered view moves its canonical object origin backward.
+/// @param value Snapshot value that may reference the rebased object.
+/// @param object_id Canonical allocation whose origin changed.
+/// @param amount Positive byte distance added before the old origin.
+/// @return Empty success when the reference is unchanged or safely shifted.
+/// @errors Returns invalid_argument if the normalized reference offset would overflow.
+[[nodiscard]] core::Result<void> rebase_value(core::SchemaSnapshotValue& value, std::string_view object_id,
+                                              std::uint64_t amount) {
+    if (value.kind != core::SchemaSnapshotValueKind::object_reference || value.object_id != object_id)
+        return {};
+    if (value.object_offset > std::numeric_limits<std::uint64_t>::max() - amount)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Object reference offset overflows during canonical rebasing."));
+    value.object_offset += amount;
+    return {};
+}
+
+/// Rebases one captured cell's logical offset and any pointer elements it contains.
+/// @param cell Snapshot cell to update in place.
+/// @param object_id Canonical allocation whose origin changed.
+/// @param amount Positive byte distance added before the old origin.
+/// @return Empty success after the cell and nested object references remain representable.
+/// @errors Returns invalid_argument when a cell or pointer offset overflows.
+[[nodiscard]] core::Result<void> rebase_cell(core::SchemaSnapshotCell& cell, std::string_view object_id,
+                                             std::uint64_t amount) {
+    if (cell.object_id == object_id) {
+        if (cell.offset > std::numeric_limits<std::uint64_t>::max() - amount)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Cell offset overflows during canonical rebasing."));
+        cell.offset += amount;
+    }
+    for (auto& value : cell.values) {
+        auto shifted = rebase_value(value, object_id, amount);
+        if (!shifted)
+            return shifted;
+    }
+    return {};
+}
+
+/// Rebases a boundary's cells and bindings after an overlapping schema reveals an earlier allocation origin.
+/// @param state Boundary state whose cell coordinates or pointer references may name the moved object.
+/// @param object_id Canonical allocation whose origin changed.
+/// @param amount Positive byte distance added before the old origin.
+/// @return Empty success when every affected value remains representable.
+/// @errors Returns invalid_argument if a cell or pointer offset overflows.
+[[nodiscard]] core::Result<void> rebase_boundary(core::SchemaSnapshotBoundaryState& state,
+                                                 std::string_view object_id, std::uint64_t amount) {
+    for (auto& cell : state.cells) {
+        auto shifted = rebase_cell(cell, object_id, amount);
+        if (!shifted)
+            return shifted;
+    }
+    for (auto& binding : state.bindings) {
+        auto shifted = rebase_value(binding.value, object_id, amount);
+        if (!shifted)
+            return shifted;
+    }
+    return {};
+}
+
+/// Rebases a patch value whose normalized pointer references the expanded canonical object.
+/// @param patches Mutable patch list serialized against the current object coordinates.
+/// @param object_id Canonical allocation whose origin changed.
+/// @param amount Positive byte distance added before the old origin.
+/// @return Empty success after every pointer value remains representable.
+/// @errors Returns invalid_argument when a normalized pointer offset overflows.
+[[nodiscard]] core::Result<void> rebase_patches(std::span<core::SchemaSnapshotPatch> patches,
+                                                std::string_view object_id, std::uint64_t amount) {
+    for (auto& patch : patches) {
+        auto shifted = rebase_value(patch.value, object_id, amount);
+        if (!shifted)
+            return shifted;
+    }
+    return {};
+}
+
+/// Applies every pending allocation-origin shift to prior cells, pointers, and the current pre-call state.
+/// @param snapshot Mutable record containing all previously persisted boundary values.
+/// @param previous_state Last caller checkpoint retained by the delta state machine.
+/// @param environment Invocation address map containing pending object-base revisions.
+/// @param current_state Optional caller state captured immediately before the schema that revealed an alias.
+/// @return Empty success when all logical offsets match the updated canonical allocation map.
+/// @errors Returns invalid_argument if any rebase exceeds portable offset bounds.
+[[nodiscard]] core::Result<void> apply_pending_object_rebases(
+    core::SchemaFunctionSnapshot& snapshot, core::SchemaSnapshotBoundaryState& previous_state,
+    SnapshotCaptureEnvironment& environment, core::SchemaSnapshotBoundaryState* current_state = nullptr) {
+    for (const auto& rebase : environment.pending_object_rebases) {
+        const auto shift_cells = [&](std::vector<core::SchemaSnapshotCell>& cells) -> core::Result<void> {
+            for (auto& cell : cells) {
+                auto shifted = rebase_cell(cell, rebase.object_id, rebase.added_prefix_bytes);
+                if (!shifted)
+                    return shifted;
+            }
+            return {};
+        };
+        auto shifted = shift_cells(snapshot.layout);
+        if (!shifted)
+            return shifted;
+        shifted = shift_cells(snapshot.base);
+        if (!shifted)
+            return shifted;
+        shifted = rebase_boundary(previous_state, rebase.object_id, rebase.added_prefix_bytes);
+        if (!shifted)
+            return shifted;
+        if (current_state != nullptr) {
+            shifted = rebase_boundary(*current_state, rebase.object_id, rebase.added_prefix_bytes);
+            if (!shifted)
+                return shifted;
+        }
+        for (auto& binding : snapshot.arguments) {
+            shifted = rebase_value(binding.value, rebase.object_id, rebase.added_prefix_bytes);
+            if (!shifted)
+                return shifted;
+        }
+        for (auto& call : snapshot.calls) {
+            shifted = rebase_patches(call.caller_delta, rebase.object_id, rebase.added_prefix_bytes);
+            if (!shifted)
+                return shifted;
+            shifted = rebase_boundary(call.callee_enter, rebase.object_id, rebase.added_prefix_bytes);
+            if (!shifted)
+                return shifted;
+            shifted = rebase_boundary(call.callee_leave, rebase.object_id, rebase.added_prefix_bytes);
+            if (!shifted)
+                return shifted;
+            shifted = rebase_patches(call.effect, rebase.object_id, rebase.added_prefix_bytes);
+            if (!shifted)
+                return shifted;
+        }
+        for (auto& post_call : snapshot.post_calls) {
+            shifted = rebase_boundary(post_call.state, rebase.object_id, rebase.added_prefix_bytes);
+            if (!shifted)
+                return shifted;
+        }
+        shifted = rebase_patches(snapshot.final_delta, rebase.object_id, rebase.added_prefix_bytes);
+        if (!shifted)
+            return shifted;
+        shifted = rebase_boundary(snapshot.leave, rebase.object_id, rebase.added_prefix_bytes);
+        if (!shifted)
+            return shifted;
+    }
+    environment.pending_object_rebases.clear();
+    return {};
 }
 
 } // namespace recorder_detail
@@ -243,6 +462,9 @@ public:
                                                  environment);
         if (!target_bound)
             return fail(target_bound.error(), "bind_target_entry");
+        // All entry objects are bound before the first serialized cell exists, so any shared-root range expansion
+        // discovered among those declarations is already reflected in the initial state coordinates.
+        environment.pending_object_rebases.clear();
         auto base_state = capture_bound_schema(session, target_enter, *target_bound, request.abi, request.thread,
                                                request.limits, environment, true);
         if (!base_state)
@@ -280,6 +502,131 @@ public:
             snapshot.coverage = core::SnapshotCoverage::bounded_window;
 
         std::uint32_t observed_calls{};
+        /// Captures call-result memory at its first valid boundary and adds that view to later caller checkpoints.
+        /// @param site Static call descriptor whose result route may need one post-call capture.
+        /// @param ordinal Zero-based observed CALL ordinal used to instantiate unique memory identities.
+        /// @return Empty success when the site has no result-rooted memory, otherwise the captured state is retained.
+        /// @errors Returns missing-schema, provider, memory, or configured object-limit diagnostics.
+        const auto capture_post_call = [&](const core::SnapshotCallSiteSchema& site, std::uint32_t ordinal,
+                                           core::SchemaSnapshotBoundaryState& before_call) -> core::Result<void> {
+            if (site.post_call_schema_id.empty())
+                return {};
+            auto template_result = recorder_detail::find_schema(request, site.post_call_schema_id);
+            if (!template_result)
+                return std::unexpected(template_result.error());
+            auto instance = recorder_detail::instantiate_post_call_schema(**template_result, ordinal);
+            auto bound = bind_snapshot_schema(session, instance, request.abi, request.thread, request.limits,
+                                              environment);
+            if (!bound)
+                return std::unexpected(bound.error());
+            auto rebased = recorder_detail::apply_pending_object_rebases(snapshot, previous_state, environment,
+                                                                         std::addressof(before_call));
+            if (!rebased)
+                return rebased;
+            if (environment.objects.size() > request.limits.maximum_objects) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Observed post-call objects exceed the configured snapshot object limit."));
+            }
+            auto state = capture_bound_schema(session, instance, *bound, request.abi, request.thread,
+                                              request.limits, environment, true);
+            if (!state)
+                return std::unexpected(state.error());
+            for (const auto& cell : state->cells) {
+                if (std::ranges::find(snapshot.layout, cell.cell_id,
+                                      &core::SchemaSnapshotCell::cell_id) != snapshot.layout.end())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "A post-call memory schema generated a duplicate invocation cell identity."));
+                snapshot.layout.push_back(cell);
+                snapshot.base.push_back(cell);
+                previous_state.cells.push_back(cell);
+            }
+            previous_state.write_cells.insert(previous_state.write_cells.end(), state->write_cells.begin(),
+                                              state->write_cells.end());
+            std::ranges::sort(snapshot.layout, {}, &core::SchemaSnapshotCell::cell_id);
+            std::ranges::sort(snapshot.base, {}, &core::SchemaSnapshotCell::cell_id);
+            std::ranges::sort(previous_state.cells, {}, &core::SchemaSnapshotCell::cell_id);
+            std::ranges::sort(previous_state.write_cells);
+            environment.schemas.insert_or_assign(instance.schema_id, *bound);
+            snapshot.post_calls.push_back(core::SchemaSnapshotPostCall{
+                ordinal, site.site_key, site.post_call_schema_id, instance.schema_id, *state});
+            environment.active_target_schemas.push_back(
+                ActiveTargetSupplementalSchema{std::move(instance), std::move(*bound)});
+            return {};
+        };
+
+        /// Completes a target that stopped at its RET or already returned through a recorded tail call.
+        /// @param return_stop Provider stop at a target RET or the selected activation's completed tail transfer.
+        /// @param frame_already_completed True when Step Over observed the tail callee consume the target frame.
+        /// @return Validated portable snapshot after final memory and ABI output capture.
+        /// @errors Returns provider, schema, owner-frame, or snapshot-integrity diagnostics.
+        const auto finish_record = [&](const core::SnapshotExecutionStop& return_stop,
+                                       bool frame_already_completed) -> core::Result<core::SchemaFunctionSnapshot> {
+            auto final_state = recorder_detail::capture_target_memory(session, target_enter, *target_bound, request,
+                                                                      environment);
+            if (!final_state)
+                return fail(final_state.error(), "capture_final_state");
+            auto final_delta = diff_snapshot_cells(previous_state.cells, final_state->cells);
+            if (!final_delta)
+                return fail(final_delta.error(), "diff_final_state");
+            snapshot.final_delta = std::move(*final_delta);
+            auto leave_schema_result = recorder_detail::find_schema(request, request.leave_schema_id);
+            if (!leave_schema_result)
+                return fail(leave_schema_result.error(), "capture_target_leave");
+            const auto& leave_schema = **leave_schema_result;
+            auto leave_bound = bind_snapshot_schema(session, leave_schema, request.abi, request.thread,
+                                                    request.limits, environment);
+            if (!leave_bound)
+                return fail(leave_bound.error(), "capture_target_leave");
+            auto leave_state = capture_bound_schema(session, leave_schema, *leave_bound, request.abi, request.thread,
+                                                    request.limits, environment, true);
+            if (!leave_state)
+                return fail(leave_state.error(), "capture_target_leave");
+            snapshot.leave = std::move(*leave_state);
+            if (frame_already_completed) {
+                if (return_stop.kind != core::SnapshotExecutionBoundaryKind::frame_complete)
+                    return fail(core::Error::make(core::DiagnosticCode::conflict,
+                                                  "Provider did not confirm the tail-completed target frame."),
+                                "finish_tail_frame");
+            } else {
+                const auto completed = execution->finish_snapshot_function(return_stop.token, return_stop.instruction);
+                if (!completed)
+                    return fail(completed.error(), "finish_target_frame");
+                const auto owner_valid = recorder_detail::validate_owner_stop(*completed, owner);
+                if (!owner_valid)
+                    return fail(owner_valid.error(), "validate_completion_owner");
+                if (completed->kind != core::SnapshotExecutionBoundaryKind::frame_complete)
+                    return fail(core::Error::make(core::DiagnosticCode::conflict,
+                                                  "Provider did not confirm normal completion of the selected target frame."),
+                                "finish_target_frame");
+            }
+            snapshot.objects = snapshot_objects(environment);
+            snapshot.aliases = snapshot_aliases(environment);
+            const auto serialized = serialize_schema_function_snapshot(snapshot);
+            if (!serialized)
+                return fail(serialized.error(), "validate_record");
+            span.attribute("recode.test_snapshot.observed_call_count",
+                           static_cast<std::int64_t>(observed_calls));
+            span.attribute("recode.test_snapshot.mock_count", static_cast<std::int64_t>(snapshot.calls.size()));
+            span.attribute("recode.test_snapshot.memory_bytes_read",
+                           static_cast<std::int64_t>(environment.bytes_read));
+            span.result("created");
+            telemetry::log(telemetry::Severity::info, "test_snapshot",
+                           "Provider-independent function snapshot recorded",
+                           std::array{telemetry::Field{"recode.test_snapshot.observed_call_count",
+                                                       static_cast<std::int64_t>(observed_calls)},
+                                      telemetry::Field{"recode.test_snapshot.mock_count",
+                                                       static_cast<std::int64_t>(snapshot.calls.size())},
+                                      telemetry::Field{"recode.test_snapshot.memory_bytes_read",
+                                                       static_cast<std::int64_t>(environment.bytes_read)},
+                                      telemetry::Field{"recode.test_snapshot.schema_coverage",
+                                                       snapshot.coverage == core::SnapshotCoverage::bounded_window
+                                                           ? std::string{"bounded_window"}
+                                                           : std::string{"declared_complete"}}});
+            return std::move(snapshot);
+        };
+
         for (;;) {
             environment.read_cache.clear();
             auto next = execution->continue_snapshot_function(stop->token, call_addresses, return_addresses);
@@ -326,6 +673,10 @@ public:
                                                              request.limits, environment);
                     if (!enter_bound)
                         return fail(enter_bound.error(), "capture_callee_enter");
+                    const auto rebased = recorder_detail::apply_pending_object_rebases(
+                        snapshot, previous_state, environment, std::addressof(*pre_state));
+                    if (!rebased)
+                        return fail(rebased.error(), "rebase_caller_state");
                     auto enter_state = capture_bound_schema(session, enter_schema, *enter_bound, request.abi,
                                                             request.thread, request.limits, environment, true);
                     if (!enter_state)
@@ -341,13 +692,56 @@ public:
                 owner_valid = recorder_detail::validate_owner_stop(*post_stop, owner);
                 if (!owner_valid)
                     return fail(owner_valid.error(), "validate_call_return_owner");
+                // A CALL result register only has its declared meaning at the exact continuation; pin every
+                // result-rooted memory view now, before later target instructions or calls overwrite that register.
+                environment.read_cache.clear();
+                const auto post_call_state = capture_post_call(*site->schema, observed_calls - 1U, *pre_state);
+                if (!post_call_state)
+                    return fail(post_call_state.error(), "capture_call_result_memory");
+                if (post_stop->kind == core::SnapshotExecutionBoundaryKind::frame_complete) {
+                    // A tail callee has already returned from the target activation; preserve a known callee's
+                    // boundary record before sharing the same final-state path as an ordinary target RET.
+                    if (site->schema->mode == core::SnapshotCallMode::mock) {
+                        if (callee == nullptr || callee_leave_schema == nullptr || !callee_enter)
+                            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                          "Tail-call boundary lacks its prepared callee schemas."),
+                                        "bind_tail_callee");
+                        auto callee_leave_bound = bind_snapshot_schema(session, *callee_leave_schema, request.abi,
+                                                                       request.thread, request.limits, environment);
+                        if (!callee_leave_bound)
+                            return fail(callee_leave_bound.error(), "capture_tail_callee_leave");
+                        auto callee_leave = capture_bound_schema(session, *callee_leave_schema, *callee_leave_bound,
+                                                                 request.abi, request.thread, request.limits,
+                                                                 environment, true);
+                        if (!callee_leave)
+                            return fail(callee_leave.error(), "capture_tail_callee_leave");
+                        environment.schemas.insert_or_assign(callee->leave_schema_id, *callee_leave_bound);
+                        auto after_state = recorder_detail::capture_target_memory(
+                            session, target_enter, *target_bound, request, environment);
+                        if (!after_state)
+                            return fail(after_state.error(), "capture_tail_effect");
+                        const auto effect_baseline = recorder_detail::extend_effect_baseline(*pre_state, *after_state);
+                        auto effect = diff_snapshot_cells(effect_baseline.cells, after_state->cells);
+                        if (!effect)
+                            return fail(effect.error(), "diff_tail_effect");
+                        core::SchemaSnapshotCall call;
+                        call.ordinal = static_cast<std::uint32_t>(snapshot.calls.size());
+                        call.site_key = site->schema->site_key;
+                        call.callee_key = callee->callee_key;
+                        call.caller_delta = std::move(*caller_delta);
+                        call.callee_enter = std::move(*callee_enter);
+                        call.callee_leave = std::move(*callee_leave);
+                        call.effect = std::move(*effect);
+                        snapshot.calls.push_back(std::move(call));
+                        previous_state = std::move(*after_state);
+                    }
+                    return finish_record(*post_stop, true);
+                }
                 if (post_stop->kind != core::SnapshotExecutionBoundaryKind::call_return ||
                     post_stop->instruction != site->continuation)
                     return fail(core::Error::make(core::DiagnosticCode::conflict,
                                                   "Provider did not stop at the exact supplied call continuation."),
                                 "validate_call_return");
-                environment.read_cache.clear();
-
                 if (site->schema->mode == core::SnapshotCallMode::passthrough) {
                     auto after_state = recorder_detail::capture_target_memory(session, target_enter, *target_bound,
                                                                               request, environment);
@@ -381,7 +775,8 @@ public:
                                                                           request, environment);
                 if (!after_state)
                     return fail(after_state.error(), "capture_caller_effect");
-                auto effect = diff_snapshot_cells(pre_state->cells, after_state->cells);
+                const auto effect_baseline = recorder_detail::extend_effect_baseline(*pre_state, *after_state);
+                auto effect = diff_snapshot_cells(effect_baseline.cells, after_state->cells);
                 if (!effect)
                     return fail(effect.error(), "diff_callee_effect");
                 core::SchemaSnapshotCall call;
@@ -403,61 +798,7 @@ public:
                                               "Provider stopped outside the supplied target CALL/RET boundaries."),
                             "validate_target_return");
 
-            auto final_state = recorder_detail::capture_target_memory(session, target_enter, *target_bound, request,
-                                                                      environment);
-            if (!final_state)
-                return fail(final_state.error(), "capture_final_state");
-            auto final_delta = diff_snapshot_cells(previous_state.cells, final_state->cells);
-            if (!final_delta)
-                return fail(final_delta.error(), "diff_final_state");
-            snapshot.final_delta = std::move(*final_delta);
-            auto leave_schema_result = recorder_detail::find_schema(request, request.leave_schema_id);
-            if (!leave_schema_result)
-                return fail(leave_schema_result.error(), "capture_target_leave");
-            const auto& leave_schema = **leave_schema_result;
-            auto leave_bound = bind_snapshot_schema(session, leave_schema, request.abi, request.thread,
-                                                    request.limits, environment);
-            if (!leave_bound)
-                return fail(leave_bound.error(), "capture_target_leave");
-            auto leave_state = capture_bound_schema(session, leave_schema, *leave_bound, request.abi, request.thread,
-                                                    request.limits, environment, true);
-            if (!leave_state)
-                return fail(leave_state.error(), "capture_target_leave");
-            snapshot.leave = std::move(*leave_state);
-            const auto completed = execution->finish_snapshot_function(next->token, next->instruction);
-            if (!completed)
-                return fail(completed.error(), "finish_target_frame");
-            owner_valid = recorder_detail::validate_owner_stop(*completed, owner);
-            if (!owner_valid)
-                return fail(owner_valid.error(), "validate_completion_owner");
-            if (completed->kind != core::SnapshotExecutionBoundaryKind::frame_complete)
-                return fail(core::Error::make(core::DiagnosticCode::conflict,
-                                              "Provider did not confirm normal completion of the selected target frame."),
-                            "finish_target_frame");
-            snapshot.objects = snapshot_objects(environment);
-            snapshot.aliases = snapshot_aliases(environment);
-            const auto serialized = serialize_schema_function_snapshot(snapshot);
-            if (!serialized)
-                return fail(serialized.error(), "validate_record");
-            span.attribute("recode.test_snapshot.observed_call_count",
-                           static_cast<std::int64_t>(observed_calls));
-            span.attribute("recode.test_snapshot.mock_count", static_cast<std::int64_t>(snapshot.calls.size()));
-            span.attribute("recode.test_snapshot.memory_bytes_read",
-                           static_cast<std::int64_t>(environment.bytes_read));
-            span.result("created");
-            telemetry::log(telemetry::Severity::info, "test_snapshot",
-                           "Provider-independent function snapshot recorded",
-                           std::array{telemetry::Field{"recode.test_snapshot.observed_call_count",
-                                                       static_cast<std::int64_t>(observed_calls)},
-                                      telemetry::Field{"recode.test_snapshot.mock_count",
-                                                       static_cast<std::int64_t>(snapshot.calls.size())},
-                                      telemetry::Field{"recode.test_snapshot.memory_bytes_read",
-                                                       static_cast<std::int64_t>(environment.bytes_read)},
-                                      telemetry::Field{"recode.test_snapshot.schema_coverage",
-                                                       snapshot.coverage == core::SnapshotCoverage::bounded_window
-                                                           ? std::string{"bounded_window"}
-                                                           : std::string{"declared_complete"}}});
-            return snapshot;
+            return finish_record(*next, false);
         }
     }
 };

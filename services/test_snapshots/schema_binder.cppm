@@ -71,13 +71,22 @@ namespace core = recode::core;
         }
         std::unordered_set<std::string> binding_ids;
         for (const auto& binding : schema.bindings) {
-            if (binding.binding_id.empty() || !binding_ids.insert(binding.binding_id).second ||
-                binding.width == 0U || binding.width > 64U ||
-                (binding.stack_pointer_offset.has_value() == !binding.register_name.empty()) ||
-                (binding.encoding != core::SnapshotCellEncoding::bytes &&
-                 binding.width != request.abi.pointer_bytes))
+            const bool unique_id = !binding.binding_id.empty() && binding_ids.insert(binding.binding_id).second;
+            const bool has_exactly_one_storage = binding.stack_pointer_offset.has_value() !=
+                                                  !binding.register_name.empty();
+            const bool valid_width = binding.width != 0U && binding.width <= 64U &&
+                                     (binding.encoding == core::SnapshotCellEncoding::bytes ||
+                                      binding.width == request.abi.pointer_bytes);
+            if (!unique_id || !has_exactly_one_storage || !valid_width)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Bindings need unique IDs, one storage location, and valid widths."));
+                                                         std::format("Binding '{}' in schema '{}' is invalid (width {}, register '{}', stack offset {}, encoding {}).",
+                                                                     binding.binding_id, schema.schema_id,
+                                                                     binding.width, binding.register_name,
+                                                                     binding.stack_pointer_offset
+                                                                         ? std::to_string(*binding.stack_pointer_offset)
+                                                                         : std::string{"none"},
+                                                                     std::to_underlying(binding.encoding)),
+                                                         "Check that each binding has a unique ID, one register or stack location, and a width compatible with its encoding."));
         }
         std::unordered_set<std::string> cell_ids;
         for (const auto& cell : schema.cells) {
@@ -122,9 +131,12 @@ namespace core = recode::core;
     for (const auto& site : request.call_sites) {
         if (site.site_key.empty() || !sites.insert(site.site_key).second || site.instruction.module.empty() ||
             site.continuation.module.empty() ||
-            (site.mode == core::SnapshotCallMode::mock && !callees.contains(site.callee_key)))
+            (site.mode == core::SnapshotCallMode::mock && !callees.contains(site.callee_key)) ||
+            (!site.post_call_schema_id.empty() &&
+             (!schemas.contains(site.post_call_schema_id) ||
+              schemas.at(site.post_call_schema_id)->phase != core::SnapshotObservationPhase::after_call)))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Call sites need unique keys, selectors, and a supplied mock schema."));
+                                                     "Call sites need unique selectors, valid mock schemas, and matching post-call schemas."));
     }
     for (const auto& site : request.return_sites)
         if (site.module.empty() || (site.symbol.empty() == !site.relative_address.has_value()))

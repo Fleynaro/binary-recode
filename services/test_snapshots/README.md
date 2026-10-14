@@ -13,13 +13,14 @@ does not replace or specialize the recorder core's provider boundary.
 - [state_capture.cppm](state_capture.cppm) binds register, global, and saved-object roots; it enforces extents,
   pointer normalization, exact reads, array bounds, and invocation-local absolute-address lifetime.
 - [state_delta.cppm](state_delta.cppm) compares successive cells and rejects changes outside declared write access.
-- [snapshot_json.cppm](snapshot_json.cppm) validates cross-field record invariants and writes canonical JSON.
+- [snapshot_json.cppm](snapshot_json.cppm) validates cross-field record invariants and writes canonical snapshot JSON
+  plus a separate address-free JSON artifact for the complete prepared recording schema.
 - [snapshot_recorder.cppm](snapshot_recorder.cppm) implements ITestSnapshotRecorder and the entry/CALL/RET state
   machine over the optional portable debugger execution facet.
 - [high_pcode_schema.cppm](high_pcode_schema.cppm) consumes decompiler SSA provenance, including direct mapped RAM
   varnodes used for optimized globals, derives bounded target and known-callee ENTER/LEAVE schemas, and delegates the
   prepared request to the provider-independent recorder.
-- [schemas/README.md](schemas/README.md) describes the public capture and recorded-record JSON Schemas.
+- [schemas/README.md](schemas/README.md) describes the capture, prepared recording, and recorded-record JSON Schemas.
 - [tests/README.md](tests/README.md) documents the fixture executable, fake provider, full-text goldens, and focused
   test command.
 - [../../core/contracts/test_snapshot_recorder.cppm](../../core/contracts/test_snapshot_recorder.cppm) defines the
@@ -32,8 +33,15 @@ does not replace or specialize the recorder core's provider boundary.
 - [CMakeLists.txt](CMakeLists.txt) registers the module library and tests; [build.bat](build.bat) delegates to the root
   build wrapper. The project uses C++23 modules, MSVC, CMake, Ninja, and vcpkg-managed dependencies.
 
-The recorder returns an immutable in-memory record. Artifact persistence and SDK/runtime replay remain the responsibility
-of later layers.
+The recorder returns an immutable in-memory record. The RPC persistence layer writes that record beside the exact
+prepared schema and stores a relative `schemaPath` in the snapshot; SDK/runtime replay remain responsibilities of their
+own layers.
+
+For High-Pcode paths whose address is returned by a CALL, the prepared recording schema attaches an `after_call`
+capture schema to that site. The recorder resolves and pins the result register at the exact continuation, records the
+first visible values in `postCalls`, and includes the activated cells in later caller deltas and the final state. Array
+extents for such result-rooted paths use the configured bounded window because the allocation size is not known from
+the pointer value alone.
 
 ## Build and Tests
 

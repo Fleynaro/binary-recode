@@ -15,7 +15,7 @@ supplies complete schemas and call-site identities, and captures the recorder's 
 - Complete JSON strings are compared byte-for-byte against the checked-in files in [snapshots](snapshots/). Generated
   output is also written under the build directory for easy inspection.
 - Validation cases reject missing RET metadata, incomplete memory reads, and providers without the optional execution
-  facet. The tests parse both published Draft 2020-12 schema documents.
+  facet. The tests parse all three published Draft 2020-12 schema documents.
 - The fake session does not decode instructions or depend on a particular debugger; each test explicitly provides
   target boundaries, registers, memory, module symbols, and Step Over effects.
 - `high_pcode_schema_tests.cppm` sends hand-authored Low P-Code through the production native decompiler, adapts its

@@ -1,0 +1,64 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "function-5368713392",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "85028424135c192c",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [
+    {
+      "id": "target.arg.0",
+      "typeId": "type.int4",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    },
+    {
+      "id": "target.arg.1",
+      "typeId": "type.int4",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "target.result",
+        "typeId": "type.int4",
+        "value": {
+          "kind": "bytes",
+          "hex": "0d000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return",
+  "schemaPath": "recording-schema-dc1ef1e531e9560b.schema.json"
+}

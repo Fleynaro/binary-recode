@@ -2533,16 +2533,19 @@ private:
         return attached;
     }
 
-    /// Writes one canonical snapshot to a unique operation-scoped filename with a temporary-file commit.
+    /// Writes a snapshot and its exact prepared schema as a paired operation-scoped artifact. A collision suffix is
+    /// added only if a caller reuses an operation identity, so one recording never overwrites an older snapshot.
     /// @param directory Canonical generated function snapshot directory validated by the target builder.
     /// @param operation_id Current operation identity used to avoid clobbering prior snapshots.
     /// @param ordinal One-based invocation order within this target and trace operation.
-    /// @param contents Complete versioned JSON text returned by the snapshot service.
+    /// @param request Prepared request whose routes explain the snapshot's memory/global identities.
+    /// @param snapshot Validated portable invocation timeline returned by the recorder.
     /// @return Relative snapshot filename suitable for the frontend response.
-    /// @errors Returns I/O failure when the temporary file cannot be written or atomically committed.
+    /// @errors Returns serialization or I/O failure; a failed second commit removes the first artifact.
     [[nodiscard]] static core::Result<std::filesystem::path>
     write_schema_snapshot(const std::filesystem::path& directory, std::string_view operation_id,
-                          std::uint64_t ordinal, std::string_view contents) {
+                          std::uint64_t ordinal, const core::SnapshotRecordingRequest& request,
+                          const core::SchemaFunctionSnapshot& snapshot) {
         std::string safe_operation;
         safe_operation.reserve(std::min<std::size_t>(operation_id.size(), 64U));
         for (const unsigned char character : operation_id) {
@@ -2554,34 +2557,117 @@ private:
         }
         if (safe_operation.empty())
             safe_operation = "snapshot";
-        const auto filename = std::filesystem::path{
-            std::format("schema-{}-{:06}.json", safe_operation, ordinal)};
-        const auto destination = directory / filename;
+        auto filename = std::filesystem::path{
+            std::format("snapshot-{}-{:06}.json", safe_operation, ordinal)};
+        auto destination = directory / filename;
+        const auto serialized_schema = test_snapshots::serialize_snapshot_recording_schema(request);
+        if (!serialized_schema)
+            return std::unexpected(serialized_schema.error());
+        // A content-derived schema name keeps the relative snapshot link deterministic for full-text goldens while
+        // retaining older schemas when a function's prepared access paths change in a later recording.
+        std::uint64_t schema_hash = 14695981039346656037ULL;
+        for (const unsigned char byte : *serialized_schema) {
+            schema_hash ^= byte;
+            schema_hash *= 1099511628211ULL;
+        }
+        const auto schema_filename = std::filesystem::path{
+            std::format("recording-schema-{:016x}.schema.json", schema_hash)};
+        const auto schema_destination = directory / schema_filename;
+        auto schema_temporary = schema_destination;
+        schema_temporary += ".tmp";
+        const auto serialized_snapshot = test_snapshots::serialize_schema_function_snapshot(
+            snapshot, schema_filename.generic_string());
+        if (!serialized_snapshot)
+            return std::unexpected(serialized_snapshot.error());
+
+        std::error_code error;
+        bool snapshot_exists = std::filesystem::exists(destination, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to check whether the snapshot artifact already exists."));
+        if (snapshot_exists) {
+            // Some direct in-process callers reuse the surrounding operation ID across tests. Keep the natural
+            // operation/ordinal name when unique, then add a process-unique suffix without deleting prior records.
+            static std::atomic_uint64_t collision_sequence{};
+            for (std::uint32_t attempt = 0U; snapshot_exists && attempt < 1024U; ++attempt) {
+                const auto suffix = collision_sequence.fetch_add(1U, std::memory_order_relaxed) + 1U;
+                filename = std::filesystem::path{
+                    std::format("snapshot-{}-{:06}-{:08}.json", safe_operation, ordinal, suffix)};
+                destination = directory / filename;
+                error.clear();
+                snapshot_exists = std::filesystem::exists(destination, error);
+                if (error)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure,
+                        "Unable to check a collision-safe snapshot artifact name."));
+            }
+            if (snapshot_exists)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Could not allocate a unique snapshot filename after repeated operation ID collisions."));
+        }
+        const bool schema_exists = std::filesystem::exists(schema_destination, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to check whether the schema artifact already exists."));
+        if (schema_exists) {
+            std::ifstream existing_schema{schema_destination, std::ios::binary};
+            const std::string existing_contents{std::istreambuf_iterator<char>{existing_schema},
+                                                std::istreambuf_iterator<char>{}};
+            if (!existing_schema.good() && !existing_schema.eof())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to read the existing snapshot schema artifact."));
+            if (existing_contents != *serialized_schema)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A snapshot schema artifact with a different body already exists."));
+        }
+
+        // Build both complete temporary files before publishing either name so readers never discover partial JSON.
         auto temporary = destination;
         temporary += ".tmp";
-        std::error_code error;
-        if (std::filesystem::exists(destination, error) || error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                                                     "A snapshot file with this operation identity already exists."));
-        {
-            std::ofstream output{temporary, std::ios::binary | std::ios::trunc};
+        const auto write_temporary = [](const std::filesystem::path& path,
+                                        std::string_view contents) -> core::Result<void> {
+            std::ofstream output{path, std::ios::binary | std::ios::trunc};
             if (!output.is_open())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to create a temporary schema snapshot file."));
+                                                         "Unable to create a temporary snapshot artifact file."));
             output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
             output.flush();
             if (!output.good()) {
                 output.close();
-                std::filesystem::remove(temporary, error);
+                std::error_code cleanup_error;
+                std::filesystem::remove(path, cleanup_error);
                 return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to write the complete schema snapshot file."));
+                                                         "Unable to write a complete snapshot artifact file."));
+            }
+            return {};
+        };
+        if (!schema_exists) {
+            const auto schema_written = write_temporary(schema_temporary, *serialized_schema);
+            if (!schema_written)
+                return std::unexpected(schema_written.error());
+        }
+        const auto snapshot_written = write_temporary(temporary, *serialized_snapshot);
+        if (!snapshot_written) {
+            if (!schema_exists)
+                std::filesystem::remove(schema_temporary, error);
+            return std::unexpected(snapshot_written.error());
+        }
+
+        if (!schema_exists) {
+            std::filesystem::rename(schema_temporary, schema_destination, error);
+            if (error) {
+                std::filesystem::remove(temporary, error);
+                std::filesystem::remove(schema_temporary, error);
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to commit the complete snapshot schema artifact."));
             }
         }
         std::filesystem::rename(temporary, destination, error);
         if (error) {
             std::filesystem::remove(temporary, error);
             return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to commit the completed schema snapshot file."));
+                                                     "Unable to commit the complete snapshot record artifact."));
         }
         return filename;
     }
@@ -2767,15 +2853,9 @@ private:
                                                 }
                                                 break;
                                             }
-                                            const auto serialized = test_snapshots::serialize_schema_function_snapshot(*captured);
-                                            if (!serialized) {
-                                                append_error(serialized.error());
-                                                status = "failed";
-                                                break;
-                                            }
                                             const auto file = write_schema_snapshot(
                                                 target->snapshot_directory,
-                                                telemetry::current_operation_id().value(), ordinal, *serialized);
+                                                telemetry::current_operation_id().value(), ordinal, *prepared, *captured);
                                             if (!file) {
                                                 append_error(file.error());
                                                 status = "failed";

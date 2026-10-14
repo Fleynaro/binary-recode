@@ -34,12 +34,32 @@ struct BoundSnapshotSchema {
     std::unordered_map<std::string, std::vector<core::Byte>> raw_bindings;
 };
 
+/// Retains one runtime-instantiated schema for memory whose root appeared at a later call boundary.
+struct ActiveTargetSupplementalSchema {
+    /// Invocation-unique schema recipe with cell/object IDs scoped to this observed call.
+    core::SnapshotCaptureSchema schema;
+    /// Concrete object addresses pinned from the call's ABI result register.
+    BoundSnapshotSchema bound;
+};
+
+/// Records a canonical allocation base that moved backward to include an overlapping later view.
+struct SnapshotObjectRebase {
+    /// Canonical object identity whose serialized coordinate origin moved.
+    std::string object_id;
+    /// Bytes to add to prior cell offsets and normalized object references.
+    std::uint64_t added_prefix_bytes{};
+};
+
 /// Collects invocation-local bindings and exact-read state shared by boundary captures.
 struct SnapshotCaptureEnvironment {
     /// Address space supplied by the provider's first target-entry stop.
     core::AddressSpaceId address_space;
     /// Dynamic schemas available to later bound-object roots.
     std::unordered_map<std::string, BoundSnapshotSchema> schemas;
+    /// Post-call target-memory views that remain tracked until the target returns.
+    std::vector<ActiveTargetSupplementalSchema> active_target_schemas;
+    /// Coordinate shifts awaiting application to previously captured snapshot values.
+    std::vector<SnapshotObjectRebase> pending_object_rebases;
     /// Canonical allocation sizes serialized in the record.
     std::vector<core::SchemaSnapshotObject> objects;
     /// Concrete canonical allocation bases used only to normalize pointers.
@@ -112,7 +132,10 @@ read_exact(core::contracts::IBaseDebugSession& session, core::Address address, s
     if (read->start != address || read->requested_size != size || read->transferred_size != size ||
         read->bytes.size() != size || !read->complete())
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                 "Debugger returned an incomplete snapshot memory read."));
+                                                 std::format("Debugger returned an incomplete snapshot memory read in space '{}' at 0x{:X} (requested {}, transferred {}, returned {}).",
+                                                             address.space.name(), address.offset, size,
+                                                             read->transferred_size, read->bytes.size()),
+                                                 "Reduce the schema's bounded memory extent or choose an address range fully readable at this boundary."));
     environment.bytes_read += size;
     environment.read_cache.emplace(key, read->bytes.values());
     return read->bytes.values();
@@ -302,7 +325,7 @@ register_snapshot_object(std::string_view schema_id, std::string_view local_id, 
     BoundSnapshotObject view{.base = base, .view_size = size};
     for (std::size_t index = 0; index < environment.objects.size(); ++index) {
         const auto& known = environment.objects[index];
-        const auto& known_base = environment.object_bases[index].first;
+        const auto known_base = environment.object_bases[index].first;
         if (known_base.space != base.space || size == 0U || known.byte_size == 0U)
             continue;
         if (size > std::numeric_limits<std::uint64_t>::max() - base.offset ||
@@ -316,6 +339,34 @@ register_snapshot_object(std::string_view schema_id, std::string_view local_id, 
         } else if (base.offset >= known_base.offset && view_end <= known_end) {
             view.canonical_id = known.object_id;
             view.canonical_offset = base.offset - known_base.offset;
+        } else if (base.offset >= known_base.offset && base.offset < known_end) {
+            // A later pointer may describe a view that begins inside a previously captured allocation and extends
+            // beyond its original recipe. Extend the same allocation identity so aliases do not become overlapping
+            // serialized objects; the new view retains its positive offset from the existing canonical base.
+            view.canonical_id = known.object_id;
+            view.canonical_offset = base.offset - known_base.offset;
+            environment.objects[index].byte_size = view_end - known_base.offset;
+        } else if (base.offset < known_base.offset && view_end > known_base.offset) {
+            // A later callee view can expose the prefix of an object first seen through an interior target pointer.
+            // Move the canonical origin backward and shift recorded aliases; the recorder rebases prior snapshots
+            // before diffing so a shared allocation still has one stable identity.
+            const auto added_prefix = known_base.offset - base.offset;
+            const auto merged_end = std::max(view_end, known_end);
+            environment.object_bases[index].first = base;
+            environment.objects[index].byte_size = merged_end - base.offset;
+            for (auto& alias : environment.aliases) {
+                if (alias.object_id == known.object_id) {
+                    if (alias.object_offset > std::numeric_limits<std::uint64_t>::max() - added_prefix)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::invalid_argument,
+                            "Existing object alias offset overflows during canonical base expansion."));
+                    alias.object_offset += added_prefix;
+                }
+            }
+            environment.pending_object_rebases.push_back(
+                SnapshotObjectRebase{known.object_id, added_prefix});
+            view.canonical_id = known.object_id;
+            view.canonical_offset = 0U;
         } else if (base.offset < known_end && known_base.offset < view_end) {
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      std::format(
@@ -561,9 +612,15 @@ capture_bound_schema(core::contracts::IBaseDebugSession& session, const core::Sn
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Capture cell extends beyond its declared object."));
         }
+        const auto canonical_base = std::ranges::find_if(environment.object_bases, [&](const auto& candidate) {
+            return candidate.second == object->second.canonical_id;
+        });
+        if (canonical_base == environment.object_bases.end() || object->second.base.offset < canonical_base->first.offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "Captured object no longer belongs to its canonical allocation base."));
         core::SchemaSnapshotCell captured{.cell_id = cell.cell_id,
                                           .object_id = object->second.canonical_id,
-                                          .offset = object->second.canonical_offset + cell.offset,
+                                          .offset = object->second.base.offset - canonical_base->first.offset + cell.offset,
                                           .element_width = cell.element_width,
                                           .stride = stride,
                                           .read = cell.read,
@@ -580,8 +637,14 @@ capture_bound_schema(core::contracts::IBaseDebugSession& session, const core::Sn
                 return std::unexpected(first.error());
             auto packed = read_exact(session, *first, static_cast<std::size_t>(count * cell.element_width),
                                      environment, limits.maximum_memory_bytes);
-            if (!packed)
-                return std::unexpected(packed.error());
+            if (!packed) {
+                auto error = packed.error();
+                // Several schema phases can read at one stop; name the cell that owned the failed range so a
+                // malformed inferred route is distinguishable from a neighboring valid array capture.
+                error.message = std::format("Schema '{}' cell '{}' failed: {}", schema.schema_id, cell.cell_id,
+                                            error.message);
+                return std::unexpected(std::move(error));
+            }
             for (std::uint64_t index = 0; index < count; ++index) {
                 const auto begin = packed->begin() + static_cast<std::size_t>(index * cell.element_width);
                 auto value = normalize_schema_value(session, {begin, cell.element_width}, cell.encoding, abi,
@@ -597,8 +660,12 @@ capture_bound_schema(core::contracts::IBaseDebugSession& session, const core::Sn
                     return std::unexpected(address.error());
                 auto bytes = read_exact(session, *address, cell.element_width, environment,
                                         limits.maximum_memory_bytes);
-                if (!bytes)
-                    return std::unexpected(bytes.error());
+                if (!bytes) {
+                    auto error = bytes.error();
+                    error.message = std::format("Schema '{}' cell '{}' failed: {}", schema.schema_id, cell.cell_id,
+                                                error.message);
+                    return std::unexpected(std::move(error));
+                }
                 auto value = normalize_schema_value(session, *bytes, cell.encoding, abi, environment);
                 if (!value)
                     return std::unexpected(value.error());

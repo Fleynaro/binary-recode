@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "fixture_external_tick_count",
   "schemaId": "target.enter",
-  "schemaFingerprint": "0ef8e63b87d0253c",
+  "schemaFingerprint": "4e65fa9930b54644",
   "abi": {
     "architecture": "x86_64",
     "pointerBytes": 8,
@@ -56,6 +56,7 @@
       }
     }
   ],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [],
     "referenceChanges": []

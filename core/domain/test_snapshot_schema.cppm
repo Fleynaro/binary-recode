@@ -261,6 +261,8 @@ struct SnapshotCallSiteSchema {
     std::string callee_key;
     /// Mock capture or normal original-call execution.
     SnapshotCallMode mode{SnapshotCallMode::passthrough};
+    /// Optional post-call schema for memory reachable from an ABI result register at this exact continuation.
+    std::string post_call_schema_id;
 };
 
 /// Describes a callee identity and its caller-provided ENTER/LEAVE schemas.

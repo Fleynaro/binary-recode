@@ -126,6 +126,20 @@ struct SchemaSnapshotCall {
     std::vector<SchemaSnapshotPatch> effect;
 };
 
+/// Stores memory first made addressable by a call result at its exact continuation.
+struct SchemaSnapshotPostCall {
+    /// Zero-based observed CALL ordinal, including passthrough calls.
+    std::uint32_t ordinal{};
+    /// Static call site key whose schema was evaluated.
+    std::string site_key;
+    /// Prepared schema ID from the adjacent recording-schema artifact.
+    std::string schema_id;
+    /// Invocation-unique schema instance ID used for the pinned addresses.
+    std::string instance_id;
+    /// Memory values first observed after the call result became available.
+    SchemaSnapshotBoundaryState state;
+};
+
 /// Identifies whether the selected target activation returned normally.
 enum class SnapshotCompletion : std::uint8_t {
     /// The provider confirmed normal completion of the selected target activation.
@@ -162,6 +176,8 @@ struct SchemaFunctionSnapshot {
     std::vector<SchemaSnapshotCell> base;
     /// Ordered mocked callees and their caller/effect deltas.
     std::vector<SchemaSnapshotCall> calls;
+    /// Ordered dynamic memory captures rooted in returned pointers and other post-call ABI results.
+    std::vector<SchemaSnapshotPostCall> post_calls;
     /// Target changes after the last call boundary and before RET.
     std::vector<SchemaSnapshotPatch> final_delta;
     /// Target result registers and declared LEAVE fields.

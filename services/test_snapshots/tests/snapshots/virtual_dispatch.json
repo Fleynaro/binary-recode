@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "fixture_virtual_counter_update",
   "schemaId": "target.enter",
-  "schemaFingerprint": "89f3058c34053d05",
+  "schemaFingerprint": "7bfb1996a64eb21d",
   "abi": {
     "architecture": "x86_64",
     "pointerBytes": 8,
@@ -167,6 +167,7 @@
       }
     }
   ],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [],
     "referenceChanges": []

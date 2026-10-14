@@ -20,7 +20,7 @@ struct SnapshotSchemaValueFacts {
     std::string type_id;
     /// Number of bytes captured for this value at a register or stack boundary.
     std::uint32_t width{};
-    /// Whether this ABI value is a data pointer and should be normalized to an object identity.
+/// Whether this ABI value is a data pointer that should be normalized to a captured object when one is known.
     bool pointer{};
     /// Whether the ABI value is a floating-point value returned or passed in an XMM register.
     bool floating_point{};
@@ -157,6 +157,8 @@ struct AddressRoute {
     std::optional<std::uint32_t> dynamic_index_value;
     /// Target parameter ordinal used as a bound by a recognized modulo-index expression.
     std::optional<std::size_t> count_parameter_index;
+    /// High-Pcode CALL sequence that first makes this address route available in the ABI result register.
+    std::optional<std::uint64_t> after_call_sequence;
 };
 
 /// Owns the grouped memory paths discovered in one High-Pcode graph.
@@ -274,6 +276,8 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
         key += ":rva=" + std::to_string(*route.base.root.relative_address);
     for (const auto& step : route.base.steps)
         key += step.kind == core::SnapshotAddressStepKind::add_offset ? ":a=" + std::to_string(step.offset) : ":d";
+    if (route.after_call_sequence)
+        key += ":call=" + std::to_string(*route.after_call_sequence);
     return key;
 }
 
@@ -283,7 +287,7 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
 /// @param context Module identity and image bounds used to reject non-image addresses.
 /// @param accesses Grouped memory routes that receive the accesses by stable root and offset.
 /// @return Success, or an error when a direct mapped varnode has an invalid byte width.
-/// @sideeffects Adds reads from mapped global inputs and writes only for direct global COPY destinations.
+/// @sideeffects Adds reads from mapped global inputs and writes from mapped global SSA destinations.
 [[nodiscard]] core::Result<void> append_direct_global_varnode_accesses(
     const core::DecompilationPcodeOperationProvenance& operation, const core::Decompilation& graph,
     const HighPcodeSnapshotContext& context, MemoryAccessMap& accesses) {
@@ -317,9 +321,9 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
     }
     if (operation.output_varnode) {
         const auto* output = find_value(graph, *operation.output_varnode);
-        if (output != nullptr && is_opcode(operation, core::PcodeOpcode::copy)) {
-            // A mapped RAM output on COPY is a direct assignment; merge and indirect nodes are SSA versions, not
-            // proof that the function stored bytes at the global address.
+        if (output != nullptr) {
+            // A mapped global output is High-Pcode's SSA destination for the assigned value even when the source
+            // operation is arithmetic or a merge; limiting this to COPY misses promoted global stores.
             auto appended = append(*output, false, true);
             if (!appended)
                 return appended;
@@ -389,7 +393,14 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
     }
     if ((value->space == "register" || value->space == "registers") && !value->defining_op) {
         const std::string name = register_name(mappings, value->offset);
-        if (!name.empty() && (parameter_registers.contains(name) || name == context.recording.abi.stack_pointer_register)) {
+        static constexpr std::array<std::string_view, 8U> preserved_windows_x64_registers{
+            "rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"};
+        const bool is_preserved_entry_register =
+            std::ranges::find(preserved_windows_x64_registers, name) != preserved_windows_x64_registers.end();
+        // High-Pcode can carry a live pointer through a loop in a nonvolatile GPR even when it is not a declared
+        // parameter. Windows x64 guarantees those entry values are preserved by the caller, so they are valid roots.
+        if (!name.empty() && (parameter_registers.contains(name) ||
+                              name == context.recording.abi.stack_pointer_register || is_preserved_entry_register)) {
             AddressRoute route;
             route.base.root.kind = core::SnapshotAddressRootKind::register_value;
             route.base.root.register_name = name;
@@ -418,6 +429,16 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
         release();
         return {};
     }
+    if (is_opcode(*operation, core::PcodeOpcode::call) || is_opcode(*operation, core::PcodeOpcode::call_ind)) {
+        // A returned data pointer is only meaningful after its CALL continuation; the recorder binds RAX there and
+        // pins the resulting address before any later call can clobber the volatile result register.
+        AddressRoute route;
+        route.base.root.kind = core::SnapshotAddressRootKind::register_value;
+        route.base.root.register_name = "rax";
+        route.after_call_sequence = operation->sequence;
+        release();
+        return ResolvedValue{.route = std::move(route)};
+    }
     const auto first_input = [&]() -> ResolvedValue {
         if (operation->input_varnodes.empty())
             return {};
@@ -426,8 +447,35 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
     ResolvedValue result;
     if (is_opcode(*operation, core::PcodeOpcode::copy) || is_opcode(*operation, core::PcodeOpcode::cast) ||
         is_opcode(*operation, core::PcodeOpcode::int_zext) || is_opcode(*operation, core::PcodeOpcode::int_sext) ||
-        is_opcode(*operation, core::PcodeOpcode::subpiece)) {
+        is_opcode(*operation, core::PcodeOpcode::subpiece) || is_opcode(*operation, core::PcodeOpcode::indirect)) {
+        // INDIRECT preserves its first value operand while its second operand records the memory-side-effect site.
         result = first_input();
+    } else if (is_opcode(*operation, core::PcodeOpcode::multiequal)) {
+        std::optional<AddressRoute> merged_route;
+        bool conflicting_routes{};
+        for (const auto input_id : operation->input_varnodes) {
+            auto incoming = resolve_value(graph, input_id, context, mappings, parameter_registers, active);
+            if (!incoming.route)
+                continue;
+            if (!merged_route) {
+                merged_route = std::move(incoming.route);
+                continue;
+            }
+            const auto& left = *merged_route;
+            const auto& right = *incoming.route;
+            const bool same_path = route_key(left) == route_key(right) && left.offset == right.offset &&
+                                   left.dynamic_index == right.dynamic_index && left.stride == right.stride &&
+                                   left.dynamic_index_value == right.dynamic_index_value &&
+                                   left.count_parameter_index == right.count_parameter_index;
+            if (!same_path) {
+                conflicting_routes = true;
+                break;
+            }
+        }
+        // Phi inputs that carry the same address route can be collapsed; unresolved non-address scalars do not
+        // contribute a competing memory root, but two distinct address routes remain unsupported.
+        if (merged_route && !conflicting_routes)
+            result.route = std::move(merged_route);
     } else if (is_opcode(*operation, core::PcodeOpcode::load) && operation->input_varnodes.size() == 2U) {
         // Native High-Pcode preserves the LOAD space selector in input zero and stores its effective address in one.
         auto address = resolve_value(graph, operation->input_varnodes[1], context, mappings, parameter_registers,
@@ -575,6 +623,96 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
     return std::nullopt;
 }
 
+/// Checks whether an address-producing SSA value depends on one exact incoming argument storage location.
+/// @param graph High-Pcode provenance traversed without interpreting arithmetic semantics.
+/// @param value_id SSA node whose producers are searched for the argument storage root.
+/// @param register_name ABI register name, or empty when the argument is stack-passed.
+/// @param stack_offset Callee-entry stack displacement, or empty when the argument is register-passed.
+/// @param mappings Register-space aliases used by the active debug provider.
+/// @param active Recursion guard for loop-carried and malformed SSA graphs.
+/// @return True if the node's producer chain reaches the requested incoming storage location.
+[[nodiscard]] bool depends_on_argument_storage(
+    const core::Decompilation& graph, std::uint32_t value_id, std::string_view register_name,
+    std::optional<std::int64_t> stack_offset, std::span<const SnapshotSchemaRegisterMapping> mappings,
+    std::unordered_set<std::uint32_t>& active) {
+    const auto* value = find_value(graph, value_id);
+    if (value == nullptr || !active.insert(value_id).second)
+        return false;
+    const auto release = [&] { active.erase(value_id); };
+    if ((value->space == "register" || value->space == "registers") && !value->defining_op &&
+        !register_name.empty() && register_name == high_pcode_schema_detail::register_name(mappings, value->offset)) {
+        release();
+        return true;
+    }
+    if (value->space == "stack" && !value->defining_op && stack_offset &&
+        static_cast<std::int64_t>(value->offset) == *stack_offset) {
+        release();
+        return true;
+    }
+    if (value->defining_op) {
+        const auto* operation = find_operation(graph, *value->defining_op);
+        // CALL results are modeled by the explicit post-call RAX route; their arguments are not a valid substitute.
+        if (operation != nullptr && !is_opcode(*operation, core::PcodeOpcode::call) &&
+            !is_opcode(*operation, core::PcodeOpcode::call_ind)) {
+            for (const auto input_id : operation->input_varnodes) {
+                if (depends_on_argument_storage(graph, input_id, register_name, stack_offset, mappings, active)) {
+                    release();
+                    return true;
+                }
+            }
+        }
+    }
+    release();
+    return false;
+}
+
+/// Recovers a conservative array root when a complex loop phi hides one unique data-pointer formal.
+/// @param graph High-Pcode value graph containing the unresolved memory address.
+/// @param address_value_id Address SSA node whose exact arithmetic route could not be represented.
+/// @param context Target ABI and pointer facts used to enumerate formal argument locations.
+/// @param mappings Register-space aliases used by the active debug provider.
+/// @return A target argument route and its ordinal, or no value for zero or multiple matching data pointers.
+[[nodiscard]] std::optional<std::pair<AddressRoute, std::size_t>>
+recover_unique_pointer_parameter_route(const core::Decompilation& graph, std::uint32_t address_value_id,
+                                       const HighPcodeSnapshotContext& context,
+                                       std::span<const SnapshotSchemaRegisterMapping> mappings) {
+    std::optional<std::pair<AddressRoute, std::size_t>> recovered;
+    for (std::size_t index = 0U; index < context.parameters.size(); ++index) {
+        const auto& facts = context.parameters[index];
+        if (!facts.pointer || facts.code_pointer)
+            continue;
+        std::optional<std::int64_t> stack_offset;
+        const auto register_name = windows_x64_argument_location(
+            index, facts.floating_point, true, context.recording.abi.stack_pointer_register, stack_offset);
+        std::unordered_set<std::uint32_t> dependency_walk;
+        if (!depends_on_argument_storage(graph, address_value_id, register_name, stack_offset, mappings,
+                                         dependency_walk))
+            continue;
+        if (recovered)
+            return std::nullopt;
+
+        AddressRoute route;
+        route.dynamic_index = true;
+        route.dynamic_index_value = address_value_id;
+        route.stride = 1U;
+        if (!register_name.empty()) {
+            route.base.root.kind = core::SnapshotAddressRootKind::register_value;
+            route.base.root.register_name = register_name;
+        } else {
+            route.base.root.kind = core::SnapshotAddressRootKind::register_value;
+            route.base.root.register_name = context.recording.abi.stack_pointer_register;
+            route.base.steps.push_back(
+                core::SnapshotAddressStep{core::SnapshotAddressStepKind::add_offset, *stack_offset});
+            route.base.steps.push_back(
+                core::SnapshotAddressStep{core::SnapshotAddressStepKind::dereference_pointer, 0});
+        }
+        if (facts.pointee_count_parameter_index)
+            route.count_parameter_index = facts.pointee_count_parameter_index;
+        recovered.emplace(std::move(route), index);
+    }
+    return recovered;
+}
+
 /// Finds a target parameter used as the divisor of a remainder-bounded dynamic index.
 /// @param graph High-Pcode provenance for the array index expression.
 /// @param value_id SSA value used to compute the array index.
@@ -619,7 +757,8 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
 /// @param facts Value type and pointer semantics.
 /// @param ordinal Positional argument index, or zero for a result binding.
 /// @param at_entry True for target entry layout; false for the caller's pre-CALL layout.
-/// @return Complete binding declaration for the recorder.
+/// @return Complete binding declaration for the recorder. Pointer bindings use address-or-bytes so known captured
+/// objects still become stable references while opaque external pointers remain representable.
 [[nodiscard]] core::SnapshotBindingSchema make_binding(std::string id, std::string role,
                                                        const SnapshotSchemaValueFacts& facts, std::size_t ordinal,
                                                        bool at_entry) {
@@ -633,9 +772,7 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
                                            .width = facts.width,
                                            .encoding = facts.code_pointer
                                                            ? core::SnapshotCellEncoding::code_pointer
-                                                       : facts.pointer
-                                                           ? core::SnapshotCellEncoding::data_pointer
-                                                       : facts.address_or_bytes
+                                                       : facts.pointer || facts.address_or_bytes
                                                            ? core::SnapshotCellEncoding::address_or_bytes
                                                            : core::SnapshotCellEncoding::bytes};
     return core::SnapshotBindingSchema{.binding_id = std::move(id),
@@ -647,9 +784,7 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
                                        .width = facts.width,
                                        .encoding = facts.code_pointer
                                                        ? core::SnapshotCellEncoding::code_pointer
-                                                   : facts.pointer
-                                                       ? core::SnapshotCellEncoding::data_pointer
-                                                   : facts.address_or_bytes
+                                                   : facts.pointer || facts.address_or_bytes
                                                        ? core::SnapshotCellEncoding::address_or_bytes
                                                        : core::SnapshotCellEncoding::bytes};
 }
@@ -972,7 +1107,9 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                  "High-Pcode snapshot schema generation currently requires a little-endian 64-bit ABI."));
 
-    auto request = std::move(context.recording);
+    // Preserve the source context because address resolution still reads its ABI register aliases and bounded-array
+    // settings while the mutable request accumulates the generated ENTER, CALL, and LEAVE schemas.
+    auto request = context.recording;
     request.schemas.clear();
     request.call_sites.clear();
     request.callees.clear();
@@ -1009,6 +1146,7 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
     for (const auto& value : decompilation.varnode_provenance)
         values_by_id.emplace(value.create_index, std::addressof(value));
     detail::MemoryAccessMap memory_accesses;
+    std::map<std::uint64_t, std::vector<detail::MemoryAccess>> call_result_accesses;
     std::vector<const core::DecompilationPcodeOperationProvenance*> calls;
     std::vector<const core::DecompilationPcodeOperationProvenance*> returns;
 
@@ -1049,11 +1187,48 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
                                              aliases, parameter_registers, resolving);
         if (address.constant)
             address.route = detail::global_route(context, *address.constant);
-        if (!address.route)
+        if (!address.route) {
+            // Recursive loop phis may obscure the byte arithmetic while still proving dependence on one pointer
+            // formal. Keep this fallback bounded and only use it when that data-pointer root is unambiguous.
+            auto recovered = detail::recover_unique_pointer_parameter_route(
+                decompilation, operation.input_varnodes[address_input_index], context, aliases);
+            if (recovered)
+                address.route = std::move(recovered->first);
+        }
+        if (!address.route) {
+            const auto address_value_id = operation.input_varnodes[address_input_index];
+            const auto* address_value = detail::find_value(decompilation, address_value_id);
+            const auto address_space = address_value == nullptr ? std::string_view{"unknown"}
+                                                                 : std::string_view{address_value->space};
+            std::string producer_details;
+            // Keep an unsupported-route diagnostic actionable without dumping the entire decompilation graph.
+            if (address_value != nullptr && address_value->defining_op) {
+                const auto* producer = detail::find_operation(decompilation, *address_value->defining_op);
+                if (producer != nullptr) {
+                    producer_details = std::format(" produced by {} operation {} (opcode {}, {} input(s), output {}) with inputs",
+                                                   producer->opcode, producer->sequence, producer->opcode_value,
+                                                   producer->input_varnodes.size(),
+                                                   producer->output_varnode ? std::to_string(*producer->output_varnode)
+                                                                             : std::string{"none"});
+                    producer_details += " [";
+                    for (std::size_t index = 0U; index < producer->input_varnodes.size() && index < 8U; ++index) {
+                        if (index != 0U)
+                            producer_details += ", ";
+                        const auto* input = detail::find_value(decompilation, producer->input_varnodes[index]);
+                        producer_details += input == nullptr
+                                                ? std::format("{}<missing>", producer->input_varnodes[index])
+                                                : std::format("{}<{}+0x{:X}/{}>", producer->input_varnodes[index],
+                                                              input->space, input->offset, input->size);
+                    }
+                    producer_details += "]";
+                }
+            }
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::unsupported,
-                "A High-Pcode LOAD or STORE address cannot be rooted in an entry argument, stack slot, or same-image global.",
-                "Add a supported register/global address mapping or provide a bounded schema for this memory access."));
+                std::format("A High-Pcode LOAD or STORE address cannot be rooted in an entry argument, stack slot, or same-image global (operation {}, address value {} in {} space{}).",
+                            operation.sequence, address_value_id, address_space, producer_details),
+                "Inspect the unsupported address provenance and add a supported register/global mapping or bounded schema."));
+        }
         const auto value_width = load
                                      ? (operation.output_varnode && values_by_id.contains(*operation.output_varnode)
                                             ? values_by_id.at(*operation.output_varnode)->size
@@ -1071,7 +1246,12 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
                 decompilation, *address.route->dynamic_index_value, context, aliases, index_walk);
         }
         const auto key = detail::route_key(*address.route);
-        memory_accesses[key].emplace_back(std::move(*address.route), value_width, load, store, key);
+        if (address.route->after_call_sequence) {
+            call_result_accesses[*address.route->after_call_sequence].emplace_back(
+                std::move(*address.route), value_width, load, store, key);
+        } else {
+            memory_accesses[key].emplace_back(std::move(*address.route), value_width, load, store, key);
+        }
     }
 
     for (const auto& callee : context.callees) {
@@ -1120,6 +1300,16 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
     std::size_t object_index{};
     for (auto& [key, accesses] : memory_accesses) {
         const auto object_id = "target.memory." + std::to_string(object_index++);
+        const bool object_may_be_written = std::ranges::any_of(accesses, [](const auto& access) {
+            return std::get<3>(access);
+        });
+        if (object_may_be_written) {
+            // Cells share one pinned address recipe, and High-Pcode can promote writes to only the SSA version of
+            // one field. Keep the entire object writable once any field in that view is proven to change so an
+            // adjacent alias or promoted field cannot be rejected as a read-only mutation at runtime.
+            for (auto& access : accesses)
+                std::get<3>(access) = true;
+        }
         auto memory_object = detail::make_memory_object(accesses, context, object_id, "target.arg.");
         if (!memory_object)
             return std::unexpected(memory_object.error());
@@ -1203,6 +1393,33 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
         site.instruction = *call_selector;
         site.continuation = *continuation;
         site.mode = callee == nullptr ? core::SnapshotCallMode::passthrough : core::SnapshotCallMode::mock;
+        if (const auto result_accesses = call_result_accesses.find(operation->sequence);
+            result_accesses != call_result_accesses.end()) {
+            const auto schema_id = "target." + site.site_key + ".after_call";
+            core::SnapshotCaptureSchema post_call;
+            post_call.schema_id = schema_id;
+            post_call.fingerprint = "high-pcode-call-result-v1";
+            post_call.phase = core::SnapshotObservationPhase::after_call;
+            auto accesses = result_accesses->second;
+            // The result pointer can be followed at this boundary, but its allocation extent is not statically known.
+            // Retain the configured bounded-window policy instead of reading a volatile pre-call count register.
+            for (auto& access : accesses) {
+                std::get<0>(access).count_parameter_index.reset();
+                // Any later direct call can mutate an object retained from an earlier result, even if High-Pcode
+                // records only the load side of that alias in the target function's own graph.
+                if (may_have_callee_memory_effects)
+                    std::get<3>(access) = true;
+            }
+            auto memory = detail::make_memory_object(accesses, context,
+                                                      "target." + site.site_key + ".memory.0", "");
+            if (!memory)
+                return std::unexpected(memory.error());
+            auto [object, cells] = std::move(*memory);
+            post_call.objects.push_back(std::move(object));
+            post_call.cells = std::move(cells);
+            site.post_call_schema_id = schema_id;
+            request.schemas.push_back(std::move(post_call));
+        }
         if (callee != nullptr) {
             if (callee->callee_key.empty() || callee->identity.module.empty())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -1234,27 +1451,50 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
                             core::DiagnosticCode::invalid_argument,
                             "Known callee parameter facts require type identities and widths."));
 
-                    std::optional<std::string> argument_register;
-                    std::optional<std::int64_t> argument_stack_offset;
-                    const auto call_argument_location = detail::windows_x64_argument_location(
-                        parameter_index, facts.floating_point, false, request.abi.stack_pointer_register,
-                        argument_stack_offset);
-                    if (!call_argument_location.empty())
-                        argument_register = call_argument_location;
-                    const auto matching_array_access = argument_register
+                    std::optional<std::size_t> caller_pointer_parameter;
+                    if (operation->input_varnodes.size() > parameter_index + 1U) {
+                        std::unordered_set<std::uint32_t> argument_walk;
+                        const auto origin = detail::parameter_index_from_value(
+                            decompilation, operation->input_varnodes[parameter_index + 1U], context, aliases,
+                            argument_walk);
+                        if (origin && *origin < context.parameters.size() && context.parameters[*origin].pointer &&
+                            !context.parameters[*origin].code_pointer)
+                            caller_pointer_parameter = *origin;
+                    }
+                    std::string caller_pointer_root_key;
+                    if (caller_pointer_parameter) {
+                        std::optional<std::int64_t> target_stack_offset;
+                        const auto target_register = detail::windows_x64_argument_location(
+                            *caller_pointer_parameter, context.parameters[*caller_pointer_parameter].floating_point,
+                            true, request.abi.stack_pointer_register, target_stack_offset);
+                        detail::AddressRoute target_root;
+                        target_root.base.root.kind = core::SnapshotAddressRootKind::register_value;
+                        if (!target_register.empty()) {
+                            target_root.base.root.register_name = target_register;
+                        } else {
+                            target_root.base.root.register_name = request.abi.stack_pointer_register;
+                            target_root.base.steps.push_back(core::SnapshotAddressStep{
+                                core::SnapshotAddressStepKind::add_offset, *target_stack_offset});
+                            target_root.base.steps.push_back(core::SnapshotAddressStep{
+                                core::SnapshotAddressStepKind::dereference_pointer, 0});
+                        }
+                        caller_pointer_root_key = detail::route_key(target_root);
+                    }
+                    // Register positions are reused at every CALL. Inherit an array shape only when SSA traces
+                    // this exact callee argument back to the same data-pointer formal that owns the array route.
+                    const auto matching_array_access = caller_pointer_parameter &&
+                                                               facts.width == request.abi.pointer_bytes
                         ? std::ranges::find_if(memory_accesses, [&](const auto& entry) {
                               return std::ranges::any_of(entry.second, [&](const auto& access) {
                                   const auto& route = std::get<0>(access);
                                   return route.dynamic_index &&
-                                         route.base.root.kind == core::SnapshotAddressRootKind::register_value &&
-                                         route.base.root.register_name == *argument_register;
+                                         detail::route_key(route) == caller_pointer_root_key;
                               });
                           })
                         : memory_accesses.end();
                     if (matching_array_access != memory_accesses.end()) {
-                        // High-Pcode CALL operations keep the destination but omit ABI argument varnodes. When a
-                        // caller array is also indexed through the same live argument register, that DFG route
-                        // proves the callee receives this pointer and supplies its element shape.
+                        // The exact CALL operand and target parameter route jointly prove that this callee receives
+                        // the caller's array pointer; other values in the same positional register are unrelated.
                         facts.pointer = true;
                         facts.address_or_bytes = false;
                         facts.code_pointer = false;
@@ -1277,9 +1517,8 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
                         }
 
                         if (target_count_parameter && *target_count_parameter < context.parameters.size()) {
-                            // Prefer explicit CALL argument provenance when present; otherwise pair equal Windows
-                            // x64 positional registers, which preserves common wrapper calls such as qsort(values,
-                            // count, ...) without scanning machine instructions or guessing from value contents.
+                            // Pair the count only when the CALL operand's SSA chain identifies the target count
+                            // formal; positional-register equality alone is unsafe after the caller reuses a register.
                             std::optional<std::size_t> callee_count_parameter;
                             if (operation->input_varnodes.size() >= callee_parameter_facts.size() + 1U) {
                                 for (std::size_t candidate = 0U; candidate < callee_parameter_facts.size();
@@ -1291,26 +1530,6 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
                                     if (origin == target_count_parameter) {
                                         callee_count_parameter = candidate;
                                         break;
-                                    }
-                                }
-                            }
-                            if (!callee_count_parameter) {
-                                std::optional<std::int64_t> target_stack_offset;
-                                const auto target_count_register = detail::windows_x64_argument_location(
-                                    *target_count_parameter,
-                                    context.parameters[*target_count_parameter].floating_point, true,
-                                    request.abi.stack_pointer_register, target_stack_offset);
-                                if (!target_count_register.empty()) {
-                                    for (std::size_t candidate = 0U; candidate < callee_parameter_facts.size();
-                                         ++candidate) {
-                                        std::optional<std::int64_t> candidate_stack_offset;
-                                        const auto candidate_register = detail::windows_x64_argument_location(
-                                            candidate, callee_parameter_facts[candidate].floating_point, false,
-                                            request.abi.stack_pointer_register, candidate_stack_offset);
-                                        if (candidate_register == target_count_register) {
-                                            callee_count_parameter = candidate;
-                                            break;
-                                        }
                                     }
                                 }
                             }

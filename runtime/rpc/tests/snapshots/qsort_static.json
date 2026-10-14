@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "function-5368714800",
   "schemaId": "target.enter",
-  "schemaFingerprint": "a33af701a9a0dc8f",
+  "schemaFingerprint": "6e7206b41575e547",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -230,7 +230,7 @@
         "bindings": [
           {
             "id": "callee.8704.arg.0",
-            "typeId": "undefined8",
+            "typeId": "type.pdb.primitive.void_pointer",
             "value": {
               "kind": "object_reference",
               "objectId": "target.memory.0",
@@ -239,7 +239,7 @@
           },
           {
             "id": "callee.8704.arg.1",
-            "typeId": "undefined8",
+            "typeId": "type.uint8",
             "value": {
               "kind": "bytes",
               "hex": "0500000000000000"
@@ -247,7 +247,7 @@
           },
           {
             "id": "callee.8704.arg.2",
-            "typeId": "undefined8",
+            "typeId": "type.uint8",
             "value": {
               "kind": "bytes",
               "hex": "0400000000000000"
@@ -255,7 +255,7 @@
           },
           {
             "id": "callee.8704.arg.3",
-            "typeId": "undefined8",
+            "typeId": "type.pdb.node.4232",
             "value": {
               "kind": "function_reference",
               "functionKey": "test_analyzers_integration.exe!0x1610"
@@ -351,6 +351,7 @@
       }
     }
   ],
+  "postCalls": [],
   "finalDelta": {
     "byteChanges": [],
     "referenceChanges": []
@@ -406,5 +407,6 @@
       "target.memory.1.cell.0"
     ]
   },
-  "completion": "normal_return"
+  "completion": "normal_return",
+  "schemaPath": "recording-schema-98a1ef2377625dca.schema.json"
 }

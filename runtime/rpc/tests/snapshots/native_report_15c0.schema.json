@@ -1,0 +1,119 @@
+{
+  "format": "recode.snapshot_recording_schema",
+  "version": 1,
+  "target": {
+    "key": "function-5368714688",
+    "identity": {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 5568
+    },
+    "enterSchemaId": "target.enter",
+    "leaveSchemaId": "target.leave"
+  },
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64",
+    "stackPointerRegister": "rsp"
+  },
+  "limits": {
+    "defaultArrayElements": 20,
+    "maximumMemoryBytes": 1048576,
+    "maximumObjects": 256,
+    "maximumCalls": 4096,
+    "maximumPathSteps": 64
+  },
+  "schemas": [
+    {
+      "id": "callee.49168.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [],
+      "bindings": [],
+      "cells": []
+    },
+    {
+      "id": "callee.49168.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "callee.49168.result",
+          "role": "result",
+          "typeId": "undefined4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": []
+    },
+    {
+      "id": "target.enter",
+      "fingerprint": "high-pcode-enter-v1",
+      "phase": "target_enter",
+      "objects": [],
+      "bindings": [],
+      "cells": []
+    },
+    {
+      "id": "target.leave",
+      "fingerprint": "high-pcode-leave-v1",
+      "phase": "target_leave",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "target.result",
+          "role": "result",
+          "typeId": "type.uint4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": []
+    }
+  ],
+  "callSites": [
+    {
+      "id": "call.0",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 5568
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 5575
+      },
+      "calleeKey": "callee.49168",
+      "mode": "mock"
+    }
+  ],
+  "callees": [
+    {
+      "key": "callee.49168",
+      "identity": {
+        "module": "KERNEL32.dll",
+        "symbol": "KERNEL32.dll!GetCurrentProcessId"
+      },
+      "enterSchemaId": "callee.49168.enter",
+      "leaveSchemaId": "callee.49168.leave"
+    }
+  ],
+  "returnSites": [
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 5568
+    }
+  ]
+}

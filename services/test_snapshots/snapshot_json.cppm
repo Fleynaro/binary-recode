@@ -147,6 +147,65 @@ using Json = nlohmann::ordered_json;
     return concurrency == core::SnapshotConcurrency::isolated ? "isolated" : "unchecked_shared";
 }
 
+/// Converts a prepared capture boundary to its stable artifact spelling.
+/// @param phase Boundary at which the schema is evaluated.
+/// @return target_enter, before_call, after_call, or target_leave.
+[[nodiscard]] std::string_view observation_phase(core::SnapshotObservationPhase phase) {
+    switch (phase) {
+        case core::SnapshotObservationPhase::target_enter: return "target_enter";
+        case core::SnapshotObservationPhase::before_call: return "before_call";
+        case core::SnapshotObservationPhase::after_call: return "after_call";
+        case core::SnapshotObservationPhase::target_leave: return "target_leave";
+    }
+    return "target_enter";
+}
+
+/// Converts the prepared address root to an explicit, understandable JSON route.
+/// @param root Register, module symbol/RVA, or earlier bound object selected by schema preparation.
+/// @return Address-free root description suitable for the exported recording schema.
+[[nodiscard]] Json address_root(const core::SnapshotAddressRoot& root) {
+    switch (root.kind) {
+        case core::SnapshotAddressRootKind::register_value:
+            return Json{{"kind", "register"}, {"register", root.register_name}};
+        case core::SnapshotAddressRootKind::module_symbol: {
+            Json result{{"kind", "module_symbol"}, {"module", root.module}};
+            if (!root.symbol.empty())
+                result["symbol"] = root.symbol;
+            else if (root.relative_address)
+                result["relativeAddress"] = *root.relative_address;
+            return result;
+        }
+        case core::SnapshotAddressRootKind::bound_object:
+            return Json{{"kind", "bound_object"}, {"schemaId", root.schema_id}, {"objectId", root.object_id}};
+    }
+    return Json::object();
+}
+
+/// Converts a portable selector without serializing a process-specific loaded address.
+/// @param selector Module-qualified symbol or module-relative function/data address.
+/// @return Selector object containing a symbol or RVA and no runtime address.
+[[nodiscard]] Json address_selector(const core::SnapshotAddressSelector& selector) {
+    Json result{{"module", selector.module}};
+    if (!selector.symbol.empty())
+        result["symbol"] = selector.symbol;
+    else if (selector.relative_address)
+        result["relativeAddress"] = *selector.relative_address;
+    return result;
+}
+
+/// Converts one access encoding to the stable schema vocabulary.
+/// @param encoding Declared byte or pointer representation.
+/// @return Canonical encoding token shared with capture-schema.schema.json.
+[[nodiscard]] std::string_view cell_encoding(core::SnapshotCellEncoding encoding) {
+    switch (encoding) {
+        case core::SnapshotCellEncoding::bytes: return "bytes";
+        case core::SnapshotCellEncoding::data_pointer: return "data_pointer";
+        case core::SnapshotCellEncoding::code_pointer: return "code_pointer";
+        case core::SnapshotCellEncoding::address_or_bytes: return "address_or_bytes";
+    }
+    return "bytes";
+}
+
 } // namespace json_detail
 
 /// Validates cross-field invariants that JSON Schema cannot express by itself.
@@ -331,6 +390,19 @@ using Json = nlohmann::ordered_json;
         if (!leave_state)
             return std::unexpected(leave_state.error());
     }
+    std::unordered_set<std::uint32_t> post_call_ordinals;
+    for (const auto& post_call : snapshot.post_calls) {
+        if (post_call.site_key.empty() || post_call.schema_id.empty() || post_call.instance_id.empty() ||
+            !post_call_ordinals.insert(post_call.ordinal).second)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Post-call captures need unique ordinals and schema identities."));
+        auto state = validate_boundary_state(post_call.state);
+        if (!state)
+            return std::unexpected(state.error());
+        auto matching_layout = validate_cells(post_call.state.cells, true);
+        if (!matching_layout)
+            return std::unexpected(matching_layout.error());
+    }
     return {};
 }
 
@@ -339,10 +411,20 @@ using Json = nlohmann::ordered_json;
 /// @return Stable JSON text matching function-snapshot schema version one.
 /// @errors Returns invalid_argument when semantic cross-field validation fails.
 [[nodiscard]] core::Result<std::string> serialize_schema_function_snapshot(
-    const core::SchemaFunctionSnapshot& snapshot) {
+    const core::SchemaFunctionSnapshot& snapshot,
+    std::optional<std::string_view> relative_schema_path = std::nullopt) {
     const auto validation = validate_schema_function_snapshot(snapshot);
     if (!validation)
         return std::unexpected(validation.error());
+    if (relative_schema_path) {
+        const std::filesystem::path path{*relative_schema_path};
+        if (relative_schema_path->empty() || path.is_absolute() || path.has_root_name() || path.has_root_directory() ||
+            std::ranges::any_of(path, [](const auto& component) {
+                return component == ".." || component == ".";
+            }))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Snapshot schema reference must be a safe relative path."));
+    }
     using json_detail::Json;
     Json objects = Json::array();
     for (const auto& object : snapshot.objects)
@@ -385,6 +467,13 @@ using Json = nlohmann::ordered_json;
                              {"calleeEnter", json_detail::boundary_state(call.callee_enter)},
                              {"calleeLeave", json_detail::boundary_state(call.callee_leave)},
                              {"effect", json_detail::delta(call.effect, snapshot.layout)}});
+    Json post_calls = Json::array();
+    for (const auto& post_call : snapshot.post_calls)
+        post_calls.push_back(Json{{"ordinal", post_call.ordinal},
+                                  {"siteKey", post_call.site_key},
+                                  {"schemaId", post_call.schema_id},
+                                  {"instanceId", post_call.instance_id},
+                                  {"state", json_detail::boundary_state(post_call.state)}});
     Json arguments = Json::array();
     for (const auto& binding : snapshot.arguments)
         arguments.push_back(json_detail::named_value(binding));
@@ -406,9 +495,155 @@ using Json = nlohmann::ordered_json;
                                   {"targetCells", std::move(target_cells)}}},
                   {"base", std::move(base)},
                   {"calls", std::move(calls)},
+                  {"postCalls", std::move(post_calls)},
                   {"finalDelta", json_detail::delta(snapshot.final_delta, snapshot.layout)},
                   {"leave", json_detail::boundary_state(snapshot.leave)},
                   {"completion", "normal_return"}};
+    // In-memory recorder tests can serialize a standalone record; persisted RPC artifacts always supply this link.
+    if (relative_schema_path)
+        document["schemaPath"] = *relative_schema_path;
+    return document.dump(2) + "\n";
+}
+
+/// Serializes the complete prepared recording request beside a captured snapshot.
+/// @param request Validated High-Pcode-derived target, callee, ABI, boundary, and memory-path descriptions.
+/// @return Canonical indented JSON text that explains how every captured schema object is rooted and accessed.
+/// @errors Returns invalid_argument if the request has no stable target/schema identity or duplicate schema IDs.
+[[nodiscard]] core::Result<std::string> serialize_snapshot_recording_schema(
+    const core::SnapshotRecordingRequest& request) {
+    if (request.target_key.empty() || request.target.module.empty() || request.enter_schema_id.empty() ||
+        request.leave_schema_id.empty() || request.abi.architecture.empty() ||
+        request.abi.calling_convention.empty())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Recording schema needs target, boundary, and ABI identities."));
+
+    using json_detail::Json;
+    Json schemas = Json::array();
+    std::unordered_set<std::string> schema_ids;
+    for (const auto& schema : request.schemas) {
+        if (schema.schema_id.empty() || schema.fingerprint.empty() || !schema_ids.insert(schema.schema_id).second)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Recording schema IDs and fingerprints must be unique and nonempty."));
+        Json objects = Json::array();
+        for (const auto& object : schema.objects) {
+            Json steps = Json::array();
+            for (const auto& step : object.base.steps) {
+                if (step.kind == core::SnapshotAddressStepKind::add_offset)
+                    steps.push_back(Json{{"kind", "add_offset"}, {"offset", step.offset}});
+                else
+                    steps.push_back(Json{{"kind", "dereference_pointer"}});
+            }
+            Json extent;
+            switch (object.extent_kind) {
+                case core::SnapshotExtentKind::fixed:
+                    extent = Json{{"kind", "fixed"}, {"bytes", object.fixed_bytes}};
+                    break;
+                case core::SnapshotExtentKind::count_binding:
+                    extent = Json{{"kind", "count_binding"}, {"bindingId", object.count_binding_id},
+                                  {"elementStride", object.element_stride},
+                                  {"maximumElements", object.maximum_elements}};
+                    break;
+                case core::SnapshotExtentKind::configured_window:
+                    extent = Json{{"kind", "configured_window"}, {"elementStride", object.element_stride},
+                                  {"maximumElements", object.maximum_elements}};
+                    break;
+            }
+            objects.push_back(Json{{"id", object.object_id},
+                                   {"base", Json{{"root", json_detail::address_root(object.base.root)},
+                                                  {"steps", std::move(steps)}}},
+                                   {"extent", std::move(extent)},
+                                   {"alignment", object.alignment},
+                                   {"onNull", object.on_null == core::SnapshotNullPolicy::absent ? "absent" : "error"}});
+        }
+        Json bindings = Json::array();
+        for (const auto& binding : schema.bindings) {
+            Json location;
+            if (binding.stack_pointer_offset)
+                location = Json{{"kind", "stack"}, {"stackPointerOffset", *binding.stack_pointer_offset}};
+            else
+                location = Json{{"kind", "register"}, {"register", binding.register_name},
+                                {"registerByteOffset", binding.register_byte_offset}};
+            Json encoded{{"id", binding.binding_id}, {"role", binding.role}, {"typeId", binding.type_id},
+                         {"width", binding.width}, {"encoding", json_detail::cell_encoding(binding.encoding)},
+                         {"location", std::move(location)}};
+            if (binding.argument_index)
+                encoded["argumentIndex"] = *binding.argument_index;
+            bindings.push_back(std::move(encoded));
+        }
+        Json cells = Json::array();
+        for (const auto& cell : schema.cells) {
+            Json repeat;
+            switch (cell.count_kind) {
+                case core::SnapshotCountKind::fixed:
+                    repeat = Json{{"kind", "fixed"}, {"count", cell.fixed_count}};
+                    break;
+                case core::SnapshotCountKind::binding:
+                    repeat = Json{{"kind", "binding"}, {"bindingId", cell.count_binding_id},
+                                  {"maximumCount", cell.maximum_count}};
+                    break;
+                case core::SnapshotCountKind::configured:
+                    repeat = Json{{"kind", "configured"}, {"maximumCount", cell.maximum_count}};
+                    break;
+            }
+            cells.push_back(Json{{"id", cell.cell_id}, {"objectId", cell.object_id}, {"offset", cell.offset},
+                                 {"elementWidth", cell.element_width},
+                                 {"stride", cell.stride == 0U ? cell.element_width : cell.stride},
+                                 {"repeat", std::move(repeat)},
+                                 {"encoding", json_detail::cell_encoding(cell.encoding)},
+                                 {"read", cell.read}, {"write", cell.write}});
+        }
+        schemas.push_back(Json{{"id", schema.schema_id}, {"fingerprint", schema.fingerprint},
+                               {"phase", json_detail::observation_phase(schema.phase)},
+                               {"objects", std::move(objects)}, {"bindings", std::move(bindings)},
+                               {"cells", std::move(cells)}});
+    }
+    if (!schema_ids.contains(request.enter_schema_id) || !schema_ids.contains(request.leave_schema_id))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                 "Recording schema target boundary refers to a missing schema."));
+
+    Json calls = Json::array();
+    for (const auto& site : request.call_sites) {
+        if (!site.post_call_schema_id.empty() && !schema_ids.contains(site.post_call_schema_id))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "Call site refers to a missing post-call capture schema."));
+        Json encoded{{"id", site.site_key}, {"instruction", json_detail::address_selector(site.instruction)},
+                     {"continuation", json_detail::address_selector(site.continuation)},
+                     {"calleeKey", site.callee_key},
+                     {"mode", site.mode == core::SnapshotCallMode::mock ? "mock" : "passthrough"}};
+        if (!site.post_call_schema_id.empty())
+            encoded["postCallSchemaId"] = site.post_call_schema_id;
+        calls.push_back(std::move(encoded));
+    }
+    Json callees = Json::array();
+    for (const auto& callee : request.callees) {
+        if (!schema_ids.contains(callee.enter_schema_id) || !schema_ids.contains(callee.leave_schema_id))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "Recording schema callee refers to a missing boundary schema."));
+        callees.push_back(Json{{"key", callee.callee_key}, {"identity", json_detail::address_selector(callee.identity)},
+                               {"enterSchemaId", callee.enter_schema_id},
+                               {"leaveSchemaId", callee.leave_schema_id}});
+    }
+    Json returns = Json::array();
+    for (const auto& site : request.return_sites)
+        returns.push_back(json_detail::address_selector(site));
+
+    Json document{{"format", "recode.snapshot_recording_schema"}, {"version", 1},
+                  {"target", Json{{"key", request.target_key},
+                                  {"identity", json_detail::address_selector(request.target)},
+                                  {"enterSchemaId", request.enter_schema_id},
+                                  {"leaveSchemaId", request.leave_schema_id}}},
+                  {"abi", Json{{"architecture", request.abi.architecture},
+                               {"pointerBytes", request.abi.pointer_bytes},
+                               {"byteOrder", json_detail::byte_order(request.abi.byte_order)},
+                               {"callingConvention", request.abi.calling_convention},
+                               {"stackPointerRegister", request.abi.stack_pointer_register}}},
+                  {"limits", Json{{"defaultArrayElements", request.limits.default_array_elements},
+                                  {"maximumMemoryBytes", request.limits.maximum_memory_bytes},
+                                  {"maximumObjects", request.limits.maximum_objects},
+                                  {"maximumCalls", request.limits.maximum_calls},
+                                  {"maximumPathSteps", request.limits.maximum_path_steps}}},
+                  {"schemas", std::move(schemas)}, {"callSites", std::move(calls)},
+                  {"callees", std::move(callees)}, {"returnSites", std::move(returns)}};
     return document.dump(2) + "\n";
 }
 

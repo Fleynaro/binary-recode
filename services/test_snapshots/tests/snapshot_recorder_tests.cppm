@@ -797,7 +797,8 @@ TEST(SnapshotRecorderValidation, ReportsUnsupportedWhenProviderHasNoSnapshotFace
 
 /// Verifies the shipped JSON Schema documents are valid JSON and retain the versioned format contract.
 TEST(SnapshotRecorderValidation, ShipsParseableVersionedJsonSchemas) {
-    for (const auto* file : {"capture-schema.schema.json", "function-snapshot.schema.json"}) {
+    for (const auto* file : {"capture-schema.schema.json", "recording-schema.schema.json",
+                             "function-snapshot.schema.json"}) {
         const auto path = std::filesystem::path{RECODE_TEST_SNAPSHOT_SCHEMA_DIR} / file;
         std::ifstream input(path, std::ios::binary);
         ASSERT_TRUE(input.is_open()) << "Unable to open schema: " << path.string();
