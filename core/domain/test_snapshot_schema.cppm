@@ -63,7 +63,10 @@ enum class SnapshotCellEncoding : std::uint8_t {
     /// Normalize target data pointers to object/null identities.
     data_pointer,
     /// Normalize code pointers to module-qualified function identities.
-    code_pointer
+    code_pointer,
+    /// For unknown ABI bindings, normalize values that resolve to captured objects or loaded modules and preserve
+    /// other values as bytes; memory cells require one concrete pointer encoding.
+    address_or_bytes
 };
 
 /// Selects how many repeated scalar values one cell captures.
@@ -174,7 +177,7 @@ struct SnapshotBindingSchema {
     std::optional<std::int64_t> stack_pointer_offset;
     /// Exact number of bytes to preserve.
     std::uint32_t width{};
-    /// Pointer normalization mode for the captured bytes.
+    /// Pointer normalization mode for the captured bytes; `address_or_bytes` is only valid for ABI bindings.
     SnapshotCellEncoding encoding{SnapshotCellEncoding::bytes};
 };
 

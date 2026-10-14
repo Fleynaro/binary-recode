@@ -35,6 +35,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     debugger_worker.cppm
     debugger_sessions.cppm
     high_pcode_simplifier.cppm
+    snapshot_abi.cppm
     trace_recording.cppm
     analyzer_test_fixture.cppm
     backend_service.cppm
@@ -56,8 +57,8 @@ target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::RuntimeProject
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
-    ReCode::WinTtdAnalysis
     ReCode::TtdRecorder
+    ReCode::TestSnapshots
 )
 target_link_libraries(recode_runtime_rpc PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)

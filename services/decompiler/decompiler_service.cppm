@@ -3376,7 +3376,8 @@ public:
                         operation.address,        operation.output_varnode,
                         operation.input_varnodes, operation.clang_node_ids,
                         operation.parent_block,   {},
-                        operation.memory_space,
+                        operation.memory_space,   operation.call_target_space,
+                        operation.call_target_address,
                     };
                     snapshot.phi_inputs.reserve(operation.phi_inputs.size());
                     phi_input_count += operation.phi_inputs.size();

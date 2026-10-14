@@ -1,10 +1,11 @@
 # Provider-Independent Test Snapshots
 
-This service captures caller-prepared function state at debugger execution boundaries. It has no dependency on TTD,
+The recorder core captures caller-prepared function state at debugger execution boundaries. It has no dependency on TTD,
 Sleigh, Low P-code, DFG, proof construction, or a particular debugger provider. The caller supplies complete ENTER and
 LEAVE schemas, imported or local callee identities, and the exact CALL/RET selectors. The service binds object routes at
 entry, checks exact reads, records BASE and ordered caller/effect deltas, and serializes the versioned portable JSON
-record.
+record. The adjacent High-Pcode adapter optionally derives those schemas from completed decompiler SSA provenance; it
+does not replace or specialize the recorder core's provider boundary.
 
 ## Module Map
 
@@ -15,6 +16,9 @@ record.
 - [snapshot_json.cppm](snapshot_json.cppm) validates cross-field record invariants and writes canonical JSON.
 - [snapshot_recorder.cppm](snapshot_recorder.cppm) implements ITestSnapshotRecorder and the entry/CALL/RET state
   machine over the optional portable debugger execution facet.
+- [high_pcode_schema.cppm](high_pcode_schema.cppm) consumes decompiler SSA provenance, including direct mapped RAM
+  varnodes used for optimized globals, derives bounded target and known-callee ENTER/LEAVE schemas, and delegates the
+  prepared request to the provider-independent recorder.
 - [schemas/README.md](schemas/README.md) describes the public capture and recorded-record JSON Schemas.
 - [tests/README.md](tests/README.md) documents the fixture executable, fake provider, full-text goldens, and focused
   test command.

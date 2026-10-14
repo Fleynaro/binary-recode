@@ -318,7 +318,9 @@ register_snapshot_object(std::string_view schema_id, std::string_view local_id, 
             view.canonical_offset = base.offset - known_base.offset;
         } else if (base.offset < known_end && known_base.offset < view_end) {
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Partially overlapping objects need a shared declared root."));
+                                                     std::format(
+                                                         "Partially overlapping objects need a shared declared root: '{}' overlaps '{}'.",
+                                                         local_id, known.object_id)));
         }
         if (!view.canonical_id.empty())
             break;
@@ -364,7 +366,24 @@ bind_snapshot_schema(core::contracts::IBaseDebugSession& session, const core::Sn
                                                 limits.maximum_memory_bytes);
         if (!base)
             return std::unexpected(base.error());
-        auto extent = snapshot_object_extent(object, bound.raw_bindings, abi, limits);
+        core::Result<std::uint64_t> extent = std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument, "Snapshot object extent could not be resolved."));
+        if (object.base.root.kind == core::SnapshotAddressRootKind::bound_object &&
+            object.base.steps.empty()) {
+            // LEAVE views inherit the exact entry allocation size so a bounded input array is never reread past its
+            // captured count after the function has changed or clobbered the count register.
+            const auto source_schema = environment.schemas.find(object.base.root.schema_id);
+            if (source_schema == environment.schemas.end())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Bound-object extent references a schema not entered in this invocation."));
+            const auto source_object = source_schema->second.objects.find(object.base.root.object_id);
+            if (source_object == source_schema->second.objects.end() || source_object->second.absent)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Bound-object extent references an absent or unknown object."));
+            extent = source_object->second.view_size;
+        } else {
+            extent = snapshot_object_extent(object, bound.raw_bindings, abi, limits);
+        }
         if (!extent)
             return std::unexpected(extent.error());
         if (*extent > limits.maximum_memory_bytes)
@@ -393,7 +412,8 @@ bind_snapshot_schema(core::contracts::IBaseDebugSession& session, const core::Sn
 /// @param abi Explicit pointer byte order.
 /// @param environment Schema-declared object ranges.
 /// @return Null or a stable normalized reference.
-/// @errors Returns resource_mismatch for a pointer outside every declared object or loaded module.
+/// @errors Returns resource_mismatch for a typed pointer outside every declared object or loaded module. Unknown
+/// ABI values using `address_or_bytes` retain their original bytes when no stable reference can be established.
 [[nodiscard]] core::Result<core::SchemaSnapshotValue>
 normalize_schema_value(core::contracts::IBaseDebugSession& session, std::span<const core::Byte> bytes,
                        core::SnapshotCellEncoding encoding, const core::SnapshotAbiSchema& abi,
@@ -403,10 +423,13 @@ normalize_schema_value(core::contracts::IBaseDebugSession& session, std::span<co
     auto pointer = decode_unsigned(bytes, abi.byte_order);
     if (!pointer)
         return std::unexpected(pointer.error());
+    const bool address_or_bytes = encoding == core::SnapshotCellEncoding::address_or_bytes;
+    if (*pointer == 0U && address_or_bytes)
+        return core::SchemaSnapshotValue{.kind = core::SchemaSnapshotValueKind::bytes, .bytes = encode_hex(bytes)};
     if (*pointer == 0U)
         return core::SchemaSnapshotValue{.kind = core::SchemaSnapshotValueKind::null_pointer};
     const core::Address address{environment.address_space, *pointer};
-    if (encoding == core::SnapshotCellEncoding::data_pointer) {
+    if (encoding == core::SnapshotCellEncoding::data_pointer || address_or_bytes) {
         for (const auto& [base, identity] : environment.object_bases) {
             if (base.space != address.space || address.offset < base.offset)
                 continue;
@@ -418,19 +441,24 @@ normalize_schema_value(core::contracts::IBaseDebugSession& session, std::span<co
                 return core::SchemaSnapshotValue{.kind = core::SchemaSnapshotValueKind::object_reference,
                                                  .object_id = identity, .object_offset = offset};
         }
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                 "Data pointer is outside every schema-declared object."));
+        if (encoding == core::SnapshotCellEncoding::data_pointer)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "Data pointer is outside every schema-declared object."));
     }
     const auto modules = session.modules();
-    if (!modules)
+    if (!modules && !address_or_bytes)
         return std::unexpected(modules.error());
-    for (const auto& module : *modules) {
-        if (module.base.space == address.space && address.offset >= module.base.offset &&
-            address.offset - module.base.offset < module.size)
-            return core::SchemaSnapshotValue{
-                .kind = core::SchemaSnapshotValueKind::function_reference,
-                .function = core::SnapshotAddressSelector{module.name, {}, address.offset - module.base.offset}};
+    if (modules) {
+        for (const auto& module : *modules) {
+            if (module.base.space == address.space && address.offset >= module.base.offset &&
+                address.offset - module.base.offset < module.size)
+                return core::SchemaSnapshotValue{
+                    .kind = core::SchemaSnapshotValueKind::function_reference,
+                    .function = core::SnapshotAddressSelector{module.name, {}, address.offset - module.base.offset}};
+        }
     }
+    if (address_or_bytes)
+        return core::SchemaSnapshotValue{.kind = core::SchemaSnapshotValueKind::bytes, .bytes = encode_hex(bytes)};
     return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
                                              "Code pointer is outside every loaded module."));
 }
@@ -491,6 +519,13 @@ capture_bound_schema(core::contracts::IBaseDebugSession& session, const core::Sn
         if (count > maximum)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Capture cell count exceeds its configured maximum."));
+        const auto declared_object = std::ranges::find(schema.objects, cell.object_id,
+                                                       &core::SnapshotObjectSchema::object_id);
+        const bool inherits_entry_extent = declared_object != schema.objects.end() &&
+                                           declared_object->base.root.kind ==
+                                               core::SnapshotAddressRootKind::bound_object &&
+                                           declared_object->base.steps.empty() &&
+                                           cell.count_kind == core::SnapshotCountKind::configured;
         std::uint64_t required{};
         if (count != 0U) {
             const auto last_element_offset = count - 1U;
@@ -503,6 +538,25 @@ capture_bound_schema(core::contracts::IBaseDebugSession& session, const core::Sn
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Capture cell extent arithmetic overflows."));
             required = cell.offset + last_start + cell.element_width;
+            if (required > object->second.view_size && inherits_entry_extent) {
+                // Output schemas may retain the configured array recipe, but only the exact ENTER-bound view is
+                // eligible for a later read; clamp the visible element count to that saved extent.
+                const auto available_bytes = cell.offset >= object->second.view_size
+                                                 ? 0U
+                                                 : object->second.view_size - cell.offset;
+                const auto bounded_count = available_bytes < cell.element_width
+                                               ? 0U
+                                               : 1U + (available_bytes - cell.element_width) / stride;
+                count = std::min<std::uint64_t>(count, bounded_count);
+                required = 0U;
+                if (count != 0U) {
+                    const auto bounded_last = count - 1U;
+                    if (bounded_last > std::numeric_limits<std::uint64_t>::max() / stride)
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                                 "Capture cell extent arithmetic overflows."));
+                    required = cell.offset + bounded_last * stride + cell.element_width;
+                }
+            }
             if (required > object->second.view_size)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Capture cell extends beyond its declared object."));

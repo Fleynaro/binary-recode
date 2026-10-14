@@ -179,6 +179,7 @@ using Json = nlohmann::ordered_json;
     for (const auto& cell : snapshot.layout) {
         if (cell.cell_id.empty() || !objects.contains(cell.object_id) || cell.element_width == 0U ||
             cell.stride < cell.element_width || (!cell.read && !cell.write) ||
+            cell.encoding == core::SnapshotCellEncoding::address_or_bytes ||
             (cell.encoding != core::SnapshotCellEncoding::bytes &&
              cell.element_width != snapshot.abi.pointer_bytes) ||
             !cells.emplace(cell.cell_id, std::addressof(cell)).second)
@@ -212,6 +213,7 @@ using Json = nlohmann::ordered_json;
             const auto object = objects.find(cell.object_id);
             if (cell.cell_id.empty() || !found.insert(cell.cell_id).second || object == objects.end() ||
                 cell.element_width == 0U || cell.stride < cell.element_width || (!cell.read && !cell.write) ||
+                cell.encoding == core::SnapshotCellEncoding::address_or_bytes ||
                 (cell.encoding != core::SnapshotCellEncoding::bytes &&
                  cell.element_width != snapshot.abi.pointer_bytes))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -358,7 +360,8 @@ using Json = nlohmann::ordered_json;
     for (const auto& cell : snapshot.layout) {
         const auto encoding = cell.encoding == core::SnapshotCellEncoding::bytes ? "bytes"
                             : cell.encoding == core::SnapshotCellEncoding::data_pointer ? "data_pointer"
-                                                                                        : "code_pointer";
+                            : cell.encoding == core::SnapshotCellEncoding::code_pointer ? "code_pointer"
+                                                                                        : "address_or_bytes";
         layout_cells.push_back(Json{{"id", cell.cell_id},
                                     {"objectId", cell.object_id},
                                     {"offset", cell.offset},

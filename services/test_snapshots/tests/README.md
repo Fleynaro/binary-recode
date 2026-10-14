@@ -18,6 +18,11 @@ supplies complete schemas and call-site identities, and captures the recorder's 
   facet. The tests parse both published Draft 2020-12 schema documents.
 - The fake session does not decode instructions or depend on a particular debugger; each test explicitly provides
   target boundaries, registers, memory, module symbols, and Step Over effects.
+- `high_pcode_schema_tests.cppm` sends hand-authored Low P-Code through the production native decompiler, adapts its
+  High-Pcode SSA provenance, and compares the complete derived target/callee schema request with reviewed JSON files.
+  The pipeline covers nested objects, dynamic arrays, class fields, explicit LOAD/STORE globals and globals promoted to
+  direct mapped RAM varnodes, local and imported callees, passthrough indirect calls, stack arguments, callee effects,
+  and explicit rejection of unrooted memory.
 
 ## Build
 
@@ -26,7 +31,7 @@ JSON baseline, run `build.bat test_snapshots --test --snapshot-mode=rewrite`, in
 run `build.bat test_snapshots --test --snapshot-mode=verify`.
 
 `fixture_functions.cppm` contains the compiled test bodies; `fixture_main.cpp` links and smoke-runs each one.
-`snapshot_test_support.cppm` implements the scripted debugger/provider, while `snapshot_recorder_tests.cppm` defines the
-schemas, scenarios, validation coverage, generated artifacts, and full-text golden comparisons. Test registration and
+`snapshot_test_support.cppm` implements the scripted debugger/provider, `snapshot_recorder_tests.cppm` defines manual
+schema recorder cases, and `high_pcode_schema_tests.cppm` owns the Low-to-High-Pcode schema pipeline goldens. Test registration and
 build definitions are in this directory's [CMakeLists.txt](CMakeLists.txt); the parent service and schemas are described
 in [../README.md](../README.md) and [../schemas/README.md](../schemas/README.md).

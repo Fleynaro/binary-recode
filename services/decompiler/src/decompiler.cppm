@@ -820,6 +820,10 @@ struct PcodeOpProvenance {
     std::vector<PhiInputProvenance> phi_inputs;
     /// Target address space selected by native LOAD/STORE input zero, when it is resolvable.
     std::optional<std::string> memory_space;
+    /// Resolved direct or analyzed indirect callee code-space identity when call specifications provide one.
+    std::optional<std::string> call_target_space;
+    /// Resolved direct or analyzed indirect callee address used to connect CALL provenance to ABI metadata.
+    std::optional<std::uint64_t> call_target_address;
 };
 
 /// Captures one stable, selectable or structural node in the native Clang markup tree.

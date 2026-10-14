@@ -2197,6 +2197,15 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
                 // Preserve the memory operation with unknown space when native metadata is malformed or incomplete.
             }
         }
+        if (operation->code() == ghidra::CPUI_CALL || operation->code() == ghidra::CPUI_CALLIND) {
+            if (ghidra::FuncCallSpecs* specs = data.getCallSpecs(operation); specs != nullptr) {
+                const ghidra::Address target = specs->getEntryAddress();
+                if (!target.isInvalid() && target.getSpace() != nullptr) {
+                    snapshot.call_target_space = target.getSpace()->getName();
+                    snapshot.call_target_address = target.getOffset();
+                }
+            }
+        }
         if (const ghidra::BlockBasic* parent = operation->getParent(); parent != nullptr) {
             if (const auto parent_id = block_ids.find(parent); parent_id != block_ids.end())
                 snapshot.parent_block = parent_id->second;

@@ -1,19 +1,27 @@
-# TTD Function Snapshots: From Recorded Execution to Isolated Tests
+# TTD Function Snapshots: Current High-Pcode Flow and Legacy Notes
 
 ## Purpose
 
-A snapshot turns one observed execution of a function into a repeatable test for a replacement implementation.
+A snapshot turns one observed execution of a function into a repeatable record for testing a replacement implementation.
 
-The original application is run and recorded with Time Travel Debugging (TTD). The snapshot extractor reads that trace and records concrete values that matter at the tested function's boundary: arguments, memory it reads, calls whose behavior will be supplied by mocks, memory it changes, and its return value. A generated test then calls the function compiled from the edited source and compares that behavior with the record.
+The current runtime decompiles the selected function, passes its completed High-Pcode SSA provenance to the provider-independent snapshot service, derives ENTER/LEAVE and callee schemas, and records through the selected debugger provider. Win TTD replay is the current provider. A snapshot stores the observed input, call, effect, and output state in the new schema JSON format.
 
-This supports binary lifting and reimplementation. A developer can replace a function with readable source and use data observed in the real application to check whether the replacement behaves the same for those executions. Each snapshot is one example drawn from observed behavior. Passing these tests proves agreement for the recorded invocations; it does not prove behavior for every possible input.
+This supports binary lifting and reimplementation. Each snapshot is one example drawn from observed behavior. Agreement for recorded invocations does not prove behavior for every possible input.
 
-There are two distinct stages:
+## Current implementation
 
-1. **Create a snapshot from a TTD trace.** The backend finds an invocation, proves which memory accesses can be represented safely, replays the trace, and writes a portable JSON record.
-2. **Use the snapshot in an SDK test.** The test process builds an isolated memory arena, injects recorded inputs, runs the locally compiled edited function, substitutes recorded mock calls at their call boundaries, and compares the actual return and final outputs.
+- `traceTestSnapshot/create` and `traceTestSnapshot/createAll` decompile each selected target before preparing snapshot schemas. The runtime supplies ABI, image, and known-callee facts that High-Pcode does not carry.
+- `services/test_snapshots` consumes completed High-Pcode SSA/provenance and caller-supplied facts. It does not decode Low-Pcode, prove machine instructions, or depend on TTD.
+- The recorder binds entry-time memory routes to absolute addresses. It captures target ENTER state, changed target state before each selected call, callee ENTER state, callee LEAVE state, caller-visible callee effects, and target LEAVE state. Repeated snapshots use deltas where the recording contract allows it.
+- The debugger contract owns execution control and exact state reads. Win TTD replay implements that optional facet; another provider can implement the same contract.
+- The runtime writes complete schema JSON files below the selected function's snapshot directory. The frontend's snapshot command no longer creates an SDK test adapter as a side effect.
+- [The service README](../services/test_snapshots/README.md) documents the recorder and schema modules. [The service test README](../services/test_snapshots/tests/README.md) describes the production Low-Pcode → High-Pcode → schema golden tests. [The RPC API](../runtime/rpc/API.md) documents the runtime entry points.
 
-The original application executable is not loaded or called by the SDK test. Function and global identities in the JSON are stable metadata used to select and route records. They are not instructions to jump into the original process.
+The SDK test runtime and its consumer for this new schema format are not part of this implementation. The older SDK-specific behavior below is retained as archived design reference and must not be read as a description of the current recorder.
+
+## Archived: previous TTD-analysis recorder and SDK test path
+
+The remaining sections describe the previous extractor/proof architecture and its legacy SDK record format. That path has been replaced for runtime snapshot creation by the High-Pcode flow above.
 
 ## Terms used below
 

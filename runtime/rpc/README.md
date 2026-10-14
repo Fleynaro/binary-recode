@@ -73,6 +73,13 @@ reconstruction remains part of event/history storage.
 - [`debugger/`](debugger/README.md) owns debugger JSON DTO conversion and the
   replay-only trace endpoint group; live session and worker lifecycle remain in
   their existing facades.
+- [`snapshot_abi.cppm`](snapshot_abi.cppm) contains runtime-side Windows x64 register/stack mapping and the bounded
+  read-before-write fallback used when a direct callee has no recovered prototype. The snapshot service receives the
+  resulting ABI facts and remains free of Low-Pcode analysis.
+- `traceTestSnapshot/create` and `traceTestSnapshot/createAll` decompile each selected function to full High P-Code,
+  derive portable ENTER/LEAVE and known-callee schemas, and record invocations through the provider-neutral test
+  snapshot service using Win TTD replay for execution. Canonical schema snapshots are written beneath the selected
+  function's generated test directory; the runtime no longer dispatches snapshot creation to the old TTD analyzer.
 - [`trace_recording.cppm`](trace_recording.cppm) implements the provider-neutral
   `TraceRecordingCoordinator`. It validates generic requests, reserves unique
   output paths, owns the active session and duration timer, samples trace size,

@@ -8,6 +8,7 @@ target_sources(recode_test_snapshots PUBLIC
         state_delta.cppm
         snapshot_json.cppm
         snapshot_recorder.cppm
+        high_pcode_schema.cppm
 )
 add_library(ReCode::TestSnapshots ALIAS recode_test_snapshots)
 target_link_libraries(recode_test_snapshots PUBLIC

@@ -15,14 +15,24 @@ target_compile_features(test_snapshot_fixture PRIVATE cxx_std_23)
 
 add_executable(schema_snapshot_tests)
 target_sources(schema_snapshot_tests PRIVATE
-    FILE_SET cxx_modules TYPE CXX_MODULES FILES
+    FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_SOURCE_DIR}/services/decompiler/tests"
+        FILES
         snapshot_test_support.cppm
         snapshot_recorder_tests.cppm
+        high_pcode_schema_tests.cppm
+        "${CMAKE_SOURCE_DIR}/services/decompiler/tests/decompiler_test_support.cppm"
 )
 target_link_libraries(schema_snapshot_tests PRIVATE
     ReCode::TestSnapshots
+    ReCode::DecompilerService
+    ReCode::DecompilerFrontend
+    ReCode::SleighRuntime
     test_snapshot_fixtures
     GTest::gtest_main
+    GTest::gtest
     nlohmann_json::nlohmann_json
 )
 target_compile_features(schema_snapshot_tests PRIVATE cxx_std_23)

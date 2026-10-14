@@ -83,6 +83,7 @@ namespace core = recode::core;
         for (const auto& cell : schema.cells) {
             if (cell.cell_id.empty() || !cell_ids.insert(cell.cell_id).second ||
                 !object_ids.contains(cell.object_id) || cell.element_width == 0U || (!cell.read && !cell.write) ||
+                cell.encoding == core::SnapshotCellEncoding::address_or_bytes ||
                 (cell.encoding != core::SnapshotCellEncoding::bytes &&
                  cell.element_width != request.abi.pointer_bytes) ||
                 (cell.count_kind == core::SnapshotCountKind::binding && cell.count_binding_id.empty()))
