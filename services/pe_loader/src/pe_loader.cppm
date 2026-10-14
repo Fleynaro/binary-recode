@@ -492,7 +492,7 @@ struct Section {
     std::uint32_t characteristics{};
     /// Mapped section length, matching the loader's exposed memory-block extent and controlling readable bytes.
     std::uint32_t loaded_size{};
-    /// SectionAlignment-rounded virtual extent used to reject overlap or ranges beyond SizeOfImage.
+    /// SectionAlignment-rounded extent used for overlap checks; its final padding may extend past SizeOfImage.
     std::uint32_t virtual_extent{};
     /// Zero-based section-table position, retained so region metadata can point back to its source record.
     std::size_t index{};
@@ -2584,9 +2584,8 @@ private:
             }
             section.aligned_virtual_address = static_cast<Rva>(*aligned_virtual_address);
             section.virtual_extent = static_cast<std::uint32_t>(*aligned_virtual_size);
-            // The integration contract follows PeLoader's actual Ghidra memory blocks, which retain
-            // the unaligned section extent reported by the fixture generator. Keep the aligned extent
-            // separately for range validation instead of changing observable block sizes.
+            // Analyzer integration uses each section's unrounded mapped extent. Keep SectionAlignment padding
+            // separately for overlap detection so it does not become addressable image data by accident.
             section.loaded_size = std::max(section.virtual_size, section.raw_size);
             if (section.raw_size != 0 && section.raw_offset < storage_.optional.size_of_headers) {
                 return parse_failure<void>(ParseErrorCode::invalid_section_range, section_offset + 20,
@@ -2598,12 +2597,9 @@ private:
                 section.file_backed_size = static_cast<std::uint32_t>(
                     std::min<std::uint64_t>(section.raw_size, reader_.bytes().size() - section.raw_offset));
             }
-            if (section.virtual_extent != 0 &&
-                (section.aligned_virtual_address > storage_.optional.size_of_image ||
-                 section.virtual_extent > storage_.optional.size_of_image - section.aligned_virtual_address)) {
-                return parse_failure<void>(ParseErrorCode::invalid_section_range, section_offset + 12,
-                                           "Section virtual extent is outside SizeOfImage");
-            }
+            // Some analyzed binaries end SizeOfImage at the final section's unrounded end and omit only its
+            // SectionAlignment padding. Bound every byte this loader actually maps, while retaining virtual_extent
+            // below for overlap checks; rejecting unused final padding would prevent analysis of those images.
             if (section.loaded_size != 0 &&
                 (section.aligned_virtual_address > storage_.optional.size_of_image ||
                  section.loaded_size > storage_.optional.size_of_image - section.aligned_virtual_address)) {

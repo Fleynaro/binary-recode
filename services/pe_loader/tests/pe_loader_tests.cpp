@@ -945,6 +945,24 @@ TEST(PeLoaderSynthetic, RejectsSectionExtentAtRvaLimit) {
     EXPECT_EQ(result.error().code, pe::ParseErrorCode::invalid_section_range);
 }
 
+/// Verifies that only mapped bytes, not unused final alignment padding, must fit inside SizeOfImage.
+TEST(PeLoaderSynthetic, AcceptsFinalSectionEndingAtUnalignedSizeOfImage) {
+    auto bytes = make_minimal_pe(true);
+    constexpr std::size_t optional_header_offset = 0x98;
+    constexpr std::size_t section_header_offset = 0x188;
+    constexpr std::uint32_t section_start = 0x1000;
+    constexpr std::uint32_t image_end = 0x2444;
+    put_u32(bytes, optional_header_offset + 56, image_end);
+    put_u32(bytes, section_header_offset + 8, image_end - section_start);
+
+    const auto result = pe::PeLoader::load(bytes);
+    ASSERT_TRUE(result.has_value()) << (result ? "" : result.error().message);
+    EXPECT_EQ(result->optional_header().size_of_image, image_end);
+    ASSERT_EQ(result->sections().size(), 1U);
+    EXPECT_EQ(result->sections().front().loaded_size, image_end - section_start);
+    EXPECT_EQ(result->sections().front().virtual_extent, 0x2000U);
+}
+
 /// Verifies forwarded exports and ensures their strings are bounded by the export directory.
 TEST(PeLoaderSynthetic, ParsesAndBoundsForwardedExports) {
     const auto valid = pe::PeLoader::load(make_export_pe(true));

@@ -343,7 +343,7 @@ private:
             {"require_all_functions", oracle == nullptr ? false : oracle->requires_all_functions()},
         };
         if (oracle != nullptr && context != nullptr) {
-            const auto counts = oracle->progress_counts(*context);
+            const auto counts = oracle->progress_counts();
             oracle_summary["exact_functions"] = counts[0];
             oracle_summary["provisional_functions"] = counts[1];
             oracle_summary["body_mismatch_functions"] = counts[2];

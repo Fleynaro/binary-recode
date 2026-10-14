@@ -78,9 +78,8 @@ public:
             write_progress_locked();
             render_locked();
         }
-        if (configuration.dashboard_enabled) {
-            renderer_ = std::jthread([this](std::stop_token stop) { render_loop(stop); });
-        }
+        // Keep elapsed time and JSON snapshots live even when the caller suppresses terminal rendering.
+        renderer_ = std::jthread([this](std::stop_token stop) { render_loop(stop); });
     }
 
     /// Updates analyzer-stage details and artifact totals from a manager snapshot.
@@ -95,7 +94,7 @@ public:
         analyzer_rows_ = progress.analyzers;
         artifact_counts_ = collect_artifact_counts(context);
         if (oracle != nullptr) {
-            update_oracle_counts_locked(context, *oracle);
+            update_oracle_counts_locked(*oracle);
             sync_oracle_errors_locked(*oracle);
         }
         append_progress_event_locked(stage_, message_, progress.active_analyzer_id);
@@ -111,7 +110,7 @@ public:
     void on_oracle_event(const AnalysisContext& context, const OracleIndex& oracle, const AnalysisEvent& event,
                         bool accepted) {
         std::scoped_lock lock{mutex_};
-        update_oracle_counts_locked(context, oracle);
+        update_oracle_counts_locked(oracle);
         sync_oracle_errors_locked(oracle);
         for (const Address address : event.addresses) {
             const auto* function = context.function_at(address);
@@ -144,7 +143,8 @@ public:
             message_ = "Oracle mismatch limit exceeded; stopping this analysis pass";
             append_progress_event_locked(stage_, message_, std::nullopt);
         }
-        artifact_counts_ = collect_artifact_counts(context);
+        // This callback runs for every function mutation, so keep its count O(1) and defer full scans to analyzer checkpoints.
+        artifact_counts_["functions"] = context.functions().size();
         update_elapsed_locked();
         // Retain every oracle callback but rate-limit disk and screen refreshes so validation output does not dominate
         // analyzer time. A failed budget is flushed and drawn immediately.
@@ -159,7 +159,7 @@ public:
     /// @param oracle Oracle index after exact and missing-entry checks.
     void refresh_oracle(const AnalysisContext& context, const OracleIndex& oracle) {
         std::scoped_lock lock{mutex_};
-        update_oracle_counts_locked(context, oracle);
+        update_oracle_counts_locked(oracle);
         sync_oracle_errors_locked(oracle);
         write_progress_locked();
         render_locked();
@@ -192,7 +192,7 @@ public:
             static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
         artifact_counts_ = collect_artifact_counts(context);
         if (oracle != nullptr) {
-            update_oracle_counts_locked(context, *oracle);
+            update_oracle_counts_locked(*oracle);
             sync_oracle_errors_locked(*oracle);
         }
         append_progress_event_locked(stage_, message_, std::nullopt);
@@ -359,11 +359,11 @@ private:
     /// Refreshes oracle counters and retains new mismatch diagnostics.
     /// @param context Current analysis context.
     /// @param oracle Active per-pass oracle index.
-    void update_oracle_counts_locked(const AnalysisContext& context, const OracleIndex& oracle) {
+    void update_oracle_counts_locked(const OracleIndex& oracle) {
         oracle_expected_count_ = oracle.expected_count();
         oracle_allowed_errors_ = oracle.allowed_errors();
         oracle_error_count_ = oracle.error_count();
-        const auto counts = oracle.progress_counts(context);
+        const auto counts = oracle.progress_counts();
         oracle_exact_count_ = counts[0];
         oracle_provisional_count_ = counts[1];
         oracle_body_mismatch_count_ = counts[2];
@@ -399,10 +399,11 @@ private:
     /// Adds one serialized event to bounded history while counting discarded oldest entries.
     /// @param history Serialized JSON history collection to update.
     /// @param item One complete serialized JSON object.
-    void append_history_locked(std::vector<std::string>& history, std::string item) {
+    void append_history_locked(std::deque<std::string>& history, std::string item) {
         constexpr std::size_t maximum_history_entries = 5000U;
         if (history.size() >= maximum_history_entries) {
-            history.erase(history.begin());
+            // Drop the oldest bounded-history entry in constant time instead of shifting thousands of strings.
+            history.pop_front();
             ++dropped_history_count_;
         }
         history.push_back(std::move(item));
@@ -626,7 +627,7 @@ private:
         return output.str();
     }
 
-    /// Refreshes the dashboard clock while a long analyzer callback is running.
+    /// Refreshes elapsed time and the live JSON file while a long analyzer callback is running.
     /// @param stop Token requested by the owning monitor when the pass ends or the object is destroyed.
     void render_loop(std::stop_token stop) {
         while (!stop.stop_requested()) {
@@ -637,7 +638,10 @@ private:
             std::scoped_lock lock{mutex_};
             if (status_ == "running") {
                 update_elapsed_locked();
-                render_locked();
+                // --no-dashboard suppresses only console output; snapshots still advance during silent callbacks.
+                if (dashboard_enabled_) {
+                    render_locked();
+                }
                 if (std::chrono::steady_clock::now() - last_progress_write_ >= std::chrono::seconds{1}) {
                     write_progress_locked();
                 }
@@ -668,9 +672,9 @@ private:
     /// Current aggregate artifact counts, without any artifact payloads.
     std::map<std::string, std::size_t, std::less<>> artifact_counts_;
     /// Serialized stage history, capped to keep frequent runs bounded.
-    std::vector<std::string> progress_history_;
+    std::deque<std::string> progress_history_;
     /// Serialized function-added/function-changed audit events.
-    std::vector<std::string> function_event_history_;
+    std::deque<std::string> function_event_history_;
     /// Entries with a live body candidate, used to record when later analyzer mutations repair it.
     std::set<Address> live_body_candidate_entries_;
     /// Categorized diagnostics written to the progress JSON and dashboard.
@@ -683,7 +687,7 @@ private:
     std::string status_{"preparing"};
     /// Synchronizes manager callbacks, oracle callbacks, and the periodic renderer.
     std::mutex mutex_;
-    /// Periodic renderer that keeps elapsed time live during long synchronous analyzer calls.
+    /// Periodic worker that keeps elapsed time and JSON live, with an optional terminal renderer.
     std::jthread renderer_;
     /// Steady-clock starting point for the current analysis pass.
     std::chrono::steady_clock::time_point run_started_{};

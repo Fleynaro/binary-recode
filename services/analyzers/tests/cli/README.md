@@ -67,6 +67,29 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | default | Uses the native AnalysisOptions defaults, matching the ordinary Ghidra-like analysis profile. Deep stages such as decompiler_parameter_id and decompiler_switch_analysis remain disabled. |
 | minimal | Enables entry-point disassembly, function-start search, reference, and subroutine_references, while disabling deep enrichment and optional analyzers. Provider function seeds remain available. |
 
+### Bounded GTA5 smoke pass
+
+[gta5_minimal_smoke.json](gta5_minimal_smoke.json) copies the explicit `minimal` analyzer settings and caps a first GTA5
+pass at 10,000 decoded instructions and 300,000 manager events. Provider-function seeds are loaded from PE metadata
+before the instruction and manager-event limits apply, so this profile retains those seeds for useful function checks.
+It verifies each discovered function against the oracle in real time. With `require_all_functions: false`, unseen entries
+and body subsets that stay within oracle coverage remain provisional at pass end; unexpected entries and bodies outside
+oracle coverage still count as errors. This is a feasibility run, not a claim that all 169,485 oracle
+functions were analyzed. It writes its progress and summary under `build/analyzer_cli_results`.
+
+Run it from the repository root:
+
+~~~powershell
+.\build.bat analyzer_cli --start --exe "C:\Users\Fleynaro\Downloads\GTA5.exe" --config services\analyzers\tests\cli\gta5_minimal_smoke.json --oracle tests\ghidra_analysis_oracle\data\report\gta5\functions.json --no-dashboard
+~~~
+
+The profile allows zero oracle errors, so this strict command stops on the first unexpected entry. For a bounded
+diagnostic pass that continues while preserving every mismatch in the JSON outputs, add `--allowed-errors 100`.
+This command-line override applies only to that invocation; the checked-in profile stays strict by default.
+
+After reviewing the bounded report, increase `maximum_disassembly_instructions` and `maximum_events` in that JSON
+configuration in measured steps. Enable `require_all_functions` only for a pass intended to cover the complete oracle.
+
 Examples:
 
 ~~~powershell
@@ -183,10 +206,16 @@ Each callback checks:
 
 Growing ranges that remain inside expected oracle coverage are shown as provisional. Some analyzers temporarily extend
 or carve a function body and a later pass can repair it, so body disagreements are recorded in real time as candidates
-without spending the error budget. At the end of a pass, surviving candidates are compared exactly and become confirmed
-errors; `require_all_functions` also checks for oracle entries that were never discovered. Unexpected entries are
-reported immediately. Diagnostics include addresses and expected/actual ranges, and the pass stops when confirmed
-errors exceed the allowance. The allowance resets for each repeated pass.
+without spending the error budget. In complete mode (`require_all_functions: true`), unresolved body candidates are
+confirmed at pass end and every missing oracle entry is checked. In bounded partial mode (`false`), safe body subsets
+remain provisional while out-of-coverage bodies remain errors. Unexpected entries are reported immediately. Diagnostics
+include addresses and expected/actual ranges, and the pass stops when confirmed mismatches exceed the allowance. The
+allowance resets for each repeated pass.
+
+Oracle exact/provisional/mismatch totals are maintained from function events, so progress updates do not rescan every
+known function. Aggregate artifact counts are collected at analyzer checkpoints; function totals update directly on
+each function event. Bounded event histories use constant-time eviction to keep large function tables from making the
+progress monitor quadratic.
 
 ## Progress and output files
 
@@ -194,7 +223,8 @@ When stdout is an interactive terminal, the progress monitor clears and redraws 
 elapsed time, stage, analyzer status ledger, invocation counts, analyzer timings, aggregate entity counts, and live
 oracle match totals, including body mismatches under live reconciliation. Redirected output uses concise progress lines.
 
-analyzer_progress.json is rewritten as progress changes. It contains:
+analyzer_progress.json is rewritten as progress changes and at least once per second during long callbacks, including
+when `--no-dashboard` is set. It contains:
 
 - Current pass, status, target, profile, stage, message, and elapsed time.
 - One row per registered analyzer with state, invocation/event counts, manager callback microseconds, net artifact

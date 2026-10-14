@@ -6,6 +6,24 @@ This adapter intentionally separates parser facts from original `Program`/`Memor
 
 Named imports/exports and base-relocation entries are promoted into canonical `core::Symbol` and `core::Relocation` values in the `PeLoadResult` contract. Parser-specific ordinal/hint and directory diagnostics remain in the native detail model because those fields have no direct domain equivalent yet.
 
+## Final-section alignment padding and `SizeOfImage`
+
+**Status: partial compatibility, with bounded final-section acceptance implemented.** Ghidra's
+`GHIDRA_SOURCE_DIR/Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java` maps sections using
+`SectionHeader.getAlignedVirtualSize()`, while `OptionalHeader.java` records the declared `SizeOfImage` without
+rejecting a final section solely because its alignment padding crosses that value. The original section alignment
+rules are in `GHIDRA_SOURCE_DIR/Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/SectionHeader.java`.
+
+The native parser in [`src/pe_loader.cppm`](src/pe_loader.cppm) keeps the `SizeOfImage` allocation and address bounds
+strict. It now uses each section's unrounded mapped size (`max(VirtualSize, SizeOfRawData)`) for the image-bound
+check, while the SectionAlignment-rounded `virtual_extent` remains active for overlap detection. This accepts the
+GTA5 image used by [`gta5_minimal_smoke.json`](../analyzers/tests/cli/gta5_minimal_smoke.json): its last `.text`
+section ends exactly at `SizeOfImage`, while its unused rounded tail extends 0xC00 bytes farther. The native loader
+does not expose that trailing alignment padding as readable image bytes, so exact Ghidra memory-block parity remains
+partial. The focused regression is
+[`AcceptsFinalSectionEndingAtUnalignedSizeOfImage`](tests/pe_loader_tests.cpp), registered by
+[`tests/CMakeLists.txt`](tests/CMakeLists.txt) and run through [`build.bat pe`](../../build.bat).
+
 The service now classifies named PE exports by mapped section permissions: executable targets and forwarded exports are functions, while targets in non-executable sections are data symbols. This preserves exported global variables for downstream search. The mapping is intentionally a loader-level heuristic because PE export records do not carry a function-versus-object discriminator; an unusual function exported from a non-executable section can therefore be classified as data. Coverage uses both the parser fixture and the analyzer integration executable in [`tests`](tests/README.md).
 
 ## AMD64 chained unwind rows

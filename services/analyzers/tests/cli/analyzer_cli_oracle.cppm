@@ -19,7 +19,8 @@ public:
     /// Loads a functions.json oracle and establishes mismatch behavior for one analysis pass.
     /// @param oracle_path Ghidra oracle report containing function entries and body ranges.
     /// @param allowed_errors Number of distinct mismatches tolerated before the manager should stop.
-    /// @param require_all_functions True to report oracle entries absent from the final analysis context.
+    /// @param require_all_functions True when this pass must finish every oracle body and report every missing entry;
+    /// false keeps valid partial bodies provisional for bounded smoke passes.
     /// @throws std::runtime_error When the report is unreadable, malformed, or internally inconsistent.
     OracleIndex(const std::filesystem::path& oracle_path, std::size_t allowed_errors, bool require_all_functions)
         : allowed_errors_(allowed_errors), require_all_functions_(require_all_functions) {
@@ -37,6 +38,7 @@ public:
             // A removed function is no longer a live body mismatch and must not remain in the pending dashboard count.
             for (const Address address : event.addresses) {
                 pending_body_mismatches_.erase(address);
+                remove_progress_state(address);
             }
             return within_limit();
         }
@@ -57,17 +59,18 @@ public:
                 }
                 continue;
             }
-            // Exact, growing, or cross-owned ranges are not confirmed body errors; later passes may still refine them.
-            if (function->body_ranges == expected->second || function->body_ranges.empty() ||
-                ranges_are_subset(function->body_ranges, expected->second) ||
-                ranges_are_covered_by_oracle_body(function->body_ranges)) {
-                pending_body_mismatches_.erase(address);
-            } else {
+            // Exact, growing, or cross-owned ranges remain provisional until later analyzers finish their edits.
+            const FunctionProgressState progress_state =
+                classify_body_progress(function->body_ranges, expected->second);
+            if (progress_state == FunctionProgressState::body_mismatch) {
                 // Function mutations are not final: carving and later body rebuilds can repair a temporary overrun.
                 pending_body_mismatches_[address] =
                     "Function " + address_text(address) + " currently claims body ranges " +
                     ranges_text(function->body_ranges) + "; oracle expects " + ranges_text(expected->second) + ".";
+            } else {
+                pending_body_mismatches_.erase(address);
             }
+            set_progress_state(address, progress_state);
         }
         return within_limit();
     }
@@ -78,18 +81,31 @@ public:
     /// @remarks Reconciliation is capped at the first mismatch beyond the limit to avoid flooding the console with
     /// hundreds of follow-on differences after the run has already failed.
     [[nodiscard]] bool finalize(const AnalysisContext& context) {
+        // Keep callback-maintained totals intact so an early mismatch return still reports the complete live context.
         for (const auto& [entry, function] : context.functions()) {
             const auto expected = functions_by_entry_.find(entry);
             if (expected == functions_by_entry_.end()) {
                 record_mismatch("unexpected_entry:" + address_text(entry),
                                 "Unexpected function entry " + address_text(entry) + " remains in the final context.");
-            } else if (function.body_ranges != expected->second) {
-                const std::string message = "Function " + address_text(entry) + " finished with body ranges " +
-                                            ranges_text(function.body_ranges) + "; oracle expects " +
-                                            ranges_text(expected->second) + ".";
-                // Keep confirmed mismatches in the live map so final progress output distinguishes them from missing entries.
-                pending_body_mismatches_[entry] = message;
-                record_mismatch("final_body:" + address_text(entry), message);
+            } else {
+                const FunctionProgressState final_state =
+                    classify_body_progress(function.body_ranges, expected->second);
+                if (final_state == FunctionProgressState::exact) {
+                    pending_body_mismatches_.erase(entry);
+                    set_progress_state(entry, FunctionProgressState::exact);
+                } else if (!require_all_functions_ && final_state == FunctionProgressState::provisional) {
+                    // Bounded passes may never visit seeded functions; a safe subset is incomplete, not a final error.
+                    pending_body_mismatches_.erase(entry);
+                    set_progress_state(entry, FunctionProgressState::provisional);
+                } else {
+                    const std::string message = "Function " + address_text(entry) + " finished with body ranges " +
+                                                ranges_text(function.body_ranges) + "; oracle expects " +
+                                                ranges_text(expected->second) + ".";
+                    // Preserve detailed final drift while charging only ranges that a complete pass must resolve.
+                    pending_body_mismatches_[entry] = message;
+                    set_progress_state(entry, FunctionProgressState::body_mismatch);
+                    record_mismatch("final_body:" + address_text(entry), message);
+                }
             }
             if (!within_limit()) {
                 return false;
@@ -98,7 +114,7 @@ public:
         if (require_all_functions_) {
             for (const auto& [entry, ranges] : functions_by_entry_) {
                 static_cast<void>(ranges);
-                if (context.function_at(entry) == nullptr) {
+                if (!progress_state_by_entry_.contains(entry)) {
                     record_mismatch("missing_entry:" + address_text(entry),
                                     "Oracle function " + address_text(entry) + " was not discovered.");
                     if (!within_limit()) {
@@ -128,8 +144,8 @@ public:
         return errors_.size();
     }
 
-    /// Reports whether final reconciliation checks for all missing oracle entries.
-    /// @return True when absent expected functions are included in mismatch accounting.
+    /// Reports whether final reconciliation requires a complete oracle pass.
+    /// @return True when missing entries and non-exact final bodies are mismatch candidates.
     [[nodiscard]] bool requires_all_functions() const noexcept {
         return require_all_functions_;
     }
@@ -146,34 +162,88 @@ public:
         return pending_body_mismatches_;
     }
 
-    /// Computes current exact, provisional, mismatched, and missing-entry counts for progress output.
-    /// @param context Current read-only analysis context.
-    /// @return Counts ordered as exact, provisional, pending body mismatches, and not-yet-seen oracle entries.
-    [[nodiscard]] std::array<std::size_t, 4> progress_counts(const AnalysisContext& context) const {
-        std::size_t exact{};
-        std::size_t provisional{};
-        std::size_t mismatched{};
-        for (const auto& [entry, function] : context.functions()) {
-            const auto expected = functions_by_entry_.find(entry);
-            if (expected == functions_by_entry_.end()) {
-                continue;
-            }
-            if (function.body_ranges == expected->second) {
-                ++exact;
-            } else if (ranges_are_subset(function.body_ranges, expected->second) ||
-                       ranges_are_covered_by_oracle_body(function.body_ranges)) {
-                ++provisional;
-            } else if (pending_body_mismatches_.contains(entry)) {
-                ++mismatched;
-            }
-        }
-        const auto missing = functions_by_entry_.size() > exact + provisional + mismatched
-                                 ? functions_by_entry_.size() - exact - provisional - mismatched
-                                 : 0U;
-        return {exact, provisional, mismatched, missing};
+    /// Reports cached oracle verification counts without rescanning the growing analysis context.
+    /// @return Counts ordered as exact, provisional, body mismatches, and unseen oracle entries.
+    [[nodiscard]] std::array<std::size_t, 4> progress_counts() const noexcept {
+        const std::size_t matched_count =
+            exact_function_count_ + provisional_function_count_ + body_mismatch_function_count_;
+        const std::size_t missing_count = functions_by_entry_.size() > matched_count
+                                              ? functions_by_entry_.size() - matched_count
+                                              : 0U;
+        return {exact_function_count_, provisional_function_count_, body_mismatch_function_count_, missing_count};
     }
 
 private:
+    /// Classifies an oracle-backed function body as exact, provisional, or currently mismatched.
+    enum class FunctionProgressState : std::uint8_t {
+        /// The current body ranges exactly equal the final oracle ranges.
+        exact,
+        /// The current body stays within oracle-owned coverage and can still be refined.
+        provisional,
+        /// The current body claims bytes not justified by the oracle and awaits reconciliation.
+        body_mismatch,
+    };
+
+    /// Classifies one live or final body without changing the mismatch ledger.
+    /// @param actual Current inclusive ranges owned by the analyzer context.
+    /// @param expected Final inclusive ranges supplied by the oracle.
+    /// @return Exact, provisional, or mismatched state for progress counters.
+    [[nodiscard]] FunctionProgressState classify_body_progress(std::span<const AddressRange> actual,
+                                                                std::span<const AddressRange> expected) const {
+        if (std::ranges::equal(actual, expected)) {
+            return FunctionProgressState::exact;
+        }
+        if (actual.empty() || ranges_are_subset(actual, expected) || ranges_are_covered_by_oracle_body(actual)) {
+            return FunctionProgressState::provisional;
+        }
+        return FunctionProgressState::body_mismatch;
+    }
+
+    /// Adjusts one cached progress counter when an expected function changes classification.
+    /// @param state Classification whose aggregate count changes.
+    /// @param increment True to add one current function; false to remove one.
+    void adjust_progress_count(FunctionProgressState state, bool increment) noexcept {
+        switch (state) {
+            case FunctionProgressState::exact:
+                increment ? ++exact_function_count_ : --exact_function_count_;
+                break;
+            case FunctionProgressState::provisional:
+                increment ? ++provisional_function_count_ : --provisional_function_count_;
+                break;
+            case FunctionProgressState::body_mismatch:
+                increment ? ++body_mismatch_function_count_ : --body_mismatch_function_count_;
+                break;
+        }
+    }
+
+    /// Replaces the cached classification for one oracle-backed function and keeps aggregate counts in sync.
+    /// @param entry Function entry address whose classification changed.
+    /// @param state New exact, provisional, or body-mismatch classification.
+    void set_progress_state(Address entry, FunctionProgressState state) {
+        const auto existing = progress_state_by_entry_.find(entry);
+        if (existing != progress_state_by_entry_.end()) {
+            if (existing->second == state) {
+                return;
+            }
+            adjust_progress_count(existing->second, false);
+            existing->second = state;
+        } else {
+            progress_state_by_entry_.emplace(entry, state);
+        }
+        adjust_progress_count(state, true);
+    }
+
+    /// Removes a function from cached oracle progress when its context entry is deleted.
+    /// @param entry Removed function entry address.
+    void remove_progress_state(Address entry) {
+        const auto existing = progress_state_by_entry_.find(entry);
+        if (existing == progress_state_by_entry_.end()) {
+            return;
+        }
+        adjust_progress_count(existing->second, false);
+        progress_state_by_entry_.erase(existing);
+    }
+
     /// Parses one hexadecimal address from the oracle's 0x-prefixed string representation.
     /// @param value JSON address value to parse.
     /// @param field JSON field name used in diagnostics.
@@ -377,6 +447,14 @@ private:
 
     /// Fast lookup from a function entry to its sorted expected inclusive ranges.
     std::unordered_map<Address, std::vector<AddressRange>> functions_by_entry_;
+    /// Last verified state per expected entry, used to update dashboard counts in constant time.
+    std::unordered_map<Address, FunctionProgressState> progress_state_by_entry_;
+    /// Number of currently observed functions whose body exactly matches the oracle.
+    std::size_t exact_function_count_{};
+    /// Number of observed functions whose body is still a valid partial or cross-owned range.
+    std::size_t provisional_function_count_{};
+    /// Number of observed functions whose current body extends outside justified oracle coverage.
+    std::size_t body_mismatch_function_count_{};
     /// Merged oracle-owned address coverage used to classify partial bodies and temporary cross-function ownership.
     std::vector<AddressRange> oracle_body_coverage_;
     /// Current body disagreements, including confirmed pass-end mismatches retained for final progress output.

@@ -43,7 +43,7 @@
                        "require_all_functions":  {
                                                      "type":  "boolean",
                                                      "default":  true,
-                                                     "description":  "At pass completion, fail if any oracle function entry was never discovered."
+                                                     "description":  "True requires every oracle entry and exact final body ranges. Set false for bounded partial passes: unseen entries and body subsets still inside oracle coverage remain provisional; unexpected entries and bodies outside oracle coverage remain mismatches."
                                                  },
                        "oracle_path":  {
                                            "type":  "string",

@@ -2,6 +2,10 @@
 
 The PE service adapts its checked value parser in [`src/pe_loader.cppm`](src/pe_loader.cppm) to core contracts.
 
+SectionAlignment-rounded extents are used to detect section overlap, while the mapped section extent remains bounded
+by the declared `SizeOfImage`. This accepts binaries whose final section content ends exactly at `SizeOfImage` even
+when unused alignment padding would extend beyond it; no bytes outside the declared image become readable.
+
 - [`pe_loader_service.cppm`](pe_loader_service.cppm) exposes `PeLoaderService`, `PeImage`, generic memory regions, architecture facts, and serializable PE details.
 - Named exports are classified as functions when their target is executable, or when they are forwarders; targets in non-executable sections become data symbols so search and project consumers can preserve exported globals.
 - Canonical x86 Sleigh language IDs are selected from the COFF machine enum, while `PeLoadResult.details.machine` remains a human-readable display label; this keeps downstream decoders and ABI profile selection independent of presentation wording.

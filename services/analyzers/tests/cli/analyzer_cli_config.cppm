@@ -32,7 +32,7 @@ struct CliConfiguration final {
     std::filesystem::path oracle_path;
     /// Whether oracle verification is active for this session.
     bool oracle_enabled{true};
-    /// Whether every oracle function must be present after each pass.
+    /// Whether a pass must match every oracle body exactly and report every missing function.
     bool require_all_functions{true};
     /// Number of fresh-context benchmark passes executed sequentially.
     std::size_t repeat_count{1};
